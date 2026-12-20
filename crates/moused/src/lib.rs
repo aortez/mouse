@@ -40,6 +40,9 @@ pub enum StreamEvent {
         l_mps: f64,
         r_mps: f64,
         gz_raw: i64,
+        /// Original T=1001 line, absent in replay and older v1 streams.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_esp32: Option<String>,
     },
 }
 
@@ -71,20 +74,22 @@ pub fn parse_esp32_telemetry(line: &str, mono_ms: u64) -> Option<StreamEvent> {
     if v.get("T")?.as_i64()? != 1001 {
         return None;
     }
-    let num = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-    let raw_v = num("v");
+    // A missing or invalid measurement is never evidence of zero wheel speed.
+    let num = |k: &str| v.get(k)?.as_f64();
+    let raw_v = num("v")?;
     // Waveshare ESP32 reports `v` in centivolts (e.g. 967 -> 9.67 V) or volts if already < 30.
     let v_volts = if raw_v > 40.0 { raw_v / 100.0 } else { raw_v };
     Some(StreamEvent::Telemetry {
         mono_ms,
         v_volts,
-        pan_deg: num("pan"),
-        tilt_deg: num("tilt"),
-        odl_cm: num("odl"),
-        odr_cm: num("odr"),
-        l_mps: num("L"),
-        r_mps: num("R"),
-        gz_raw: v.get("gz").and_then(Value::as_i64).unwrap_or(0),
+        pan_deg: num("pan")?,
+        tilt_deg: num("tilt")?,
+        odl_cm: num("odl")?,
+        odr_cm: num("odr")?,
+        l_mps: num("L")?,
+        r_mps: num("R")?,
+        gz_raw: v.get("gz")?.as_i64()?,
+        raw_esp32: Some(line.to_owned()),
     })
 }
 
@@ -226,6 +231,7 @@ pub fn stream_replay_session(
                 l_mps: 0.0,
                 r_mps: 0.0,
                 gz_raw: 0,
+                raw_esp32: None,
             },
         )?;
         for _ in 0..10 {
@@ -529,9 +535,17 @@ mod tests {
                 l_mps: 0.0,
                 r_mps: 0.0,
                 gz_raw: -231,
+                raw_esp32: Some(line.into()),
             }
         );
         assert!(parse_esp32_telemetry(r#"{"T":1003}"#, 0).is_none());
+        for key in ["L", "R", "odl", "odr", "v", "gz", "pan", "tilt"] {
+            let mut v: Value = serde_json::from_str(line).unwrap();
+            v.as_object_mut().unwrap().remove(key);
+            assert!(parse_esp32_telemetry(&v.to_string(), 0).is_none());
+            v[key] = Value::String("unknown".into());
+            assert!(parse_esp32_telemetry(&v.to_string(), 0).is_none());
+        }
     }
 
     #[test]

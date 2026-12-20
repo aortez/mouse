@@ -85,6 +85,15 @@ cargo run --locked -- gym explore
 cargo run --locked -- gym explore --mode drive --stops 6 --budget-m 1.8
 ```
 
+## Measure a parked rover
+
+The [motion baseline](docs/motion-baseline.md) records a 15-second, read-only
+session on the Pi. Analyze wheel motion, gyro variation and timing gaps offline.
+
+```sh
+cargo run --locked -- gym motion-baseline --recording recordings/RUN/stream.ndjson
+```
+
 ## Development
 
 - [mouse-sim](crates/mouse-sim) contains the deterministic `ExperimentRuntime`, Reflex supervisor, swept-footprint frontier planner, LD19 decoder and occupancy grid.

@@ -1,6 +1,7 @@
 mod explore;
 mod lidar;
 mod map;
+mod motion;
 mod report;
 
 use std::{env, process::ExitCode};
@@ -14,12 +15,14 @@ const HELP: &str = "Usage: mouse gym one-more-scan
                      [--forward-deg N] [--offset-cm N] [--mask START-END|none] [--html]
        mouse gym explore [--mode both|stations|drive] [--stops N] [--budget-m N]
        mouse gym explore --station FILE[@X,Y,DEG]...
+       mouse gym motion-baseline --recording FILE.ndjson [--json]
 
 One More Scan compares three stations in four cardboard layouts.
 Two Boxes compares simulated or raw LD19 readings with the measured box faces.
 Wall fits a ±10° wall sector and can compare against an earlier capture or turn.
 Map fuses simulated or recorded stations into a 2D occupancy grid.
 Explore ranks frontier viewpoints and compares Geometry vs Nearest policies.
+Motion Baseline checks a parked rover's recorded wheel, gyro and sensor timing data.
 Scan numbers start at 1. Use --html to write a standalone viewer to stdout.";
 
 fn main() -> ExitCode {
@@ -42,6 +45,16 @@ fn main() -> ExitCode {
             if let Err(message) = explore::run(rest) {
                 eprintln!("{message}\n\n{HELP}");
                 return ExitCode::from(2);
+            }
+        }
+        [cmd, gym, rest @ ..] if cmd == "gym" && gym == "motion-baseline" => {
+            match motion::run(rest) {
+                Ok(true) => {}
+                Ok(false) => return ExitCode::FAILURE,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::from(2);
+                }
             }
         }
         [arg] if arg == "--help" || arg == "-h" => println!("{HELP}"),

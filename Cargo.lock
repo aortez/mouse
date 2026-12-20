@@ -1729,6 +1729,9 @@ name = "mouse"
 version = "0.1.0"
 dependencies = [
  "mouse-sim",
+ "moused",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
