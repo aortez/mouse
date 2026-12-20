@@ -4,6 +4,7 @@ pub mod comparison;
 pub mod ld19;
 pub mod occupancy;
 pub mod one_more_scan;
+pub mod patrol;
 pub mod room;
 pub mod two_boxes;
 pub mod wall;

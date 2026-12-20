@@ -70,10 +70,23 @@ cargo run --locked -- gym map \
   --html > work/fused-map.html
 ```
 
+## Native desktop workbench
+
+[World Belief Workbench](docs/desktop.md) (`mouse-desktop`) opens a native
+`egui` desktop app to play, scrub, or manually drive (`WASD`) through a 10 Hz
+LiDAR belief timeline—including dynamic `Occupied -> Free` obstacle updates
+when objects move or are removed.
+
+```sh
+cargo run --locked -p mouse-desktop
+cargo run --locked -p mouse-desktop -- --mode playground
+```
+
 ## Development
 
-- [mouse-sim](crates/mouse-sim) contains the simulated scene and observation logic.
-- [mouse](crates/mouse-cli) runs the experiment from the command line.
+- [mouse-sim](crates/mouse-sim) contains the simulated scenes, decoder and occupancy grid.
+- [mouse](crates/mouse-cli) runs headless experiments from the command line.
+- [mouse-desktop](crates/mouse-desktop) provides the interactive native GUI workbench.
 
 ```sh
 cargo fmt --all --check

@@ -1,0 +1,56 @@
+# World Belief Workbench (`mouse-desktop`)
+
+`mouse-desktop` is a native Rust (`eframe`/`egui`) application for watching
+Mouse's 5 cm log-odds occupancy belief evolve over time—both in continuous
+Rapier 2D room simulations and across multi-recording LD19 timelines.
+
+## Launch the workbench
+
+```sh
+# 16-second (160-scan at 10 Hz) simulated patrol with mid-run box removal
+cargo run --locked -p mouse-desktop
+
+# Start directly in the interactive WASD / draggable-obstacle playground
+cargo run --locked -p mouse-desktop -- --mode playground
+
+# Replay a chronological sequence of real LD19 captures at 10 Hz
+cargo run --locked -p mouse-desktop -- \
+  --station "Two boxes=recordings/two-boxes.bin@0,0,0" \
+  --station "Boxes removed=recordings/wall.bin@0,0,0" \
+  --station "Right turn=recordings/right-turn.bin@0,0,86.7"
+```
+
+## Modes and controls
+
+- **Simulated Patrol:** Scrub or play (`Space`, `←`/`→`, `0.5x`–`5x`) through
+  160 10-Hz LiDAR sweeps as Mouse starts parked, pivots 90° right to clear
+  its rear gimbal blind wedge, arcs around the east box to reveal the hidden
+  north corner, and re-observes the west side after the west box is removed.
+- **Live Playground:** Drive Mouse manually with `WASD` or arrow keys (with
+  Rapier 2D circle-vs-segment collision sliding), click **Remove West Box**,
+  or drag the west box directly across the map while 10 Hz sweeps erode old
+  occupied cells into emerald cleared-free floor and paint the new position.
+- **Recorded Captures:** Enabled automatically when one or more `--station`
+  captures are supplied. Phase buttons jump straight to each capture while
+  live calibration controls (**Mask rear gimbal `[66°, 148°)`** and **Forward
+  offset**) recompute the entire belief timeline on the fly.
+
+## Visual encoding
+
+- **Deep slate:** Unknown space (never observed, or inside the rear mask).
+- **Teal-blue gradient:** Known free floor, shaded by log-odds confidence.
+- **Ice-white gradient:** Occupied walls and box faces, shaded by confidence
+  with a brief warm flash on newly discovered cells.
+- **Emerald:** Cells that were previously confirmed `Occupied` and have since
+  been cleared to `Free` after an object moved or was removed.
+- **Amber:** Frontier cells (known free cells 4-connected to unknown space).
+
+## Persistent logs and screenshots
+
+The desktop app writes structured JSONL diagnostic events to
+`work/desktop-logs/desktop.jsonl` (override with `--log-dir DIR`). To render
+a specific step to a PNG file and exit:
+
+```sh
+cargo run --locked -p mouse-desktop -- --step 140 --screenshot work/patrol.png
+```

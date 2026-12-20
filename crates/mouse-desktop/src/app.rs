@@ -1,0 +1,1426 @@
+//! Native egui workbench for inspecting Mouse's evolving 2D world representation.
+
+use std::path::PathBuf;
+
+use eframe::egui::{
+    self, Align, Color32, ColorImage, Context, CornerRadius, FontId, Key, Layout, Margin, Painter,
+    Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2,
+    vec2,
+};
+use mouse_sim::{
+    comparison::bearing_deg,
+    ld19::Sample,
+    occupancy::{CellState, DEFAULT_CELL_M, Mount, OccupancyGrid, Pose, RayKind},
+    patrol::{DynamicRoom, ROVER_RADIUS_M, SCAN_DT_S, TRACK_WIDTH_M},
+};
+use serde_json::json;
+
+use crate::log::Logger;
+use crate::timeline::{RecordingInput, StepMetrics, TimelinePlayer};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkbenchMode {
+    Patrol,
+    Playground,
+    Recorded,
+}
+
+pub struct DesktopConfig {
+    pub mode: WorkbenchMode,
+    pub recordings: Vec<RecordingInput>,
+    pub initial_step: Option<usize>,
+    pub autoplay: bool,
+    pub cell_m: f64,
+    pub extent_m: Option<f64>,
+    pub mount: Mount,
+    pub screenshot_path: Option<PathBuf>,
+    pub logger: Logger,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            mode: WorkbenchMode::Patrol,
+            recordings: Vec::new(),
+            initial_step: None,
+            autoplay: false,
+            cell_m: DEFAULT_CELL_M,
+            extent_m: None,
+            mount: Mount::mouse(),
+            screenshot_path: None,
+            logger: Logger::noop(),
+        }
+    }
+}
+
+struct PlaygroundState {
+    room: DynamicRoom,
+    pose: Pose,
+    grid: OccupancyGrid,
+    frontiers: Vec<(usize, usize)>,
+    last_samples: Vec<Sample>,
+    trail: Vec<Pose>,
+    series: Vec<StepMetrics>,
+    sim_time_s: f64,
+    scan_accum_s: f64,
+    live_scanning: bool,
+    dragging_box: bool,
+}
+
+impl PlaygroundState {
+    fn new(mount: &Mount, extent_m: f64, cell_m: f64) -> Self {
+        let room = DynamicRoom::default();
+        let pose = Pose {
+            x_m: 0.0,
+            y_m: -0.35,
+            heading_deg: 0.0,
+        };
+        let mut state = Self {
+            room,
+            pose,
+            grid: OccupancyGrid::centered(extent_m, cell_m),
+            frontiers: Vec::new(),
+            last_samples: Vec::new(),
+            trail: vec![pose],
+            series: Vec::new(),
+            sim_time_s: 0.0,
+            scan_accum_s: 0.0,
+            live_scanning: true,
+            dragging_box: false,
+        };
+        state.capture_scan(mount);
+        state
+    }
+
+    fn reset(&mut self, mount: &Mount) {
+        self.room = DynamicRoom::default();
+        self.pose = Pose {
+            x_m: 0.0,
+            y_m: -0.35,
+            heading_deg: 0.0,
+        };
+        self.grid.reset();
+        self.trail.clear();
+        self.trail.push(self.pose);
+        self.series.clear();
+        self.sim_time_s = 0.0;
+        self.scan_accum_s = 0.0;
+        self.capture_scan(mount);
+    }
+
+    fn capture_scan(&mut self, mount: &Mount) {
+        let samples = self.room.simulate_scan(self.pose, mount);
+        let last_scan = self.grid.integrate_scan(self.pose, mount, &samples);
+        self.frontiers = self.grid.frontiers();
+        self.last_samples = samples;
+        if self
+            .trail
+            .last()
+            .is_none_or(|p| (p.x_m - self.pose.x_m).hypot(p.y_m - self.pose.y_m) > 0.02)
+        {
+            self.trail.push(self.pose);
+        }
+        if self.series.len() >= 600 {
+            self.series.remove(0);
+        }
+        self.series.push(StepMetrics {
+            time_s: self.sim_time_s,
+            counts: self.grid.counts(),
+            frontiers: self.frontiers.len(),
+            cleared_obstacles: self.grid.cleared_obstacle_count(),
+            last_scan,
+        });
+    }
+}
+
+pub struct MouseApp {
+    mode: WorkbenchMode,
+    mount: Mount,
+    mask_enabled: bool,
+    saved_mask: Vec<(f64, f64)>,
+    patrol: TimelinePlayer,
+    recorded: Option<TimelinePlayer>,
+    playground: PlaygroundState,
+
+    playing: bool,
+    speed: f64,
+    play_accum_s: f64,
+
+    show_frontiers: bool,
+    show_changes: bool,
+    show_rays: bool,
+    show_hits: bool,
+    show_mask_wedge: bool,
+    show_truth: bool,
+    show_trail: bool,
+
+    zoom: f32,
+    pan_px: Vec2,
+    texture: Option<TextureHandle>,
+    theme_applied: bool,
+
+    screenshot_path: Option<PathBuf>,
+    screenshot_requested: bool,
+    rendered_frames: u32,
+    logger: Logger,
+}
+
+impl MouseApp {
+    pub fn new(config: DesktopConfig) -> Result<Self, String> {
+        let sim_extent = config.extent_m.unwrap_or(2.0);
+        let rec_extent = config.extent_m.unwrap_or(3.5);
+        let mut patrol = TimelinePlayer::simulated(&config.mount, sim_extent, config.cell_m);
+        let mut recorded = if config.recordings.is_empty() {
+            None
+        } else {
+            Some(TimelinePlayer::from_recordings(
+                &config.recordings,
+                &config.mount,
+                rec_extent,
+                config.cell_m,
+            )?)
+        };
+
+        let mode = if recorded.is_some() {
+            WorkbenchMode::Recorded
+        } else {
+            config.mode
+        };
+
+        if let Some(step) = config.initial_step {
+            if let Some(rec) = &mut recorded {
+                rec.seek(step, &config.mount);
+            } else {
+                patrol.seek(step, &config.mount);
+            }
+        }
+
+        let saved_mask = if config.mount.masked_raw_deg.is_empty() {
+            vec![(66.0, 148.0)]
+        } else {
+            config.mount.masked_raw_deg.clone()
+        };
+        let mask_enabled = !config.mount.masked_raw_deg.is_empty();
+        let playground = PlaygroundState::new(&config.mount, sim_extent, config.cell_m);
+
+        config.logger.record(
+            "startup",
+            json!({
+                "mode": format!("{mode:?}"),
+                "recordings": config.recordings.len(),
+                "cell_m": config.cell_m,
+                "initial_step": config.initial_step,
+            }),
+        );
+
+        Ok(Self {
+            mode,
+            mount: config.mount,
+            mask_enabled,
+            saved_mask,
+            patrol,
+            recorded,
+            playground,
+            playing: config.autoplay,
+            speed: 1.0,
+            play_accum_s: 0.0,
+            show_frontiers: true,
+            show_changes: true,
+            show_rays: false,
+            show_hits: true,
+            show_mask_wedge: true,
+            show_truth: true,
+            show_trail: true,
+            zoom: 1.0,
+            pan_px: Vec2::ZERO,
+            texture: None,
+            theme_applied: false,
+            screenshot_path: config.screenshot_path,
+            screenshot_requested: false,
+            rendered_frames: 0,
+            logger: config.logger,
+        })
+    }
+
+    pub fn mode(&self) -> WorkbenchMode {
+        self.mode
+    }
+
+    pub fn current_step(&self) -> usize {
+        self.active_timeline()
+            .map_or(self.playground.series.len(), TimelinePlayer::current_step)
+    }
+
+    pub fn active_grid(&self) -> &OccupancyGrid {
+        match self.mode {
+            WorkbenchMode::Patrol => self.patrol.grid(),
+            WorkbenchMode::Recorded => self
+                .recorded
+                .as_ref()
+                .map_or_else(|| self.patrol.grid(), TimelinePlayer::grid),
+            WorkbenchMode::Playground => &self.playground.grid,
+        }
+    }
+
+    fn active_timeline(&self) -> Option<&TimelinePlayer> {
+        match self.mode {
+            WorkbenchMode::Patrol => Some(&self.patrol),
+            WorkbenchMode::Recorded => self.recorded.as_ref(),
+            WorkbenchMode::Playground => None,
+        }
+    }
+
+    fn active_timeline_mut(&mut self) -> Option<&mut TimelinePlayer> {
+        match self.mode {
+            WorkbenchMode::Patrol => Some(&mut self.patrol),
+            WorkbenchMode::Recorded => self.recorded.as_mut(),
+            WorkbenchMode::Playground => None,
+        }
+    }
+
+    fn apply_theme(ctx: &Context) {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(12, 20, 29);
+        visuals.window_fill = Color32::from_rgb(16, 29, 41);
+        visuals.extreme_bg_color = Color32::from_rgb(10, 17, 24);
+        visuals.faint_bg_color = Color32::from_rgb(19, 32, 45);
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(18, 30, 42);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(41, 58, 73));
+        visuals.widgets.noninteractive.fg_stroke =
+            Stroke::new(1.0, Color32::from_rgb(220, 233, 245));
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(24, 39, 54);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(35, 58, 78);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(45, 85, 102);
+        visuals.selection.bg_fill = Color32::from_rgb(42, 112, 116);
+        visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(105, 227, 206));
+        ctx.set_visuals(visuals);
+    }
+
+    fn tick(&mut self, ctx: &Context) {
+        let dt = ctx.input(|i| i.stable_dt.min(0.1) as f64);
+
+        if self.mode == WorkbenchMode::Playground {
+            let (fwd, back, left, right) = ctx.input(|i| {
+                (
+                    i.key_down(Key::W) || i.key_down(Key::ArrowUp),
+                    i.key_down(Key::S) || i.key_down(Key::ArrowDown),
+                    i.key_down(Key::A) || i.key_down(Key::ArrowLeft),
+                    i.key_down(Key::D) || i.key_down(Key::ArrowRight),
+                )
+            });
+            let lin = if fwd {
+                0.38
+            } else if back {
+                -0.28
+            } else {
+                0.0
+            };
+            let turn = if right {
+                1.35
+            } else if left {
+                -1.35
+            } else {
+                0.0
+            };
+            let half_diff = 0.5 * turn * TRACK_WIDTH_M;
+            let left_mps = lin + half_diff;
+            let right_mps = lin - half_diff;
+            let moving = left_mps.abs() > 1e-4 || right_mps.abs() > 1e-4;
+            if moving {
+                self.playground.pose =
+                    self.playground
+                        .room
+                        .step_drive(self.playground.pose, left_mps, right_mps, dt);
+            }
+            if self.playground.live_scanning || moving {
+                self.playground.sim_time_s += dt;
+                self.playground.scan_accum_s += dt;
+                while self.playground.scan_accum_s >= SCAN_DT_S {
+                    self.playground.scan_accum_s -= SCAN_DT_S;
+                    self.playground.capture_scan(&self.mount);
+                }
+                ctx.request_repaint();
+            }
+            return;
+        }
+
+        // Keyboard transport shortcuts in timeline modes.
+        let (toggle_play, step_prev, step_next) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Space),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+            )
+        });
+        if toggle_play {
+            self.playing = !self.playing;
+        }
+        let mount = self.mount.clone();
+        let (cur_step, total_len) = match self.active_timeline() {
+            Some(tl) => (tl.current_step(), tl.len()),
+            None => return,
+        };
+        let mut target_seek = None;
+        if step_prev && cur_step > 1 {
+            self.playing = false;
+            target_seek = Some(cur_step - 1);
+        } else if step_next && cur_step < total_len {
+            self.playing = false;
+            target_seek = Some(cur_step + 1);
+        } else if self.playing {
+            self.play_accum_s += dt * self.speed;
+            let advance = (self.play_accum_s / SCAN_DT_S).floor() as usize;
+            if advance > 0 {
+                self.play_accum_s -= advance as f64 * SCAN_DT_S;
+                let next = (cur_step + advance).min(total_len);
+                target_seek = Some(next);
+                if next >= total_len {
+                    self.playing = false;
+                }
+            }
+            ctx.request_repaint();
+        }
+        if let Some(next) = target_seek
+            && let Some(tl) = self.active_timeline_mut()
+        {
+            tl.seek(next, &mount);
+        }
+    }
+
+    fn rebuild_after_calibration_change(&mut self) {
+        let patrol_step = self.patrol.current_step();
+        self.patrol = TimelinePlayer::simulated(
+            &self.mount,
+            self.patrol.grid().cols() as f64 * self.patrol.grid().cell_m() * 0.5,
+            self.patrol.grid().cell_m(),
+        );
+        self.patrol.seek(patrol_step, &self.mount);
+
+        if let Some(rec) = &mut self.recorded {
+            let step = rec.current_step();
+            rec.rebuild(&self.mount, step);
+        }
+        self.logger.record(
+            "calibration_change",
+            json!({
+                "forward_offset_cm": self.mount.forward_offset_m * 100.0,
+                "mask_enabled": self.mask_enabled,
+            }),
+        );
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        if !self.theme_applied {
+            Self::apply_theme(&ctx);
+            self.theme_applied = true;
+        }
+        self.tick(&ctx);
+
+        egui::Panel::top("top_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(14, 24, 35))
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(36, 52, 66))),
+            )
+            .show_inside(ui, |ui| {
+                self.render_top_bar(ui);
+            });
+
+        egui::Panel::right("inspector")
+            .resizable(false)
+            .exact_size(356.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(14, 24, 35))
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(36, 52, 66))),
+            )
+            .show_inside(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.render_inspector(ui);
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(10, 17, 24))
+                    .inner_margin(Margin::same(12)),
+            )
+            .show_inside(ui, |ui| {
+                self.render_viewport(&ctx, ui);
+            });
+
+        self.handle_headless_screenshot(&ctx);
+    }
+
+    fn render_top_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("MOUSE")
+                    .font(FontId::monospace(13.0))
+                    .color(Color32::from_rgb(105, 227, 206))
+                    .strong(),
+            );
+            ui.label(RichText::new("World Belief Workbench").size(17.0).strong());
+            ui.separator();
+
+            if ui
+                .selectable_label(self.mode == WorkbenchMode::Patrol, "Simulated Patrol")
+                .clicked()
+            {
+                self.mode = WorkbenchMode::Patrol;
+                self.logger.record("mode_change", json!({"mode": "Patrol"}));
+            }
+            if ui
+                .selectable_label(self.mode == WorkbenchMode::Playground, "Live Playground")
+                .clicked()
+            {
+                self.mode = WorkbenchMode::Playground;
+                self.playing = false;
+                self.logger
+                    .record("mode_change", json!({"mode": "Playground"}));
+            }
+            if self.recorded.is_some()
+                && ui
+                    .selectable_label(self.mode == WorkbenchMode::Recorded, "Recorded Captures")
+                    .clicked()
+            {
+                self.mode = WorkbenchMode::Recorded;
+                self.logger
+                    .record("mode_change", json!({"mode": "Recorded"}));
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Fit view").clicked() {
+                    self.zoom = 1.0;
+                    self.pan_px = Vec2::ZERO;
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        if self.mode == WorkbenchMode::Playground {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.playground.live_scanning, "Live 10 Hz LiDAR");
+                if ui.button("Single scan").clicked() {
+                    self.playground.sim_time_s += SCAN_DT_S;
+                    self.playground.capture_scan(&self.mount);
+                }
+                let box_label = if self.playground.room.movable_box_present {
+                    "Remove West Box"
+                } else {
+                    "Restore West Box"
+                };
+                if ui.button(box_label).clicked() {
+                    self.playground.room.movable_box_present =
+                        !self.playground.room.movable_box_present;
+                    self.logger.record(
+                        "obstacle_toggle",
+                        json!({"present": self.playground.room.movable_box_present}),
+                    );
+                }
+                if ui.button("Reset playground").clicked() {
+                    self.playground.reset(&self.mount);
+                }
+                ui.separator();
+                ui.label(
+                    RichText::new(
+                        "Drive: WASD / Arrows · Drag the west amber box on the map to watch belief adapt",
+                    )
+                    .size(12.5)
+                    .color(Color32::from_rgb(162, 182, 199)),
+                );
+            });
+            return;
+        }
+
+        // Timeline transport controls & scrubber.
+        let mount = self.mount.clone();
+        let mut seek_to = None;
+        let mut log_action = None;
+
+        let snapshot = self.active_timeline().map(|tl| {
+            let total = tl.len();
+            let step = tl.current_step();
+            let time_s = tl.current_frame().map_or(0.0, |f| f.time_s);
+            let phases = tl.phases().to_vec();
+            let current_phase = tl
+                .current_frame()
+                .map(|f| f.phase.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            (total, step, time_s, phases, current_phase)
+        });
+
+        if let Some((total, mut step, time_s, phases, current_phase)) = snapshot {
+            ui.horizontal(|ui| {
+                let play_label = if self.playing { "Pause" } else { "Play" };
+                if ui.button(play_label).clicked() {
+                    if !self.playing && step >= total {
+                        seek_to = Some(1);
+                    }
+                    self.playing = !self.playing;
+                    log_action = Some(play_label);
+                }
+                if ui
+                    .add_enabled(step > 1, egui::Button::new("Step Back"))
+                    .clicked()
+                {
+                    self.playing = false;
+                    seek_to = Some(step - 1);
+                }
+                if ui
+                    .add_enabled(step < total, egui::Button::new("Step Forward"))
+                    .clicked()
+                {
+                    self.playing = false;
+                    seek_to = Some(step + 1);
+                }
+                if ui.button("Reset").clicked() {
+                    self.playing = false;
+                    seek_to = Some(1);
+                    log_action = Some("Reset");
+                }
+                ui.separator();
+                for (spd, label) in [(0.5, "0.5x"), (1.0, "1x"), (2.0, "2x"), (5.0, "5x")] {
+                    if ui
+                        .selectable_label((self.speed - spd).abs() < 1e-6, label)
+                        .clicked()
+                    {
+                        self.speed = spd;
+                    }
+                }
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("t = {time_s:4.1} s · scan {step}/{total}"))
+                        .font(FontId::monospace(12.5))
+                        .color(Color32::from_rgb(162, 182, 199)),
+                );
+            });
+
+            ui.horizontal(|ui| {
+                let avail = (ui.available_width() - 12.0).max(120.0);
+                ui.spacing_mut().slider_width = avail;
+                let resp = ui.add(
+                    egui::Slider::new(&mut step, 1..=total.max(1))
+                        .show_value(false)
+                        .trailing_fill(true),
+                );
+                if resp.changed() {
+                    self.playing = false;
+                    seek_to = Some(step);
+                }
+            });
+
+            if phases.len() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Phases:")
+                            .size(12.0)
+                            .color(Color32::from_rgb(162, 182, 199)),
+                    );
+                    for (start_step, name) in phases {
+                        if ui.selectable_label(current_phase == name, &name).clicked() {
+                            self.playing = false;
+                            seek_to = Some(start_step);
+                        }
+                    }
+                });
+            }
+        }
+
+        if let Some(target) = seek_to
+            && let Some(tl) = self.active_timeline_mut()
+        {
+            tl.seek(target, &mount);
+        }
+        if let Some(action) = log_action {
+            self.logger.record(
+                "transport",
+                json!({"action": action, "step": self.current_step()}),
+            );
+        }
+    }
+
+    fn render_inspector(&mut self, ui: &mut Ui) {
+        let (pose, phase, metrics, cell_m, total_cells) = match self.mode {
+            WorkbenchMode::Playground => {
+                let m = self.playground.series.last().copied().unwrap_or_default();
+                let g = &self.playground.grid;
+                (
+                    self.playground.pose,
+                    if self.playground.room.movable_box_present {
+                        "Interactive · West Box present".to_owned()
+                    } else {
+                        "Interactive · West Box removed".to_owned()
+                    },
+                    m,
+                    g.cell_m(),
+                    g.cols() * g.rows(),
+                )
+            }
+            _ => {
+                let tl = self.active_timeline().unwrap();
+                let pose = tl.current_frame().map_or_else(Pose::default, |f| f.pose);
+                let phase = tl
+                    .current_frame()
+                    .map_or_else(|| "Idle".to_owned(), |f| f.phase.clone());
+                let g = tl.grid();
+                (
+                    pose,
+                    phase,
+                    tl.current_metrics(),
+                    g.cell_m(),
+                    g.cols() * g.rows(),
+                )
+            }
+        };
+
+        let free_m2 = metrics.counts.free as f64 * cell_m * cell_m;
+        let known_pct = 100.0 * (metrics.counts.free + metrics.counts.occupied) as f64
+            / total_cells.max(1) as f64;
+
+        ui.label(
+            RichText::new(&phase)
+                .font(FontId::monospace(12.5))
+                .color(Color32::from_rgb(105, 227, 206)),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Chassis ({:+.2} m, {:+.2} m, {:+.1}°)",
+                pose.x_m, pose.y_m, pose.heading_deg
+            ))
+            .size(13.0)
+            .color(Color32::from_rgb(162, 182, 199)),
+        );
+        ui.add_space(10.0);
+
+        egui::Grid::new("metrics_cards")
+            .num_columns(2)
+            .spacing([14.0, 10.0])
+            .show(ui, |ui| {
+                metric_card(
+                    ui,
+                    "Known free",
+                    &format!("{free_m2:.2} m²"),
+                    &format!("{} cells ({known_pct:.0}% grid)", metrics.counts.free),
+                    Color32::from_rgb(105, 227, 206),
+                );
+                metric_card(
+                    ui,
+                    "Occupied walls",
+                    &format!("{} cells", metrics.counts.occupied),
+                    &format!("{} unknown", metrics.counts.unknown),
+                    Color32::from_rgb(237, 245, 252),
+                );
+                ui.end_row();
+
+                metric_card(
+                    ui,
+                    "Frontiers",
+                    &format!("{}", metrics.frontiers),
+                    "Free bordering unknown",
+                    Color32::from_rgb(255, 187, 105),
+                );
+                metric_card(
+                    ui,
+                    "Cleared obstacles",
+                    &format!("{} cells", metrics.cleared_obstacles),
+                    "Occupied -> Free updates",
+                    Color32::from_rgb(71, 240, 166),
+                );
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!(
+                "Last scan: {} hits · {} masked · {} missing",
+                metrics.last_scan.hits, metrics.last_scan.masked, metrics.last_scan.missing
+            ))
+            .font(FontId::monospace(11.5))
+            .color(Color32::from_rgb(162, 182, 199)),
+        );
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Belief evolution over time")
+                .size(14.5)
+                .strong(),
+        );
+        self.render_history_chart(ui);
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(RichText::new("Layers").size(14.5).strong());
+        ui.checkbox(&mut self.show_changes, "Highlight recent & cleared changes");
+        ui.checkbox(&mut self.show_frontiers, "Frontier cells (amber)");
+        ui.checkbox(&mut self.show_hits, "Current scan hits (teal)");
+        ui.checkbox(&mut self.show_rays, "Laser ray fan");
+        ui.checkbox(&mut self.show_mask_wedge, "Rear gimbal blind wedge");
+        ui.checkbox(&mut self.show_trail, "Rover trajectory trail");
+        if self.mode != WorkbenchMode::Recorded {
+            ui.checkbox(&mut self.show_truth, "True world walls & boxes");
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Sensor mount calibration")
+                .size(14.5)
+                .strong(),
+        );
+        let mut cal_changed = false;
+        if ui
+            .checkbox(&mut self.mask_enabled, "Mask rear gimbal [66°, 148°)")
+            .changed()
+        {
+            if self.mask_enabled {
+                self.mount.masked_raw_deg = self.saved_mask.clone();
+            } else {
+                self.mount.masked_raw_deg.clear();
+            }
+            cal_changed = true;
+        }
+        let mut offset_cm = (self.mount.forward_offset_m * 100.0) as f32;
+        ui.horizontal(|ui| {
+            ui.label("Forward offset:");
+            if ui
+                .add(egui::Slider::new(&mut offset_cm, 0.0..=12.0).suffix(" cm"))
+                .changed()
+            {
+                self.mount.forward_offset_m = f64::from(offset_cm) / 100.0;
+                cal_changed = true;
+            }
+        });
+        if cal_changed {
+            self.rebuild_after_calibration_change();
+        }
+    }
+
+    fn render_history_chart(&self, ui: &mut Ui) {
+        let (series, cursor_idx, cell_m) = match self.mode {
+            WorkbenchMode::Playground => (
+                self.playground.series.as_slice(),
+                self.playground.series.len().saturating_sub(1),
+                self.playground.grid.cell_m(),
+            ),
+            _ => {
+                let tl = self.active_timeline().unwrap();
+                (
+                    tl.series(),
+                    tl.current_step().saturating_sub(1),
+                    tl.grid().cell_m(),
+                )
+            }
+        };
+
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::same(6), Color32::from_rgb(10, 17, 24));
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, Color32::from_rgb(36, 52, 66)),
+            StrokeKind::Inside,
+        );
+        if series.len() < 2 {
+            return;
+        }
+
+        let inner = rect.shrink2(vec2(8.0, 10.0));
+        let area = cell_m * cell_m;
+        let max_free = series
+            .iter()
+            .map(|s| s.counts.free as f64 * area)
+            .fold(1.0_f64, f64::max);
+        let max_occ = series
+            .iter()
+            .map(|s| s.counts.occupied.max(s.cleared_obstacles * 4))
+            .max()
+            .unwrap_or(1)
+            .max(1) as f64;
+
+        let x_of = |i: usize| inner.left() + inner.width() * (i as f32 / (series.len() - 1) as f32);
+        let free_pts: Vec<Pos2> = series
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let y_norm = ((s.counts.free as f64 * area) / max_free) as f32;
+                pos2(x_of(i), inner.bottom() - y_norm * inner.height())
+            })
+            .collect();
+        let occ_pts: Vec<Pos2> = series
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let y_norm = (s.counts.occupied as f64 / max_occ) as f32;
+                pos2(x_of(i), inner.bottom() - y_norm * inner.height())
+            })
+            .collect();
+        let clr_pts: Vec<Pos2> = series
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let y_norm = ((s.cleared_obstacles * 4) as f64 / max_occ).min(1.0) as f32;
+                pos2(x_of(i), inner.bottom() - y_norm * inner.height())
+            })
+            .collect();
+
+        painter.add(egui::Shape::line(
+            free_pts,
+            Stroke::new(1.8, Color32::from_rgb(105, 227, 206)),
+        ));
+        painter.add(egui::Shape::line(
+            occ_pts,
+            Stroke::new(1.4, Color32::from_rgb(220, 233, 245)),
+        ));
+        if series.iter().any(|s| s.cleared_obstacles > 0) {
+            painter.add(egui::Shape::line(
+                clr_pts,
+                Stroke::new(1.6, Color32::from_rgb(71, 240, 166)),
+            ));
+        }
+
+        let cx = x_of(cursor_idx.min(series.len() - 1));
+        painter.line_segment(
+            [pos2(cx, rect.top() + 2.0), pos2(cx, rect.bottom() - 2.0)],
+            Stroke::new(1.2, Color32::from_rgb(255, 187, 105)),
+        );
+
+        ui.horizontal(|ui| {
+            for (label, color) in [
+                ("Free m²", Color32::from_rgb(105, 227, 206)),
+                ("Occupied", Color32::from_rgb(220, 233, 245)),
+                ("Cleared", Color32::from_rgb(71, 240, 166)),
+            ] {
+                let (swatch, _) = ui.allocate_exact_size(vec2(10.0, 3.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(swatch, CornerRadius::same(1), color);
+                ui.label(RichText::new(label).size(11.0).color(color));
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    fn build_grid_image(&self) -> ColorImage {
+        let (grid, frontiers) = match self.mode {
+            WorkbenchMode::Playground => {
+                (&self.playground.grid, self.playground.frontiers.as_slice())
+            }
+            _ => {
+                let tl = self.active_timeline().unwrap();
+                (tl.grid(), tl.frontiers())
+            }
+        };
+        let cols = grid.cols();
+        let rows = grid.rows();
+        let mut is_frontier = vec![false; cols * rows];
+        if self.show_frontiers {
+            for &(c, r) in frontiers {
+                is_frontier[r * cols + c] = true;
+            }
+        }
+
+        let mut pixels = vec![Color32::from_rgb(14, 25, 35); cols * rows];
+        for row in 0..rows {
+            let img_y = rows - 1 - row;
+            for col in 0..cols {
+                let state = grid.state(col, row);
+                let conf = grid.confidence(col, row);
+                let age = grid.change_age(col, row);
+                let color = match state {
+                    CellState::Unknown => {
+                        if conf.abs() > 0.04 {
+                            Color32::from_rgb(19, 32, 44)
+                        } else {
+                            Color32::from_rgb(14, 25, 35)
+                        }
+                    }
+                    CellState::Free => {
+                        if is_frontier[row * cols + col] {
+                            Color32::from_rgb(226, 160, 74)
+                        } else if self.show_changes && grid.cleared_obstacle(col, row) {
+                            let fresh = age.map_or(0.0, |a| (1.0 - a as f32 / 14.0).max(0.0));
+                            lerp_color(
+                                Color32::from_rgb(35, 118, 92),
+                                Color32::from_rgb(82, 245, 174),
+                                fresh,
+                            )
+                        } else {
+                            let base = lerp_color(
+                                Color32::from_rgb(21, 44, 56),
+                                Color32::from_rgb(30, 70, 88),
+                                (-conf).clamp(0.0, 1.0),
+                            );
+                            if self.show_changes
+                                && let Some(a) = age
+                                && a <= 8
+                            {
+                                lerp_color(
+                                    base,
+                                    Color32::from_rgb(64, 156, 172),
+                                    1.0 - a as f32 / 9.0,
+                                )
+                            } else {
+                                base
+                            }
+                        }
+                    }
+                    CellState::Occupied => {
+                        let base = lerp_color(
+                            Color32::from_rgb(115, 138, 158),
+                            Color32::from_rgb(238, 246, 253),
+                            conf.clamp(0.0, 1.0),
+                        );
+                        if self.show_changes
+                            && let Some(a) = age
+                            && a <= 8
+                        {
+                            lerp_color(base, Color32::from_rgb(255, 176, 98), 1.0 - a as f32 / 9.0)
+                        } else {
+                            base
+                        }
+                    }
+                };
+                pixels[img_y * cols + col] = color;
+            }
+        }
+        ColorImage {
+            size: [cols, rows],
+            source_size: vec2(cols as f32, rows as f32),
+            pixels,
+        }
+    }
+
+    fn render_viewport(&mut self, ctx: &Context, ui: &mut Ui) {
+        let avail = ui.available_rect_before_wrap();
+        let response = ui.allocate_rect(avail, Sense::click_and_drag());
+
+        // Scroll-wheel zoom inside viewport.
+        if response.hovered() {
+            let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.5 {
+                self.zoom = (self.zoom * (1.0 + scroll * 0.0015)).clamp(0.55, 4.0);
+            }
+        }
+
+        let image = self.build_grid_image();
+        let tex_id = {
+            let tex = self.texture.get_or_insert_with(|| {
+                ctx.load_texture("occupancy_grid", image.clone(), TextureOptions::NEAREST)
+            });
+            tex.set(image, TextureOptions::NEAREST);
+            tex.id()
+        };
+
+        let (cols, rows, cell_m, min_x, min_y) = {
+            let g = self.active_grid();
+            (g.cols(), g.rows(), g.cell_m(), g.min_x_m(), g.min_y_m())
+        };
+        let world_w = cols as f64 * cell_m;
+        let world_h = rows as f64 * cell_m;
+        let aspect = (world_w / world_h) as f32;
+        let pad = 28.0;
+        let max_w = (avail.width() - 2.0 * pad).max(80.0);
+        let max_h = (avail.height() - 2.0 * pad).max(80.0);
+        let (base_w, base_h) = if max_w / max_h > aspect {
+            (max_h * aspect, max_h)
+        } else {
+            (max_w, max_w / aspect)
+        };
+        let center = avail.center() + self.pan_px;
+        let map_rect = Rect::from_center_size(center, vec2(base_w, base_h) * self.zoom);
+
+        let to_screen = |wx: f64, wy: f64| -> Pos2 {
+            let u = ((wx - min_x) / world_w) as f32;
+            let v = (1.0 - (wy - min_y) / world_h) as f32;
+            pos2(
+                map_rect.left() + u * map_rect.width(),
+                map_rect.top() + v * map_rect.height(),
+            )
+        };
+        let to_world = |p: Pos2| -> (f64, f64) {
+            let u = f64::from((p.x - map_rect.left()) / map_rect.width());
+            let v = f64::from((p.y - map_rect.top()) / map_rect.height());
+            (min_x + u * world_w, min_y + (1.0 - v) * world_h)
+        };
+        let px_per_m = map_rect.width() / world_w as f32;
+
+        // Interactive box dragging or view panning.
+        if self.mode == WorkbenchMode::Playground {
+            if response.drag_started_by(egui::PointerButton::Primary)
+                && let Some(ptr) = response.interact_pointer_pos()
+            {
+                let (wx, wy) = to_world(ptr);
+                if self
+                    .playground
+                    .room
+                    .contains_movable_box(wx as f32, wy as f32, 0.06)
+                {
+                    self.playground.dragging_box = true;
+                }
+            }
+            if response.dragged_by(egui::PointerButton::Primary) {
+                if self.playground.dragging_box {
+                    if let Some(ptr) = response.interact_pointer_pos() {
+                        let (wx, wy) = to_world(ptr);
+                        self.playground
+                            .room
+                            .set_movable_box_center(wx as f32, wy as f32);
+                    }
+                } else {
+                    self.pan_px += response.drag_delta();
+                }
+            }
+            if response.drag_stopped() {
+                self.playground.dragging_box = false;
+            }
+        } else if response.dragged() {
+            self.pan_px += response.drag_delta();
+        }
+
+        let painter = ui.painter_at(avail);
+        painter.rect_filled(avail, CornerRadius::same(8), Color32::from_rgb(10, 17, 24));
+
+        painter.image(
+            tex_id,
+            map_rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        painter.rect_stroke(
+            map_rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, Color32::from_rgb(45, 64, 80)),
+            StrokeKind::Outside,
+        );
+
+        // Metric 1 m grid lines.
+        let grid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(162, 182, 199, 26));
+        let max_x = min_x + world_w;
+        let max_y = min_y + world_h;
+        for m in (min_x.ceil() as i32)..=(max_x.floor() as i32) {
+            let x = to_screen(f64::from(m), 0.0).x;
+            painter.line_segment(
+                [pos2(x, map_rect.top()), pos2(x, map_rect.bottom())],
+                grid_stroke,
+            );
+            painter.text(
+                pos2(x, map_rect.bottom() + 4.0),
+                egui::Align2::CENTER_TOP,
+                format!("{m} m"),
+                FontId::monospace(11.0),
+                Color32::from_rgb(138, 158, 176),
+            );
+        }
+        for m in (min_y.ceil() as i32)..=(max_y.floor() as i32) {
+            let y = to_screen(0.0, f64::from(m)).y;
+            painter.line_segment(
+                [pos2(map_rect.left(), y), pos2(map_rect.right(), y)],
+                grid_stroke,
+            );
+            painter.text(
+                pos2(map_rect.left() - 6.0, y),
+                egui::Align2::RIGHT_CENTER,
+                format!("{m} m"),
+                FontId::monospace(11.0),
+                Color32::from_rgb(138, 158, 176),
+            );
+        }
+
+        // Gather active pose, samples, trail, and true world segments.
+        let (pose, samples, trail, world_segments): (Pose, &[Sample], Vec<Pose>, Vec<[f32; 4]>) =
+            match self.mode {
+                WorkbenchMode::Playground => (
+                    self.playground.pose,
+                    &self.playground.last_samples,
+                    self.playground.trail.clone(),
+                    self.playground.room.segments(),
+                ),
+                _ => {
+                    let tl = self.active_timeline().unwrap();
+                    let step = tl.current_step();
+                    let trail: Vec<Pose> = tl.frames()[..step].iter().map(|f| f.pose).collect();
+                    if let Some(frame) = tl.current_frame() {
+                        (
+                            frame.pose,
+                            &frame.samples,
+                            trail,
+                            frame.world_segments.clone(),
+                        )
+                    } else {
+                        (Pose::default(), &[], trail, Vec::new())
+                    }
+                }
+            };
+
+        if self.show_truth && !world_segments.is_empty() {
+            let truth_stroke =
+                Stroke::new(1.6, Color32::from_rgba_unmultiplied(255, 187, 105, 170));
+            for [x1, y1, x2, y2] in world_segments {
+                painter.line_segment(
+                    [
+                        to_screen(f64::from(x1), f64::from(y1)),
+                        to_screen(f64::from(x2), f64::from(y2)),
+                    ],
+                    truth_stroke,
+                );
+            }
+        }
+
+        if self.show_trail && trail.len() >= 2 {
+            let pts: Vec<Pos2> = trail.iter().map(|p| to_screen(p.x_m, p.y_m)).collect();
+            painter.add(egui::Shape::line(
+                pts,
+                Stroke::new(1.5, Color32::from_rgba_unmultiplied(105, 227, 206, 110)),
+            ));
+        }
+
+        let scanner = self.mount.scanner_pose(pose);
+        let scanner_pt = to_screen(scanner.x_m, scanner.y_m);
+
+        if self.show_mask_wedge {
+            for &(raw_a, raw_b) in &self.mount.masked_raw_deg {
+                let b0 = bearing_deg(raw_a, self.mount.forward_deg);
+                let mut b1 = bearing_deg(raw_b, self.mount.forward_deg);
+                if b1 <= b0 {
+                    b1 += 360.0;
+                }
+                draw_wedge(
+                    &painter,
+                    scanner_pt,
+                    scanner.heading_deg + b0,
+                    scanner.heading_deg + b1,
+                    (0.95 * px_per_m).min(map_rect.width() * 0.34),
+                );
+            }
+        }
+
+        if self.show_rays || self.show_hits {
+            let ray_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(105, 227, 206, 28));
+            for &s in samples {
+                if let RayKind::Hit {
+                    bearing_deg: b,
+                    range_m,
+                } = self.mount.classify(s)
+                {
+                    let (sin, cos) = (scanner.heading_deg + b).to_radians().sin_cos();
+                    let hp = to_screen(scanner.x_m + range_m * sin, scanner.y_m + range_m * cos);
+                    if map_rect.contains(hp) {
+                        if self.show_rays {
+                            painter.line_segment([scanner_pt, hp], ray_stroke);
+                        }
+                        if self.show_hits {
+                            painter.circle_filled(hp, 2.0, Color32::from_rgb(105, 227, 206));
+                        }
+                    }
+                }
+            }
+        }
+
+        draw_rover(
+            &painter,
+            to_screen(pose.x_m, pose.y_m),
+            scanner_pt,
+            pose.heading_deg,
+            px_per_m,
+        );
+
+        // Hover cell inspector badge.
+        if let Some(ptr) = response.hover_pos()
+            && map_rect.contains(ptr)
+        {
+            let (wx, wy) = to_world(ptr);
+            let grid = self.active_grid();
+            if let Some((col, row)) = grid.cell_of(wx, wy) {
+                let state = grid.state(col, row);
+                let lo = grid.log_odds(col, row);
+                let label = if state == CellState::Free && grid.cleared_obstacle(col, row) {
+                    "Free (cleared prior obstacle)"
+                } else {
+                    match state {
+                        CellState::Unknown => "Unknown",
+                        CellState::Free => "Free",
+                        CellState::Occupied => "Occupied",
+                    }
+                };
+                let age_str = grid.change_age(col, row).map_or_else(
+                    || "never changed".to_owned(),
+                    |a| format!("changed {a} scans ago"),
+                );
+                let text = format!(
+                    "({:+.1} cm, {:+.1} cm) · cell ({col}, {row}) · {label} · log-odds {lo:+.2} · {age_str}",
+                    wx * 100.0,
+                    wy * 100.0
+                );
+                let badge = Rect::from_min_size(
+                    pos2(avail.left() + 12.0, avail.top() + 10.0),
+                    vec2(540.0_f32.min(avail.width() - 24.0), 26.0),
+                );
+                painter.rect_filled(
+                    badge,
+                    CornerRadius::same(5),
+                    Color32::from_rgba_unmultiplied(12, 20, 29, 225),
+                );
+                painter.text(
+                    pos2(badge.left() + 10.0, badge.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    text,
+                    FontId::monospace(11.5),
+                    Color32::from_rgb(220, 233, 245),
+                );
+            }
+        }
+    }
+
+    fn handle_headless_screenshot(&mut self, ctx: &Context) {
+        let Some(path) = self.screenshot_path.clone() else {
+            return;
+        };
+        let captured = ctx.input(|i| {
+            i.events.iter().find_map(|e| {
+                if let egui::Event::Screenshot { image, .. } = e {
+                    Some(image.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(img) = captured {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let bytes: Vec<u8> = img
+                .pixels
+                .iter()
+                .flat_map(|c| c.to_srgba_unmultiplied())
+                .collect();
+            let result = image::save_buffer(
+                &path,
+                &bytes,
+                img.width() as u32,
+                img.height() as u32,
+                image::ColorType::Rgba8,
+            );
+            self.logger.record(
+                "screenshot_saved",
+                json!({
+                    "path": path.display().to_string(),
+                    "width": img.width(),
+                    "height": img.height(),
+                    "ok": result.is_ok(),
+                }),
+            );
+            self.screenshot_path = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        self.rendered_frames += 1;
+        if self.rendered_frames >= 3 && !self.screenshot_requested {
+            self.screenshot_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+        ctx.request_repaint();
+    }
+}
+
+impl eframe::App for MouseApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+fn metric_card(ui: &mut Ui, title: &str, value: &str, subtitle: &str, accent: Color32) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgb(18, 30, 42))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(38, 55, 70)))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(134.0);
+                ui.label(
+                    RichText::new(title)
+                        .size(12.0)
+                        .color(Color32::from_rgb(162, 182, 199)),
+                );
+                ui.label(RichText::new(value).size(19.0).strong().color(accent));
+                ui.label(
+                    RichText::new(subtitle)
+                        .size(11.0)
+                        .color(Color32::from_rgb(142, 162, 180)),
+                );
+            });
+        });
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+fn draw_wedge(painter: &Painter, origin: Pos2, start_deg: f64, end_deg: f64, radius_px: f32) {
+    let steps = 18;
+    let mut pts = Vec::with_capacity(steps + 2);
+    pts.push(origin);
+    for i in 0..=steps {
+        let deg = start_deg + (end_deg - start_deg) * (i as f64 / steps as f64);
+        let (sin, cos) = deg.to_radians().sin_cos();
+        pts.push(pos2(
+            origin.x + radius_px * sin as f32,
+            origin.y - radius_px * cos as f32,
+        ));
+    }
+    painter.add(egui::Shape::convex_polygon(
+        pts,
+        Color32::from_rgba_unmultiplied(236, 151, 214, 28),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(236, 151, 214, 95)),
+    ));
+}
+
+fn draw_rover(
+    painter: &Painter,
+    chassis_pt: Pos2,
+    scanner_pt: Pos2,
+    heading_deg: f64,
+    px_per_m: f32,
+) {
+    let (sin, cos) = heading_deg.to_radians().sin_cos();
+    let fwd = vec2(sin as f32, -cos as f32);
+    let right = vec2(cos as f32, sin as f32);
+    let half_w = 0.095 * px_per_m;
+    let half_l = 0.115 * px_per_m;
+
+    let corners = [
+        chassis_pt - right * half_w + fwd * half_l,
+        chassis_pt + right * half_w + fwd * half_l,
+        chassis_pt + right * half_w - fwd * half_l,
+        chassis_pt - right * half_w - fwd * half_l,
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        corners.to_vec(),
+        Color32::from_rgba_unmultiplied(105, 227, 206, 42),
+        Stroke::new(1.8, Color32::from_rgb(105, 227, 206)),
+    ));
+    painter.circle_stroke(
+        chassis_pt,
+        ROVER_RADIUS_M * px_per_m,
+        Stroke::new(0.8, Color32::from_rgba_unmultiplied(162, 182, 199, 45)),
+    );
+    let tip = chassis_pt + fwd * (half_l * 1.35);
+    painter.line_segment(
+        [chassis_pt, tip],
+        Stroke::new(2.0, Color32::from_rgb(237, 245, 252)),
+    );
+    painter.circle_filled(scanner_pt, 3.6, Color32::from_rgb(236, 151, 214));
+}

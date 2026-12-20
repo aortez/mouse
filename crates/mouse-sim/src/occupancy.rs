@@ -143,7 +143,10 @@ pub struct OccupancyGrid {
     cell_m: f64,
     cols: usize,
     rows: usize,
+    epoch: u32,
     log_odds: Vec<f32>,
+    last_changed: Vec<u32>,
+    was_occupied: Vec<bool>,
 }
 
 impl OccupancyGrid {
@@ -172,14 +175,29 @@ impl OccupancyGrid {
         );
         let cols = ((max_x_m - min_x_m) / cell_m).ceil() as usize;
         let rows = ((max_y_m - min_y_m) / cell_m).ceil() as usize;
+        let len = cols * rows;
         Self {
             min_x_m,
             min_y_m,
             cell_m,
             cols,
             rows,
-            log_odds: vec![0.0; cols * rows],
+            epoch: 0,
+            log_odds: vec![0.0; len],
+            last_changed: vec![0; len],
+            was_occupied: vec![false; len],
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.epoch = 0;
+        self.log_odds.fill(0.0);
+        self.last_changed.fill(0);
+        self.was_occupied.fill(false);
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.epoch
     }
 
     pub fn min_x_m(&self) -> f64 {
@@ -219,8 +237,7 @@ impl OccupancyGrid {
         )
     }
 
-    pub fn state(&self, col: usize, row: usize) -> CellState {
-        let value = self.log_odds[row * self.cols + col];
+    fn classify_log_odds(value: f32) -> CellState {
         if value >= OCCUPIED_THRESHOLD {
             CellState::Occupied
         } else if value <= FREE_THRESHOLD {
@@ -228,6 +245,40 @@ impl OccupancyGrid {
         } else {
             CellState::Unknown
         }
+    }
+
+    pub fn log_odds(&self, col: usize, row: usize) -> f32 {
+        self.log_odds[row * self.cols + col]
+    }
+
+    /// Normalized belief in `[-1.0, 1.0]` (`-1` saturated free, `0` unknown, `+1` saturated occupied).
+    pub fn confidence(&self, col: usize, row: usize) -> f32 {
+        (self.log_odds(col, row) / MAX_LOG_ODDS).clamp(-1.0, 1.0)
+    }
+
+    /// Number of scans elapsed since `(col, row)` last changed discrete `CellState`.
+    pub fn change_age(&self, col: usize, row: usize) -> Option<u32> {
+        let changed = self.last_changed[row * self.cols + col];
+        (changed > 0).then(|| self.epoch.saturating_sub(changed))
+    }
+
+    /// True when `(col, row)` was previously `Occupied` and has since been cleared to `Free`.
+    pub fn cleared_obstacle(&self, col: usize, row: usize) -> bool {
+        let idx = row * self.cols + col;
+        self.was_occupied[idx] && Self::classify_log_odds(self.log_odds[idx]) == CellState::Free
+    }
+
+    pub fn cleared_obstacle_count(&self) -> usize {
+        (0..self.log_odds.len())
+            .filter(|&idx| {
+                self.was_occupied[idx]
+                    && Self::classify_log_odds(self.log_odds[idx]) == CellState::Free
+            })
+            .count()
+    }
+
+    pub fn state(&self, col: usize, row: usize) -> CellState {
+        Self::classify_log_odds(self.log_odds[row * self.cols + col])
     }
 
     pub fn state_at(&self, x_m: f64, y_m: f64) -> Option<CellState> {
@@ -282,6 +333,7 @@ impl OccupancyGrid {
         mount: &Mount,
         samples: &[Sample],
     ) -> IntegrateStats {
+        self.epoch = self.epoch.saturating_add(1);
         let scanner = mount.scanner_pose(chassis_pose);
         let mut stats = IntegrateStats::default();
         for &sample in samples {
@@ -395,7 +447,16 @@ impl OccupancyGrid {
     fn add_log_odds(&mut self, col: isize, row: isize, delta: f32) -> bool {
         if col >= 0 && (col as usize) < self.cols && row >= 0 && (row as usize) < self.rows {
             let idx = row as usize * self.cols + col as usize;
-            self.log_odds[idx] = (self.log_odds[idx] + delta).clamp(MIN_LOG_ODDS, MAX_LOG_ODDS);
+            let before = Self::classify_log_odds(self.log_odds[idx]);
+            let updated = (self.log_odds[idx] + delta).clamp(MIN_LOG_ODDS, MAX_LOG_ODDS);
+            self.log_odds[idx] = updated;
+            let after = Self::classify_log_odds(updated);
+            if after == CellState::Occupied {
+                self.was_occupied[idx] = true;
+            }
+            if after != before {
+                self.last_changed[idx] = self.epoch;
+            }
             true
         } else {
             false
@@ -507,5 +568,30 @@ mod tests {
         assert_eq!(grid.state_at(0.15, 0.15), Some(CellState::Free));
         assert_eq!(grid.state_at(0.25, 0.25), Some(CellState::Occupied));
         assert!(!grid.frontiers().is_empty());
+    }
+
+    #[test]
+    fn removing_an_obstacle_erodes_prior_occupied_cell_to_cleared_free() {
+        let mut mount = Mount::mouse();
+        mount.forward_offset_m = 0.0;
+        mount.masked_raw_deg.clear();
+        let mut grid = OccupancyGrid::centered(1.5, DEFAULT_CELL_M);
+
+        // Five scans with a box face 0.40 m ahead saturate (0.0, 0.40) as Occupied.
+        for _ in 0..5 {
+            grid.integrate_scan(Pose::default(), &mount, &[sample(270.0, 400)]);
+        }
+        let (col, row) = grid.cell_of(0.0, 0.40).unwrap();
+        assert_eq!(grid.state(col, row), CellState::Occupied);
+        assert!(!grid.cleared_obstacle(col, row));
+
+        // Remove the box so rays now pass through 0.40 m out to a wall at 1.10 m.
+        for _ in 0..12 {
+            grid.integrate_scan(Pose::default(), &mount, &[sample(270.0, 1100)]);
+        }
+        assert_eq!(grid.state(col, row), CellState::Free);
+        assert!(grid.cleared_obstacle(col, row));
+        assert_eq!(grid.cleared_obstacle_count(), 1);
+        assert!(grid.change_age(col, row).unwrap() <= 4);
     }
 }
