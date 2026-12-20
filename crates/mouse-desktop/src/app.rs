@@ -285,14 +285,15 @@ impl MouseApp {
         visuals.extreme_bg_color = Color32::from_rgb(10, 17, 24);
         visuals.faint_bg_color = Color32::from_rgb(19, 32, 45);
         visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(18, 30, 42);
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(41, 58, 73));
+        visuals.widgets.noninteractive.bg_stroke =
+            Stroke::new(1.0_f32, Color32::from_rgb(41, 58, 73));
         visuals.widgets.noninteractive.fg_stroke =
-            Stroke::new(1.0, Color32::from_rgb(220, 233, 245));
+            Stroke::new(1.0_f32, Color32::from_rgb(220, 233, 245));
         visuals.widgets.inactive.bg_fill = Color32::from_rgb(24, 39, 54);
         visuals.widgets.hovered.bg_fill = Color32::from_rgb(35, 58, 78);
         visuals.widgets.active.bg_fill = Color32::from_rgb(45, 85, 102);
         visuals.selection.bg_fill = Color32::from_rgb(42, 112, 116);
-        visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(105, 227, 206));
+        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(105, 227, 206));
         ctx.set_visuals(visuals);
     }
 
@@ -422,7 +423,7 @@ impl MouseApp {
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(14, 24, 35))
                     .inner_margin(Margin::symmetric(16, 10))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(36, 52, 66))),
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
             )
             .show_inside(ui, |ui| {
                 self.render_top_bar(ui);
@@ -435,7 +436,7 @@ impl MouseApp {
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(14, 24, 35))
                     .inner_margin(Margin::symmetric(16, 14))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(36, 52, 66))),
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
             )
             .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -828,7 +829,7 @@ impl MouseApp {
         painter.rect_stroke(
             rect,
             CornerRadius::same(6),
-            Stroke::new(1.0, Color32::from_rgb(36, 52, 66)),
+            Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66)),
             StrokeKind::Inside,
         );
         if series.len() < 2 {
@@ -876,23 +877,23 @@ impl MouseApp {
 
         painter.add(egui::Shape::line(
             free_pts,
-            Stroke::new(1.8, Color32::from_rgb(105, 227, 206)),
+            Stroke::new(1.8_f32, Color32::from_rgb(105, 227, 206)),
         ));
         painter.add(egui::Shape::line(
             occ_pts,
-            Stroke::new(1.4, Color32::from_rgb(220, 233, 245)),
+            Stroke::new(1.4_f32, Color32::from_rgb(220, 233, 245)),
         ));
         if series.iter().any(|s| s.cleared_obstacles > 0) {
             painter.add(egui::Shape::line(
                 clr_pts,
-                Stroke::new(1.6, Color32::from_rgb(71, 240, 166)),
+                Stroke::new(1.6_f32, Color32::from_rgb(71, 240, 166)),
             ));
         }
 
         let cx = x_of(cursor_idx.min(series.len() - 1));
         painter.line_segment(
             [pos2(cx, rect.top() + 2.0), pos2(cx, rect.bottom() - 2.0)],
-            Stroke::new(1.2, Color32::from_rgb(255, 187, 105)),
+            Stroke::new(1.2_f32, Color32::from_rgb(255, 187, 105)),
         );
 
         ui.horizontal(|ui| {
@@ -1099,12 +1100,12 @@ impl MouseApp {
         painter.rect_stroke(
             map_rect,
             CornerRadius::ZERO,
-            Stroke::new(1.0, Color32::from_rgb(45, 64, 80)),
+            Stroke::new(1.0_f32, Color32::from_rgb(45, 64, 80)),
             StrokeKind::Outside,
         );
 
         // Metric 1 m grid lines.
-        let grid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(162, 182, 199, 26));
+        let grid_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(162, 182, 199, 26));
         let max_x = min_x + world_w;
         let max_y = min_y + world_h;
         for m in (min_x.ceil() as i32)..=(max_x.floor() as i32) {
@@ -1164,7 +1165,7 @@ impl MouseApp {
 
         if self.show_truth && !world_segments.is_empty() {
             let truth_stroke =
-                Stroke::new(1.6, Color32::from_rgba_unmultiplied(255, 187, 105, 170));
+                Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(255, 187, 105, 170));
             for [x1, y1, x2, y2] in world_segments {
                 painter.line_segment(
                     [
@@ -1180,7 +1181,7 @@ impl MouseApp {
             let pts: Vec<Pos2> = trail.iter().map(|p| to_screen(p.x_m, p.y_m)).collect();
             painter.add(egui::Shape::line(
                 pts,
-                Stroke::new(1.5, Color32::from_rgba_unmultiplied(105, 227, 206, 110)),
+                Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(105, 227, 206, 110)),
             ));
         }
 
@@ -1205,7 +1206,8 @@ impl MouseApp {
         }
 
         if self.show_rays || self.show_hits {
-            let ray_stroke = Stroke::new(0.8, Color32::from_rgba_unmultiplied(105, 227, 206, 28));
+            let ray_stroke =
+                Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(105, 227, 206, 28));
             for &s in samples {
                 if let RayKind::Hit {
                     bearing_deg: b,
@@ -1342,7 +1344,7 @@ impl eframe::App for MouseApp {
 fn metric_card(ui: &mut Ui, title: &str, value: &str, subtitle: &str, accent: Color32) {
     egui::Frame::NONE
         .fill(Color32::from_rgb(18, 30, 42))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(38, 55, 70)))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 55, 70)))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -1384,7 +1386,7 @@ fn draw_wedge(painter: &Painter, origin: Pos2, start_deg: f64, end_deg: f64, rad
     painter.add(egui::Shape::convex_polygon(
         pts,
         Color32::from_rgba_unmultiplied(236, 151, 214, 28),
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(236, 151, 214, 95)),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(236, 151, 214, 95)),
     ));
 }
 
@@ -1410,17 +1412,17 @@ fn draw_rover(
     painter.add(egui::Shape::convex_polygon(
         corners.to_vec(),
         Color32::from_rgba_unmultiplied(105, 227, 206, 42),
-        Stroke::new(1.8, Color32::from_rgb(105, 227, 206)),
+        Stroke::new(1.8_f32, Color32::from_rgb(105, 227, 206)),
     ));
     painter.circle_stroke(
         chassis_pt,
         ROVER_RADIUS_M * px_per_m,
-        Stroke::new(0.8, Color32::from_rgba_unmultiplied(162, 182, 199, 45)),
+        Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(162, 182, 199, 45)),
     );
     let tip = chassis_pt + fwd * (half_l * 1.35);
     painter.line_segment(
         [chassis_pt, tip],
-        Stroke::new(2.0, Color32::from_rgb(237, 245, 252)),
+        Stroke::new(2.0_f32, Color32::from_rgb(237, 245, 252)),
     );
     painter.circle_filled(scanner_pt, 3.6, Color32::from_rgb(236, 151, 214));
 }
