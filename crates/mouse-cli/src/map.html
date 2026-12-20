@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mouse · Occupancy map</title>
+<style>
+:root {color-scheme:dark; --paper:#0c141d;--fg:#edf5fc;--line:#293a49;--muted:#a2b6c7;--lidar:#69e3ce;--sim:#ffbb69;--near:#ec97d6}
+* {box-sizing:border-box}
+body {margin:0;background:var(--paper);color:var(--fg);font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main {max-width:1080px;margin:auto;padding:clamp(15px,4vw,40px)}
+header,.row,.controls {display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+h1,h2,p {margin:0} h1 {font-size:30px;letter-spacing:-1px;font-weight:600} h2 {font-size:16px;font-weight:550}
+small,p,footer {color:var(--muted);font-size:13px}
+header {padding-bottom:18px}
+small {letter-spacing:.1em;font:12px ui-monospace,monospace;color:var(--lidar)}
+.layout {display:grid;grid-template-columns:1.38fr 1fr;gap:clamp(16px,4vw,38px)}
+#map {display:block;width:100%;height:auto;background:#101d29;border:1px solid var(--line);border-radius:12px;cursor:crosshair}
+.controls {justify-content:flex-start;gap:14px;margin-top:10px;font-size:13px}
+input {accent-color:var(--lidar);vertical-align:middle}
+label {cursor:pointer}
+section {border-top:1px solid var(--line);padding:14px 0}
+.value {font:500 24px system-ui;letter-spacing:-.5px;color:var(--lidar)}
+.grid2 {display:grid;grid-template-columns:1fr 1fr;gap:12px}
+input[type=range] {width:100%;margin:8px 0;height:22px}
+#readout {margin-top:8px;min-height:22px;font:13px ui-monospace,monospace;color:var(--muted)}
+.swatch {display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:middle}
+footer {border-top:1px solid var(--line);padding-top:12px;margin-top:16px}
+[hidden] {display:none!important}
+@media(max-width:740px){.layout{grid-template-columns:1fr}.value{font-size:20px}}
+</style>
+<main>
+<header>
+  <div><small id="source"></small><h1>Occupancy map</h1></div>
+  <p id="meta"></p>
+</header>
+<div class="layout">
+  <div>
+    <canvas id="map" width="640" height="640" role="img" aria-label="Top-down 2D occupancy grid with +y north and +x east"></canvas>
+    <div class="controls">
+      <label><input id="showFrontiers" type="checkbox" checked> <span style="color:var(--sim)">Frontiers</span></label>
+      <label><input id="showPoints" type="checkbox" checked> <span style="color:var(--lidar)">Station hits</span></label>
+      <label id="maskToggle"><input id="showMask" type="checkbox" checked> <span style="color:var(--near)">Rear blind wedge</span></label>
+      <label><input id="showPoses" type="checkbox" checked> Rover poses</label>
+      <label id="truthToggle" hidden><input id="showTruth" type="checkbox"> True room</label>
+    </div>
+    <div class="controls" style="margin-top:6px;color:var(--muted)">
+      <span><i class="swatch" style="background:#101d29;border:1px solid #293a49"></i>Unknown</span>
+      <span><i class="swatch" style="background:#1c3b47"></i>Free</span>
+      <span><i class="swatch" style="background:#edf5fc"></i>Occupied</span>
+      <span><i class="swatch" style="background:#ffbb69"></i>Frontier</span>
+    </div>
+    <div id="readout">Point at the grid to inspect cell coordinates and state.</div>
+  </div>
+  <aside>
+    <section>
+      <div class="row"><h2 id="stationName">Station</h2><output for="step" id="stepOut"></output></div>
+      <input id="step" type="range" min="0" step="1" value="0" aria-label="Cumulative station step">
+      <p id="poseInfo"></p>
+    </section>
+    <section class="grid2">
+      <div><h2>Known free</h2><span class="value" id="freeVal"></span><p id="freeCells"></p></div>
+      <div><h2>Occupied walls</h2><span class="value" id="occVal"></span><p id="unkCells"></p></div>
+    </section>
+    <section class="grid2">
+      <div><h2>Frontier cells</h2><span class="value" id="frontVal" style="color:var(--sim)"></span><p>Free bordering unknown</p></div>
+      <div><h2>Station rays</h2><span class="value" id="rayVal" style="font-size:19px"></span><p id="rayBreak"></p></div>
+    </section>
+    <section>
+      <h2>Calibration</h2>
+      <p id="calInfo"></p>
+    </section>
+  </aside>
+</div>
+<footer>World +y points up (0° heading) and +x points right (+90° clockwise). Masked and missing returns leave cells unknown and never clear prior obstacles.</footer>
+</main>
+<script>
+"use strict";
+/* MAP_DATA */
+const el=id=>document.getElementById(id), canvas=el("map"), ctx=canvas.getContext("2d"), step=el("step");
+el("source").textContent=recorded?"MOUSE / MULTI-POSE LD19 FUSION":"MOUSE / SIMULATED ROOM SURVEY";
+el("meta").textContent=`${cols}×${rows} grid · ${(cellM*100).toFixed(1)} cm cells`;
+el("truthToggle").hidden=recorded || !trueWalls.length;
+el("maskToggle").hidden=!maskBearings.length;
+el("calInfo").textContent=`Raw forward ${forwardDeg}° · scanner offset ${(offsetM*100).toFixed(1)} cm forward · `+
+  (maskBearings.length?`rear occlusion sector masked as unknown`:"no sector mask");
+
+step.max=stations.length-1;
+step.value=stations.length-1;
+step.hidden=stations.length<=1;
+
+const pad=36, size=640, plot=size-2*pad, px=plot/Math.max(cols,rows);
+const ox=pad+(plot-cols*px)/2, oy=pad+(plot-rows*px)/2;
+const wx=x=>ox+((x-minX)/cellM)*px, wy=y=>oy+(rows-(y-minY)/cellM)*px;
+
+function draw(){
+  const idx=Number(step.value), s=stations[idx];
+  el("stepOut").textContent=`${idx+1} / ${stations.length}`;
+  el("stationName").textContent=s.label;
+  el("poseInfo").textContent=`Chassis (${s.pose[0].toFixed(2)} m, ${s.pose[1].toFixed(2)} m, ${s.pose[2]>=0?"+":""}${s.pose[2].toFixed(1)}°) · ${s.rotations} rotation${s.rotations===1?"":"s"}`;
+  const area=cellM*cellM;
+  el("freeVal").textContent=(s.free*area).toFixed(2)+" m²";
+  el("freeCells").textContent=s.free+" free cells";
+  el("occVal").textContent=s.occupied+" cells";
+  el("unkCells").textContent=s.unknown+" unknown";
+  el("frontVal").textContent=s.frontiers;
+  el("rayVal").textContent=s.hits+" hits";
+  el("rayBreak").textContent=`${s.masked} masked · ${s.missing} missing`;
+
+  ctx.fillStyle="#0e1923";
+  ctx.fillRect(0,0,size,size);
+
+  const showFront=el("showFrontiers").checked;
+  for(let r=0;r<rows;r++){
+    const sy=oy+(rows-1-r)*px;
+    for(let c=0;c<cols;c++){
+      const code=s.cells.charCodeAt(r*cols+c);
+      if(code===48) continue; // '0' unknown
+      ctx.fillStyle=code===50?"#edf5fc":(code===51&&showFront)?"#d99b4e":"#1b3a46";
+      ctx.fillRect(ox+c*px, sy, Math.ceil(px), Math.ceil(px));
+    }
+  }
+
+  // Metric 1 m grid lines
+  ctx.strokeStyle="rgba(162,182,199,0.13)";
+  ctx.lineWidth=1;
+  ctx.fillStyle="#a2b6c7";
+  ctx.font="11px ui-monospace,monospace";
+  const maxX=minX+cols*cellM, maxY=minY+rows*cellM;
+  for(let m=Math.ceil(minX);m<=Math.floor(maxX);m++){
+    const x=wx(m);
+    ctx.beginPath(); ctx.moveTo(x,oy); ctx.lineTo(x,oy+rows*px); ctx.stroke();
+    ctx.textAlign="center"; ctx.fillText(m+"m",x,oy+rows*px+15);
+  }
+  for(let m=Math.ceil(minY);m<=Math.floor(maxY);m++){
+    const y=wy(m);
+    ctx.beginPath(); ctx.moveTo(ox,y); ctx.lineTo(ox+cols*px,y); ctx.stroke();
+    ctx.textAlign="right"; ctx.fillText(m+"m",ox-6,y+4);
+  }
+
+  // Optional ground-truth simulated walls
+  if(!recorded && el("showTruth").checked){
+    ctx.strokeStyle="rgba(255,187,105,0.75)";
+    ctx.lineWidth=2;
+    ctx.setLineDash([5,4]);
+    for(const [x1,y1,x2,y2] of trueWalls){
+      ctx.beginPath(); ctx.moveTo(wx(x1),wy(y1)); ctx.lineTo(wx(x2),wy(y2)); ctx.stroke();
+    }
+    ctx.setLineDash([]);
+  }
+
+  // Rear blind wedge for current station
+  if(maskBearings.length && el("showMask").checked){
+    const sx=wx(s.scanner[0]), sy=wy(s.scanner[1]), h=s.pose[2];
+    const rad=Math.min(1.1, cols*cellM*0.28)*(px/cellM);
+    for(const [b0,b1] of maskBearings){
+      // Canvas angles run clockwise from +x (screen right); world bearing 0° is +y (screen up = -90° canvas).
+      const a0=(h+b0-90)*Math.PI/180;
+      let a1=(h+b1-90)*Math.PI/180;
+      if(a1<a0) a1+=2*Math.PI;
+      ctx.fillStyle="rgba(236,151,214,0.14)";
+      ctx.strokeStyle="rgba(236,151,214,0.45)";
+      ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(sx,sy); ctx.arc(sx,sy,rad,a0,a1); ctx.closePath();
+      ctx.fill(); ctx.stroke();
+    }
+  }
+
+  // Current station hit points
+  if(el("showPoints").checked){
+    ctx.fillStyle="#69e3ce";
+    for(const [hx,hy] of s.points){
+      const x=wx(hx), y=wy(hy);
+      if(x>=ox && x<=ox+cols*px && y>=oy && y<=oy+rows*px){
+        ctx.beginPath(); ctx.arc(x,y,2.1,0,2*Math.PI); ctx.fill();
+      }
+    }
+  }
+
+  // Rover chassis + scanner pose markers up to current step
+  if(el("showPoses").checked){
+    for(let i=0;i<=idx;i++){
+      const st=stations[i], active=i===idx;
+      const cx=wx(st.pose[0]), cy=wy(st.pose[1]), h=st.pose[2]*Math.PI/180;
+      ctx.save();
+      ctx.translate(cx,cy);
+      ctx.rotate(h);
+      const rw=0.18*(px/cellM), rl=0.22*(px/cellM);
+      ctx.strokeStyle=active?"#69e3ce":"rgba(162,182,199,0.55)";
+      ctx.fillStyle=active?"rgba(105,227,206,0.14)":"rgba(162,182,199,0.08)";
+      ctx.lineWidth=active?1.8:1.1;
+      ctx.strokeRect(-rw/2,-rl/2,rw,rl);
+      ctx.fillRect(-rw/2,-rl/2,rw,rl);
+      ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(0,-rl*0.85); ctx.stroke();
+      ctx.restore();
+
+      const sx=wx(st.scanner[0]), sy=wy(st.scanner[1]);
+      ctx.fillStyle=active?"#ec97d6":"#a2b6c7";
+      ctx.beginPath(); ctx.arc(sx,sy,active?3.5:2.3,0,2*Math.PI); ctx.fill();
+    }
+  }
+}
+
+canvas.onpointermove=e=>{
+  const rect=canvas.getBoundingClientRect();
+  const mx=(e.clientX-rect.left)*(size/rect.width), my=(e.clientY-rect.top)*(size/rect.height);
+  const c=Math.floor((mx-ox)/px), r=rows-1-Math.floor((my-oy)/px);
+  if(c<0||c>=cols||r<0||r>=rows){
+    el("readout").textContent="Point at the grid to inspect cell coordinates and state.";
+    return;
+  }
+  const xCm=((minX+(c+0.5)*cellM)*100).toFixed(1), yCm=((minY+(r+0.5)*cellM)*100).toFixed(1);
+  const code=stations[Number(step.value)].cells.charCodeAt(r*cols+c);
+  const label=code===50?"Occupied":code===51?"Free (frontier)":code===49?"Free":"Unknown";
+  el("readout").textContent=`Cell (${c}, ${r}) · (${xCm} cm, ${yCm} cm) · ${label}`;
+};
+
+document.querySelectorAll("input").forEach(i=>i.oninput=draw);
+draw();
+</script>
+</html>

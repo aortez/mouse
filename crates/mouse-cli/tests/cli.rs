@@ -189,3 +189,47 @@ fn wall_turn_estimates_yaw_and_exports_html() {
     assert!(page.contains("turn:{nominal:90,yaw:86."));
     assert!(!page.contains("/* SCAN_DATA */"));
 }
+
+#[test]
+fn map_runs_simulated_tour_and_fuses_recorded_stations() {
+    let sim = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args(["gym", "map"])
+        .output()
+        .unwrap();
+    assert!(sim.status.success());
+    let table = String::from_utf8(sim.stdout).unwrap();
+    assert!(table.contains("Occupancy Map — simulation"), "{table}");
+    assert!(table.contains("Station 3 · Step left past box"), "{table}");
+
+    let sim_html = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args(["gym", "map", "--html"])
+        .output()
+        .unwrap();
+    assert!(sim_html.status.success());
+    let html = String::from_utf8(sim_html.stdout).unwrap();
+    assert!(html.contains("recorded=false"));
+    assert!(!html.contains("/* MAP_DATA */"));
+
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let s1 = dir.join(format!("mouse-map-s1-{pid}.bin"));
+    let s2 = dir.join(format!("mouse-map-s2-{pid}.bin"));
+    std::fs::write(&s1, synthetic_wall_capture(270.0, 942.0, 0.0)).unwrap();
+    std::fs::write(&s2, synthetic_wall_capture(180.0, 1000.0, 0.0)).unwrap();
+
+    let s1_arg = format!("{}@0,0,0", s1.display());
+    let s2_arg = format!("{}@0,0,90", s2.display());
+    let fused = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args(["gym", "map", "--station", &s1_arg, "--station", &s2_arg])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&s1);
+    let _ = std::fs::remove_file(&s2);
+    assert!(fused.status.success());
+    let fused_out = String::from_utf8(fused.stdout).unwrap();
+    assert!(
+        fused_out.contains("Occupancy Map — recording"),
+        "{fused_out}"
+    );
+    assert!(fused_out.contains("(+0.00, +0.00, +90.0°)"), "{fused_out}");
+}

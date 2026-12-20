@@ -54,6 +54,22 @@ cargo run --locked -- gym two-boxes --html > work/two-boxes.html
 cargo run --locked -- gym two-boxes --recording recordings/raw.bin --html > work/replay.html
 ```
 
+## Build a multi-pose 2D occupancy map
+
+[Occupancy Map](docs/occupancy-map.md) fuses simulated or recorded LD19
+stations into a 5 cm log-odds grid using the front scanner offset and rear
+gimbal occlusion mask, highlighting frontier cells bordering unknown space.
+
+```sh
+cargo run --locked -- gym map
+cargo run --locked -- gym map --html > work/sim-map.html
+# Fuse two local captures across an in-place right turn
+cargo run --locked -- gym map \
+  --station recordings/wall.bin@0,0,0 \
+  --station recordings/right-turn.bin@0,0,86.7 \
+  --html > work/fused-map.html
+```
+
 ## Development
 
 - [mouse-sim](crates/mouse-sim) contains the simulated scene and observation logic.
