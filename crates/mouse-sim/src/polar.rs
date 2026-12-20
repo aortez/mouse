@@ -7,6 +7,7 @@ use crate::comparison::bearing_deg;
 use crate::ld19::Sample;
 use crate::occupancy::{Mount, Pose, RayKind};
 use crate::patrol::TRACK_WIDTH_M;
+use crate::reflex;
 
 pub const POLAR_SECTORS: usize = 36;
 pub const POLAR_MAX_RANGE_M: f32 = 2.50;
@@ -21,7 +22,8 @@ pub struct PolarBin {
     pub proximity: f32,
     /// True if all rays in this sector were blocked by the rover's own chassis/gimbal mask.
     pub masked: bool,
-    /// True if unmasked, had observations, and none returned a valid range.
+    /// True if unmasked and no valid range observation arrived in this sector
+    /// (zero-range return or dropped/empty scan packets).
     pub missing: bool,
 }
 
@@ -47,7 +49,6 @@ impl PolarObservation {
         let mut min_range = [f32::INFINITY; POLAR_SECTORS];
         let mut hits = [0usize; POLAR_SECTORS];
         let mut masked_count = [0usize; POLAR_SECTORS];
-        let mut missing_count = [0usize; POLAR_SECTORS];
 
         for &s in samples {
             let b = bearing_deg(s.angle_deg, mount.forward_deg);
@@ -55,7 +56,7 @@ impl PolarObservation {
             let idx = ((shifted / width_deg).floor() as usize).min(POLAR_SECTORS - 1);
             match mount.classify(s) {
                 RayKind::Masked => masked_count[idx] += 1,
-                RayKind::Missing => missing_count[idx] += 1,
+                RayKind::Missing => {}
                 RayKind::Hit { range_m, .. } => {
                     hits[idx] += 1;
                     min_range[idx] = min_range[idx].min(range_m as f32);
@@ -73,7 +74,9 @@ impl PolarObservation {
             let sample_raw = (mount.forward_deg + f64::from(center_deg)).rem_euclid(360.0);
             let is_masked =
                 hits[idx] == 0 && (masked_count[idx] > 0 || mount.is_masked(sample_raw));
-            let is_missing = hits[idx] == 0 && !is_masked && missing_count[idx] > 0;
+            // Any unmasked sector without a positive range measurement is unobserved/missing,
+            // never indistinguishable from a verified distant open-space reading.
+            let is_missing = hits[idx] == 0 && !is_masked;
             let range_m = (hits[idx] > 0).then_some(min_range[idx]);
             let proximity = range_m.map_or(0.0, |r| (1.0 - (r - min_m) / span).clamp(0.0, 1.0));
             PolarBin {
@@ -189,7 +192,8 @@ pub fn drive_toward_view(
     };
 
     let half_diff = 0.5 * omega * TRACK_WIDTH_M;
-    Some((speed + half_diff, speed - half_diff))
+    let supervised = reflex::supervise(speed + half_diff, speed - half_diff, Some(polar), 0.0);
+    Some((supervised.left_mps, supervised.right_mps))
 }
 
 #[cfg(test)]
@@ -220,5 +224,61 @@ mod tests {
         assert!((obs.goal_sin - 1.0).abs() < 1e-4);
         assert!(obs.goal_cos.abs() < 1e-4);
         assert_eq!(obs.to_features().len(), POLAR_SECTORS * 3 + 3);
+    }
+
+    #[test]
+    fn empty_or_zero_range_scans_encode_missing_flag_and_refuse_forward_driving() {
+        let mount = Mount::mouse();
+        let pose = Pose::default();
+        let goal = (0.0, 1.0);
+
+        let distant_clear: Vec<Sample> = (0..360)
+            .map(|deg| Sample {
+                angle_deg: f64::from(deg),
+                range_mm: 3000,
+                confidence: 220,
+            })
+            .collect();
+        let zero_scan: Vec<Sample> = (0..360)
+            .map(|deg| Sample {
+                angle_deg: f64::from(deg),
+                range_mm: 0,
+                confidence: 0,
+            })
+            .collect();
+
+        let obs_clear = PolarObservation::from_scan(pose, &mount, &distant_clear, Some(goal));
+        let obs_zero = PolarObservation::from_scan(pose, &mount, &zero_scan, Some(goal));
+        let obs_empty = PolarObservation::from_scan(pose, &mount, &[], Some(goal));
+
+        // NN features for an empty or zero-range forward bin must differ from distant clear space.
+        assert_eq!(
+            &obs_clear.to_features()[0..3],
+            &[0.0, 0.0, 0.0],
+            "distant hit has 0 proximity, not masked, not missing"
+        );
+        assert_eq!(
+            &obs_zero.to_features()[0..3],
+            &[0.0, 0.0, 1.0],
+            "zero-range sector must set missing = 1.0"
+        );
+        assert_eq!(
+            &obs_empty.to_features()[0..3],
+            &[0.0, 0.0, 1.0],
+            "empty scan sector must set missing = 1.0"
+        );
+
+        assert_eq!(
+            drive_toward_view(pose, &obs_clear, goal, goal, 0.0),
+            Some((0.38, 0.38))
+        );
+        assert_eq!(
+            drive_toward_view(pose, &obs_zero, goal, goal, 0.0),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            drive_toward_view(pose, &obs_empty, goal, goal, 0.0),
+            Some((0.0, 0.0))
+        );
     }
 }

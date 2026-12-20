@@ -40,9 +40,14 @@ pub struct TimelinePlayer {
 }
 
 impl TimelinePlayer {
-    pub fn simulated(mount: &Mount, extent_m: f64, cell_m: f64) -> Self {
-        let frames = simulated_patrol(mount);
-        Self::from_frames(frames, mount, extent_m, cell_m)
+    pub fn simulated(
+        physical_mount: &Mount,
+        estimated_mount: &Mount,
+        extent_m: f64,
+        cell_m: f64,
+    ) -> Self {
+        let frames = simulated_patrol(physical_mount);
+        Self::from_frames(frames, estimated_mount, extent_m, cell_m)
     }
 
     pub fn from_recordings(

@@ -3,6 +3,9 @@
 use crate::comparison::bearing_deg;
 use crate::ld19::Sample;
 
+/// Minimum range accepted as an external surface rather than a chassis self-hit.
+pub const MIN_WALL_RANGE_MM: u16 = 80;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WallFit {
     pub count: usize,
@@ -42,13 +45,13 @@ pub fn compare_turn(before: WallFit, after: WallFit, nominal_deg: f64) -> TurnEs
     }
 }
 
-/// Fit y = depth + slope * x by least squares. Use all nonzero returns
-/// within 10° of forward and require observations on both sides of centre.
+/// Fit y = depth + slope * x by least squares. Use all returns at least
+/// `MIN_WALL_RANGE_MM` within 10° of forward and require observations on both sides of centre.
 pub fn measure(samples: &[Sample], forward_deg: f64) -> Option<WallFit> {
     let mut points = Vec::new();
     for sample in samples {
         let angle = bearing_deg(sample.angle_deg, forward_deg);
-        if sample.range_mm != 0 && (-10.0..=10.0).contains(&angle) {
+        if sample.range_mm >= MIN_WALL_RANGE_MM && (-10.0..=10.0).contains(&angle) {
             let range = f64::from(sample.range_mm);
             let (sin, cos) = angle.to_radians().sin_cos();
             points.push((range * sin, range * cos));
@@ -164,5 +167,13 @@ mod tests {
         assert_eq!(measure(&[sample(270.0, 800); 3], 270.0), None);
         let one_sided = [270.0, 274.0, 278.0].map(|angle| sample(angle, 800));
         assert_eq!(measure(&one_sided, 270.0), None);
+    }
+
+    #[test]
+    fn rejects_near_field_chassis_reflections_such_as_rear_gimbal_pedestal() {
+        let pedestal: Vec<_> = (-10..=10)
+            .map(|offset| sample(90.0 + f64::from(offset), 30))
+            .collect();
+        assert_eq!(measure(&pedestal, 90.0), None);
     }
 }

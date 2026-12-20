@@ -14,6 +14,7 @@ use mouse_sim::{
     occupancy::{CellState, DEFAULT_CELL_M, Mount, OccupancyGrid, Pose, RayKind},
     patrol::{DynamicRoom, ROVER_RADIUS_M, SCAN_DT_S, TRACK_WIDTH_M},
     polar::{PolarObservation, drive_toward_view},
+    reflex::supervise,
 };
 use serde_json::json;
 
@@ -38,6 +39,9 @@ pub struct DesktopConfig {
     pub autoplay: bool,
     pub cell_m: f64,
     pub extent_m: Option<f64>,
+    /// True physical sensor placement/occlusion used only when generating simulated scans.
+    pub physical_mount: Mount,
+    /// Estimated sensor calibration used when interpreting scans and building belief maps.
     pub mount: Mount,
     pub screenshot_path: Option<PathBuf>,
     pub logger: Logger,
@@ -53,6 +57,7 @@ impl Default for DesktopConfig {
             autoplay: false,
             cell_m: DEFAULT_CELL_M,
             extent_m: None,
+            physical_mount: Mount::mouse(),
             mount: Mount::mouse(),
             screenshot_path: None,
             logger: Logger::noop(),
@@ -62,10 +67,12 @@ impl Default for DesktopConfig {
 
 struct PlaygroundState {
     room: DynamicRoom,
+    physical_mount: Mount,
     pose: Pose,
     grid: OccupancyGrid,
     frontiers: Vec<(usize, usize)>,
     last_samples: Vec<Sample>,
+    last_scan_time_s: Option<f64>,
     trail: Vec<Pose>,
     series: Vec<StepMetrics>,
     sim_time_s: f64,
@@ -78,7 +85,7 @@ struct PlaygroundState {
 }
 
 impl PlaygroundState {
-    fn new(mount: &Mount, extent_m: f64, cell_m: f64) -> Self {
+    fn new(physical_mount: Mount, estimated_mount: &Mount, extent_m: f64, cell_m: f64) -> Self {
         let room = DynamicRoom::default();
         let pose = Pose {
             x_m: 0.0,
@@ -87,10 +94,12 @@ impl PlaygroundState {
         };
         let mut state = Self {
             room,
+            physical_mount,
             pose,
             grid: OccupancyGrid::centered(extent_m, cell_m),
             frontiers: Vec::new(),
             last_samples: Vec::new(),
+            last_scan_time_s: None,
             trail: vec![pose],
             series: Vec::new(),
             sim_time_s: 0.0,
@@ -101,11 +110,11 @@ impl PlaygroundState {
             active_goal: None,
             waypoint_idx: 0,
         };
-        state.capture_scan(mount);
+        state.capture_scan(estimated_mount);
         state
     }
 
-    fn reset(&mut self, mount: &Mount) {
+    fn reset(&mut self, estimated_mount: &Mount) {
         self.room = DynamicRoom::default();
         self.pose = Pose {
             x_m: 0.0,
@@ -118,17 +127,21 @@ impl PlaygroundState {
         self.series.clear();
         self.sim_time_s = 0.0;
         self.scan_accum_s = 0.0;
+        self.last_scan_time_s = None;
         self.auto_explore = false;
         self.active_goal = None;
         self.waypoint_idx = 0;
-        self.capture_scan(mount);
+        self.capture_scan(estimated_mount);
     }
 
-    fn capture_scan(&mut self, mount: &Mount) {
-        let samples = self.room.simulate_scan(self.pose, mount);
-        let last_scan = self.grid.integrate_scan(self.pose, mount, &samples);
+    fn capture_scan(&mut self, estimated_mount: &Mount) {
+        let samples = self.room.simulate_scan(self.pose, &self.physical_mount);
+        let last_scan = self
+            .grid
+            .integrate_scan(self.pose, estimated_mount, &samples);
         self.frontiers = self.grid.frontiers();
         self.last_samples = samples;
+        self.last_scan_time_s = Some(self.sim_time_s);
         if self
             .trail
             .last()
@@ -192,7 +205,12 @@ impl MouseApp {
     pub fn new(config: DesktopConfig) -> Result<Self, String> {
         let sim_extent = config.extent_m.unwrap_or(2.0);
         let rec_extent = config.extent_m.unwrap_or(3.5);
-        let mut patrol = TimelinePlayer::simulated(&config.mount, sim_extent, config.cell_m);
+        let mut patrol = TimelinePlayer::simulated(
+            &config.physical_mount,
+            &config.mount,
+            sim_extent,
+            config.cell_m,
+        );
         let mut recorded = if config.recordings.is_empty() {
             None
         } else {
@@ -232,7 +250,12 @@ impl MouseApp {
             config.mount.masked_raw_deg.clone()
         };
         let mask_enabled = !config.mount.masked_raw_deg.is_empty();
-        let playground = PlaygroundState::new(&config.mount, sim_extent, config.cell_m);
+        let playground = PlaygroundState::new(
+            config.physical_mount,
+            &config.mount,
+            sim_extent,
+            config.cell_m,
+        );
 
         config.logger.record(
             "startup",
@@ -487,11 +510,28 @@ impl MouseApp {
                 }
             }
 
-            let (left_mps, right_mps) = if manual_moving {
+            let (raw_left_mps, raw_right_mps) = if manual_moving {
                 (manual_l, manual_r)
             } else {
                 auto_cmd.unwrap_or((0.0, 0.0))
             };
+            let scan_age_s = self
+                .playground
+                .last_scan_time_s
+                .map_or(f64::INFINITY, |t| (self.playground.sim_time_s - t).max(0.0));
+            let reflex_polar = PolarObservation::from_scan(
+                self.playground.pose,
+                &self.mount,
+                &self.playground.last_samples,
+                None,
+            );
+            let supervised = supervise(
+                raw_left_mps,
+                raw_right_mps,
+                (!self.playground.last_samples.is_empty()).then_some(&reflex_polar),
+                scan_age_s,
+            );
+            let (left_mps, right_mps) = (supervised.left_mps, supervised.right_mps);
             let moving = left_mps.abs() > 1e-4 || right_mps.abs() > 1e-4;
             if moving {
                 self.playground.pose =
@@ -499,7 +539,11 @@ impl MouseApp {
                         .room
                         .step_drive(self.playground.pose, left_mps, right_mps, dt);
             }
-            if self.playground.live_scanning || moving || self.playground.auto_explore {
+            if self.playground.live_scanning
+                || moving
+                || manual_moving
+                || self.playground.auto_explore
+            {
                 self.playground.sim_time_s += dt;
                 self.playground.scan_accum_s += dt;
                 while self.playground.scan_accum_s >= SCAN_DT_S {
@@ -557,18 +601,17 @@ impl MouseApp {
     }
 
     fn rebuild_after_calibration_change(&mut self) {
+        // Re-interpret fixed simulated and recorded raw observations with the new belief mount
+        // without changing the underlying physical world or raw sensor sweeps.
         let patrol_step = self.patrol.current_step();
-        self.patrol = TimelinePlayer::simulated(
-            &self.mount,
-            self.patrol.grid().cols() as f64 * self.patrol.grid().cell_m() * 0.5,
-            self.patrol.grid().cell_m(),
-        );
-        self.patrol.seek(patrol_step, &self.mount);
+        self.patrol.rebuild(&self.mount, patrol_step);
 
         if let Some(rec) = &mut self.recorded {
             let step = rec.current_step();
             rec.rebuild(&self.mount, step);
         }
+        self.candidates_key = None;
+        self.refresh_candidates();
         self.logger.record(
             "calibration_change",
             json!({

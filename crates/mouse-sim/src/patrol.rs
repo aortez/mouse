@@ -91,9 +91,11 @@ impl DynamicRoom {
         ];
     }
 
-    /// Cast one 501-ray LD19 sweep from `chassis_pose` with realistic 30 mm rear self-hits.
-    pub fn simulate_scan(&self, chassis_pose: Pose, mount: &Mount) -> Vec<Sample> {
-        let scanner = mount.scanner_pose(chassis_pose);
+    /// Cast one 501-ray LD19 sweep from `chassis_pose` using `physical_mount`
+    /// (the true hardware placement and rear gimbal obstruction, independent of the
+    /// robot's estimated calibration).
+    pub fn simulate_scan(&self, chassis_pose: Pose, physical_mount: &Mount) -> Vec<Sample> {
+        let scanner = physical_mount.scanner_pose(chassis_pose);
         let origin = Vector::new(scanner.x_m as f32, scanner.y_m as f32);
         let walls: Vec<Segment> = self
             .segments()
@@ -104,20 +106,22 @@ impl DynamicRoom {
         (0..RAY_COUNT)
             .map(|i| {
                 let angle_deg = 360.0 * i as f64 / RAY_COUNT as f64;
-                if mount.is_masked(angle_deg) {
+                if physical_mount.is_masked(angle_deg) {
                     return Sample {
                         angle_deg,
                         range_mm: MASKED_SELF_HIT_MM,
                         confidence: 220,
                     };
                 }
-                let bearing = angle_deg - mount.forward_deg;
+                let bearing = angle_deg - physical_mount.forward_deg;
                 let world_deg = scanner.heading_deg + bearing;
                 let (sin, cos) = world_deg.to_radians().sin_cos();
                 let ray = Ray::new(origin, Vector::new(sin as f32, cos as f32));
                 let range_mm = walls
                     .iter()
-                    .filter_map(|seg| seg.cast_local_ray(&ray, mount.max_range_m as f32, true))
+                    .filter_map(|seg| {
+                        seg.cast_local_ray(&ray, physical_mount.max_range_m as f32, true)
+                    })
                     .min_by(f32::total_cmp)
                     .map_or(0, |r| (r * 1000.0).round() as u16);
                 Sample {
@@ -190,7 +194,7 @@ pub struct ScanFrame {
 /// 3. Drives an arc around the northeast box (`4.5–10.5 s`), revealing the corner behind it.
 /// 4. The west movable box is removed at `10.5 s` while Mouse turns back to re-observe it,
 ///    eroding the old occupied box cells to free floor (`10.5–16.0 s`).
-pub fn simulated_patrol(mount: &Mount) -> Vec<ScanFrame> {
+pub fn simulated_patrol(physical_mount: &Mount) -> Vec<ScanFrame> {
     let mut room = DynamicRoom::default();
     let mut pose = Pose {
         x_m: 0.0,
@@ -228,7 +232,7 @@ pub fn simulated_patrol(mount: &Mount) -> Vec<ScanFrame> {
             ("4 · Confirm cleared floor", 0.26, 0.26)
         };
 
-        let samples = room.simulate_scan(pose, mount);
+        let samples = room.simulate_scan(pose, physical_mount);
         frames.push(ScanFrame {
             time_s,
             phase: phase.to_owned(),
@@ -289,5 +293,34 @@ mod tests {
             "rover crossed north wall: y = {}",
             pose.y_m
         );
+    }
+
+    #[test]
+    fn disabling_estimated_mask_on_simulated_scan_does_not_invent_room_hits() {
+        let physical_mount = Mount::mouse();
+        let mut estimated_unmasked = Mount::mouse();
+        estimated_unmasked.masked_raw_deg.clear();
+
+        let room = DynamicRoom::default();
+        let pose = Pose {
+            x_m: 0.0,
+            y_m: -0.35,
+            heading_deg: 0.0,
+        };
+        // Hardware truth always uses `physical_mount`, producing 30 mm rear gimbal self-hits.
+        let samples = room.simulate_scan(pose, &physical_mount);
+
+        let mut grid_masked = OccupancyGrid::centered(2.0, DEFAULT_CELL_M);
+        let stats_masked = grid_masked.integrate_scan(pose, &physical_mount, &samples);
+
+        let mut grid_unmasked = OccupancyGrid::centered(2.0, DEFAULT_CELL_M);
+        let stats_unmasked = grid_unmasked.integrate_scan(pose, &estimated_unmasked, &samples);
+
+        assert_eq!(
+            stats_unmasked.hits, stats_masked.hits,
+            "disabling belief mask must not invent valid room returns through the physical gimbal"
+        );
+        assert_eq!(stats_unmasked.masked, 0);
+        assert_eq!(stats_unmasked.missing, stats_masked.masked);
     }
 }

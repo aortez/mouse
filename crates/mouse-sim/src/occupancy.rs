@@ -423,16 +423,27 @@ impl OccupancyGrid {
         };
 
         let max_steps = (c - free_end_c).unsigned_abs() + (r - free_end_r).unsigned_abs() + 2;
+        let mut prev_t = 0.0_f64;
         for _ in 0..max_steps {
             if (c, r) == (free_end_c, free_end_r) || (c, r) == (hit_c, hit_r) {
                 break;
             }
-            self.add_log_odds(c, r, FREE_LOG_ODDS);
             let next_t = t_max_u.min(t_max_v);
+            // Only clear cells where the continuous ray spends strictly positive length,
+            // preventing exact corner or boundary grazing from clearing point-touched cells.
+            if next_t.min(1.0) - prev_t > 1e-12 {
+                self.add_log_odds(c, r, FREE_LOG_ODDS);
+            }
             if next_t >= 1.0 - 1e-12 {
                 break;
             }
-            if t_max_u < t_max_v {
+            prev_t = next_t;
+            if (t_max_u - t_max_v).abs() <= 1e-12 {
+                c += step_c;
+                r += step_r;
+                t_max_u += t_delta_u;
+                t_max_v += t_delta_v;
+            } else if t_max_u < t_max_v {
                 c += step_c;
                 t_max_u += t_delta_u;
             } else {
@@ -593,5 +604,37 @@ mod tests {
         assert!(grid.cleared_obstacle(col, row));
         assert_eq!(grid.cleared_obstacle_count(), 1);
         assert!(grid.change_age(col, row).unwrap() <= 4);
+    }
+
+    #[test]
+    fn diagonal_ray_through_grid_corners_does_not_clear_point_touched_neighbors() {
+        let mut mount = Mount::mouse();
+        mount.forward_offset_m = 0.0;
+        mount.masked_raw_deg.clear();
+        let mut grid = OccupancyGrid::from_bounds(0.0, 0.50, 0.0, 0.50, 0.10);
+
+        // Start at cell (0, 0) centre (0.05, 0.05) and shoot at +45° (raw 315°) for 424 mm,
+        // passing straight through exact grid corners (0.10, 0.10), (0.20, 0.20), (0.30, 0.30)
+        // to hit cell (3, 3) at (~0.35, ~0.35).
+        let start = Pose {
+            x_m: 0.05,
+            y_m: 0.05,
+            heading_deg: 0.0,
+        };
+        grid.integrate_scan(start, &mount, &[sample(315.0, 424)]);
+
+        for i in 0..3 {
+            assert_eq!(grid.state(i, i), CellState::Free, "diagonal ({i}, {i})");
+        }
+        assert_eq!(grid.state(3, 3), CellState::Occupied);
+
+        // Off-diagonal cells touched only at a single 0D corner vertex must stay Unknown.
+        for (c, r) in [(0, 1), (1, 0), (1, 2), (2, 1), (2, 3), (3, 2)] {
+            assert_eq!(
+                grid.state(c, r),
+                CellState::Unknown,
+                "point-grazed neighbor ({c}, {r}) should remain Unknown"
+            );
+        }
     }
 }

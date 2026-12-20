@@ -61,11 +61,19 @@ fn gui_drives_timeline_phases_playground_and_persistent_logs() {
         "expected removed box cells to transition Occupied -> Free"
     );
 
-    // Toggle rear gimbal mask off and verify calibration recomputation is logged.
+    // Toggle rear gimbal mask off and verify calibration recomputation does not invent physical room hits.
+    let free_before_unmask = harness.state().active_grid().counts().free;
     harness
         .get_by_label("Mask rear gimbal [66°, 148°)")
         .scroll_to_me();
     harness.run();
+    harness.get_by_label("Mask rear gimbal [66°, 148°)").click();
+    harness.run();
+    assert_eq!(
+        harness.state().active_grid().counts().free,
+        free_before_unmask,
+        "disabling estimated mask in UI must not invent simulated room hits through physical gimbal"
+    );
     harness.get_by_label("Mask rear gimbal [66°, 148°)").click();
     harness.run();
 
