@@ -37,6 +37,9 @@ cargo run --locked -- gym motion-baseline --recording recordings/RUN/stream.ndjs
   divided by the elapsed time. Samples read together can share a timestamp.
   A long gap identifies an interval with missing observations. The CRC count
   is cumulative through the final LiDAR scan.
+- **Servo feedback** errors (`T=1005`, `status=0`) have their own timestamps
+  and counts by servo ID. They do not count as fresh wheel samples. Older
+  recordings may omit these messages entirely.
 - **Wheels** should show zero speed and no change in either odometer. The
   report uses the full range for each wheel to catch movement that cancels
   out. The units follow the current decoder and still need a measured run.

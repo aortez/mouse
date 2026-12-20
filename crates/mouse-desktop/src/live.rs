@@ -282,6 +282,8 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
         StreamEvent::Hello { source, .. } => {
             let _ = tx.send(WorkerMsg::Status(LiveStatus::Streaming(source)));
         }
+        // A failed servo read supplies no fresh pose or wheel data.
+        StreamEvent::ServoError { .. } => {}
         StreamEvent::Scan {
             seq,
             mono_ms,

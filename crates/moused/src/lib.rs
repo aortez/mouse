@@ -30,6 +30,11 @@ pub enum StreamEvent {
         crc_errors: u64,
         raw_hex: String,
     },
+    ServoError {
+        mono_ms: u64,
+        id: u8,
+        raw_esp32: String,
+    },
     Telemetry {
         mono_ms: u64,
         v_volts: f64,
@@ -68,11 +73,19 @@ pub fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Parse an ESP32 `T=1001` JSON line into a `StreamEvent::Telemetry`.
+/// Keep bus servo read failures separate from wheel and IMU observations.
 pub fn parse_esp32_telemetry(line: &str, mono_ms: u64) -> Option<StreamEvent> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
-    if v.get("T")?.as_i64()? != 1001 {
-        return None;
+    match v.get("T")?.as_i64()? {
+        1005 if v.get("status")?.as_i64()? == 0 => {
+            return Some(StreamEvent::ServoError {
+                mono_ms,
+                id: v.get("id")?.as_u64()?.try_into().ok()?,
+                raw_esp32: line.to_owned(),
+            });
+        }
+        1001 => {}
+        _ => return None,
     }
     // A missing or invalid measurement is never evidence of zero wheel speed.
     let num = |k: &str| v.get(k)?.as_f64();

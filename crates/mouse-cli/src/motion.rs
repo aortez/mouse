@@ -1,4 +1,5 @@
 //! Inspect a parked run offline. Timestamps are Pi arrival times, not exposure times.
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 
@@ -38,6 +39,7 @@ fn timing(times: &[u64]) -> Result<Timing, String> {
 #[derive(Debug, Serialize)]
 struct Baseline {
     telemetry: Timing,
+    recorded_servo_errors_by_id: BTreeMap<u8, usize>,
     lidar: Option<Timing>,
     lidar_crc_errors: Option<u64>,
     voltage_range: [f64; 2],
@@ -69,6 +71,7 @@ fn analyze(reader: impl BufRead) -> Result<Baseline, String> {
 
     let mut last_ms = 0;
     let mut telemetry = Vec::new();
+    let mut recorded_servo_errors_by_id = BTreeMap::new();
     let mut scans = Vec::new();
     let mut lidar_crc_errors = None;
     let mut speed_nonzero_samples = 0;
@@ -80,6 +83,10 @@ fn analyze(reader: impl BufRead) -> Result<Baseline, String> {
         let event = line?;
         let ms = match &event {
             StreamEvent::Hello { .. } => return Err("multiple sessions in one file".into()),
+            StreamEvent::ServoError { mono_ms, id, .. } => {
+                *recorded_servo_errors_by_id.entry(*id).or_default() += 1;
+                *mono_ms
+            }
             StreamEvent::Scan {
                 mono_ms,
                 seq,
@@ -155,6 +162,7 @@ fn analyze(reader: impl BufRead) -> Result<Baseline, String> {
     }
     Ok(Baseline {
         telemetry,
+        recorded_servo_errors_by_id,
         lidar,
         lidar_crc_errors,
         voltage_range: [low[2], high[2]],
@@ -194,6 +202,9 @@ pub fn run(args: &[String]) -> Result<bool, String> {
         );
     } else {
         print_timing("ESP32", &b.telemetry);
+        for (id, count) in &b.recorded_servo_errors_by_id {
+            println!("Servo ID {id}   {count} feedback errors");
+        }
         if let (Some(lidar), Some(crc)) = (&b.lidar, b.lidar_crc_errors) {
             print_timing("LiDAR", lidar);
             println!("LiDAR CRC errors through last scan   {crc}");
@@ -269,6 +280,24 @@ mod tests {
         assert_eq!(b.gz_mad_raw, 1.);
         assert_eq!(b.gz_range_raw, [-3., 12000.]);
         assert_eq!(b.voltage_range, [11.3; 2]);
+    }
+
+    #[test]
+    fn counts_servo_failures_separately_from_wheel_samples() {
+        let mut records = vec![HELLO.to_owned(), feedback(0, 0., 0, 0)];
+        for (ms, id) in [(10, 1), (40, 2), (110, 2)] {
+            let line = json!({"T":1005, "status":0, "id":id}).to_string();
+            let event = parse_esp32_telemetry(&line, ms).unwrap();
+            records.push(serde_json::to_string(&event).unwrap());
+        }
+        records.push(feedback(225, 0., 0, 0));
+        let b = analyze(records.join("\n").as_bytes()).unwrap();
+        assert_eq!(
+            b.recorded_servo_errors_by_id,
+            BTreeMap::from([(1, 1), (2, 2)])
+        );
+        assert_eq!(b.telemetry.samples, 2);
+        assert_eq!(b.telemetry.max_gap_ms, 225);
     }
 
     #[test]
