@@ -56,10 +56,10 @@ pub fn hex_decode(hex: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
-    let bytes = hex.as_bytes();
-    for pair in bytes.chunks_exact(2) {
-        let hi = (pair[0] as char).to_digit(16)?;
-        let lo = (pair[1] as char).to_digit(16)?;
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    for &[a, b] in pairs {
+        let hi = (a as char).to_digit(16)?;
+        let lo = (b as char).to_digit(16)?;
         out.push(((hi << 4) | lo) as u8);
     }
     Some(out)
