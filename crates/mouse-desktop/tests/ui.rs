@@ -36,7 +36,7 @@ fn gui_drives_timeline_phases_playground_and_persistent_logs() {
     .unwrap();
 
     let mut harness = Harness::builder()
-        .with_size([1280.0, 820.0])
+        .with_size([1280.0, 1040.0])
         .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
 
     assert_eq!(harness.state().mode(), WorkbenchMode::Patrol);
@@ -62,6 +62,10 @@ fn gui_drives_timeline_phases_playground_and_persistent_logs() {
     );
 
     // Toggle rear gimbal mask off and verify calibration recomputation is logged.
+    harness
+        .get_by_label("Mask rear gimbal [66°, 148°)")
+        .scroll_to_me();
+    harness.run();
     harness.get_by_label("Mask rear gimbal [66°, 148°)").click();
     harness.run();
 
@@ -69,6 +73,27 @@ fn gui_drives_timeline_phases_playground_and_persistent_logs() {
     harness.get_by_label("Live Playground").click();
     harness.step();
     assert_eq!(harness.state().mode(), WorkbenchMode::Playground);
+    assert!(
+        !harness.state().candidates().is_empty(),
+        "expected A/B/C frontier viewpoints in Live Playground"
+    );
+
+    // Switch ranking policy to Nearest and back to Geometry through the sidebar pills.
+    harness.get_by_label("Nearest").click();
+    harness.step();
+    harness.get_by_label("Geometry").click();
+    harness.step();
+
+    // Dispatch autonomous travel to Candidate A ("Go A") and step frames to verify motion/coverage growth.
+    let initial_free = harness.state().active_grid().counts().free;
+    harness.get_by_label("Go A").click();
+    for _ in 0..85 {
+        harness.step();
+    }
+    assert!(
+        harness.state().active_grid().counts().free > initial_free,
+        "autonomous drive to Candidate A should reveal new free cells"
+    );
 
     // Pause continuous 10 Hz auto-repaint so manual single-scan clicks are deterministic.
     harness.get_by_label("Live 10 Hz LiDAR").click();
@@ -96,5 +121,6 @@ fn gui_drives_timeline_phases_playground_and_persistent_logs() {
     assert!(log_contents.contains("\"startup\""));
     assert!(log_contents.contains("\"calibration_change\""));
     assert!(log_contents.contains("\"mode_change\""));
+    assert!(log_contents.contains("\"dispatch_candidate\""));
     assert!(log_contents.contains("\"obstacle_toggle\""));
 }

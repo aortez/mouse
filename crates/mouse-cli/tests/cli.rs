@@ -233,3 +233,19 @@ fn map_runs_simulated_tour_and_fuses_recorded_stations() {
     );
     assert!(fused_out.contains("(+0.00, +0.00, +90.0°)"), "{fused_out}");
 }
+
+#[test]
+fn explore_compares_geometry_and_nearest_policies() {
+    let run = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args(["gym", "explore", "--stops", "3"])
+        .output()
+        .unwrap();
+    assert!(run.status.success());
+    let text = String::from_utf8(run.stdout).unwrap();
+    assert!(
+        text.contains("Frontier Exploration Benchmark — 3 stops"),
+        "{text}"
+    );
+    assert!(text.contains("Policy: Geometry"), "{text}");
+    assert!(text.contains("Policy: Nearest"), "{text}");
+}

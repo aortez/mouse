@@ -1,3 +1,4 @@
+mod explore;
 mod lidar;
 mod map;
 mod report;
@@ -11,11 +12,13 @@ const HELP: &str = "Usage: mouse gym one-more-scan
        mouse gym wall --recording FILE [--before FILE [--turn-deg N]] [--scans FIRST-LAST] [--forward-deg N] [--html]
        mouse gym map [--station FILE[@X,Y,DEG]]... [--scans FIRST-LAST] [--cell-cm N] [--extent-m N]
                      [--forward-deg N] [--offset-cm N] [--mask START-END|none] [--html]
+       mouse gym explore [--stops N | --station FILE[@X,Y,DEG]...]
 
 One More Scan compares three stations in four cardboard layouts.
 Two Boxes compares simulated or raw LD19 readings with the measured box faces.
 Wall fits a ±10° wall sector and can compare against an earlier capture or turn.
 Map fuses simulated or recorded stations into a 2D occupancy grid.
+Explore ranks frontier viewpoints and compares Geometry vs Nearest policies.
 Scan numbers start at 1. Use --html to write a standalone viewer to stdout.";
 
 fn main() -> ExitCode {
@@ -30,6 +33,12 @@ fn main() -> ExitCode {
         }
         [cmd, gym, rest @ ..] if cmd == "gym" && gym == "map" => {
             if let Err(message) = map::run(rest) {
+                eprintln!("{message}\n\n{HELP}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, gym, rest @ ..] if cmd == "gym" && gym == "explore" => {
+            if let Err(message) = explore::run(rest) {
                 eprintln!("{message}\n\n{HELP}");
                 return ExitCode::from(2);
             }

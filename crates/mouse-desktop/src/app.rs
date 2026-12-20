@@ -9,14 +9,17 @@ use eframe::egui::{
 };
 use mouse_sim::{
     comparison::bearing_deg,
+    frontier::{CandidateView, ExplorePolicy, recommend_views},
     ld19::Sample,
     occupancy::{CellState, DEFAULT_CELL_M, Mount, OccupancyGrid, Pose, RayKind},
     patrol::{DynamicRoom, ROVER_RADIUS_M, SCAN_DT_S, TRACK_WIDTH_M},
+    polar::{PolarObservation, drive_toward_view},
 };
 use serde_json::json;
 
 use crate::log::Logger;
 use crate::timeline::{RecordingInput, StepMetrics, TimelinePlayer};
+use crate::views::{draw_candidates_on_map, render_candidates_panel, render_polar_ring};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkbenchMode {
@@ -65,6 +68,9 @@ struct PlaygroundState {
     scan_accum_s: f64,
     live_scanning: bool,
     dragging_box: bool,
+    auto_explore: bool,
+    active_goal: Option<CandidateView>,
+    waypoint_idx: usize,
 }
 
 impl PlaygroundState {
@@ -87,6 +93,9 @@ impl PlaygroundState {
             scan_accum_s: 0.0,
             live_scanning: true,
             dragging_box: false,
+            auto_explore: false,
+            active_goal: None,
+            waypoint_idx: 0,
         };
         state.capture_scan(mount);
         state
@@ -105,6 +114,9 @@ impl PlaygroundState {
         self.series.clear();
         self.sim_time_s = 0.0;
         self.scan_accum_s = 0.0;
+        self.auto_explore = false;
+        self.active_goal = None;
+        self.waypoint_idx = 0;
         self.capture_scan(mount);
     }
 
@@ -147,12 +159,18 @@ pub struct MouseApp {
     play_accum_s: f64,
 
     show_frontiers: bool,
+    show_candidates: bool,
     show_changes: bool,
     show_rays: bool,
     show_hits: bool,
     show_mask_wedge: bool,
     show_truth: bool,
     show_trail: bool,
+
+    policy: ExplorePolicy,
+    selected_candidate: usize,
+    cached_candidates: Vec<CandidateView>,
+    candidates_key: Option<(WorkbenchMode, u32, ExplorePolicy, i64, bool)>,
 
     zoom: f32,
     pan_px: Vec2,
@@ -213,7 +231,7 @@ impl MouseApp {
             }),
         );
 
-        Ok(Self {
+        let mut app = Self {
             mode,
             mount: config.mount,
             mask_enabled,
@@ -225,12 +243,17 @@ impl MouseApp {
             speed: 1.0,
             play_accum_s: 0.0,
             show_frontiers: true,
+            show_candidates: true,
             show_changes: true,
             show_rays: false,
             show_hits: true,
             show_mask_wedge: true,
             show_truth: true,
             show_trail: true,
+            policy: ExplorePolicy::Geometry,
+            selected_candidate: 0,
+            cached_candidates: Vec::new(),
+            candidates_key: None,
             zoom: 1.0,
             pan_px: Vec2::ZERO,
             texture: None,
@@ -239,7 +262,9 @@ impl MouseApp {
             screenshot_requested: false,
             rendered_frames: 0,
             logger: config.logger,
-        })
+        };
+        app.refresh_candidates();
+        Ok(app)
     }
 
     pub fn mode(&self) -> WorkbenchMode {
@@ -249,6 +274,10 @@ impl MouseApp {
     pub fn current_step(&self) -> usize {
         self.active_timeline()
             .map_or(self.playground.series.len(), TimelinePlayer::current_step)
+    }
+
+    pub fn candidates(&self) -> &[CandidateView] {
+        &self.cached_candidates
     }
 
     pub fn active_grid(&self) -> &OccupancyGrid {
@@ -297,8 +326,50 @@ impl MouseApp {
         ctx.set_visuals(visuals);
     }
 
+    fn active_pose(&self) -> Pose {
+        match self.mode {
+            WorkbenchMode::Playground => self.playground.pose,
+            _ => self
+                .active_timeline()
+                .and_then(TimelinePlayer::current_frame)
+                .map_or_else(Pose::default, |f| f.pose),
+        }
+    }
+
+    fn refresh_candidates(&mut self) {
+        let epoch = self.active_grid().epoch();
+        let offset_key = (self.mount.forward_offset_m * 10_000.0).round() as i64;
+        let key = (self.mode, epoch, self.policy, offset_key, self.mask_enabled);
+        if self.candidates_key == Some(key) {
+            return;
+        }
+        let pose = self.active_pose();
+        let views = recommend_views(self.active_grid(), pose, &self.mount, self.policy);
+        self.cached_candidates = views;
+        if self.selected_candidate >= self.cached_candidates.len() {
+            self.selected_candidate = 0;
+        }
+        self.candidates_key = Some(key);
+    }
+
+    fn dispatch_playground_candidate(&mut self, idx: usize) {
+        if let Some(cand) = self.cached_candidates.get(idx).cloned() {
+            self.logger.record(
+                "dispatch_candidate",
+                json!({
+                    "id": cand.id.to_string(),
+                    "kind": cand.kind,
+                    "pose": [cand.pose.x_m, cand.pose.y_m, cand.pose.heading_deg],
+                    "pred_m2": cand.predicted_unknown_m2,
+                }),
+            );
+            self.playground.active_goal = Some(cand);
+            self.playground.waypoint_idx = 0;
+        }
+    }
+
     fn tick(&mut self, ctx: &Context) {
-        let dt = ctx.input(|i| i.stable_dt.min(0.1) as f64);
+        let dt = ctx.input(|i| i.stable_dt.clamp(0.005, 0.1) as f64);
 
         if self.mode == WorkbenchMode::Playground {
             let (fwd, back, left, right) = ctx.input(|i| {
@@ -324,8 +395,70 @@ impl MouseApp {
                 0.0
             };
             let half_diff = 0.5 * turn * TRACK_WIDTH_M;
-            let left_mps = lin + half_diff;
-            let right_mps = lin - half_diff;
+            let manual_l = lin + half_diff;
+            let manual_r = lin - half_diff;
+            let manual_moving = manual_l.abs() > 1e-4 || manual_r.abs() > 1e-4;
+
+            if manual_moving {
+                self.playground.auto_explore = false;
+                self.playground.active_goal = None;
+            }
+
+            self.refresh_candidates();
+            if self.playground.auto_explore && self.playground.active_goal.is_none() {
+                if !self.cached_candidates.is_empty() {
+                    self.selected_candidate = 0;
+                    self.dispatch_playground_candidate(0);
+                } else {
+                    self.playground.auto_explore = false;
+                }
+            }
+
+            let mut auto_cmd = None;
+            if let Some(goal) = self.playground.active_goal.clone() {
+                while self.playground.waypoint_idx + 1 < goal.path.len() {
+                    let wp = goal.path[self.playground.waypoint_idx];
+                    if (wp.0 - self.playground.pose.x_m).hypot(wp.1 - self.playground.pose.y_m)
+                        <= 0.14
+                    {
+                        self.playground.waypoint_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let next_wp = goal
+                    .path
+                    .get(self.playground.waypoint_idx)
+                    .copied()
+                    .unwrap_or((goal.pose.x_m, goal.pose.y_m));
+                let polar = PolarObservation::from_scan(
+                    self.playground.pose,
+                    &self.mount,
+                    &self.playground.last_samples,
+                    Some(next_wp),
+                );
+                match drive_toward_view(
+                    self.playground.pose,
+                    &polar,
+                    next_wp,
+                    (goal.pose.x_m, goal.pose.y_m),
+                    goal.pose.heading_deg,
+                ) {
+                    Some(cmd) => auto_cmd = Some(cmd),
+                    None => {
+                        self.playground.sim_time_s += SCAN_DT_S;
+                        self.playground.capture_scan(&self.mount);
+                        self.playground.active_goal = None;
+                        self.candidates_key = None;
+                    }
+                }
+            }
+
+            let (left_mps, right_mps) = if manual_moving {
+                (manual_l, manual_r)
+            } else {
+                auto_cmd.unwrap_or((0.0, 0.0))
+            };
             let moving = left_mps.abs() > 1e-4 || right_mps.abs() > 1e-4;
             if moving {
                 self.playground.pose =
@@ -333,7 +466,7 @@ impl MouseApp {
                         .room
                         .step_drive(self.playground.pose, left_mps, right_mps, dt);
             }
-            if self.playground.live_scanning || moving {
+            if self.playground.live_scanning || moving || self.playground.auto_explore {
                 self.playground.sim_time_s += dt;
                 self.playground.scan_accum_s += dt;
                 while self.playground.scan_accum_s >= SCAN_DT_S {
@@ -342,6 +475,7 @@ impl MouseApp {
                 }
                 ctx.request_repaint();
             }
+            self.refresh_candidates();
             return;
         }
 
@@ -386,6 +520,7 @@ impl MouseApp {
         {
             tl.seek(next, &mount);
         }
+        self.refresh_candidates();
     }
 
     fn rebuild_after_calibration_change(&mut self) {
@@ -431,7 +566,7 @@ impl MouseApp {
 
         egui::Panel::right("inspector")
             .resizable(false)
-            .exact_size(356.0)
+            .exact_size(380.0)
             .frame(
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(14, 24, 35))
@@ -473,6 +608,7 @@ impl MouseApp {
                 .clicked()
             {
                 self.mode = WorkbenchMode::Patrol;
+                self.refresh_candidates();
                 self.logger.record("mode_change", json!({"mode": "Patrol"}));
             }
             if ui
@@ -481,6 +617,7 @@ impl MouseApp {
             {
                 self.mode = WorkbenchMode::Playground;
                 self.playing = false;
+                self.refresh_candidates();
                 self.logger
                     .record("mode_change", json!({"mode": "Playground"}));
             }
@@ -490,6 +627,7 @@ impl MouseApp {
                     .clicked()
             {
                 self.mode = WorkbenchMode::Recorded;
+                self.refresh_candidates();
                 self.logger
                     .record("mode_change", json!({"mode": "Recorded"}));
             }
@@ -506,9 +644,22 @@ impl MouseApp {
         if self.mode == WorkbenchMode::Playground {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.playground.live_scanning, "Live 10 Hz LiDAR");
+                if ui
+                    .checkbox(&mut self.playground.auto_explore, "Auto-Explore")
+                    .changed()
+                {
+                    if !self.playground.auto_explore {
+                        self.playground.active_goal = None;
+                    }
+                    self.logger.record(
+                        "auto_explore",
+                        json!({"enabled": self.playground.auto_explore, "policy": format!("{:?}", self.policy)}),
+                    );
+                }
                 if ui.button("Single scan").clicked() {
                     self.playground.sim_time_s += SCAN_DT_S;
                     self.playground.capture_scan(&self.mount);
+                    self.refresh_candidates();
                 }
                 let box_label = if self.playground.room.movable_box_present {
                     "Remove West Box"
@@ -525,11 +676,12 @@ impl MouseApp {
                 }
                 if ui.button("Reset playground").clicked() {
                     self.playground.reset(&self.mount);
+                    self.refresh_candidates();
                 }
                 ui.separator();
                 ui.label(
                     RichText::new(
-                        "Drive: WASD / Arrows · Drag the west amber box on the map to watch belief adapt",
+                        "WASD / Arrows · Click A/B/C or Auto-Explore · Drag west amber box",
                     )
                     .size(12.5)
                     .color(Color32::from_rgb(162, 182, 199)),
@@ -638,6 +790,7 @@ impl MouseApp {
         {
             tl.seek(target, &mount);
         }
+        self.refresh_candidates();
         if let Some(action) = log_action {
             self.logger.record(
                 "transport",
@@ -746,7 +899,59 @@ impl MouseApp {
             .color(Color32::from_rgb(162, 182, 199)),
         );
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Next-best viewpoints (A / B / C)")
+                .size(14.5)
+                .strong(),
+        );
+        let cand_out = render_candidates_panel(
+            ui,
+            &self.cached_candidates,
+            self.policy,
+            self.selected_candidate,
+            self.mode == WorkbenchMode::Playground,
+        );
+        if let Some(new_policy) = cand_out.policy_changed {
+            self.policy = new_policy;
+            self.selected_candidate = 0;
+            self.refresh_candidates();
+        }
+        if let Some(sel) = cand_out.select_idx {
+            self.selected_candidate = sel;
+        }
+        if let Some(go_idx) = cand_out.dispatch_idx {
+            self.dispatch_playground_candidate(go_idx);
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Ego-centric polar brain input")
+                .size(14.5)
+                .strong(),
+        );
+        let goal_xy = self
+            .playground
+            .active_goal
+            .as_ref()
+            .filter(|_| self.mode == WorkbenchMode::Playground)
+            .or_else(|| self.cached_candidates.get(self.selected_candidate))
+            .map(|c| (c.pose.x_m, c.pose.y_m));
+        let active_samples: &[Sample] = match self.mode {
+            WorkbenchMode::Playground => &self.playground.last_samples,
+            _ => self
+                .active_timeline()
+                .and_then(TimelinePlayer::current_frame)
+                .map_or(&[], |f| f.samples.as_slice()),
+        };
+        let polar_obs = PolarObservation::from_scan(pose, &self.mount, active_samples, goal_xy);
+        render_polar_ring(ui, &polar_obs);
+
+        ui.add_space(10.0);
         ui.separator();
         ui.add_space(6.0);
         ui.label(
@@ -756,10 +961,11 @@ impl MouseApp {
         );
         self.render_history_chart(ui);
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
         ui.separator();
         ui.add_space(6.0);
         ui.label(RichText::new("Layers").size(14.5).strong());
+        ui.checkbox(&mut self.show_candidates, "Candidate viewpoints (A/B/C)");
         ui.checkbox(&mut self.show_changes, "Highlight recent & cleared changes");
         ui.checkbox(&mut self.show_frontiers, "Frontier cells (amber)");
         ui.checkbox(&mut self.show_hits, "Current scan hits (teal)");
@@ -823,7 +1029,7 @@ impl MouseApp {
             }
         };
 
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 78.0), Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(6), Color32::from_rgb(10, 17, 24));
         painter.rect_stroke(
@@ -1224,6 +1430,27 @@ impl MouseApp {
                             painter.circle_filled(hp, 2.0, Color32::from_rgb(105, 227, 206));
                         }
                     }
+                }
+            }
+        }
+
+        if self.show_candidates {
+            let click_pos = response
+                .clicked_by(egui::PointerButton::Primary)
+                .then(|| response.interact_pointer_pos())
+                .flatten();
+            if let Some(clicked_idx) = draw_candidates_on_map(
+                &painter,
+                map_rect,
+                &self.cached_candidates,
+                self.selected_candidate,
+                self.active_grid(),
+                click_pos,
+                &to_screen,
+            ) {
+                self.selected_candidate = clicked_idx;
+                if self.mode == WorkbenchMode::Playground {
+                    self.dispatch_playground_candidate(clicked_idx);
                 }
             }
         }

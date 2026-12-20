@@ -27,13 +27,27 @@ cargo run --locked -p mouse-desktop -- \
   its rear gimbal blind wedge, arcs around the east box to reveal the hidden
   north corner, and re-observes the west side after the west box is removed.
 - **Live Playground:** Drive Mouse manually with `WASD` or arrow keys (with
-  Rapier 2D circle-vs-segment collision sliding), click **Remove West Box**,
-  or drag the west box directly across the map while 10 Hz sweeps erode old
-  occupied cells into emerald cleared-free floor and paint the new position.
+  Rapier 2D circle-vs-segment collision sliding), click any lettered frontier
+  viewpoint (**`A`, `B`, `C`**) or enable **Auto-Explore** (`Geometry` vs
+  `Nearest`) to watch Mouse plan safe paths through known free cells and clear
+  every blind wedge on its own, or drag/remove the west box live.
 - **Recorded Captures:** Enabled automatically when one or more `--station`
   captures are supplied. Phase buttons jump straight to each capture while
   live calibration controls (**Mask rear gimbal `[66°, 148°)`** and **Forward
-  offset**) recompute the entire belief timeline on the fly.
+  offset**) recompute the entire belief timeline and next-best viewpoints.
+
+## Next-best viewpoints and polar brain input
+
+- **Candidate viewpoints (`A`, `B`, `C`, ...):** Clusters 8-connected frontier
+  cells, steps back into safe known-free space (`rover radius + margin`),
+  verifies shortest-path reachability without crossing unknown or occupied
+  cells, and scores predicted newly visible unknown area using only the
+  partial occupancy grid and rear mask. Selecting a candidate highlights its
+  planned route and predicted unknown-area reveal in translucent gold.
+- **Ego-centric polar brain input:** The sidebar displays Mouse's 36-sector
+  (`10°`) body-relative polar sensor ring (`[proximity, masked, missing]` per
+  sector plus seam-free `(goal_sin, goal_cos, tanh_dist)` target direction =
+  111 floats), keeping chassis-masked directions distinct from open space.
 
 ## Visual encoding
 

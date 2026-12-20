@@ -80,6 +80,8 @@ when objects move or are removed.
 ```sh
 cargo run --locked -p mouse-desktop
 cargo run --locked -p mouse-desktop -- --mode playground
+# Headless 3-stop Geometry vs Nearest frontier benchmark
+cargo run --locked -- gym explore
 ```
 
 ## Development
