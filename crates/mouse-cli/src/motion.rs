@@ -15,7 +15,8 @@ struct Timing {
     max_gap_ms: u64,
 }
 
-fn median(values: &mut [f64]) -> f64 {
+/// Sort a nonempty sample in place, so callers can also read its extrema.
+pub(super) fn median(values: &mut [f64]) -> f64 {
     values.sort_unstable_by(f64::total_cmp);
     let mid = values.len() / 2;
     (values[(values.len() - 1) / 2] + values[mid]) / 2.0

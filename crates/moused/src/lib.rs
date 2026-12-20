@@ -38,8 +38,11 @@ pub enum StreamEvent {
     Telemetry {
         mono_ms: u64,
         v_volts: f64,
-        pan_deg: f64,
-        tilt_deg: f64,
+        /// The ESP32 omits both angles when the gimbal module is off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pan_deg: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tilt_deg: Option<f64>,
         odl_cm: f64,
         odr_cm: f64,
         l_mps: f64,
@@ -87,6 +90,12 @@ pub fn parse_esp32_telemetry(line: &str, mono_ms: u64) -> Option<StreamEvent> {
         1001 => {}
         _ => return None,
     }
+    // Module 0 still reports the wheels and IMU. Reject a partial or malformed pose.
+    let (pan_deg, tilt_deg) = match (v.get("pan"), v.get("tilt")) {
+        (None, None) => (None, None),
+        (Some(pan), Some(tilt)) => (Some(pan.as_f64()?), Some(tilt.as_f64()?)),
+        _ => return None,
+    };
     // A missing or invalid measurement is never evidence of zero wheel speed.
     let num = |k: &str| v.get(k)?.as_f64();
     let raw_v = num("v")?;
@@ -95,8 +104,8 @@ pub fn parse_esp32_telemetry(line: &str, mono_ms: u64) -> Option<StreamEvent> {
     Some(StreamEvent::Telemetry {
         mono_ms,
         v_volts,
-        pan_deg: num("pan")?,
-        tilt_deg: num("tilt")?,
+        pan_deg,
+        tilt_deg,
         odl_cm: num("odl")?,
         odr_cm: num("odr")?,
         l_mps: num("L")?,
@@ -237,8 +246,8 @@ pub fn stream_replay_session(
             &StreamEvent::Telemetry {
                 mono_ms,
                 v_volts: 11.40,
-                pan_deg: 0.0,
-                tilt_deg: 0.0,
+                pan_deg: Some(0.0),
+                tilt_deg: Some(0.0),
                 odl_cm: 0.0,
                 odr_cm: 0.0,
                 l_mps: 0.0,
@@ -541,8 +550,8 @@ mod tests {
             StreamEvent::Telemetry {
                 mono_ms: 420,
                 v_volts: 9.67,
-                pan_deg: -1.25,
-                tilt_deg: 14.5,
+                pan_deg: Some(-1.25),
+                tilt_deg: Some(14.5),
                 odl_cm: 100.0,
                 odr_cm: -87.0,
                 l_mps: 0.0,
@@ -559,6 +568,41 @@ mod tests {
             v[key] = Value::String("unknown".into());
             assert!(parse_esp32_telemetry(&v.to_string(), 0).is_none());
         }
+    }
+
+    #[test]
+    fn telemetry_without_a_gimbal_preserves_wheels_and_imu() {
+        let line = r#"{"T":1001,"L":0.125,"R":0,"odl":12,"odr":3,"v":1180,"gz":-92}"#;
+        let event = parse_esp32_telemetry(line, 50).unwrap();
+        assert!(matches!(
+            event,
+            StreamEvent::Telemetry {
+                pan_deg: None,
+                tilt_deg: None,
+                l_mps: 0.125,
+                gz_raw: -92,
+                ..
+            }
+        ));
+        let json = serde_json::to_value(&event).unwrap();
+        assert!(json.get("pan_deg").is_none() && json.get("tilt_deg").is_none());
+        assert_eq!(json["raw_esp32"], line);
+        assert_eq!(serde_json::from_value::<StreamEvent>(json).unwrap(), event);
+        let mut damaged: Value = serde_json::from_str(line).unwrap();
+        damaged["pan"] = Value::Null;
+        damaged["tilt"] = Value::Null;
+        assert!(parse_esp32_telemetry(&damaged.to_string(), 50).is_none());
+    }
+
+    #[test]
+    fn v1_numeric_gimbal_angles_round_trip() {
+        let json = serde_json::json!({
+            "type": "telemetry", "mono_ms": 25, "v_volts": 11.8,
+            "pan_deg": 0.0, "tilt_deg": -1.25, "odl_cm": 0.0, "odr_cm": 0.0,
+            "l_mps": 0.0, "r_mps": 0.0, "gz_raw": 0
+        });
+        let event: StreamEvent = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), json);
     }
 
     #[test]

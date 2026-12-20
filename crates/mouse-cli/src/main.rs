@@ -1,4 +1,5 @@
 mod explore;
+mod gimbal;
 mod lidar;
 mod map;
 mod motion;
@@ -16,6 +17,7 @@ const HELP: &str = "Usage: mouse gym one-more-scan
        mouse gym explore [--mode both|stations|drive] [--stops N] [--budget-m N]
        mouse gym explore --station FILE[@X,Y,DEG]...
        mouse gym motion-baseline --recording FILE.ndjson [--json]
+       mouse gym gimbal-timing --recording FILE.ndjson [--json]
 
 One More Scan compares three stations in four cardboard layouts.
 Two Boxes compares simulated or raw LD19 readings with the measured box faces.
@@ -23,6 +25,7 @@ Wall fits a ±10° wall sector and can compare against an earlier capture or tur
 Map fuses simulated or recorded stations into a 2D occupancy grid.
 Explore ranks frontier viewpoints and compares Geometry vs Nearest policies.
 Motion Baseline checks a parked rover's recorded wheel, gyro and sensor timing data.
+Gimbal Timing compares telemetry and serial echoes with gimbal polling on, off and restored.
 Scan numbers start at 1. Use --html to write a standalone viewer to stdout.";
 
 fn main() -> ExitCode {
@@ -55,6 +58,12 @@ fn main() -> ExitCode {
                     eprintln!("{message}");
                     return ExitCode::from(2);
                 }
+            }
+        }
+        [cmd, gym, rest @ ..] if cmd == "gym" && gym == "gimbal-timing" => {
+            if let Err(message) = gimbal::run(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
             }
         }
         [arg] if arg == "--help" || arg == "-h" => println!("{HELP}"),

@@ -947,13 +947,16 @@ impl MouseApp {
                             .font(FontId::monospace(11.5))
                             .color(v_col),
                     );
+                    let gimbal = match (tel.pan_deg, tel.tilt_deg) {
+                        (Some(pan), Some(tilt)) => {
+                            format!("· Gimbal pan {pan:+.1}° tilt {tilt:+.1}°")
+                        }
+                        _ => "· Gimbal angles unavailable".to_owned(),
+                    };
                     ui.label(
-                        RichText::new(format!(
-                            "· Gimbal pan {:+.1}° tilt {:+.1}°",
-                            tel.pan_deg, tel.tilt_deg
-                        ))
-                        .font(FontId::monospace(11.5))
-                        .color(Color32::from_rgb(162, 182, 199)),
+                        RichText::new(gimbal)
+                            .font(FontId::monospace(11.5))
+                            .color(Color32::from_rgb(162, 182, 199)),
                     );
                 });
                 ui.label(

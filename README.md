@@ -94,6 +94,14 @@ session on the Pi. Analyze wheel motion, gyro variation and timing gaps offline.
 cargo run --locked -- gym motion-baseline --recording recordings/RUN/stream.ndjson
 ```
 
+The [gimbal timing experiment](docs/gimbal-timing.md) measures whether
+polling the camera servos delays telemetry and serial command handling.
+The comparison runs offline on a separate three-phase recording.
+
+```sh
+cargo run --locked -- gym gimbal-timing --recording recordings/RUN/raw.ndjson
+```
+
 ## Development
 
 - [mouse-sim](crates/mouse-sim) contains the deterministic `ExperimentRuntime`, Reflex supervisor, swept-footprint frontier planner, LD19 decoder and occupancy grid.

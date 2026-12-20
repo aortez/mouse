@@ -23,8 +23,8 @@ use crate::timeline::StepMetrics;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LiveTelemetry {
     pub v_volts: f64,
-    pub pan_deg: f64,
-    pub tilt_deg: f64,
+    pub pan_deg: Option<f64>,
+    pub tilt_deg: Option<f64>,
     pub odl_cm: f64,
     pub odr_cm: f64,
     pub l_mps: f64,

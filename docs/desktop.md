@@ -19,7 +19,7 @@ cargo run --locked -p mouse-desktop -- \
   --station "Boxes removed=recordings/wall.bin@0,0,0" \
   --station "Right turn=recordings/right-turn.bin@0,0,86.7"
 
-# Stream live 10 Hz LiDAR + 20 Hz telemetry from moused over SSH or TCP
+# Stream live 10 Hz LiDAR and ESP32 telemetry from moused over SSH or TCP
 cargo run --locked -p mouse-desktop -- --connect ssh://rover-host
 cargo run --locked -p mouse-desktop -- --connect 127.0.0.1:7420
 ```
