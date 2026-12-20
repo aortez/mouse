@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/mouse-cli", "crates/mouse-sim"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/aortez/mouse"
+
+[workspace.dependencies]
+mouse-sim = { path = "crates/mouse-sim" }
+rapier2d = { version = "0.34", features = ["enhanced-determinism"] }

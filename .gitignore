@@ -1,0 +1,9 @@
+/target/
+
+# Local experiments and device captures can contain personal data.
+/work/
+/recordings/
+/runs/
+/logs/
+.env
+.env.*

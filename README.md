@@ -1,0 +1,58 @@
+# Mouse
+
+Mouse is a Rust robotics project for studying how a rover perceives a room,
+chooses where to look and learns to navigate. Each gym poses a small question
+that we can investigate in a 2D simulation and repeat with cardboard walls
+and a physical rover.
+
+## Try One More Scan
+
+A cardboard screen hides a spot where someone might have placed a second
+panel. Mouse can take one more scan from the left or the right. Which view
+will settle the question?
+
+With a current stable Rust toolchain, run the first experiment locally.
+It needs no robot, GPU or model server.
+
+```sh
+git clone https://github.com/aortez/mouse.git
+cd mouse
+cargo run --locked -- gym one-more-scan
+```
+
+```text
+One More Scan — range and target state by station
+Screen   Panel     Start               Left                Right
+Left     Present   0.60 m Unknown      0.72 m Unknown      1.44 m Occupied
+Left     Absent    0.60 m Unknown      0.72 m Unknown      2.16 m Clear
+Right    Present   0.60 m Unknown      1.44 m Occupied     0.72 m Unknown
+Right    Absent    0.60 m Unknown      2.16 m Clear        0.72 m Unknown
+```
+
+Compare the first two rows. Removing the panel changes only the right-hand
+reading. The return from the back wall shows that the ray passed through the
+target. The other two rays hit the screen, so the target stays unknown.
+
+The CLI shows all outcomes for inspection. It uses Rapier 2D to cast one
+ideal ray per stationary viewpoint. This checks the geometry before we give
+a controller a full scan and ask it to choose a side.
+
+[Build the cardboard layout](docs/one-more-scan.md) · [Read the project plan](docs/design.md)
+
+## Development
+
+- [mouse-sim](crates/mouse-sim) contains the simulated scene and observation logic.
+- [mouse](crates/mouse-cli) runs the experiment from the command line.
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+```
+
+Keep local experiments in `work/`, `runs/` or `recordings/`. Only publish
+synthetic or reviewed examples that are safe to share.
+
+## License
+
+[MIT](LICENSE) © 2026 Allan Ortiz

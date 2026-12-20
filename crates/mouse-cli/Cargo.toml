@@ -1,0 +1,11 @@
+[package]
+name = "mouse"
+description = "Run Mouse robotics experiments from the command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+mouse-sim.workspace = true

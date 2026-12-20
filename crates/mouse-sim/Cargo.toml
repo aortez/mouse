@@ -1,0 +1,11 @@
+[package]
+name = "mouse-sim"
+description = "Simulation and reproducible experiments for the Mouse rover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+rapier2d.workspace = true

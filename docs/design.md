@@ -1,0 +1,51 @@
+# Research direction
+
+Mouse starts with a simulated room on a workstation. The first experiment
+checks one line of sight at a time. The following milestones describe the
+intended design.
+
+## A physics playground
+
+Build a top-down room in Rapier 2D with editable walls, boxes and a rover
+with a measured footprint. Use a fixed physics step, a virtual clock and
+seeded trials. Run the same simulation through a headless API, the CLI
+and an egui desktop client. Support manual driving, pause, single-step
+and faster-than-real-time evaluation.
+
+Model the left and right drive commands separately. Measure acceleration,
+stopping distance, turn response and lateral slip on the physical rover.
+Use those measurements to tune a replaceable drive model. Test straight
+runs, pivots and arcs on held-out trials.
+
+Simulate a rotating LiDAR at its mounting offset. Include the front
+camera-tower shadow and per-sample timing. Preserve the distinction between
+a measured hit, a masked direction and a missing return. Use the first
+stationary cardboard survey to check the simulated geometry.
+
+## What a brain can know
+
+Keep world truth, sensor observations and the robot's belief separate.
+Only the simulator and scorer see the full layout. Derive a brain's inputs
+from the same timestamped observations available on the rover. Keep
+polar encoders, recurrent memory and occupancy grids replaceable.
+
+Start with reaching and stopping at a goal. Compare scripted and learned
+controllers from identical initial states. Add narrow passages, occlusions
+and exploration as each new question calls for a gym. Track collisions,
+stopping error and completion time alongside success.
+
+## Reproduce a failure
+
+Keep the original inputs, timestamps, event order, calibration, configuration
+and seed. A saved test case should identify its source interval, the state
+needed at the start, any overrides and a checkable outcome.
+
+- **Replay** reconstructs a run in the recorded order.
+- **Experimentation** changes how the same observations are interpreted.
+- **Simulation** generates new observations after a different action.
+  A survey of fixed stations can also reveal a chosen recorded viewpoint,
+  without inventing the journey between stations.
+
+The first hardware integration will collect stationary observations.
+Keep physical actuation separate from offline runs. Future motor control
+belongs on the rover with local stop checks and expiring authorization.
