@@ -1,3 +1,4 @@
+mod bench;
 mod explore;
 mod gimbal;
 mod lidar;
@@ -18,6 +19,7 @@ const HELP: &str = "Usage: mouse gym one-more-scan
        mouse gym explore --station FILE[@X,Y,DEG]...
        mouse gym motion-baseline --recording FILE.ndjson [--json]
        mouse gym gimbal-timing --recording FILE.ndjson [--json]
+       mouse gym bench-stop --recording FILE.ndjson [--json]
 
 One More Scan compares three stations in four cardboard layouts.
 Two Boxes compares simulated or raw LD19 readings with the measured box faces.
@@ -26,6 +28,7 @@ Map fuses simulated or recorded stations into a 2D occupancy grid.
 Explore ranks frontier viewpoints and compares Geometry vs Nearest policies.
 Motion Baseline checks a parked rover's recorded wheel, gyro and sensor timing data.
 Gimbal Timing compares telemetry and serial echoes with gimbal polling on, off and restored.
+Bench Stop checks the recorded wheel response to one pulse and an explicit stop.
 Scan numbers start at 1. Use --html to write a standalone viewer to stdout.";
 
 fn main() -> ExitCode {
@@ -50,8 +53,15 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
-        [cmd, gym, rest @ ..] if cmd == "gym" && gym == "motion-baseline" => {
-            match motion::run(rest) {
+        [cmd, gym, rest @ ..]
+            if cmd == "gym" && matches!(gym.as_str(), "motion-baseline" | "bench-stop") =>
+        {
+            let run = if gym == "bench-stop" {
+                bench::run
+            } else {
+                motion::run
+            };
+            match run(rest) {
                 Ok(true) => {}
                 Ok(false) => return ExitCode::FAILURE,
                 Err(message) => {

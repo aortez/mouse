@@ -102,6 +102,14 @@ The comparison runs offline on a separate three-phase recording.
 cargo run --locked -- gym gimbal-timing --recording recordings/RUN/raw.ndjson
 ```
 
+The [bench stop replay](docs/motion-baseline.md#replay-a-wheels-clear-stop)
+checks when wheel motion appeared, when both speeds first read zero and
+when both odometers stopped changing. It only reads a recorded log.
+
+```sh
+cargo run --locked -- gym bench-stop --recording recordings/RUN/log.ndjson
+```
+
 ## Development
 
 - [mouse-sim](crates/mouse-sim) contains the deterministic `ExperimentRuntime`, Reflex supervisor, swept-footprint frontier planner, LD19 decoder and occupancy grid.

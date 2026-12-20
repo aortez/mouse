@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 
-use super::motion::median;
+use super::motion::{ImuVariation, median};
 use moused::{StreamEvent, parse_esp32_telemetry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +22,7 @@ struct Record {
 struct Window {
     times: Vec<u64>,
     gyro: Vec<f64>,
+    imu: ImuVariation,
     errors: usize,
     sent: usize,
     delays: Vec<f64>,
@@ -43,6 +44,7 @@ struct Summary {
     median_gap_ms: f64,
     max_gap_ms: f64,
     servo_errors: usize,
+    imu: ImuVariation,
     gz_median_raw: f64,
     gz_range_raw: [f64; 2],
     gz_mad_raw: f64,
@@ -76,6 +78,7 @@ impl Window {
             median_gap_ms: median(&mut gaps),
             max_gap_ms: gaps[gaps.len() - 1],
             servo_errors: self.errors,
+            imu: self.imu,
             gz_median_raw: center,
             gz_range_raw,
             gz_mad_raw: median(&mut self.gyro),
@@ -191,6 +194,7 @@ fn analyze(reader: impl BufRead) -> Result<Vec<Summary>, String> {
                 if let Some(i) = window {
                     windows[i].times.push(us);
                     windows[i].gyro.push(gz_raw as f64);
+                    windows[i].imu.observe(&msg);
                 }
             }
             _ => return Err(format!("invalid feedback at {us} us")),
@@ -232,6 +236,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 "  Gyro Z (raw)  {} to {}, median {}, MAD {}",
                 p.gz_range_raw[0], p.gz_range_raw[1], p.gz_median_raw, p.gz_mad_raw
             );
+            p.imu.print(p.samples);
             if let Some(e) = p.echo {
                 print!("  UART echoes   {}/{} matched", e.matched, e.sent);
                 if let (Some(med), Some(max)) = (e.median_ms, e.max_ms) {

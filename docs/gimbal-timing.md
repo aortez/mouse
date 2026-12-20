@@ -25,11 +25,29 @@ settling, missing wheel fields and motion reported during the experiment.
   With module 0, polling stops and the ESP32 omits pan and tilt.
 - **Gyro Z** gives the raw range, median and median absolute deviation.
   A tight distribution at rest does not establish scale, sign or yaw accuracy.
+  The [IMU change counts](motion-baseline.md#interpret-the-result) check for
+  repeated nine-axis readings within each settled phase.
 - **UART echo** measures elapsed Pi time between writing a numbered
   non-motion message and receiving its complete echo. The analyzer matches
   replies by ID and reports the matched and sent counts separately. Timings
   include serial transmission in both directions. They cannot establish
   wheel stopping time, stopping distance or watchdog behavior.
+
+## Using module 0
+
+With polling disabled we verified manual `T=133` pan and tilt by comparing
+camera frames at opposite positions and after returning to center. The
+controller omits both measured angles in this mode. Treat the last commanded
+angles as requests only. Leave **Steady** off. In the
+[reference loop](https://github.com/waveshareteam/ugv_base_ros/blob/2e7df97c331ff63e1481afb34feec52014a3632a/ROS_Driver/ROS_Driver.ino#L89-L92)
+stabilization runs with the module 2 feedback code. Some
+[`T=141` paths](https://github.com/waveshareteam/ugv_base_ros/blob/2e7df97c331ff63e1481afb34feec52014a3632a/ROS_Driver/gimbal_module.h#L178-L198)
+still request servo feedback directly.
+
+For a rover already using module 0, run the read-only
+[parked baseline](motion-baseline.md) to check telemetry and IMU changes.
+The three-phase recorder below expects to start in module 2 and ends in
+module 2. Its preflight rejects missing angles before changing settings.
 
 ## Record on the Pi
 

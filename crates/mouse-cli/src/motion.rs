@@ -5,6 +5,52 @@ use std::io::{BufRead, BufReader};
 
 use moused::{PROTOCOL_VERSION, StreamEvent, parse_esp32_telemetry};
 use serde::Serialize;
+use serde_json::Value;
+
+// Messages can keep arriving at 20 Hz while all nine sensor values stay frozen.
+#[derive(Debug, Default, Serialize)]
+pub(super) struct ImuVariation {
+    complete_samples: usize,
+    changes: usize,
+    longest_identical_run: usize,
+    #[serde(skip)]
+    previous: Option<[i64; 9]>,
+    #[serde(skip)]
+    run: usize,
+}
+
+impl ImuVariation {
+    pub(super) fn observe(&mut self, msg: &Value) {
+        let fields = ["ax", "ay", "az", "gx", "gy", "gz", "mx", "my", "mz"];
+        let mut axes = [0; 9];
+        for (slot, key) in axes.iter_mut().zip(fields) {
+            let Some(value) = msg[key].as_i64() else {
+                self.previous = None;
+                return;
+            };
+            *slot = value;
+        }
+        self.complete_samples += 1;
+        match self.previous.replace(axes) {
+            Some(prev) if prev == axes => self.run += 1,
+            prev => {
+                self.changes += usize::from(prev.is_some());
+                self.run = 1;
+            }
+        }
+        self.longest_identical_run = self.longest_identical_run.max(self.run);
+    }
+
+    pub(super) fn print(&self, total: usize) {
+        println!(
+            "IMU   {}/{total} complete, {} changes, longest identical run {} samples",
+            self.complete_samples, self.changes, self.longest_identical_run
+        );
+        if total > 1 && self.longest_identical_run == total {
+            println!("Possible frozen IMU. All nine fields stayed identical for the whole window.");
+        }
+    }
+}
 
 #[derive(Debug, Serialize)]
 struct Timing {
@@ -40,6 +86,7 @@ fn timing(times: &[u64]) -> Result<Timing, String> {
 #[derive(Debug, Serialize)]
 struct Baseline {
     telemetry: Timing,
+    imu: ImuVariation,
     recorded_servo_errors_by_id: BTreeMap<u8, usize>,
     lidar: Option<Timing>,
     lidar_crc_errors: Option<u64>,
@@ -79,6 +126,7 @@ fn analyze(reader: impl BufRead) -> Result<Baseline, String> {
     let mut low = [f64::INFINITY; 3];
     let mut high = [f64::NEG_INFINITY; 3];
     let mut gyro = Vec::new();
+    let mut imu = ImuVariation::default();
 
     for line in lines {
         let event = line?;
@@ -141,6 +189,7 @@ fn analyze(reader: impl BufRead) -> Result<Baseline, String> {
                     high[i] = high[i].max(value);
                 }
                 gyro.push(gz_raw as f64);
+                imu.observe(&serde_json::from_str(raw).map_err(|e| e.to_string())?);
                 *mono_ms
             }
         };
@@ -163,6 +212,7 @@ fn analyze(reader: impl BufRead) -> Result<Baseline, String> {
     }
     Ok(Baseline {
         telemetry,
+        imu,
         recorded_servo_errors_by_id,
         lidar,
         lidar_crc_errors,
@@ -224,6 +274,7 @@ pub fn run(args: &[String]) -> Result<bool, String> {
             "Gyro Z   median {}, MAD {}, range {min_g} to {max_g} (raw)",
             b.gz_median_raw, b.gz_mad_raw
         );
+        b.imu.print(b.telemetry.samples);
         if b.wheels_quiet() {
             println!("No wheel motion reported in the observed samples.");
         } else {
@@ -259,6 +310,29 @@ mod tests {
     }
 
     #[test]
+    fn detects_unchanged_imu_even_as_other_fields_change() {
+        let mut imu = ImuVariation::default();
+        let mut msg = json!({
+            "ax":24,"ay":-84,"az":8696,"gx":-19,"gy":11,"gz":-11,
+            "mx":-563,"my":-130,"mz":1234,
+        });
+        for v in 1210..1215 {
+            msg["v"] = json!(v);
+            imu.observe(&msg);
+        }
+        assert_eq!(imu.longest_identical_run, 5);
+        assert_eq!(imu.changes, 0);
+        msg["mz"] = json!(1235);
+        imu.observe(&msg);
+        imu.observe(&json!({"gz": -11})); // A partial sample breaks adjacency.
+        msg["ax"] = json!(14);
+        imu.observe(&msg);
+        assert_eq!(imu.changes, 1);
+        assert_eq!(imu.complete_samples, 7);
+        assert_eq!(imu.run, 1);
+    }
+
+    #[test]
     fn estimates_cadence_from_arrivals_and_handles_gyro_outliers() {
         let data = [
             HELLO.to_owned(),
@@ -272,6 +346,7 @@ mod tests {
         .join("\n");
         let b = analyze(data.as_bytes()).unwrap();
         assert!(b.wheels_quiet());
+        assert_eq!(b.imu.complete_samples, 0);
         assert_eq!(b.telemetry.hz, 10.);
         assert_eq!(b.telemetry.max_gap_ms, 200);
         assert_eq!(b.telemetry.median_gap_ms, 50.);
