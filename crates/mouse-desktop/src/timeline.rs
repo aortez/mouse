@@ -3,9 +3,10 @@
 use std::fs;
 use std::path::Path;
 
+pub use mouse_sim::runtime::StepMetrics;
 use mouse_sim::{
     comparison, ld19,
-    occupancy::{CellCounts, IntegrateStats, Mount, OccupancyGrid, Pose},
+    occupancy::{Mount, OccupancyGrid, Pose},
     patrol::{SCAN_DT_S, ScanFrame, simulated_patrol},
 };
 
@@ -16,15 +17,6 @@ pub struct RecordingInput {
     pub label: String,
     pub path: String,
     pub pose: Pose,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct StepMetrics {
-    pub time_s: f64,
-    pub counts: CellCounts,
-    pub frontiers: usize,
-    pub cleared_obstacles: usize,
-    pub last_scan: IntegrateStats,
 }
 
 pub struct TimelinePlayer {
@@ -122,6 +114,7 @@ impl TimelinePlayer {
             let step_count = idx + 1;
             let frontiers = scratch.frontiers().len();
             self.series.push(StepMetrics {
+                scan_seq: step_count as u64,
                 time_s: frame.time_s,
                 counts: scratch.counts(),
                 frontiers,

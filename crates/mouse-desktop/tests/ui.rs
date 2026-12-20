@@ -107,6 +107,12 @@ fn gui_drives_timeline_phases_playground_and_persistent_logs() {
     harness.get_by_label("Live 10 Hz LiDAR").click();
     harness.run();
 
+    // Exercise deterministic runtime Checkpoint & Restore buttons through the GUI.
+    harness.get_by_label("Checkpoint").click();
+    harness.run();
+    let ckpt_cleared = harness.state().active_grid().cleared_obstacle_count();
+    let ckpt_seq = harness.state().runtime().snapshot().scan_seq;
+
     for _ in 0..5 {
         harness.get_by_label("Single scan").click();
         harness.run();
@@ -124,6 +130,15 @@ fn gui_drives_timeline_phases_playground_and_persistent_logs() {
         "playground scans should clear the removed west box"
     );
 
+    harness.get_by_label("Restore").click();
+    harness.run();
+    assert_eq!(harness.state().runtime().snapshot().scan_seq, ckpt_seq);
+    assert_eq!(
+        harness.state().active_grid().cleared_obstacle_count(),
+        ckpt_cleared
+    );
+    harness.get_by_label("Remove West Box");
+
     let log_contents = std::fs::read_to_string(log_dir.join("desktop.jsonl")).unwrap();
     let _ = std::fs::remove_dir_all(&log_dir);
     assert!(log_contents.contains("\"startup\""));
@@ -131,6 +146,8 @@ fn gui_drives_timeline_phases_playground_and_persistent_logs() {
     assert!(log_contents.contains("\"mode_change\""));
     assert!(log_contents.contains("\"dispatch_candidate\""));
     assert!(log_contents.contains("\"obstacle_toggle\""));
+    assert!(log_contents.contains("\"runtime_checkpoint\""));
+    assert!(log_contents.contains("\"runtime_restore\""));
 }
 
 fn crc8(bytes: &[u8]) -> u8 {

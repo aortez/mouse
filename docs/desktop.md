@@ -46,11 +46,16 @@ and install at `~/.local/bin/moused`) or locally in `--replay FILE.bin` mock mod
   160 10-Hz LiDAR sweeps as Mouse starts parked, pivots 90° right to clear
   its rear gimbal blind wedge, arcs around the east box to reveal the hidden
   north corner, and re-observes the west side after the west box is removed.
-- **Live Playground:** Drive Mouse manually with `WASD` or arrow keys (with
-  Rapier 2D circle-vs-segment collision sliding), click any lettered frontier
-  viewpoint (**`A`, `B`, `C`**) or enable **Auto-Explore** (`Geometry` vs
-  `Nearest`) to watch Mouse plan safe paths through known free cells and clear
-  every blind wedge on its own, or drag/remove the west box live.
+- **Live Playground:** Thin UI client over `mouse_sim::runtime::ExperimentRuntime`
+  (fixed `20 ms` virtual clock, `Checkpoint` / `Restore`, runtime sensor
+  overrides, ground-truth floor/wall scoring, and the controller-independent
+  `Reflex` motion supervisor). Drive Mouse manually with `WASD` or arrow keys,
+  click any lettered frontier viewpoint (**`A`, `B`, `C`**) or enable
+  **Auto-Explore** (`Geometry` vs `Nearest`) to watch Mouse plan swept-footprint
+  routes through known free cells, or drag/remove the west box live. Physical
+  sensor-mount truth stays separate from the sidebar's estimated calibration so
+  toggling the rear mask or forward offset tests real miscalibration without
+  altering simulated hardware returns.
 - **Recorded Captures:** Enabled automatically when one or more `--station`
   captures are supplied. Phase buttons jump straight to each capture while
   live calibration controls (**Mask rear gimbal `[66°, 148°)`** and **Forward

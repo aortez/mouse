@@ -12,15 +12,15 @@ use mouse_sim::{
     frontier::{CandidateView, ExplorePolicy, recommend_views},
     ld19::Sample,
     occupancy::{CellState, DEFAULT_CELL_M, Mount, OccupancyGrid, Pose, RayKind},
-    patrol::{DynamicRoom, ROVER_RADIUS_M, SCAN_DT_S, TRACK_WIDTH_M},
-    polar::{PolarObservation, drive_toward_view},
-    reflex::supervise,
+    patrol::{ROVER_RADIUS_M, SCAN_DT_S, TRACK_WIDTH_M},
+    polar::PolarObservation,
+    runtime::{ExperimentRuntime, RuntimeCheckpoint, RuntimeCommand, RuntimeConfig},
 };
 use serde_json::json;
 
 use crate::live::{LiveRoverState, LiveStatus};
 use crate::log::Logger;
-use crate::timeline::{RecordingInput, StepMetrics, TimelinePlayer};
+use crate::timeline::{RecordingInput, TimelinePlayer};
 use crate::views::{draw_candidates_on_map, render_candidates_panel, render_polar_ring};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,103 +65,6 @@ impl Default for DesktopConfig {
     }
 }
 
-struct PlaygroundState {
-    room: DynamicRoom,
-    physical_mount: Mount,
-    pose: Pose,
-    grid: OccupancyGrid,
-    frontiers: Vec<(usize, usize)>,
-    last_samples: Vec<Sample>,
-    last_scan_time_s: Option<f64>,
-    trail: Vec<Pose>,
-    series: Vec<StepMetrics>,
-    sim_time_s: f64,
-    scan_accum_s: f64,
-    live_scanning: bool,
-    dragging_box: bool,
-    auto_explore: bool,
-    active_goal: Option<CandidateView>,
-    waypoint_idx: usize,
-}
-
-impl PlaygroundState {
-    fn new(physical_mount: Mount, estimated_mount: &Mount, extent_m: f64, cell_m: f64) -> Self {
-        let room = DynamicRoom::default();
-        let pose = Pose {
-            x_m: 0.0,
-            y_m: -0.35,
-            heading_deg: 0.0,
-        };
-        let mut state = Self {
-            room,
-            physical_mount,
-            pose,
-            grid: OccupancyGrid::centered(extent_m, cell_m),
-            frontiers: Vec::new(),
-            last_samples: Vec::new(),
-            last_scan_time_s: None,
-            trail: vec![pose],
-            series: Vec::new(),
-            sim_time_s: 0.0,
-            scan_accum_s: 0.0,
-            live_scanning: true,
-            dragging_box: false,
-            auto_explore: false,
-            active_goal: None,
-            waypoint_idx: 0,
-        };
-        state.capture_scan(estimated_mount);
-        state
-    }
-
-    fn reset(&mut self, estimated_mount: &Mount) {
-        self.room = DynamicRoom::default();
-        self.pose = Pose {
-            x_m: 0.0,
-            y_m: -0.35,
-            heading_deg: 0.0,
-        };
-        self.grid.reset();
-        self.trail.clear();
-        self.trail.push(self.pose);
-        self.series.clear();
-        self.sim_time_s = 0.0;
-        self.scan_accum_s = 0.0;
-        self.last_scan_time_s = None;
-        self.auto_explore = false;
-        self.active_goal = None;
-        self.waypoint_idx = 0;
-        self.capture_scan(estimated_mount);
-    }
-
-    fn capture_scan(&mut self, estimated_mount: &Mount) {
-        let samples = self.room.simulate_scan(self.pose, &self.physical_mount);
-        let last_scan = self
-            .grid
-            .integrate_scan(self.pose, estimated_mount, &samples);
-        self.frontiers = self.grid.frontiers();
-        self.last_samples = samples;
-        self.last_scan_time_s = Some(self.sim_time_s);
-        if self
-            .trail
-            .last()
-            .is_none_or(|p| (p.x_m - self.pose.x_m).hypot(p.y_m - self.pose.y_m) > 0.02)
-        {
-            self.trail.push(self.pose);
-        }
-        if self.series.len() >= 600 {
-            self.series.remove(0);
-        }
-        self.series.push(StepMetrics {
-            time_s: self.sim_time_s,
-            counts: self.grid.counts(),
-            frontiers: self.frontiers.len(),
-            cleared_obstacles: self.grid.cleared_obstacle_count(),
-            last_scan,
-        });
-    }
-}
-
 pub struct MouseApp {
     mode: WorkbenchMode,
     mount: Mount,
@@ -169,7 +72,9 @@ pub struct MouseApp {
     saved_mask: Vec<(f64, f64)>,
     patrol: TimelinePlayer,
     recorded: Option<TimelinePlayer>,
-    playground: PlaygroundState,
+    runtime: ExperimentRuntime,
+    saved_checkpoint: Option<RuntimeCheckpoint>,
+    dragging_box: bool,
     live: LiveRoverState,
 
     playing: bool,
@@ -250,12 +155,13 @@ impl MouseApp {
             config.mount.masked_raw_deg.clone()
         };
         let mask_enabled = !config.mount.masked_raw_deg.is_empty();
-        let playground = PlaygroundState::new(
-            config.physical_mount,
-            &config.mount,
-            sim_extent,
-            config.cell_m,
-        );
+        let runtime = ExperimentRuntime::new(RuntimeConfig {
+            physical_mount: config.physical_mount,
+            estimated_mount: config.mount.clone(),
+            extent_m: sim_extent,
+            cell_m: config.cell_m,
+            ..RuntimeConfig::default()
+        });
 
         config.logger.record(
             "startup",
@@ -274,7 +180,9 @@ impl MouseApp {
             saved_mask,
             patrol,
             recorded,
-            playground,
+            runtime,
+            saved_checkpoint: None,
+            dragging_box: false,
             live,
             playing: config.autoplay,
             speed: 1.0,
@@ -310,7 +218,11 @@ impl MouseApp {
 
     pub fn current_step(&self) -> usize {
         self.active_timeline()
-            .map_or(self.playground.series.len(), TimelinePlayer::current_step)
+            .map_or_else(|| self.runtime.series().len(), TimelinePlayer::current_step)
+    }
+
+    pub fn runtime(&self) -> &ExperimentRuntime {
+        &self.runtime
     }
 
     pub fn candidates(&self) -> &[CandidateView] {
@@ -328,7 +240,7 @@ impl MouseApp {
                 .recorded
                 .as_ref()
                 .map_or_else(|| self.patrol.grid(), TimelinePlayer::grid),
-            WorkbenchMode::Playground => &self.playground.grid,
+            WorkbenchMode::Playground => self.runtime.grid(),
             WorkbenchMode::Live => &self.live.grid,
         }
     }
@@ -370,7 +282,7 @@ impl MouseApp {
 
     fn active_pose(&self) -> Pose {
         match self.mode {
-            WorkbenchMode::Playground => self.playground.pose,
+            WorkbenchMode::Playground => self.runtime.pose(),
             WorkbenchMode::Live => self.live.pose,
             _ => self
                 .active_timeline()
@@ -406,8 +318,7 @@ impl MouseApp {
                     "pred_m2": cand.predicted_unknown_m2,
                 }),
             );
-            self.playground.active_goal = Some(cand);
-            self.playground.waypoint_idx = 0;
+            self.runtime.execute(RuntimeCommand::DispatchGoal(cand));
         }
     }
 
@@ -453,103 +364,14 @@ impl MouseApp {
             let half_diff = 0.5 * turn * TRACK_WIDTH_M;
             let manual_l = lin + half_diff;
             let manual_r = lin - half_diff;
-            let manual_moving = manual_l.abs() > 1e-4 || manual_r.abs() > 1e-4;
 
-            if manual_moving {
-                self.playground.auto_explore = false;
-                self.playground.active_goal = None;
-            }
-
-            self.refresh_candidates();
-            if self.playground.auto_explore && self.playground.active_goal.is_none() {
-                if !self.cached_candidates.is_empty() {
-                    self.selected_candidate = 0;
-                    self.dispatch_playground_candidate(0);
-                } else {
-                    self.playground.auto_explore = false;
-                }
-            }
-
-            let mut auto_cmd = None;
-            if let Some(goal) = self.playground.active_goal.clone() {
-                while self.playground.waypoint_idx + 1 < goal.path.len() {
-                    let wp = goal.path[self.playground.waypoint_idx];
-                    if (wp.0 - self.playground.pose.x_m).hypot(wp.1 - self.playground.pose.y_m)
-                        <= 0.14
-                    {
-                        self.playground.waypoint_idx += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let next_wp = goal
-                    .path
-                    .get(self.playground.waypoint_idx)
-                    .copied()
-                    .unwrap_or((goal.pose.x_m, goal.pose.y_m));
-                let polar = PolarObservation::from_scan(
-                    self.playground.pose,
-                    &self.mount,
-                    &self.playground.last_samples,
-                    Some(next_wp),
-                );
-                match drive_toward_view(
-                    self.playground.pose,
-                    &polar,
-                    next_wp,
-                    (goal.pose.x_m, goal.pose.y_m),
-                    goal.pose.heading_deg,
-                ) {
-                    Some(cmd) => auto_cmd = Some(cmd),
-                    None => {
-                        self.playground.sim_time_s += SCAN_DT_S;
-                        self.playground.capture_scan(&self.mount);
-                        self.playground.active_goal = None;
-                        self.candidates_key = None;
-                    }
-                }
-            }
-
-            let (raw_left_mps, raw_right_mps) = if manual_moving {
-                (manual_l, manual_r)
-            } else {
-                auto_cmd.unwrap_or((0.0, 0.0))
-            };
-            let scan_age_s = self
-                .playground
-                .last_scan_time_s
-                .map_or(f64::INFINITY, |t| (self.playground.sim_time_s - t).max(0.0));
-            let reflex_polar = PolarObservation::from_scan(
-                self.playground.pose,
-                &self.mount,
-                &self.playground.last_samples,
-                None,
-            );
-            let supervised = supervise(
-                raw_left_mps,
-                raw_right_mps,
-                (!self.playground.last_samples.is_empty()).then_some(&reflex_polar),
-                scan_age_s,
-            );
-            let (left_mps, right_mps) = (supervised.left_mps, supervised.right_mps);
-            let moving = left_mps.abs() > 1e-4 || right_mps.abs() > 1e-4;
-            if moving {
-                self.playground.pose =
-                    self.playground
-                        .room
-                        .step_drive(self.playground.pose, left_mps, right_mps, dt);
-            }
-            if self.playground.live_scanning
-                || moving
-                || manual_moving
-                || self.playground.auto_explore
-            {
-                self.playground.sim_time_s += dt;
-                self.playground.scan_accum_s += dt;
-                while self.playground.scan_accum_s >= SCAN_DT_S {
-                    self.playground.scan_accum_s -= SCAN_DT_S;
-                    self.playground.capture_scan(&self.mount);
-                }
+            self.runtime.execute(RuntimeCommand::SetManualWheels {
+                left_mps: manual_l,
+                right_mps: manual_r,
+            });
+            let active = self.runtime.is_active();
+            let ticks = self.runtime.step(dt);
+            if active || ticks > 0 {
                 ctx.request_repaint();
             }
             self.refresh_candidates();
@@ -610,6 +432,8 @@ impl MouseApp {
             let step = rec.current_step();
             rec.rebuild(&self.mount, step);
         }
+        self.runtime
+            .execute(RuntimeCommand::SetEstimatedMount(self.mount.clone()));
         self.candidates_key = None;
         self.refresh_candidates();
         self.logger.record(
@@ -732,39 +556,66 @@ impl MouseApp {
         }
         if self.mode == WorkbenchMode::Playground {
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.playground.live_scanning, "Live 10 Hz LiDAR");
+                let snap = self.runtime.snapshot();
+                let mut live_scanning = snap.live_scanning;
                 if ui
-                    .checkbox(&mut self.playground.auto_explore, "Auto-Explore")
+                    .checkbox(&mut live_scanning, "Live 10 Hz LiDAR")
                     .changed()
                 {
-                    if !self.playground.auto_explore {
-                        self.playground.active_goal = None;
-                    }
+                    self.runtime
+                        .execute(RuntimeCommand::SetLiveScanning(live_scanning));
+                }
+                let mut auto_explore = snap.auto_explore;
+                if ui.checkbox(&mut auto_explore, "Auto-Explore").changed() {
+                    self.runtime
+                        .execute(RuntimeCommand::SetAutoExplore(auto_explore));
                     self.logger.record(
                         "auto_explore",
-                        json!({"enabled": self.playground.auto_explore, "policy": format!("{:?}", self.policy)}),
+                        json!({"enabled": auto_explore, "policy": format!("{:?}", self.policy)}),
                     );
                 }
                 if ui.button("Single scan").clicked() {
-                    self.playground.sim_time_s += SCAN_DT_S;
-                    self.playground.capture_scan(&self.mount);
+                    self.runtime.execute(RuntimeCommand::TriggerSingleScan {
+                        advance_time_s: SCAN_DT_S,
+                    });
                     self.refresh_candidates();
                 }
-                let box_label = if self.playground.room.movable_box_present {
+                let box_label = if snap.movable_box_present {
                     "Remove West Box"
                 } else {
                     "Restore West Box"
                 };
                 if ui.button(box_label).clicked() {
-                    self.playground.room.movable_box_present =
-                        !self.playground.room.movable_box_present;
+                    self.runtime.execute(RuntimeCommand::SetMovableBoxPresent(
+                        !snap.movable_box_present,
+                    ));
                     self.logger.record(
                         "obstacle_toggle",
-                        json!({"present": self.playground.room.movable_box_present}),
+                        json!({"present": !snap.movable_box_present}),
+                    );
+                }
+                if ui.button("Checkpoint").clicked() {
+                    self.saved_checkpoint = Some(self.runtime.checkpoint());
+                    self.logger.record(
+                        "runtime_checkpoint",
+                        json!({"tick": snap.tick_count, "scan_seq": snap.scan_seq}),
+                    );
+                }
+                if let Some(ckpt) = self.saved_checkpoint.clone()
+                    && ui.button("Restore").clicked()
+                {
+                    self.runtime.restore(ckpt);
+                    self.candidates_key = None;
+                    self.refresh_candidates();
+                    let restored = self.runtime.snapshot();
+                    self.logger.record(
+                        "runtime_restore",
+                        json!({"tick": restored.tick_count, "scan_seq": restored.scan_seq}),
                     );
                 }
                 if ui.button("Reset playground").clicked() {
-                    self.playground.reset(&self.mount);
+                    self.runtime.execute(RuntimeCommand::Reset);
+                    self.candidates_key = None;
                     self.refresh_candidates();
                 }
                 ui.separator();
@@ -1010,11 +861,11 @@ impl MouseApp {
                 (self.live.pose, title, m, g.cell_m(), g.cols() * g.rows())
             }
             WorkbenchMode::Playground => {
-                let m = self.playground.series.last().copied().unwrap_or_default();
-                let g = &self.playground.grid;
+                let m = self.runtime.series().last().copied().unwrap_or_default();
+                let g = self.runtime.grid();
                 (
-                    self.playground.pose,
-                    if self.playground.room.movable_box_present {
+                    self.runtime.pose(),
+                    if self.runtime.snapshot().movable_box_present {
                         "Interactive · West Box present".to_owned()
                     } else {
                         "Interactive · West Box removed".to_owned()
@@ -1058,6 +909,29 @@ impl MouseApp {
             .size(13.0)
             .color(Color32::from_rgb(162, 182, 199)),
         );
+        if self.mode == WorkbenchMode::Playground {
+            let snap = self.runtime.snapshot();
+            let score = self.runtime.score();
+            ui.label(
+                RichText::new(format!(
+                    "t = {:.1} s · driven {:.2} m · turned {:.0}° · true floor {:.1}% ({} false-free)",
+                    snap.sim_time_s,
+                    snap.actual_travel_m,
+                    snap.actual_turn_deg,
+                    score.free_coverage_ratio * 100.0,
+                    score.false_free_obstacles,
+                ))
+                .font(FontId::monospace(11.0))
+                .color(Color32::from_rgb(142, 162, 180)),
+            );
+            if let Some(veto) = snap.last_veto {
+                ui.label(
+                    RichText::new(format!("Reflex veto: {veto:?}"))
+                        .font(FontId::monospace(11.5))
+                        .color(Color32::from_rgb(255, 168, 112)),
+                );
+            }
+        }
         if self.mode == WorkbenchMode::Live {
             if let Some(tel) = self.live.telemetry {
                 let v_col = if tel.v_volts >= 10.5 {
@@ -1165,6 +1039,7 @@ impl MouseApp {
         );
         if let Some(new_policy) = cand_out.policy_changed {
             self.policy = new_policy;
+            self.runtime.execute(RuntimeCommand::SetPolicy(new_policy));
             self.selected_candidate = 0;
             self.refresh_candidates();
         }
@@ -1184,14 +1059,13 @@ impl MouseApp {
                 .strong(),
         );
         let goal_xy = self
-            .playground
-            .active_goal
-            .as_ref()
+            .runtime
+            .active_goal()
             .filter(|_| self.mode == WorkbenchMode::Playground)
             .or_else(|| self.cached_candidates.get(self.selected_candidate))
             .map(|c| (c.pose.x_m, c.pose.y_m));
         let active_samples: &[Sample] = match self.mode {
-            WorkbenchMode::Playground => &self.playground.last_samples,
+            WorkbenchMode::Playground => self.runtime.last_samples(),
             WorkbenchMode::Live => &self.live.last_samples,
             _ => self
                 .active_timeline()
@@ -1265,9 +1139,9 @@ impl MouseApp {
     fn render_history_chart(&self, ui: &mut Ui) {
         let (series, cursor_idx, cell_m) = match self.mode {
             WorkbenchMode::Playground => (
-                self.playground.series.as_slice(),
-                self.playground.series.len().saturating_sub(1),
-                self.playground.grid.cell_m(),
+                self.runtime.series(),
+                self.runtime.series().len().saturating_sub(1),
+                self.runtime.grid().cell_m(),
             ),
             WorkbenchMode::Live => (
                 self.live.series.as_slice(),
@@ -1374,9 +1248,7 @@ impl MouseApp {
 
     fn build_grid_image(&self) -> ColorImage {
         let (grid, frontiers) = match self.mode {
-            WorkbenchMode::Playground => {
-                (&self.playground.grid, self.playground.frontiers.as_slice())
-            }
+            WorkbenchMode::Playground => (self.runtime.grid(), self.runtime.frontiers()),
             WorkbenchMode::Live => (&self.live.grid, self.live.frontiers.as_slice()),
             _ => {
                 let tl = self.active_timeline().unwrap();
@@ -1524,27 +1396,28 @@ impl MouseApp {
             {
                 let (wx, wy) = to_world(ptr);
                 if self
-                    .playground
-                    .room
+                    .runtime
+                    .room()
                     .contains_movable_box(wx as f32, wy as f32, 0.06)
                 {
-                    self.playground.dragging_box = true;
+                    self.dragging_box = true;
                 }
             }
             if response.dragged_by(egui::PointerButton::Primary) {
-                if self.playground.dragging_box {
+                if self.dragging_box {
                     if let Some(ptr) = response.interact_pointer_pos() {
                         let (wx, wy) = to_world(ptr);
-                        self.playground
-                            .room
-                            .set_movable_box_center(wx as f32, wy as f32);
+                        self.runtime.execute(RuntimeCommand::SetMovableBoxCenter {
+                            x_m: wx as f32,
+                            y_m: wy as f32,
+                        });
                     }
                 } else {
                     self.pan_px += response.drag_delta();
                 }
             }
             if response.drag_stopped() {
-                self.playground.dragging_box = false;
+                self.dragging_box = false;
             }
         } else if response.dragged() {
             self.pan_px += response.drag_delta();
@@ -1603,10 +1476,10 @@ impl MouseApp {
         let (pose, samples, trail, world_segments): (Pose, &[Sample], Vec<Pose>, Vec<[f32; 4]>) =
             match self.mode {
                 WorkbenchMode::Playground => (
-                    self.playground.pose,
-                    &self.playground.last_samples,
-                    self.playground.trail.clone(),
-                    self.playground.room.segments(),
+                    self.runtime.pose(),
+                    self.runtime.last_samples(),
+                    self.runtime.trail().to_vec(),
+                    self.runtime.room().segments(),
                 ),
                 WorkbenchMode::Live => (
                     self.live.pose,

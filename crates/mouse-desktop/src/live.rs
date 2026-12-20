@@ -245,6 +245,7 @@ impl LiveRoverState {
                                 self.series.remove(0);
                             }
                             self.series.push(StepMetrics {
+                                scan_seq: seq,
                                 time_s: mono_ms as f64 / 1000.0,
                                 counts: self.grid.counts(),
                                 frontiers: self.frontiers.len(),

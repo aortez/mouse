@@ -135,7 +135,19 @@ impl DynamicRoom {
 
     /// Advance differential-drive chassis kinematics over `dt_s` with Rapier 2D
     /// circle-vs-segment collision sliding against room walls and boxes.
-    pub fn step_drive(&self, mut pose: Pose, left_mps: f64, right_mps: f64, dt_s: f64) -> Pose {
+    pub fn step_drive(&self, pose: Pose, left_mps: f64, right_mps: f64, dt_s: f64) -> Pose {
+        self.step_drive_checked(pose, left_mps, right_mps, dt_s).0
+    }
+
+    /// Advance differential-drive chassis kinematics over `dt_s`, returning `(new_pose, had_contact)`
+    /// where `had_contact` is true if the rover's circular bumper touched any wall or box segment.
+    pub fn step_drive_checked(
+        &self,
+        mut pose: Pose,
+        left_mps: f64,
+        right_mps: f64,
+        dt_s: f64,
+    ) -> (Pose, bool) {
         let steps = ((dt_s / 0.02).ceil() as usize).max(1);
         let h = dt_s / steps as f64;
         let linear = 0.5 * (left_mps + right_mps);
@@ -146,6 +158,7 @@ impl DynamicRoom {
             .into_iter()
             .map(|[x1, y1, x2, y2]| Segment::new(Vector::new(x1, y1), Vector::new(x2, y2)))
             .collect();
+        let mut had_contact = false;
 
         for _ in 0..steps {
             let mid_heading = pose.heading_deg + 0.5 * omega_deg_s * h;
@@ -160,6 +173,9 @@ impl DynamicRoom {
                     let delta = pos - proj.point;
                     let dist = delta.length();
                     if dist < ROVER_RADIUS_M {
+                        if dist < ROVER_RADIUS_M - 1e-4 {
+                            had_contact = true;
+                        }
                         let normal = if dist > 1e-5 {
                             delta / dist
                         } else {
@@ -175,7 +191,7 @@ impl DynamicRoom {
             pose.heading_deg =
                 (pose.heading_deg + omega_deg_s * h + 180.0).rem_euclid(360.0) - 180.0;
         }
-        pose
+        (pose, had_contact)
     }
 }
 

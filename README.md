@@ -80,13 +80,14 @@ when objects move or are removed.
 ```sh
 cargo run --locked -p mouse-desktop
 cargo run --locked -p mouse-desktop -- --mode playground
-# Headless 3-stop Geometry vs Nearest frontier benchmark
+# Dual exploration benchmark: ideal station jumps + 10 Hz closed-loop driving
 cargo run --locked -- gym explore
+cargo run --locked -- gym explore --mode drive --stops 6 --budget-m 1.8
 ```
 
 ## Development
 
-- [mouse-sim](crates/mouse-sim) contains the simulated scenes, decoder and occupancy grid.
+- [mouse-sim](crates/mouse-sim) contains the deterministic `ExperimentRuntime`, Reflex supervisor, swept-footprint frontier planner, LD19 decoder and occupancy grid.
 - [mouse](crates/mouse-cli) runs headless experiments from the command line.
 - [mouse-desktop](crates/mouse-desktop) provides the interactive native GUI workbench.
 - [moused](crates/moused) streams read-only live LiDAR revolutions and telemetry from the rover.

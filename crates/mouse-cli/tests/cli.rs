@@ -246,6 +246,35 @@ fn explore_compares_geometry_and_nearest_policies() {
         text.contains("Frontier Exploration Benchmark — 3 stops"),
         "{text}"
     );
+    assert!(
+        text.contains("Benchmark 1: Ideal Viewpoint Selection"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Benchmark 2: Closed-Loop Navigation"),
+        "{text}"
+    );
     assert!(text.contains("Policy: Geometry"), "{text}");
     assert!(text.contains("Policy: Nearest"), "{text}");
+    assert!(text.contains("0 false-free"), "{text}");
+    assert!(text.contains("0 contacts"), "{text}");
+
+    // Equal travel-budget closed-loop benchmark (--mode drive --budget-m 1.6).
+    let budgeted = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args([
+            "gym",
+            "explore",
+            "--mode",
+            "drive",
+            "--stops",
+            "6",
+            "--budget-m",
+            "1.6",
+        ])
+        .output()
+        .unwrap();
+    assert!(budgeted.status.success());
+    let btext = String::from_utf8(budgeted.stdout).unwrap();
+    assert!(btext.contains("travel budget 1.60 m"), "{btext}");
+    assert!(btext.contains("0 false-free"), "{btext}");
 }

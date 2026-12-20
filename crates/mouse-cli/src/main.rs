@@ -12,7 +12,8 @@ const HELP: &str = "Usage: mouse gym one-more-scan
        mouse gym wall --recording FILE [--before FILE [--turn-deg N]] [--scans FIRST-LAST] [--forward-deg N] [--html]
        mouse gym map [--station FILE[@X,Y,DEG]]... [--scans FIRST-LAST] [--cell-cm N] [--extent-m N]
                      [--forward-deg N] [--offset-cm N] [--mask START-END|none] [--html]
-       mouse gym explore [--stops N | --station FILE[@X,Y,DEG]...]
+       mouse gym explore [--mode both|stations|drive] [--stops N] [--budget-m N]
+       mouse gym explore --station FILE[@X,Y,DEG]...
 
 One More Scan compares three stations in four cardboard layouts.
 Two Boxes compares simulated or raw LD19 readings with the measured box faces.

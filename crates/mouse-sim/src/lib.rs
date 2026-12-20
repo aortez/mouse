@@ -9,5 +9,6 @@ pub mod patrol;
 pub mod polar;
 pub mod reflex;
 pub mod room;
+pub mod runtime;
 pub mod two_boxes;
 pub mod wall;

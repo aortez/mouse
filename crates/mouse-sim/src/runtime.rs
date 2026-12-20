@@ -1,0 +1,886 @@
+//! Deterministic headless experiment runtime separating simulated world truth,
+//! runtime sensor overrides, Mouse's occupancy belief, navigation controller,
+//! and the controller-independent Reflex motion supervisor.
+
+use rapier2d::prelude::{PointQuery, Segment, Vector};
+
+use crate::comparison::bearing_deg;
+use crate::frontier::{CandidateView, ExplorePolicy, recommend_views};
+use crate::ld19::Sample;
+use crate::occupancy::{
+    CellCounts, CellState, DEFAULT_CELL_M, IntegrateStats, Mount, OccupancyGrid, Pose,
+};
+use crate::patrol::{DynamicRoom, SCAN_DT_S};
+use crate::polar::{PolarObservation, drive_toward_view};
+use crate::reflex::{MAX_SCAN_AGE_S, ReflexVeto, supervise};
+
+/// Fixed 50 Hz physics & control quantum (`5 * 0.02 s = 0.10 s = SCAN_DT_S`).
+pub const FIXED_STEP_S: f64 = 0.02;
+const SCAN_TICKS: u64 = 5;
+const MAX_SERIES_LEN: usize = 600;
+const STALL_REPLAN_TICKS: u32 = 15;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StepMetrics {
+    pub scan_seq: u64,
+    pub time_s: f64,
+    pub counts: CellCounts,
+    pub frontiers: usize,
+    pub cleared_obstacles: usize,
+    pub last_scan: IntegrateStats,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SensorOverride {
+    /// Drop the entire scan at 1-based `scan_seq` (clock advances, no scan arrives).
+    DropScan { scan_seq: u64 },
+    /// Replace all sample ranges with `0 mm` at 1-based `scan_seq`.
+    ForceZeroRanges { scan_seq: u64 },
+    /// Zero out ranges in raw degree interval `[start_raw_deg, end_raw_deg)` at `scan_seq`.
+    BlindRawSector {
+        scan_seq: u64,
+        start_raw_deg: f64,
+        end_raw_deg: f64,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum RuntimeCommand {
+    /// Apply manual wheel speeds `(left_mps, right_mps)`. Non-zero input cancels auto-explore.
+    SetManualWheels { left_mps: f64, right_mps: f64 },
+    /// Trigger an immediate LiDAR sweep (optionally advancing virtual time by `advance_time_s`).
+    TriggerSingleScan { advance_time_s: f64 },
+    /// Enable or disable continuous 10 Hz LiDAR scanning while stepping.
+    SetLiveScanning(bool),
+    /// Enable or disable continuous autonomous frontier exploration.
+    SetAutoExplore(bool),
+    /// Switch the frontier ranking policy (`Geometry` vs `Nearest`).
+    SetPolicy(ExplorePolicy),
+    /// Dispatch closed-loop navigation toward `CandidateView`.
+    DispatchGoal(CandidateView),
+    /// Cancel any active navigation goal.
+    CancelGoal,
+    /// Toggle or set presence of the movable west box in the underlying world truth.
+    SetMovableBoxPresent(bool),
+    /// Reposition the movable west box center in the underlying world truth.
+    SetMovableBoxCenter { x_m: f32, y_m: f32 },
+    /// Update Mouse's estimated sensor mount calibration without altering world truth.
+    SetEstimatedMount(Mount),
+    /// Register a deterministic sensor override for fault-injection testing.
+    AddSensorOverride(SensorOverride),
+    /// Remove all registered sensor overrides.
+    ClearSensorOverrides,
+    /// Reset the runtime back to its initial world, starting pose, and empty belief map.
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RuntimeSnapshot {
+    pub tick_count: u64,
+    pub sim_time_s: f64,
+    pub scan_seq: u64,
+    pub scan_age_s: f64,
+    pub pose: Pose,
+    pub live_scanning: bool,
+    pub auto_explore: bool,
+    pub policy: ExplorePolicy,
+    pub has_active_goal: bool,
+    pub completed_goals: usize,
+    pub actual_travel_m: f64,
+    pub actual_turn_deg: f64,
+    pub wall_contacts: u64,
+    pub last_commanded_wheels: (f64, f64),
+    pub last_veto: Option<ReflexVeto>,
+    pub movable_box_present: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RuntimeConfig {
+    pub room: DynamicRoom,
+    pub start_pose: Pose,
+    pub physical_mount: Mount,
+    pub estimated_mount: Mount,
+    pub extent_m: f64,
+    pub cell_m: f64,
+    pub live_scanning: bool,
+    pub policy: ExplorePolicy,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            room: DynamicRoom::default(),
+            start_pose: Pose {
+                x_m: 0.0,
+                y_m: -0.35,
+                heading_deg: 0.0,
+            },
+            physical_mount: Mount::mouse(),
+            estimated_mount: Mount::mouse(),
+            extent_m: 2.0,
+            cell_m: DEFAULT_CELL_M,
+            live_scanning: true,
+            policy: ExplorePolicy::Geometry,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RuntimeCheckpoint {
+    state: RuntimeState,
+}
+
+#[derive(Clone, Debug)]
+struct RuntimeState {
+    initial_room: DynamicRoom,
+    initial_pose: Pose,
+    room: DynamicRoom,
+    physical_mount: Mount,
+    estimated_mount: Mount,
+    pose: Pose,
+    grid: OccupancyGrid,
+    frontiers: Vec<(usize, usize)>,
+    last_samples: Vec<Sample>,
+    last_scan_time_s: Option<f64>,
+    scan_seq: u64,
+    tick_count: u64,
+    sim_time_s: f64,
+    step_accum_s: f64,
+    scan_tick_accum: u64,
+    trail: Vec<Pose>,
+    series: Vec<StepMetrics>,
+    live_scanning: bool,
+    auto_explore: bool,
+    policy: ExplorePolicy,
+    manual_wheels: (f64, f64),
+    active_goal: Option<CandidateView>,
+    waypoint_idx: usize,
+    goal_stall_ticks: u32,
+    completed_goals: usize,
+    actual_travel_m: f64,
+    actual_turn_deg: f64,
+    wall_contacts: u64,
+    last_commanded_wheels: (f64, f64),
+    last_veto: Option<ReflexVeto>,
+    overrides: Vec<SensorOverride>,
+}
+
+pub struct ExperimentRuntime {
+    state: RuntimeState,
+    recorded_commands: Vec<(u64, RuntimeCommand)>,
+}
+
+impl ExperimentRuntime {
+    pub fn new(config: RuntimeConfig) -> Self {
+        let mut rt = Self {
+            state: RuntimeState {
+                initial_room: config.room.clone(),
+                initial_pose: config.start_pose,
+                room: config.room,
+                physical_mount: config.physical_mount,
+                estimated_mount: config.estimated_mount,
+                pose: config.start_pose,
+                grid: OccupancyGrid::centered(config.extent_m, config.cell_m),
+                frontiers: Vec::new(),
+                last_samples: Vec::new(),
+                last_scan_time_s: None,
+                scan_seq: 0,
+                tick_count: 0,
+                sim_time_s: 0.0,
+                step_accum_s: 0.0,
+                scan_tick_accum: 0,
+                trail: vec![config.start_pose],
+                series: Vec::new(),
+                live_scanning: config.live_scanning,
+                auto_explore: false,
+                policy: config.policy,
+                manual_wheels: (0.0, 0.0),
+                active_goal: None,
+                waypoint_idx: 0,
+                goal_stall_ticks: 0,
+                completed_goals: 0,
+                actual_travel_m: 0.0,
+                actual_turn_deg: 0.0,
+                wall_contacts: 0,
+                last_commanded_wheels: (0.0, 0.0),
+                last_veto: None,
+                overrides: Vec::new(),
+            },
+            recorded_commands: Vec::new(),
+        };
+        rt.capture_scan();
+        rt
+    }
+
+    pub fn snapshot(&self) -> RuntimeSnapshot {
+        RuntimeSnapshot {
+            tick_count: self.state.tick_count,
+            sim_time_s: self.state.sim_time_s,
+            scan_seq: self.state.scan_seq,
+            scan_age_s: self.scan_age_s(),
+            pose: self.state.pose,
+            live_scanning: self.state.live_scanning,
+            auto_explore: self.state.auto_explore,
+            policy: self.state.policy,
+            has_active_goal: self.state.active_goal.is_some(),
+            completed_goals: self.state.completed_goals,
+            actual_travel_m: self.state.actual_travel_m,
+            actual_turn_deg: self.state.actual_turn_deg,
+            wall_contacts: self.state.wall_contacts,
+            last_commanded_wheels: self.state.last_commanded_wheels,
+            last_veto: self.state.last_veto,
+            movable_box_present: self.state.room.movable_box_present,
+        }
+    }
+
+    pub fn checkpoint(&self) -> RuntimeCheckpoint {
+        RuntimeCheckpoint {
+            state: self.state.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, checkpoint: RuntimeCheckpoint) {
+        self.state = checkpoint.state;
+    }
+
+    pub fn room(&self) -> &DynamicRoom {
+        &self.state.room
+    }
+
+    pub fn physical_mount(&self) -> &Mount {
+        &self.state.physical_mount
+    }
+
+    pub fn estimated_mount(&self) -> &Mount {
+        &self.state.estimated_mount
+    }
+
+    pub fn pose(&self) -> Pose {
+        self.state.pose
+    }
+
+    pub fn grid(&self) -> &OccupancyGrid {
+        &self.state.grid
+    }
+
+    pub fn frontiers(&self) -> &[(usize, usize)] {
+        &self.state.frontiers
+    }
+
+    pub fn last_samples(&self) -> &[Sample] {
+        &self.state.last_samples
+    }
+
+    pub fn trail(&self) -> &[Pose] {
+        &self.state.trail
+    }
+
+    pub fn series(&self) -> &[StepMetrics] {
+        &self.state.series
+    }
+
+    pub fn active_goal(&self) -> Option<&CandidateView> {
+        self.state.active_goal.as_ref()
+    }
+
+    pub fn recorded_commands(&self) -> &[(u64, RuntimeCommand)] {
+        &self.recorded_commands
+    }
+
+    pub fn scan_age_s(&self) -> f64 {
+        self.state
+            .last_scan_time_s
+            .map_or(f64::INFINITY, |t| (self.state.sim_time_s - t).max(0.0))
+    }
+
+    pub fn candidates(&self) -> Vec<CandidateView> {
+        recommend_views(
+            &self.state.grid,
+            self.state.pose,
+            &self.state.estimated_mount,
+            self.state.policy,
+        )
+    }
+
+    pub fn polar_observation(&self, goal_xy: Option<(f64, f64)>) -> PolarObservation {
+        PolarObservation::from_scan(
+            self.state.pose,
+            &self.state.estimated_mount,
+            &self.state.last_samples,
+            goal_xy,
+        )
+    }
+
+    pub fn score(&self) -> RoomScore {
+        score_against_room(&self.state.room, &self.state.grid)
+    }
+
+    pub fn execute(&mut self, command: RuntimeCommand) {
+        let should_record = !matches!(
+            &command,
+            RuntimeCommand::SetManualWheels {
+                left_mps,
+                right_mps
+            } if (*left_mps - self.state.manual_wheels.0).abs() <= 1e-9
+                && (*right_mps - self.state.manual_wheels.1).abs() <= 1e-9
+        );
+        if should_record {
+            self.recorded_commands
+                .push((self.state.tick_count, command.clone()));
+        }
+        match command {
+            RuntimeCommand::SetManualWheels {
+                left_mps,
+                right_mps,
+            } => {
+                let moving = left_mps.abs() > 1e-4 || right_mps.abs() > 1e-4;
+                self.state.manual_wheels = (left_mps, right_mps);
+                if moving {
+                    self.state.auto_explore = false;
+                    self.state.active_goal = None;
+                    self.state.goal_stall_ticks = 0;
+                }
+            }
+            RuntimeCommand::TriggerSingleScan { advance_time_s } => {
+                if advance_time_s > 0.0 && advance_time_s.is_finite() {
+                    self.state.sim_time_s += advance_time_s;
+                }
+                self.capture_scan();
+            }
+            RuntimeCommand::SetLiveScanning(enabled) => {
+                self.state.live_scanning = enabled;
+            }
+            RuntimeCommand::SetAutoExplore(enabled) => {
+                self.state.auto_explore = enabled;
+                if !enabled {
+                    self.state.active_goal = None;
+                    self.state.goal_stall_ticks = 0;
+                }
+            }
+            RuntimeCommand::SetPolicy(policy) => {
+                self.state.policy = policy;
+            }
+            RuntimeCommand::DispatchGoal(goal) => {
+                self.state.active_goal = Some(goal);
+                self.state.waypoint_idx = 0;
+                self.state.goal_stall_ticks = 0;
+            }
+            RuntimeCommand::CancelGoal => {
+                self.state.active_goal = None;
+                self.state.waypoint_idx = 0;
+                self.state.goal_stall_ticks = 0;
+            }
+            RuntimeCommand::SetMovableBoxPresent(present) => {
+                self.state.room.movable_box_present = present;
+            }
+            RuntimeCommand::SetMovableBoxCenter { x_m, y_m } => {
+                self.state.room.set_movable_box_center(x_m, y_m);
+            }
+            RuntimeCommand::SetEstimatedMount(mount) => {
+                self.state.estimated_mount = mount;
+            }
+            RuntimeCommand::AddSensorOverride(ov) => {
+                self.state.overrides.push(ov);
+            }
+            RuntimeCommand::ClearSensorOverrides => {
+                self.state.overrides.clear();
+            }
+            RuntimeCommand::Reset => {
+                let overrides = self.state.overrides.clone();
+                let estimated_mount = self.state.estimated_mount.clone();
+                let physical_mount = self.state.physical_mount.clone();
+                let live_scanning = self.state.live_scanning;
+                let policy = self.state.policy;
+                self.state.room = self.state.initial_room.clone();
+                self.state.pose = self.state.initial_pose;
+                self.state.physical_mount = physical_mount;
+                self.state.estimated_mount = estimated_mount;
+                self.state.grid.reset();
+                self.state.frontiers.clear();
+                self.state.last_samples.clear();
+                self.state.last_scan_time_s = None;
+                self.state.scan_seq = 0;
+                self.state.tick_count = 0;
+                self.state.sim_time_s = 0.0;
+                self.state.step_accum_s = 0.0;
+                self.state.scan_tick_accum = 0;
+                self.state.trail.clear();
+                self.state.trail.push(self.state.pose);
+                self.state.series.clear();
+                self.state.live_scanning = live_scanning;
+                self.state.auto_explore = false;
+                self.state.policy = policy;
+                self.state.manual_wheels = (0.0, 0.0);
+                self.state.active_goal = None;
+                self.state.waypoint_idx = 0;
+                self.state.goal_stall_ticks = 0;
+                self.state.completed_goals = 0;
+                self.state.actual_travel_m = 0.0;
+                self.state.actual_turn_deg = 0.0;
+                self.state.wall_contacts = 0;
+                self.state.last_commanded_wheels = (0.0, 0.0);
+                self.state.last_veto = None;
+                self.state.overrides = overrides;
+                self.capture_scan();
+            }
+        }
+    }
+
+    /// True if the runtime has continuous scanning, manual input, or autonomous goals active.
+    pub fn is_active(&self) -> bool {
+        let (ml, mr) = self.state.manual_wheels;
+        self.state.live_scanning
+            || self.state.auto_explore
+            || self.state.active_goal.is_some()
+            || ml.abs() > 1e-4
+            || mr.abs() > 1e-4
+    }
+
+    /// Advance the runtime by `dt_s` using fixed `0.02 s` deterministic ticks.
+    /// Returns the number of fixed ticks executed.
+    pub fn step(&mut self, dt_s: f64) -> u64 {
+        if !dt_s.is_finite() || dt_s <= 0.0 || !self.is_active() {
+            self.state.last_commanded_wheels = (0.0, 0.0);
+            return 0;
+        }
+        self.state.step_accum_s += dt_s.min(1.0);
+        let ticks = ((self.state.step_accum_s + 1e-12) / FIXED_STEP_S).floor() as u64;
+        if ticks > 0 {
+            self.state.step_accum_s =
+                (self.state.step_accum_s - ticks as f64 * FIXED_STEP_S).max(0.0);
+            self.step_ticks(ticks);
+        }
+        ticks
+    }
+
+    /// Advance the runtime by an exact number of fixed `0.02 s` ticks.
+    pub fn step_ticks(&mut self, ticks: u64) {
+        for _ in 0..ticks {
+            self.step_single_tick();
+        }
+    }
+
+    fn step_single_tick(&mut self) {
+        let (manual_l, manual_r) = self.state.manual_wheels;
+        let manual_moving = manual_l.abs() > 1e-4 || manual_r.abs() > 1e-4;
+
+        if !manual_moving && self.state.auto_explore && self.state.active_goal.is_none() {
+            let views = self.candidates();
+            if let Some(first) = views.into_iter().next() {
+                self.state.active_goal = Some(first);
+                self.state.waypoint_idx = 0;
+                self.state.goal_stall_ticks = 0;
+            } else {
+                self.state.auto_explore = false;
+            }
+        }
+
+        let mut auto_cmd = None;
+        if !manual_moving && let Some(goal) = self.state.active_goal.clone() {
+            while self.state.waypoint_idx + 1 < goal.path.len() {
+                let wp = goal.path[self.state.waypoint_idx];
+                if (wp.0 - self.state.pose.x_m).hypot(wp.1 - self.state.pose.y_m) <= 0.14 {
+                    self.state.waypoint_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            let next_wp = goal
+                .path
+                .get(self.state.waypoint_idx)
+                .copied()
+                .unwrap_or((goal.pose.x_m, goal.pose.y_m));
+            let polar = self.polar_observation(Some(next_wp));
+            match drive_toward_view(
+                self.state.pose,
+                &polar,
+                next_wp,
+                (goal.pose.x_m, goal.pose.y_m),
+                goal.pose.heading_deg,
+            ) {
+                Some(cmd) => auto_cmd = Some(cmd),
+                None => {
+                    // Arrived at goal viewpoint: advance clock slightly if needed and settle-scan.
+                    self.state.sim_time_s += SCAN_DT_S;
+                    self.capture_scan();
+                    self.state.completed_goals += 1;
+                    self.state.active_goal = None;
+                    self.state.waypoint_idx = 0;
+                    self.state.goal_stall_ticks = 0;
+                }
+            }
+        }
+
+        let (desired_l, desired_r) = if manual_moving {
+            (manual_l, manual_r)
+        } else {
+            auto_cmd.unwrap_or((0.0, 0.0))
+        };
+
+        let scan_age_s = self.scan_age_s();
+        let reflex_polar = self.polar_observation(None);
+        let supervised = supervise(
+            desired_l,
+            desired_r,
+            (!self.state.last_samples.is_empty()).then_some(&reflex_polar),
+            scan_age_s,
+        );
+        self.state.last_veto = supervised.veto;
+        self.state.last_commanded_wheels = (supervised.left_mps, supervised.right_mps);
+
+        let moving = supervised.left_mps.abs() > 1e-4 || supervised.right_mps.abs() > 1e-4;
+        if moving {
+            let prev = self.state.pose;
+            let (next_pose, contact) = self.state.room.step_drive_checked(
+                prev,
+                supervised.left_mps,
+                supervised.right_mps,
+                FIXED_STEP_S,
+            );
+            self.state.actual_travel_m +=
+                (next_pose.x_m - prev.x_m).hypot(next_pose.y_m - prev.y_m);
+            self.state.actual_turn_deg +=
+                bearing_deg(next_pose.heading_deg, prev.heading_deg).abs();
+            if contact {
+                self.state.wall_contacts += 1;
+            }
+            self.state.pose = next_pose;
+            self.state.goal_stall_ticks = 0;
+        } else if self.state.active_goal.is_some() && scan_age_s <= MAX_SCAN_AGE_S {
+            // Replan if a newly observed obstacle blocks the active route while scans are fresh.
+            self.state.goal_stall_ticks += 1;
+            if self.state.goal_stall_ticks >= STALL_REPLAN_TICKS {
+                self.state.active_goal = None;
+                self.state.waypoint_idx = 0;
+                self.state.goal_stall_ticks = 0;
+            }
+        }
+
+        self.state.tick_count += 1;
+        self.state.sim_time_s += FIXED_STEP_S;
+
+        if self.state.live_scanning || moving || self.state.auto_explore {
+            self.state.scan_tick_accum += 1;
+            if self.state.scan_tick_accum >= SCAN_TICKS {
+                self.state.scan_tick_accum -= SCAN_TICKS;
+                self.capture_scan();
+            }
+        }
+    }
+
+    fn capture_scan(&mut self) {
+        self.state.scan_seq += 1;
+        let seq = self.state.scan_seq;
+
+        // Check for a DropScan override: clock advances, no observation arrives.
+        let dropped = self
+            .state
+            .overrides
+            .iter()
+            .any(|ov| matches!(ov, SensorOverride::DropScan { scan_seq } if *scan_seq == seq));
+        if dropped {
+            return;
+        }
+
+        let mut samples = self
+            .state
+            .room
+            .simulate_scan(self.state.pose, &self.state.physical_mount);
+
+        for ov in &self.state.overrides {
+            match *ov {
+                SensorOverride::DropScan { .. } => {}
+                SensorOverride::ForceZeroRanges { scan_seq } if scan_seq == seq => {
+                    for s in &mut samples {
+                        s.range_mm = 0;
+                        s.confidence = 0;
+                    }
+                }
+                SensorOverride::BlindRawSector {
+                    scan_seq,
+                    start_raw_deg,
+                    end_raw_deg,
+                } if scan_seq == seq => {
+                    for s in &mut samples {
+                        let a = s.angle_deg.rem_euclid(360.0);
+                        let inside = if start_raw_deg <= end_raw_deg {
+                            a >= start_raw_deg && a < end_raw_deg
+                        } else {
+                            a >= start_raw_deg || a < end_raw_deg
+                        };
+                        if inside {
+                            s.range_mm = 0;
+                            s.confidence = 0;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let last_scan =
+            self.state
+                .grid
+                .integrate_scan(self.state.pose, &self.state.estimated_mount, &samples);
+        self.state.frontiers = self.state.grid.frontiers();
+        self.state.last_samples = samples;
+        self.state.last_scan_time_s = Some(self.state.sim_time_s);
+
+        if self.state.trail.last().is_none_or(|p| {
+            (p.x_m - self.state.pose.x_m).hypot(p.y_m - self.state.pose.y_m) > 0.02
+                || bearing_deg(self.state.pose.heading_deg, p.heading_deg).abs() > 15.0
+        }) {
+            self.state.trail.push(self.state.pose);
+        }
+        if self.state.series.len() >= MAX_SERIES_LEN {
+            self.state.series.remove(0);
+        }
+        self.state.series.push(StepMetrics {
+            scan_seq: seq,
+            time_s: self.state.sim_time_s,
+            counts: self.state.grid.counts(),
+            frontiers: self.state.frontiers.len(),
+            cleared_obstacles: self.state.grid.cleared_obstacle_count(),
+            last_scan,
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RoomScore {
+    /// Total unambiguous ground-truth interior floor cells.
+    pub true_free_total: usize,
+    /// Ground-truth interior floor cells correctly mapped as `CellState::Free`.
+    pub true_free_correct: usize,
+    /// Fraction (`0.0..=1.0`) of true interior floor cells correctly mapped `Free`.
+    pub free_coverage_ratio: f64,
+    /// Area (`m²`) of true interior floor cells correctly mapped `Free`.
+    pub true_free_m2: f64,
+    /// Total `cell_m`-spaced ground-truth wall and box perimeter patches.
+    pub true_wall_total: usize,
+    /// Ground-truth wall/box perimeter patches matched by an `Occupied` cell within `<= 0.76 * cell_m`.
+    pub true_wall_correct: usize,
+    /// Fraction (`0.0..=1.0`) of true wall/box perimeter patches mapped `Occupied`.
+    pub wall_recall_ratio: f64,
+    /// Cells strictly outside the room or inside solid boxes mistakenly marked `Free`.
+    pub false_free_obstacles: usize,
+    /// Unambiguous interior floor cells mistakenly marked `Occupied`.
+    pub false_occupied_floor: usize,
+}
+
+/// Independently score an `OccupancyGrid` belief map against `DynamicRoom` ground truth.
+pub fn score_against_room(room: &DynamicRoom, grid: &OccupancyGrid) -> RoomScore {
+    let segs: Vec<Segment> = room
+        .segments()
+        .into_iter()
+        .map(|[x1, y1, x2, y2]| Segment::new(Vector::new(x1, y1), Vector::new(x2, y2)))
+        .collect();
+    let cell_m = grid.cell_m();
+    let wall_band_m = (0.55 * cell_m) as f32;
+
+    let mut score = RoomScore::default();
+    let mut occupied_centers = Vec::new();
+
+    for r in 0..grid.rows() {
+        for c in 0..grid.cols() {
+            let state = grid.state(c, r);
+            let (cx, cy) = grid.cell_center(c, r);
+            let px = cx as f32;
+            let py = cy as f32;
+
+            if state == CellState::Occupied {
+                occupied_centers.push((cx, cy));
+            }
+
+            let outside_outer = px < room.outer_min[0]
+                || px > room.outer_max[0]
+                || py < room.outer_min[1]
+                || py > room.outer_max[1];
+            let inside_fixed = (px - room.fixed_box_center[0]).abs() <= room.fixed_box_half[0]
+                && (py - room.fixed_box_center[1]).abs() <= room.fixed_box_half[1];
+            let inside_movable = room.movable_box_present
+                && (px - room.movable_box_center[0]).abs() <= room.movable_box_half[0]
+                && (py - room.movable_box_center[1]).abs() <= room.movable_box_half[1];
+
+            if outside_outer || inside_fixed || inside_movable {
+                if state == CellState::Free {
+                    score.false_free_obstacles += 1;
+                }
+                continue;
+            }
+
+            let pt = Vector::new(px, py);
+            let min_wall_dist = segs
+                .iter()
+                .map(|s| (pt - s.project_local_point(pt, true).point).length())
+                .fold(f32::INFINITY, f32::min);
+            if min_wall_dist <= wall_band_m {
+                continue;
+            }
+
+            score.true_free_total += 1;
+            match state {
+                CellState::Free => score.true_free_correct += 1,
+                CellState::Occupied => score.false_occupied_floor += 1,
+                CellState::Unknown => {}
+            }
+        }
+    }
+
+    let match_tol_m = 0.76 * cell_m;
+    for [x1, y1, x2, y2] in room.segments() {
+        let len = f64::from((x2 - x1).hypot(y2 - y1));
+        let patches = ((len / cell_m).round() as usize).max(1);
+        for i in 0..patches {
+            let t = (i as f64 + 0.5) / patches as f64;
+            let wx = f64::from(x1) + (f64::from(x2) - f64::from(x1)) * t;
+            let wy = f64::from(y1) + (f64::from(y2) - f64::from(y1)) * t;
+            score.true_wall_total += 1;
+            if occupied_centers
+                .iter()
+                .any(|&(ox, oy)| (ox - wx).hypot(oy - wy) <= match_tol_m)
+            {
+                score.true_wall_correct += 1;
+            }
+        }
+    }
+
+    score.true_free_m2 = score.true_free_correct as f64 * cell_m * cell_m;
+    score.free_coverage_ratio = if score.true_free_total > 0 {
+        score.true_free_correct as f64 / score.true_free_total as f64
+    } else {
+        0.0
+    };
+    score.wall_recall_ratio = if score.true_wall_total > 0 {
+        score.true_wall_correct as f64 / score.true_wall_total as f64
+    } else {
+        0.0
+    };
+    score
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_and_restore_reproduce_bit_identical_closed_loop_state() {
+        let mut rt = ExperimentRuntime::new(RuntimeConfig::default());
+        rt.execute(RuntimeCommand::SetAutoExplore(true));
+        rt.step_ticks(120); // 2.40 s of closed-loop driving
+
+        let ckpt = rt.checkpoint();
+
+        // Branch A: advance 150 ticks normally.
+        rt.step_ticks(150);
+        let snap_a = rt.snapshot();
+        let score_a = rt.score();
+        let log_odds_a: Vec<f32> = (0..rt.grid().rows())
+            .flat_map(|r| (0..rt.grid().cols()).map(move |c| (c, r)))
+            .map(|(c, r)| rt.grid().log_odds(c, r))
+            .collect();
+
+        // Mutate world truth and drive differently, then restore checkpoint and replay Branch A.
+        rt.execute(RuntimeCommand::SetMovableBoxPresent(false));
+        rt.step_ticks(80);
+        assert_ne!(rt.snapshot().pose, snap_a.pose);
+
+        rt.restore(ckpt);
+        // Step via variable-size `step(dt_s)` chunks summing to `150 * 0.02 = 3.00 s`
+        // to prove fixed-quantum determinism across arbitrary GUI frame rates.
+        for _ in 0..30 {
+            rt.step(0.10);
+        }
+        let snap_b = rt.snapshot();
+        let score_b = rt.score();
+        let log_odds_b: Vec<f32> = (0..rt.grid().rows())
+            .flat_map(|r| (0..rt.grid().cols()).map(move |c| (c, r)))
+            .map(|(c, r)| rt.grid().log_odds(c, r))
+            .collect();
+
+        assert_eq!(snap_a.tick_count, snap_b.tick_count);
+        assert_eq!(snap_a.pose, snap_b.pose);
+        assert_eq!(snap_a.actual_travel_m, snap_b.actual_travel_m);
+        assert_eq!(snap_a.actual_turn_deg, snap_b.actual_turn_deg);
+        assert_eq!(snap_a.wall_contacts, 0);
+        assert_eq!(score_a, score_b);
+        assert_eq!(log_odds_a, log_odds_b);
+    }
+
+    #[test]
+    fn dropped_or_zeroed_scan_overrides_trigger_reflex_veto_and_halt_translation() {
+        let mut rt = ExperimentRuntime::new(RuntimeConfig::default());
+        // Scan #1 was captured on startup; zero out scan #2 and drop scans #3..=#8.
+        rt.execute(RuntimeCommand::AddSensorOverride(
+            SensorOverride::ForceZeroRanges { scan_seq: 2 },
+        ));
+        for seq in 3..=8 {
+            rt.execute(RuntimeCommand::AddSensorOverride(
+                SensorOverride::DropScan { scan_seq: seq },
+            ));
+        }
+
+        rt.execute(RuntimeCommand::SetManualWheels {
+            left_mps: 0.35,
+            right_mps: 0.35,
+        });
+        // Step to scan #2 (5 ticks = 0.10 s) + 1 tick so controller runs on zero-range scan #2.
+        rt.step_ticks(6);
+        assert_eq!(
+            rt.snapshot().last_veto,
+            Some(ReflexVeto::InsufficientForwardCoverage),
+            "zero-range scan must veto forward translation"
+        );
+        assert_eq!(rt.snapshot().last_commanded_wheels, (0.0, 0.0));
+
+        // Step another 20 ticks (0.40 s) through dropped scans so scan #2 ages past MAX_SCAN_AGE_S (0.35 s).
+        let y_after_zero = rt.pose().y_m;
+        rt.step_ticks(20);
+        assert_eq!(
+            rt.snapshot().last_veto,
+            Some(ReflexVeto::MissingOrStaleScan),
+            "dropped scans exceeding MAX_SCAN_AGE_S must trigger stale-scan halt"
+        );
+        assert!((rt.pose().y_m - y_after_zero).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ground_truth_room_scorer_reports_zero_false_free_on_clean_drive_and_catches_wall_breach() {
+        let mut rt = ExperimentRuntime::new(RuntimeConfig::default());
+        let initial_score = rt.score();
+        assert_eq!(initial_score.false_free_obstacles, 0);
+        assert!(initial_score.free_coverage_ratio > 0.45);
+
+        rt.execute(RuntimeCommand::SetAutoExplore(true));
+        rt.step_ticks(350); // 7.0 s closed-loop autonomous exploration
+        let final_score = rt.score();
+        assert_eq!(
+            final_score.false_free_obstacles, 0,
+            "clean closed-loop exploration must never mark walls or box interiors Free"
+        );
+        assert_eq!(rt.snapshot().wall_contacts, 0);
+        assert!(final_score.free_coverage_ratio > initial_score.free_coverage_ratio + 0.20);
+        assert!(final_score.wall_recall_ratio > initial_score.wall_recall_ratio + 0.15);
+
+        // Construct a corrupted belief grid that punches a false opening outside the north wall.
+        let mut bad_grid = rt.grid().clone();
+        let fake_mount = Mount {
+            forward_offset_m: 0.0,
+            masked_raw_deg: Vec::new(),
+            ..Mount::mouse()
+        };
+        let punch_ray = [Sample {
+            angle_deg: 270.0,
+            range_mm: 2400, // shoots from y=0.0 straight out to y=2.40 (beyond north wall y=1.60)
+            confidence: 220,
+        }];
+        for _ in 0..4 {
+            bad_grid.integrate_scan(Pose::default(), &fake_mount, &punch_ray);
+        }
+        let bad_score = score_against_room(rt.room(), &bad_grid);
+        assert!(
+            bad_score.false_free_obstacles > 0,
+            "scorer must flag false Free cells outside true room walls"
+        );
+    }
+}
