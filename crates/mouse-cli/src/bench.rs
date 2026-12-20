@@ -6,6 +6,8 @@ use moused::{StreamEvent, parse_esp32_telemetry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(super) mod watchdog;
+
 const QUIET_SAMPLES: usize = 5;
 
 #[derive(Deserialize)]
@@ -25,6 +27,19 @@ impl Sample {
     fn quiet_at(&self, odo: [f64; 2]) -> bool {
         self.speed == [0.; 2] && self.odo == odo
     }
+}
+
+/// A zero speed may precede the last encoder change by one or more reports.
+fn quiet_tail(samples: &[Sample]) -> &[Sample] {
+    let Some(last) = samples.last() else {
+        return samples;
+    };
+    let count = samples
+        .iter()
+        .rev()
+        .take_while(|s| s.quiet_at(last.odo))
+        .count();
+    &samples[samples.len() - count..]
 }
 
 #[derive(Debug, Serialize)]
@@ -138,12 +153,9 @@ fn summarize(
     let pre_quiet = pre.len() >= QUIET_SAMPLES && pre.iter().all(|s| s.quiet_at(initial.odo));
     let forward_during_pulse =
         [0, 1].map(|i| during.iter().any(|s| s.ms > start && s.speed[i] > 0.));
-    let final_quiet_samples = post
-        .iter()
-        .rev()
-        .take_while(|s| s.quiet_at(last.odo))
-        .count();
-    let quiet_start = post.get(post.len() - final_quiet_samples);
+    let tail = quiet_tail(post);
+    let final_quiet_samples = tail.len();
+    let quiet_start = tail.first();
     let first_motion = response.iter().find(|s| s.speed != [0.; 2]);
     let first_zero = post.iter().find(|s| s.speed == [0.; 2]);
     // Match the Pi logger's microsecond resolution in exported summaries.

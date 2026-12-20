@@ -20,6 +20,7 @@ const HELP: &str = "Usage: mouse gym one-more-scan
        mouse gym motion-baseline --recording FILE.ndjson [--json]
        mouse gym gimbal-timing --recording FILE.ndjson [--json]
        mouse gym bench-stop --recording FILE.ndjson [--json]
+       mouse gym watchdog --recording FILE.ndjson [--json]
 
 One More Scan compares three stations in four cardboard layouts.
 Two Boxes compares simulated or raw LD19 readings with the measured box faces.
@@ -29,6 +30,7 @@ Explore ranks frontier viewpoints and compares Geometry vs Nearest policies.
 Motion Baseline checks a parked rover's recorded wheel, gyro and sensor timing data.
 Gimbal Timing compares telemetry and serial echoes with gimbal polling on, off and restored.
 Bench Stop checks the recorded wheel response to one pulse and an explicit stop.
+Watchdog checks whether the wheels settled before any backup stop, with and without serial traffic.
 Scan numbers start at 1. Use --html to write a standalone viewer to stdout.";
 
 fn main() -> ExitCode {
@@ -54,12 +56,13 @@ fn main() -> ExitCode {
             }
         }
         [cmd, gym, rest @ ..]
-            if cmd == "gym" && matches!(gym.as_str(), "motion-baseline" | "bench-stop") =>
+            if cmd == "gym"
+                && matches!(gym.as_str(), "motion-baseline" | "bench-stop" | "watchdog") =>
         {
-            let run = if gym == "bench-stop" {
-                bench::run
-            } else {
-                motion::run
+            let run = match gym.as_str() {
+                "bench-stop" => bench::run,
+                "watchdog" => bench::watchdog::run,
+                _ => motion::run,
             };
             match run(rest) {
                 Ok(true) => {}

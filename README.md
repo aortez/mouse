@@ -110,6 +110,15 @@ when both odometers stopped changing. It only reads a recorded log.
 cargo run --locked -- gym bench-stop --recording recordings/RUN/log.ndjson
 ```
 
+The [watchdog experiment](docs/watchdog.md) compares loss of wheel requests
+with and without continuing serial traffic. Its synthetic tests exercise
+both outcomes without a robot.
+
+```sh
+cargo test --locked -p mouse bench::watchdog
+cargo run --locked -- gym watchdog --recording recordings/RUN/log.ndjson
+```
+
 ## Development
 
 - [mouse-sim](crates/mouse-sim) contains the deterministic `ExperimentRuntime`, Reflex supervisor, swept-footprint frontier planner, LD19 decoder and occupancy grid.
