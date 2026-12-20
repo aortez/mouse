@@ -33,3 +33,159 @@ fn rejects_an_unknown_gym() {
     assert_eq!(run.status.code(), Some(2));
     assert!(String::from_utf8(run.stderr).unwrap().contains("Usage:"));
 }
+
+#[test]
+fn two_boxes_simulates_both_faces_and_can_export_a_report() {
+    let run = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_mouse"))
+            .args(["gym", "two-boxes"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let table = run(&[]);
+    assert!(table.contains("501 samples"));
+    assert!(table.contains("48/48"));
+    assert!(table.contains("21/21"));
+    let page = run(&["--html"]);
+    assert!(page.starts_with("<!doctype html>"));
+    assert!(page.contains("recorded=false"));
+    assert!(!page.contains("/* SCAN_DATA */"));
+}
+
+#[test]
+fn replay_requires_a_complete_rotation() {
+    let result = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args(["gym", "two-boxes", "--recording", "Cargo.toml"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(
+        String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("no complete scans")
+    );
+}
+
+#[test]
+fn the_wall_measurement_requires_a_capture() {
+    for args in [
+        &["gym", "wall"][..],
+        &["gym", "two-boxes", "--before", "previous.bin"][..],
+        &[
+            "gym",
+            "wall",
+            "--recording",
+            "current.bin",
+            "--turn-deg",
+            "90",
+        ][..],
+        &[
+            "gym",
+            "two-boxes",
+            "--before",
+            "previous.bin",
+            "--turn-deg",
+            "90",
+        ][..],
+    ] {
+        let run = Command::new(env!("CARGO_BIN_EXE_mouse"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(2));
+        assert!(run.stdout.is_empty());
+    }
+}
+
+fn crc8(bytes: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &byte in bytes {
+        crc ^= byte;
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 {
+                (crc << 1) ^ 0x4d
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn synthetic_wall_capture(wall_deg: f64, depth_mm: f64, slope_deg: f64) -> Vec<u8> {
+    let slope = slope_deg.to_radians().tan();
+    let mut out = Vec::new();
+    for turn in 0..2 {
+        for step in 0..36 {
+            let start_deg = (step * 10) as f64;
+            let end_deg = start_deg + 9.1667;
+            let mut pkt = [0u8; 47];
+            pkt[0] = 0x54;
+            pkt[1] = 0x2c;
+            pkt[2..4].copy_from_slice(&3600u16.to_le_bytes());
+            pkt[4..6].copy_from_slice(&((start_deg * 100.0).round() as u16).to_le_bytes());
+            for i in 0..12 {
+                let raw = (start_deg + (end_deg - start_deg) * i as f64 / 11.0).rem_euclid(360.0);
+                let rel = (raw - wall_deg + 180.0).rem_euclid(360.0) - 180.0;
+                let range = if (-15.0..=15.0).contains(&rel) {
+                    let (sin, cos) = rel.to_radians().sin_cos();
+                    (depth_mm / (cos - slope * sin)).round() as u16
+                } else {
+                    1500
+                };
+                let pos = 6 + i * 3;
+                pkt[pos..pos + 2].copy_from_slice(&range.to_le_bytes());
+                pkt[pos + 2] = 200;
+            }
+            pkt[42..44].copy_from_slice(&((end_deg * 100.0).round() as u16).to_le_bytes());
+            pkt[44..46].copy_from_slice(&((turn * 100 + step) as u16).to_le_bytes());
+            pkt[46] = crc8(&pkt[..46]);
+            out.extend_from_slice(&pkt);
+        }
+    }
+    out
+}
+
+#[test]
+fn wall_turn_estimates_yaw_and_exports_html() {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let before = dir.join(format!("mouse-wall-before-{pid}.bin"));
+    let after = dir.join(format!("mouse-wall-after-{pid}.bin"));
+    std::fs::write(&before, synthetic_wall_capture(270.0, 940.0, 1.325)).unwrap();
+    std::fs::write(&after, synthetic_wall_capture(180.0, 1000.0, -1.978)).unwrap();
+
+    let text_run = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args(["gym", "wall", "--recording"])
+        .arg(&after)
+        .arg("--before")
+        .arg(&before)
+        .args(["--turn-deg", "90"])
+        .output()
+        .unwrap();
+    assert!(text_run.status.success());
+    let summary = String::from_utf8(text_run.stdout).unwrap();
+    assert!(summary.contains("Estimated turn +86.7"), "{summary}");
+    assert!(
+        summary.contains("Perpendicular scanner-to-wall distance"),
+        "{summary}"
+    );
+
+    let html_run = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args(["gym", "wall", "--recording"])
+        .arg(&after)
+        .arg("--before")
+        .arg(&before)
+        .args(["--turn-deg", "90", "--html"])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&before);
+    let _ = std::fs::remove_file(&after);
+    assert!(html_run.status.success());
+    let page = String::from_utf8(html_run.stdout).unwrap();
+    assert!(page.contains("turn:{nominal:90,yaw:86."));
+    assert!(!page.contains("/* SCAN_DATA */"));
+}

@@ -1,15 +1,29 @@
+mod lidar;
+mod report;
+
 use std::{env, process::ExitCode};
 
 use mouse_sim::one_more_scan::{ScreenSide, Station, scan};
 
 const HELP: &str = "Usage: mouse gym one-more-scan
+       mouse gym two-boxes [--recording FILE] [--scans FIRST-LAST] [--forward-deg N] [--html]
+       mouse gym wall --recording FILE [--before FILE [--turn-deg N]] [--scans FIRST-LAST] [--forward-deg N] [--html]
 
-Compare the three observation stations in all four cardboard layouts.";
+One More Scan compares three stations in four cardboard layouts.
+Two Boxes compares simulated or raw LD19 readings with the measured box faces.
+Wall fits a ±10° wall sector and can compare against an earlier capture or turn.
+Scan numbers start at 1. Use --html to write a standalone replay to stdout.";
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [cmd, gym] if cmd == "gym" && gym == "one-more-scan" => run_one_more_scan(),
+        [cmd, gym, rest @ ..] if cmd == "gym" && matches!(gym.as_str(), "two-boxes" | "wall") => {
+            if let Err(message) = lidar::run(gym, rest) {
+                eprintln!("{message}\n\n{HELP}");
+                return ExitCode::from(2);
+            }
+        }
         [arg] if arg == "--help" || arg == "-h" => println!("{HELP}"),
         _ => {
             eprintln!("{HELP}");

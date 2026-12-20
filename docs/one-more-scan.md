@@ -38,8 +38,8 @@ target. A tape measure or string lets you check this before collecting data.
 
 ## Physical comparison
 
-Keep wheel output disabled and place the rover by hand. Face the front
-camera tower away from the scene at every mark so its shadow is separate
+Keep wheel output disabled and place the rover by hand. Face the rover
+toward the scene at every mark so the rear gimbal occlusion stays separate
 from the screen. Collect several settled scans at each mark and record
 the measured pose. Compare the bearings and ranges with the ideal rays.
 A missing return alone leaves the target unknown.

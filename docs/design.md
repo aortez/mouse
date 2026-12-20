@@ -1,8 +1,9 @@
 # Research direction
 
 Mouse starts with a simulated room on a workstation. The first experiment
-checks one line of sight at a time. The following milestones describe the
-intended design.
+checks one line of sight at a time. [Two Boxes](two-boxes.md) compares a
+simulated sweep with a real LD19 recording. The following milestones describe
+the intended design.
 
 ## A physics playground
 
@@ -17,8 +18,8 @@ stopping distance, turn response and lateral slip on the physical rover.
 Use those measurements to tune a replaceable drive model. Test straight
 runs, pivots and arcs on held-out trials.
 
-Simulate a rotating LiDAR at its mounting offset. Include the front
-camera-tower shadow and per-sample timing. Preserve the distinction between
+Simulate a rotating LiDAR at its front mounting offset. Include the rear
+gimbal-mount occlusion and per-sample timing. Preserve the distinction between
 a measured hit, a masked direction and a missing return. Use the first
 stationary cardboard survey to check the simulated geometry.
 
@@ -46,6 +47,6 @@ needed at the start, any overrides and a checkable outcome.
   A survey of fixed stations can also reveal a chosen recorded viewpoint,
   without inventing the journey between stations.
 
-The first hardware integration will collect stationary observations.
+The first hardware integration reads stationary LiDAR recordings.
 Keep physical actuation separate from offline runs. Future motor control
 belongs on the rover with local stop checks and expiring authorization.

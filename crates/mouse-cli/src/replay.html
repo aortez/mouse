@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mouse · Two boxes</title>
+<style>
+:root {color-scheme:dark; --paper:#0c141d;--fg:#edf5fc;--line:#293a49;--muted:#a2b6c7;--lidar:#69e3ce;--sim:#ffbb69;--near:#ec97d6}
+* {box-sizing:border-box}
+body {margin:0; background:var(--paper); color:var(--fg);font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main {max-width:1050px;margin:auto;padding:clamp(15px,4vw,44px)}
+header,.row,.controls {display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+h1,h2,p {margin:0} h1 {font-size:30px;letter-spacing:-1px;font-weight:600} h2 {font-size:16px;font-weight:550}
+small,p,footer {color:var(--muted);font-size:13px}
+header {padding-bottom:20px}
+small {letter-spacing:.1em;font:12px ui-monospace,monospace;color:var(--lidar)}
+.layout {display:grid;grid-template-columns:1.35fr 1fr;gap:clamp(16px,4vw,40px)}
+#plan {display:block;width:100%;background:#101d29;border:1px solid var(--line);border-radius:12px}
+.controls {justify-content:flex-start;gap:15px;margin-top:10px;font-size:13px}
+input {accent-color:var(--lidar);vertical-align:middle}
+label {cursor:pointer}
+section {border-top:1px solid var(--line);padding:16px 0}
+.value {font:500 25px system-ui;letter-spacing:-.5px;color:var(--lidar)}
+input[type=range] {width:100%;margin:8px 0;height:22px}
+#history {display:block;width:100%;margin-top:10px}
+#readout {margin-top:8px;min-height:22px;font:13px ui-monospace,monospace;color:var(--muted)}
+footer {border-top:1px solid var(--line);padding-top:12px;margin-top:16px}
+[hidden] {display:none!important}
+@media(max-width:700px){.layout{grid-template-columns:1fr}.value{font-size:21px}}
+</style>
+<main>
+<header><div><small id="source"></small><h1>Two boxes</h1></div><p id="heading"></p></header>
+<div class="layout">
+<div>
+<svg id="plan" viewBox="0 0 500 496" role="img" aria-label="Plan view of the LiDAR returns, forward up"></svg>
+<div class="controls">
+<label style="color:var(--sim)"><input id="showModel" type="checkbox" checked> <span id="modelLabel">Simulation</span></label>
+<label id="priorLabel" style="color:#b29afe" hidden><input id="showPrior" type="checkbox" checked> Before · rotation 1</label>
+<label id="realLabel" style="color:var(--lidar)"><input id="showReal" type="checkbox" checked> Recorded</label>
+<label><input id="all" type="checkbox"> Wider view</label>
+</div>
+<div id="readout"></div>
+<div id="nearControl" hidden>
+<label><input id="hideNear" type="checkbox"> Hide persistent close returns</label>
+<p id="nearLabel"></p>
+</div>
+</div>
+<aside>
+<section>
+<div class="row"><h2>Rotation</h2><output for="cursor" id="index"></output></div>
+<input id="cursor" type="range" min="0" step="1" value="0" aria-label="Rotation">
+<p id="status"></p>
+</section>
+<div id="faces" aria-live="polite"></div>
+<section id="trend">
+<div class="row"><h2>Distance from nominal</h2><p>mm</p></div>
+<svg id="history" viewBox="0 0 360 116" role="img" aria-label="Difference in median face depth from nominal per rotation"></svg>
+<div class="controls"><span style="color:var(--lidar)">━ Left</span><span style="color:#b29afe">┄ Right</span></div>
+</section>
+<p id="size"></p>
+</aside>
+</div>
+<footer>Origin at the LiDAR centre. Forward is up. <span id="method">Face depths are medians of the forward component of nonzero ranges in the interior of each face.</span> Pink marks persistent close returns. Hiding them affects the drawing only. Statistics always use the original observations. The display omits zero returns and points outside the view.</footer>
+</main>
+<script>
+"use strict";
+/* SCAN_DATA */
+const el=id=>document.getElementById(id), cursor=el("cursor"), plan=el("plan");
+const teal="var(--lidar)", pink="var(--near)", gold="var(--sim)", grey="var(--muted)";
+const line=(x,y,u,v,c,width=1,extra="")=>`<line x1="${x}" y1="${y}" x2="${u}" y2="${v}" stroke="${c}" stroke-width="${width}" ${extra}/>`;
+const text=(x,y,s,c=grey,anchor="middle",size=13)=>`<text x="${x}" y="${y}" font-size="${size}" fill="${c}" text-anchor="${anchor}">${s}</text>`;
+const circle=(x,y,r,c)=>`<circle cx="${x}" cy="${y}" r="${r}" fill="${c}"/>`;
+el("source").textContent=recorded?"MOUSE / LD19 REPLAY":"MOUSE / SIMULATION";
+el("heading").textContent="Raw forward "+forward+"° · Plan in cm";
+el("size").textContent=`Each box is ${boxWidth/10} cm wide, ${boxDepth/10} cm deep and ${boxHeight/10} cm tall.`;
+el("priorLabel").hidden=!before.length;
+if(wall){
+  const turned=Boolean(wall.turn);
+  document.title=turned?"Mouse · Turn check":"Mouse · Wall calibration";
+  document.querySelector("h1").textContent=turned
+    ? (wall.turn.nominal>0?"Right turn":wall.turn.nominal<0?"Left turn":"Turn check")
+    : (before.length?"Boxes removed":"Wall calibration");
+  el("modelLabel").textContent="Wall fit";
+  el("size").textContent=turned
+    ? `The fit uses ${wall.count} returns within 10° of the rotated wall bearing over the selected rotations. A single wall does not measure motion parallel to its surface.`
+    : "The fit uses "+wall.count+" returns within 10° of forward over the selected rotations. The right side recedes for a positive angle.";
+  el("method").textContent="The amber line is the combined fit in the wall sector. Measurements outside it remain visible.";
+  el("trend").querySelector("h2").textContent="Rotation depth minus overall fit";
+  el("trend").querySelector(".controls").hidden=true;
+  el("history").setAttribute("aria-label","Per-rotation depth minus overall fitted depth in millimetres");
+}
+cursor.max=scans.length-1;
+cursor.hidden=el("trend").hidden=scans.length===1;
+el("realLabel").hidden=!recorded;
+el("nearControl").hidden=!near.length;
+el("nearLabel").textContent="1–60 mm in every rotation at raw angles "+near.map(([lo,hi])=>lo+"°–"+hi+"°").join(" and ")+".";
+const isNear=angle=>near.some(([lo,hi])=>lo<=angle && angle<hi);
+const deviations=scans.map(s=>wall
+  ? [s.depth===null ? null : s.depth-wall.depth]
+  : s.faces.map((f,i)=>f.median===null ? null : f.median-fronts[i]));
+const step=wall?1:10;
+let low=-step, high=step;
+for(const row of deviations) for(const error of row){
+  if(error===null) continue;
+  low=Math.min(low,Math.floor(error/step)*step);
+  high=Math.max(high,Math.ceil(error/step)*step);
+}
+function historyPlot(index){
+  if(scans.length<2) return;
+  const x=i=>43+312*i/(scans.length-1), y=n=>10+88*(high-n)/(high-low);
+  let html="";
+  for(const n of [low,0,high]) html+=text(36,y(n)+4,(n>0?"+":"")+n,grey,"end",12)+line(43,y(n),355,y(n),"var(--line)");
+  for(const side of deviations[0].keys()){
+    let prev=null;
+    deviations.forEach((row,i)=>{
+      const v=row[side], c=side?"#b29afe":teal;
+      if(v!==null){
+        const h=y(v);
+        if(prev!==null) html+=line(x(i-1),prev,x(i),h,c,1.7,side?'stroke-dasharray="4 2"':"");
+        if(i===index) html+=circle(x(i),h,4,c);
+        prev=h;
+      }else prev=null;
+    });
+  }
+  el("history").innerHTML=html+line(x(index),1,x(index),110,"var(--fg)",1);
+}
+let dots=[];
+function draw(){
+  el("hideNear").disabled=!el("showReal").checked && !(before.length && el("showPrior").checked);
+  const i=Number(cursor.value), scan=scans[i], wide=el("all").checked;
+  el("index").textContent=`${first+i} / ${first+scans.length-1}`;
+  el("status").textContent=`${scan.points.length} samples · ${scan.points.filter(p=>!p[1]).length} with no return`;
+  const turned=Boolean(wall?.turn);
+  const scale=wide ? .115 : turned ? Math.min(.20,180/Math.max(wall.depth,wall.turn.before)) : wall ? Math.min(.355,340/wall.depth) : .48;
+  const ox=turned&&!wide?258:250, oy=wide?248:turned?265:405, x=v=>ox+v*scale, y=v=>oy-v*scale;
+  let svg="", tick=wide?500:100;
+  if(wall && !wide && scale<.25) tick=100*Math.ceil(32/(100*scale));
+  for(let v=-12*tick;v<=14*tick;v+=tick){
+    if(x(v)>15 && x(v)<485) svg+=line(x(v),16,x(v),458,"var(--line)",v===0?2:1)+text(x(v),481,v/10);
+    if(y(v)>14 && y(v)<455) svg+=line(37,y(v),480,y(v),"var(--line)",v===0?2:1)+text(31,y(v)+5,v/10,grey,"end");
+  }
+  const show=el("showModel").checked;
+  if(show && !wall) fronts.forEach((depth,j)=>{
+    const left=x(j?0:-boxWidth), top=y(depth+boxDepth);
+    svg+=`<rect x="${left}" y="${top}" width="${boxWidth*scale}" height="${boxDepth*scale}" fill="${gold}" fill-opacity=".09" stroke="${gold}" stroke-dasharray="5 3"/>`;
+    if(!wide) svg+=text(left+boxWidth*scale/2,top+boxDepth*scale/2+5,(j?"Right":"Left")+" · "+depth/10+" cm",gold,"middle",15);
+  });
+  if(show) for(const [deg,r] of model){
+    if(!r) continue;
+    const a=(deg-(recorded?modelForward:forward))*Math.PI/180, px=x(r*Math.sin(a)), py=y(r*Math.cos(a));
+    if(!wide) svg+=line(x(0),y(0),px,py,gold,1,'opacity=".11"');
+    svg+=circle(px,py,wide?1:2,gold);
+  }
+  if(show && wall){
+    const slope=Math.tan(wall.angle*Math.PI/180), b=(wall.bearing||0)*Math.PI/180, cb=Math.cos(b), sb=Math.sin(b);
+    const endsMm=[-10,10].map(deg=>{
+      const t=Math.tan(deg*Math.PI/180), d=wall.depth/(1-slope*t), u=t*d;
+      return [u*cb+d*sb,-u*sb+d*cb];
+    });
+    const ends=endsMm.map(([rx,ry])=>[x(rx),y(ry)]);
+    for(const [u,v] of ends)svg+=line(x(0),y(0),u,v,gold,1,'stroke-dasharray="4 5" opacity=".5"');
+    svg+=line(...ends[0],...ends[1],gold,6);
+    if(!wide){
+      const lx=Math.max(92,Math.min(425,x(wall.depth*sb)));
+      const ly=turned?Math.min(ends[0][1],ends[1][1])-12:y(wall.depth)-20;
+      svg+=text(lx,ly,"Wall · "+(wall.depth/10).toFixed(1)+" cm",gold,"middle",15);
+    }
+  }
+  if(el("showPrior").checked) for (const [deg,r] of before) {
+    if(!r || (el("hideNear").checked && r<=60 && isNear(deg))) continue;
+    const a=(deg-forward)*Math.PI/180, px=x(r*Math.sin(a)), py=y(r*Math.cos(a));
+    if(px>=37&&px<=480&&py>=12&&py<=458)svg+=circle(px,py,wide?1.8:2.4,"#b29afe");
+  }
+  dots=[];
+  if(recorded && el("showReal").checked) for(const [deg,r,q] of scan.points){
+    if(!r) continue;
+    const close=isNear(deg);
+    if(close && el("hideNear").checked) continue;
+    const a=(deg-forward)*Math.PI/180, px=x(r*Math.sin(a)), py=y(r*Math.cos(a));
+    if(px<37||px>480||py<12||py>458) continue;
+    dots.push({px,py,deg,r,q});
+    svg+=circle(px,py,wide?1.7:2.4,close?pink:teal);
+  }
+  svg+=line(x(0),y(0),x(0),y(0)-24,"var(--fg)",2)+circle(x(0),y(0),4,"var(--fg)");
+  svg+=`<path d="M${x(0)-6} ${y(0)-19} l6 -9 6 9" stroke="var(--fg)" fill="none" stroke-width="2"/>`;
+  if(!wide)svg+=text(x(0),y(0)+46,"LiDAR","var(--fg)","middle",15);
+  plan.innerHTML=svg;
+  el("faces").innerHTML=scan.faces.map((f,j)=>{
+    const h=f.median===null?"Unknown":(f.median/10).toFixed(1)+" cm";
+    return `<section><div class="row"><h2>${j?"Right":"Left"} · ${fronts[j]/10} cm</h2><span class="value">${h}</span></div><p>${f.good} of ${f.total} samples within ±2 cm · ${f.total-f.count} missing</p></section>`;
+  }).join("");
+  if(wall) {
+    const d=scan.depth===null?"Unknown":scan.depth.toFixed(1)+" mm";
+    const turnCard=wall.turn?`<section><div class="row"><h2>Estimated turn</h2><span class="value">${(wall.turn.yaw>0?"+":"")+wall.turn.yaw.toFixed(2)}°</span></div>
+      <p>Nominal ${wall.turn.nominal}° clockwise · perpendicular distance ${(wall.turn.before/10).toFixed(1)} → ${(wall.turn.after/10).toFixed(1)} cm (${(wall.turn.away>=0?"+":"")+wall.turn.away.toFixed(1)} mm)</p></section>`:"";
+    el("faces").innerHTML=`${turnCard}<section><div class="row"><h2>This rotation</h2><span class="value">${d}</span></div></section>
+      <section><div class="row"><h2>All selected rotations</h2><span class="value">${wall.depth.toFixed(1)} mm</span></div>
+      <p>Wall angle ${wall.angle.toFixed(2)}° · 95% within ${wall.p95.toFixed(1)} mm of fit</p></section>`;
+  }
+  historyPlot(i);
+  el("readout").textContent=dots.length?"Point at a return to inspect it.":"";
+}
+plan.onpointermove=event=>{
+  const pt=new DOMPoint(event.clientX,event.clientY).matrixTransform(plan.getScreenCTM().inverse());
+  let min=12, best;
+  for(const dot of dots){
+    const d=Math.hypot(dot.px-pt.x,dot.py-pt.y);
+    if(d<min){min=d;best=dot}
+  }
+  el("readout").textContent=best?`Raw ${best.deg.toFixed(2)}° · ${best.r} mm · Confidence ${best.q}`:dots.length?"Point at a return to inspect it.":"";
+};
+document.querySelectorAll("input").forEach(input=>input.oninput=draw);
+draw();
+</script>
+</html>

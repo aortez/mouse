@@ -39,6 +39,21 @@ a controller a full scan and ask it to choose a side.
 
 [Build the cardboard layout](docs/one-more-scan.md) · [Read the project plan](docs/design.md)
 
+## Compare a real LiDAR scan with a simulation
+
+[Two Boxes](docs/two-boxes.md) puts two cardboard faces 30 cm and 60 cm
+ahead of the scanner. Use the simulated view on its own or supply a raw
+LD19 recording. Open the resulting HTML file locally to scrub through
+rotations and inspect the individual returns.
+
+```sh
+cargo run --locked -- gym two-boxes
+mkdir -p work
+cargo run --locked -- gym two-boxes --html > work/two-boxes.html
+# With your own local capture
+cargo run --locked -- gym two-boxes --recording recordings/raw.bin --html > work/replay.html
+```
+
 ## Development
 
 - [mouse-sim](crates/mouse-sim) contains the simulated scene and observation logic.
