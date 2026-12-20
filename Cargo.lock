@@ -1739,6 +1739,7 @@ dependencies = [
  "egui_kittest",
  "image",
  "mouse-sim",
+ "moused",
  "serde_json",
 ]
 
@@ -1747,6 +1748,16 @@ name = "mouse-sim"
 version = "0.1.0"
 dependencies = [
  "rapier2d",
+]
+
+[[package]]
+name = "moused"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "mouse-sim",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

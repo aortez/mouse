@@ -119,7 +119,7 @@ pub fn cluster_frontiers(grid: &OccupancyGrid) -> Vec<FrontierCluster> {
         }
     }
 
-    clusters.sort_by(|a, b| b.cells.len().cmp(&a.cells.len()));
+    clusters.sort_by_key(|c| std::cmp::Reverse(c.cells.len()));
     clusters
 }
 

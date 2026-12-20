@@ -124,3 +124,89 @@ fn gui_drives_timeline_phases_playground_and_persistent_logs() {
     assert!(log_contents.contains("\"dispatch_candidate\""));
     assert!(log_contents.contains("\"obstacle_toggle\""));
 }
+
+fn crc8(bytes: &[u8]) -> u8 {
+    let mut crc = 0u8;
+    for &byte in bytes {
+        crc ^= byte;
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 {
+                (crc << 1) ^ 0x4d
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn synthetic_ld19_stream() -> Vec<u8> {
+    let mut out = Vec::new();
+    for turn in 0..2 {
+        for step in 0..36 {
+            let start_deg = (step * 10) as f64;
+            let end_deg = start_deg + 9.1667;
+            let mut pkt = [0u8; 47];
+            pkt[0] = 0x54;
+            pkt[1] = 0x2c;
+            pkt[2..4].copy_from_slice(&3600u16.to_le_bytes());
+            pkt[4..6].copy_from_slice(&((start_deg * 100.0).round() as u16).to_le_bytes());
+            for i in 0..12 {
+                let pos = 6 + i * 3;
+                pkt[pos..pos + 2].copy_from_slice(&950u16.to_le_bytes());
+                pkt[pos + 2] = 210;
+            }
+            pkt[42..44].copy_from_slice(&((end_deg * 100.0).round() as u16).to_le_bytes());
+            pkt[44..46].copy_from_slice(&((turn * 100 + step) as u16).to_le_bytes());
+            pkt[46] = crc8(&pkt[..46]);
+            out.extend_from_slice(&pkt);
+        }
+    }
+    out
+}
+
+#[test]
+fn live_rover_streams_scans_and_telemetry_from_moused_over_tcp() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = std::sync::Arc::clone(&stop);
+    let raw = synthetic_ld19_stream();
+    let server = std::thread::spawn(move || {
+        let _ = moused::serve_replay_tcp(listener, raw, Some(1), stop_srv);
+    });
+
+    let app = MouseApp::new(DesktopConfig {
+        connect_target: Some(addr.to_string()),
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+
+    let mut harness = Harness::builder()
+        .with_size([1280.0, 960.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+
+    assert_eq!(harness.state().mode(), WorkbenchMode::Live);
+
+    // Wait up to 1.5 s for at least one live revolution + telemetry frame to arrive.
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        harness.step();
+        if harness.state().live_state().scans_received >= 1
+            && harness.state().live_state().telemetry.is_some()
+        {
+            break;
+        }
+    }
+
+    assert!(harness.state().live_state().scans_received >= 1);
+    let tel = harness.state().live_state().telemetry.unwrap();
+    assert!((tel.v_volts - 11.40).abs() < 1e-3);
+    assert!(harness.state().active_grid().counts().free > 100);
+
+    // Disconnect cleanly through the actual UI button.
+    harness.get_by_label("Disconnect").click();
+    harness.step();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = server.join();
+}

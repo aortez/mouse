@@ -1,0 +1,443 @@
+//! Background client for `moused` live LiDAR + ESP32 telemetry streams
+//! (supports both direct `HOST:PORT` TCP sockets and on-demand `ssh://HOST` sessions).
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use mouse_sim::{
+    ld19::{self, Sample},
+    occupancy::{DEFAULT_CELL_M, Mount, OccupancyGrid, Pose},
+};
+use moused::{StreamEvent, hex_decode};
+
+use crate::timeline::StepMetrics;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LiveTelemetry {
+    pub v_volts: f64,
+    pub pan_deg: f64,
+    pub tilt_deg: f64,
+    pub odl_cm: f64,
+    pub odr_cm: f64,
+    pub l_mps: f64,
+    pub r_mps: f64,
+    pub gz_raw: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveStatus {
+    Disconnected,
+    Connecting,
+    Streaming(String),
+    Error(String),
+}
+
+enum WorkerMsg {
+    Status(LiveStatus),
+    Scan {
+        seq: u64,
+        mono_ms: u64,
+        crc_errors: u64,
+        raw: Vec<u8>,
+        samples: Vec<Sample>,
+    },
+    Telemetry(LiveTelemetry),
+}
+
+struct ActiveWorker {
+    stop: Arc<AtomicBool>,
+    rx: Receiver<WorkerMsg>,
+    child_stdin_kill: Option<Arc<std::sync::Mutex<Option<Child>>>>,
+    _handle: JoinHandle<()>,
+}
+
+impl Drop for ActiveWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(lock) = &self.child_stdin_kill
+            && let Ok(mut guard) = lock.lock()
+            && let Some(mut child) = guard.take()
+        {
+            // Dropping stdin signals remote `moused --stdio` to resume rasprover.service cleanly.
+            drop(child.stdin.take());
+            thread::sleep(Duration::from_millis(40));
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+pub struct LiveRoverState {
+    pub target: String,
+    pub status: LiveStatus,
+    pub pose: Pose,
+    pub integrate_map: bool,
+    pub grid: OccupancyGrid,
+    pub frontiers: Vec<(usize, usize)>,
+    pub last_samples: Vec<Sample>,
+    pub trail: Vec<Pose>,
+    pub series: Vec<StepMetrics>,
+    pub scans_received: u64,
+    pub crc_errors: u64,
+    pub telemetry: Option<LiveTelemetry>,
+    pub raw_recording: Vec<u8>,
+    pub saved_notice: Option<String>,
+    worker: Option<ActiveWorker>,
+}
+
+impl LiveRoverState {
+    pub fn new(extent_m: f64, cell_m: f64, initial_target: Option<String>) -> Self {
+        Self {
+            target: initial_target.unwrap_or_else(|| "127.0.0.1:7420".to_owned()),
+            status: LiveStatus::Disconnected,
+            pose: Pose::default(),
+            integrate_map: true,
+            grid: OccupancyGrid::centered(extent_m, cell_m.max(0.01)),
+            frontiers: Vec::new(),
+            last_samples: Vec::new(),
+            trail: vec![Pose::default()],
+            series: Vec::new(),
+            scans_received: 0,
+            crc_errors: 0,
+            telemetry: None,
+            raw_recording: Vec::new(),
+            saved_notice: None,
+            worker: None,
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.worker.is_some()
+            && matches!(
+                self.status,
+                LiveStatus::Connecting | LiveStatus::Streaming(_)
+            )
+    }
+
+    pub fn connect(&mut self) {
+        self.disconnect();
+        let target = self.target.trim().to_owned();
+        if target.is_empty() {
+            self.status = LiveStatus::Error("target address is empty".into());
+            return;
+        }
+        self.status = LiveStatus::Connecting;
+        self.saved_notice = None;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let (tx, rx) = mpsc::channel();
+        let child_slot: Arc<std::sync::Mutex<Option<Child>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let child_slot_bg = Arc::clone(&child_slot);
+
+        let handle = thread::spawn(move || {
+            if let Some(ssh_host) = target.strip_prefix("ssh://") {
+                run_ssh_worker(ssh_host, &stop_bg, &tx, &child_slot_bg);
+            } else {
+                run_tcp_worker(&target, &stop_bg, &tx);
+            }
+        });
+
+        self.worker = Some(ActiveWorker {
+            stop,
+            rx,
+            child_stdin_kill: Some(child_slot),
+            _handle: handle,
+        });
+    }
+
+    pub fn disconnect(&mut self) {
+        self.worker = None;
+        if matches!(
+            self.status,
+            LiveStatus::Connecting | LiveStatus::Streaming(_)
+        ) {
+            self.status = LiveStatus::Disconnected;
+        }
+    }
+
+    pub fn clear_map(&mut self) {
+        self.grid.reset();
+        self.frontiers.clear();
+        self.trail.clear();
+        self.trail.push(self.pose);
+        self.series.clear();
+    }
+
+    pub fn clear_recording(&mut self) {
+        self.raw_recording.clear();
+        self.scans_received = 0;
+        self.saved_notice = None;
+    }
+
+    pub fn save_raw_capture(&mut self, dir: &std::path::Path) -> Result<PathBuf, String> {
+        if self.raw_recording.is_empty() {
+            return Err("no raw LiDAR packets buffered yet".into());
+        }
+        fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path = dir.join(format!("live-{ts}.bin"));
+        fs::write(&path, &self.raw_recording)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        let msg = format!(
+            "Saved {} KB ({} scans) to {}",
+            self.raw_recording.len() / 1024,
+            self.scans_received,
+            path.display()
+        );
+        self.saved_notice = Some(msg);
+        Ok(path)
+    }
+
+    /// Drain any newly arrived scans/telemetry from the background stream thread.
+    /// Returns `true` if at least one event updated UI state.
+    pub fn poll(&mut self, mount: &Mount) -> bool {
+        let mut updated = false;
+        let mut ended = false;
+        if let Some(worker) = &self.worker {
+            while let Ok(msg) = worker.rx.try_recv() {
+                updated = true;
+                match msg {
+                    WorkerMsg::Status(st) => {
+                        if matches!(st, LiveStatus::Disconnected | LiveStatus::Error(_)) {
+                            ended = true;
+                        }
+                        self.status = st;
+                    }
+                    WorkerMsg::Telemetry(tel) => {
+                        self.telemetry = Some(tel);
+                    }
+                    WorkerMsg::Scan {
+                        seq,
+                        mono_ms,
+                        crc_errors,
+                        raw,
+                        samples,
+                    } => {
+                        self.scans_received = seq;
+                        self.crc_errors = crc_errors;
+                        self.raw_recording.extend_from_slice(&raw);
+                        self.last_samples = samples;
+
+                        if self.integrate_map {
+                            let last_scan =
+                                self.grid
+                                    .integrate_scan(self.pose, mount, &self.last_samples);
+                            self.frontiers = self.grid.frontiers();
+                            if self.trail.last().is_none_or(|p| {
+                                (p.x_m - self.pose.x_m).hypot(p.y_m - self.pose.y_m) > 0.02
+                                    || (p.heading_deg - self.pose.heading_deg).abs() > 2.0
+                            }) {
+                                self.trail.push(self.pose);
+                            }
+                            if self.series.len() >= 600 {
+                                self.series.remove(0);
+                            }
+                            self.series.push(StepMetrics {
+                                time_s: mono_ms as f64 / 1000.0,
+                                counts: self.grid.counts(),
+                                frontiers: self.frontiers.len(),
+                                cleared_obstacles: self.grid.cleared_obstacle_count(),
+                                last_scan,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if ended {
+            self.worker = None;
+        }
+        updated
+    }
+}
+
+impl Default for LiveRoverState {
+    fn default() -> Self {
+        Self::new(3.5, DEFAULT_CELL_M, None)
+    }
+}
+
+fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(event) = serde_json::from_str::<StreamEvent>(trimmed) else {
+        return;
+    };
+    match event {
+        StreamEvent::Hello { source, .. } => {
+            let _ = tx.send(WorkerMsg::Status(LiveStatus::Streaming(source)));
+        }
+        StreamEvent::Scan {
+            seq,
+            mono_ms,
+            crc_errors,
+            raw_hex,
+        } => {
+            if let Some(raw) = hex_decode(&raw_hex) {
+                let rec = ld19::decode(&raw);
+                let samples: Vec<Sample> = rec.frames.into_iter().flat_map(|f| f.samples).collect();
+                if !samples.is_empty() {
+                    let _ = tx.send(WorkerMsg::Scan {
+                        seq,
+                        mono_ms,
+                        crc_errors,
+                        raw,
+                        samples,
+                    });
+                }
+            }
+        }
+        StreamEvent::Telemetry {
+            v_volts,
+            pan_deg,
+            tilt_deg,
+            odl_cm,
+            odr_cm,
+            l_mps,
+            r_mps,
+            gz_raw,
+            ..
+        } => {
+            let _ = tx.send(WorkerMsg::Telemetry(LiveTelemetry {
+                v_volts,
+                pan_deg,
+                tilt_deg,
+                odl_cm,
+                odr_cm,
+                l_mps,
+                r_mps,
+                gz_raw,
+            }));
+        }
+    }
+}
+
+fn run_tcp_worker(addr_str: &str, stop: &AtomicBool, tx: &Sender<WorkerMsg>) {
+    let sock_addr = match addr_str.to_socket_addrs().ok().and_then(|mut a| a.next()) {
+        Some(a) => a,
+        None => {
+            let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(format!(
+                "cannot resolve {addr_str}"
+            ))));
+            return;
+        }
+    };
+    let stream = match TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3)) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(format!(
+                "connect {addr_str}: {e}"
+            ))));
+            return;
+        }
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    while !stop.load(Ordering::Relaxed) {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                let _ = tx.send(WorkerMsg::Status(LiveStatus::Disconnected));
+                return;
+            }
+            Ok(_) => process_ndjson_line(&line, tx),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => {
+                let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(format!(
+                    "stream read error: {e}"
+                ))));
+                return;
+            }
+        }
+    }
+}
+
+fn run_ssh_worker(
+    host: &str,
+    stop: &AtomicBool,
+    tx: &Sender<WorkerMsg>,
+    child_slot: &Arc<std::sync::Mutex<Option<Child>>>,
+) {
+    if host.is_empty() || host.starts_with('-') {
+        let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(
+            "invalid SSH host".into(),
+        )));
+        return;
+    }
+    let mut child = match Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-T",
+            host,
+            ".local/bin/moused --stdio --pause-service rasprover.service",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(format!(
+                "cannot spawn ssh: {e}"
+            ))));
+            return;
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(
+            "missing ssh stdout".into(),
+        )));
+        return;
+    };
+    if let Ok(mut guard) = child_slot.lock() {
+        *guard = Some(child);
+    }
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    while !stop.load(Ordering::Relaxed) {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                if !stop.load(Ordering::Relaxed) {
+                    let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(
+                        "remote moused stream closed (is ~/.local/bin/moused installed?)".into(),
+                    )));
+                }
+                return;
+            }
+            Ok(_) => process_ndjson_line(&line, tx),
+            Err(e) => {
+                if !stop.load(Ordering::Relaxed) {
+                    let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(format!(
+                        "ssh stream error: {e}"
+                    ))));
+                }
+                return;
+            }
+        }
+    }
+}

@@ -14,7 +14,8 @@ const HELP: &str = "Usage: mouse-desktop [OPTIONS]
 Native desktop workbench for inspecting Mouse's evolving 2D occupancy belief.
 
 Options:
-  --mode patrol|playground       Initial simulated mode (default: patrol)
+  --mode patrol|playground|live  Initial workbench mode (default: patrol)
+  --connect HOST:PORT|ssh://HOST Connect directly to a live or replay moused stream
   --station [LABEL=]FILE[@X,Y,D] Append a raw LD19 capture at chassis pose (m, m, clockwise deg)
   --step N                       Start at 1-based scan step N
   --autoplay                     Begin timeline playback immediately
@@ -127,9 +128,11 @@ fn main() -> ExitCode {
                     config.mode = match val()? {
                         "patrol" => WorkbenchMode::Patrol,
                         "playground" => WorkbenchMode::Playground,
+                        "live" => WorkbenchMode::Live,
                         other => return Err(format!("unknown --mode {other}")),
                     };
                 }
+                "--connect" => config.connect_target = Some(val()?.to_owned()),
                 "--station" => config.recordings.push(parse_station(val()?)?),
                 "--step" => {
                     let s = val()?

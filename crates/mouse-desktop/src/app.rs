@@ -17,6 +17,7 @@ use mouse_sim::{
 };
 use serde_json::json;
 
+use crate::live::{LiveRoverState, LiveStatus};
 use crate::log::Logger;
 use crate::timeline::{RecordingInput, StepMetrics, TimelinePlayer};
 use crate::views::{draw_candidates_on_map, render_candidates_panel, render_polar_ring};
@@ -26,11 +27,13 @@ pub enum WorkbenchMode {
     Patrol,
     Playground,
     Recorded,
+    Live,
 }
 
 pub struct DesktopConfig {
     pub mode: WorkbenchMode,
     pub recordings: Vec<RecordingInput>,
+    pub connect_target: Option<String>,
     pub initial_step: Option<usize>,
     pub autoplay: bool,
     pub cell_m: f64,
@@ -45,6 +48,7 @@ impl Default for DesktopConfig {
         Self {
             mode: WorkbenchMode::Patrol,
             recordings: Vec::new(),
+            connect_target: None,
             initial_step: None,
             autoplay: false,
             cell_m: DEFAULT_CELL_M,
@@ -153,6 +157,7 @@ pub struct MouseApp {
     patrol: TimelinePlayer,
     recorded: Option<TimelinePlayer>,
     playground: PlaygroundState,
+    live: LiveRoverState,
 
     playing: bool,
     speed: f64,
@@ -199,7 +204,15 @@ impl MouseApp {
             )?)
         };
 
-        let mode = if recorded.is_some() {
+        let auto_connect = config.connect_target.is_some();
+        let mut live = LiveRoverState::new(rec_extent, config.cell_m, config.connect_target);
+        if auto_connect {
+            live.connect();
+        }
+
+        let mode = if auto_connect {
+            WorkbenchMode::Live
+        } else if recorded.is_some() {
             WorkbenchMode::Recorded
         } else {
             config.mode
@@ -239,6 +252,7 @@ impl MouseApp {
             patrol,
             recorded,
             playground,
+            live,
             playing: config.autoplay,
             speed: 1.0,
             play_accum_s: 0.0,
@@ -280,6 +294,10 @@ impl MouseApp {
         &self.cached_candidates
     }
 
+    pub fn live_state(&self) -> &LiveRoverState {
+        &self.live
+    }
+
     pub fn active_grid(&self) -> &OccupancyGrid {
         match self.mode {
             WorkbenchMode::Patrol => self.patrol.grid(),
@@ -288,6 +306,7 @@ impl MouseApp {
                 .as_ref()
                 .map_or_else(|| self.patrol.grid(), TimelinePlayer::grid),
             WorkbenchMode::Playground => &self.playground.grid,
+            WorkbenchMode::Live => &self.live.grid,
         }
     }
 
@@ -295,7 +314,7 @@ impl MouseApp {
         match self.mode {
             WorkbenchMode::Patrol => Some(&self.patrol),
             WorkbenchMode::Recorded => self.recorded.as_ref(),
-            WorkbenchMode::Playground => None,
+            WorkbenchMode::Playground | WorkbenchMode::Live => None,
         }
     }
 
@@ -303,7 +322,7 @@ impl MouseApp {
         match self.mode {
             WorkbenchMode::Patrol => Some(&mut self.patrol),
             WorkbenchMode::Recorded => self.recorded.as_mut(),
-            WorkbenchMode::Playground => None,
+            WorkbenchMode::Playground | WorkbenchMode::Live => None,
         }
     }
 
@@ -329,6 +348,7 @@ impl MouseApp {
     fn active_pose(&self) -> Pose {
         match self.mode {
             WorkbenchMode::Playground => self.playground.pose,
+            WorkbenchMode::Live => self.live.pose,
             _ => self
                 .active_timeline()
                 .and_then(TimelinePlayer::current_frame)
@@ -369,6 +389,19 @@ impl MouseApp {
     }
 
     fn tick(&mut self, ctx: &Context) {
+        if self.live.poll(&self.mount) {
+            if self.mode == WorkbenchMode::Live {
+                self.refresh_candidates();
+            }
+            ctx.request_repaint();
+        }
+        if self.live.is_connected() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
+        if self.mode == WorkbenchMode::Live {
+            return;
+        }
+
         let dt = ctx.input(|i| i.stable_dt.clamp(0.005, 0.1) as f64);
 
         if self.mode == WorkbenchMode::Playground {
@@ -631,6 +664,15 @@ impl MouseApp {
                 self.logger
                     .record("mode_change", json!({"mode": "Recorded"}));
             }
+            if ui
+                .selectable_label(self.mode == WorkbenchMode::Live, "Live Rover")
+                .clicked()
+            {
+                self.mode = WorkbenchMode::Live;
+                self.playing = false;
+                self.refresh_candidates();
+                self.logger.record("mode_change", json!({"mode": "Live"}));
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Fit view").clicked() {
@@ -641,6 +683,10 @@ impl MouseApp {
         });
 
         ui.add_space(6.0);
+        if self.mode == WorkbenchMode::Live {
+            self.render_live_bar(ui);
+            return;
+        }
         if self.mode == WorkbenchMode::Playground {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.playground.live_scanning, "Live 10 Hz LiDAR");
@@ -799,8 +845,127 @@ impl MouseApp {
         }
     }
 
+    fn render_live_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Target:")
+                    .size(12.5)
+                    .color(Color32::from_rgb(162, 182, 199)),
+            );
+            ui.add_enabled(
+                !self.live.is_connected(),
+                egui::TextEdit::singleline(&mut self.live.target)
+                    .desired_width(185.0)
+                    .hint_text("127.0.0.1:7420 or ssh://host"),
+            );
+            if self.live.is_connected() {
+                if ui.button("Disconnect").clicked() {
+                    self.live.disconnect();
+                    self.logger.record("live_disconnect", json!({}));
+                }
+            } else if ui.button("Connect").clicked() {
+                self.live.connect();
+                self.logger
+                    .record("live_connect", json!({"target": self.live.target}));
+            }
+
+            let (status_txt, status_col) = match &self.live.status {
+                LiveStatus::Disconnected => {
+                    ("Disconnected".to_owned(), Color32::from_rgb(142, 162, 180))
+                }
+                LiveStatus::Connecting => {
+                    ("Connecting...".to_owned(), Color32::from_rgb(255, 187, 105))
+                }
+                LiveStatus::Streaming(src) => (
+                    format!("● Streaming ({src}) · {} scans", self.live.scans_received),
+                    Color32::from_rgb(71, 240, 166),
+                ),
+                LiveStatus::Error(err) => {
+                    (format!("Error: {err}"), Color32::from_rgb(255, 125, 125))
+                }
+            };
+            ui.label(
+                RichText::new(status_txt)
+                    .font(FontId::monospace(12.0))
+                    .color(status_col),
+            );
+
+            ui.separator();
+            ui.checkbox(&mut self.live.integrate_map, "Integrate into map");
+            ui.label(
+                RichText::new("Pose:")
+                    .size(12.0)
+                    .color(Color32::from_rgb(162, 182, 199)),
+            );
+            ui.add(
+                egui::DragValue::new(&mut self.live.pose.x_m)
+                    .speed(0.02)
+                    .prefix("x ")
+                    .suffix(" m"),
+            );
+            ui.add(
+                egui::DragValue::new(&mut self.live.pose.y_m)
+                    .speed(0.02)
+                    .prefix("y ")
+                    .suffix(" m"),
+            );
+            ui.add(
+                egui::DragValue::new(&mut self.live.pose.heading_deg)
+                    .speed(1.0)
+                    .suffix("°"),
+            );
+            if let Some(cand) = self.cached_candidates.get(self.selected_candidate)
+                && ui
+                    .button(format!("Set pose = {}", cand.id))
+                    .on_hover_text(
+                        "Update chassis pose after moving/rotating Mouse to this viewpoint",
+                    )
+                    .clicked()
+            {
+                self.live.pose = cand.pose;
+                self.candidates_key = None;
+                self.refresh_candidates();
+            }
+            if ui.button("Clear map").clicked() {
+                self.live.clear_map();
+                self.candidates_key = None;
+                self.refresh_candidates();
+            }
+            if ui
+                .add_enabled(
+                    !self.live.raw_recording.is_empty(),
+                    egui::Button::new("Save raw .bin"),
+                )
+                .clicked()
+            {
+                match self.live.save_raw_capture(std::path::Path::new("work")) {
+                    Ok(path) => {
+                        self.logger.record(
+                            "live_capture_saved",
+                            json!({"path": path.display().to_string(), "bytes": self.live.raw_recording.len()}),
+                        );
+                    }
+                    Err(err) => {
+                        self.live.saved_notice = Some(format!("Save error: {err}"));
+                    }
+                }
+            }
+        });
+    }
+
     fn render_inspector(&mut self, ui: &mut Ui) {
         let (pose, phase, metrics, cell_m, total_cells) = match self.mode {
+            WorkbenchMode::Live => {
+                let m = self.live.series.last().copied().unwrap_or_default();
+                let g = &self.live.grid;
+                let title = match &self.live.status {
+                    LiveStatus::Streaming(src) => format!("Live stream ({src}) · read-only"),
+                    LiveStatus::Connecting => "Live stream · connecting".to_owned(),
+                    LiveStatus::Disconnected => "Live stream · disconnected".to_owned(),
+                    LiveStatus::Error(_) => "Live stream · error".to_owned(),
+                };
+                (self.live.pose, title, m, g.cell_m(), g.cols() * g.rows())
+            }
             WorkbenchMode::Playground => {
                 let m = self.playground.series.last().copied().unwrap_or_default();
                 let g = &self.playground.grid;
@@ -850,7 +1015,48 @@ impl MouseApp {
             .size(13.0)
             .color(Color32::from_rgb(162, 182, 199)),
         );
-        ui.add_space(10.0);
+        if self.mode == WorkbenchMode::Live {
+            if let Some(tel) = self.live.telemetry {
+                let v_col = if tel.v_volts >= 10.5 {
+                    Color32::from_rgb(71, 240, 166)
+                } else if tel.v_volts >= 9.6 {
+                    Color32::from_rgb(255, 187, 105)
+                } else {
+                    Color32::from_rgb(255, 120, 120)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Battery {:.2} V", tel.v_volts))
+                            .font(FontId::monospace(11.5))
+                            .color(v_col),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "· Gimbal pan {:+.1}° tilt {:+.1}°",
+                            tel.pan_deg, tel.tilt_deg
+                        ))
+                        .font(FontId::monospace(11.5))
+                        .color(Color32::from_rgb(162, 182, 199)),
+                    );
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "Odom L {:.0} cm R {:.0} cm · gyro gz {} · CRC err {}",
+                        tel.odl_cm, tel.odr_cm, tel.gz_raw, self.live.crc_errors
+                    ))
+                    .font(FontId::monospace(11.0))
+                    .color(Color32::from_rgb(142, 162, 180)),
+                );
+            }
+            if let Some(note) = &self.live.saved_notice {
+                ui.label(
+                    RichText::new(note)
+                        .font(FontId::monospace(11.0))
+                        .color(Color32::from_rgb(105, 227, 206)),
+                );
+            }
+        }
+        ui.add_space(8.0);
 
         egui::Grid::new("metrics_cards")
             .num_columns(2)
@@ -943,6 +1149,7 @@ impl MouseApp {
             .map(|c| (c.pose.x_m, c.pose.y_m));
         let active_samples: &[Sample] = match self.mode {
             WorkbenchMode::Playground => &self.playground.last_samples,
+            WorkbenchMode::Live => &self.live.last_samples,
             _ => self
                 .active_timeline()
                 .and_then(TimelinePlayer::current_frame)
@@ -972,7 +1179,7 @@ impl MouseApp {
         ui.checkbox(&mut self.show_rays, "Laser ray fan");
         ui.checkbox(&mut self.show_mask_wedge, "Rear gimbal blind wedge");
         ui.checkbox(&mut self.show_trail, "Rover trajectory trail");
-        if self.mode != WorkbenchMode::Recorded {
+        if !matches!(self.mode, WorkbenchMode::Recorded | WorkbenchMode::Live) {
             ui.checkbox(&mut self.show_truth, "True world walls & boxes");
         }
 
@@ -1018,6 +1225,11 @@ impl MouseApp {
                 self.playground.series.as_slice(),
                 self.playground.series.len().saturating_sub(1),
                 self.playground.grid.cell_m(),
+            ),
+            WorkbenchMode::Live => (
+                self.live.series.as_slice(),
+                self.live.series.len().saturating_sub(1),
+                self.live.grid.cell_m(),
             ),
             _ => {
                 let tl = self.active_timeline().unwrap();
@@ -1122,6 +1334,7 @@ impl MouseApp {
             WorkbenchMode::Playground => {
                 (&self.playground.grid, self.playground.frontiers.as_slice())
             }
+            WorkbenchMode::Live => (&self.live.grid, self.live.frontiers.as_slice()),
             _ => {
                 let tl = self.active_timeline().unwrap();
                 (tl.grid(), tl.frontiers())
@@ -1352,6 +1565,12 @@ impl MouseApp {
                     self.playground.trail.clone(),
                     self.playground.room.segments(),
                 ),
+                WorkbenchMode::Live => (
+                    self.live.pose,
+                    &self.live.last_samples,
+                    self.live.trail.clone(),
+                    Vec::new(),
+                ),
                 _ => {
                     let tl = self.active_timeline().unwrap();
                     let step = tl.current_step();
@@ -1554,7 +1773,11 @@ impl MouseApp {
         }
 
         self.rendered_frames += 1;
-        if self.rendered_frames >= 3 && !self.screenshot_requested {
+        let live_ready = self.mode != WorkbenchMode::Live
+            || !self.live.is_connected()
+            || self.live.scans_received >= 5
+            || self.rendered_frames >= 90;
+        if self.rendered_frames >= 3 && live_ready && !self.screenshot_requested {
             self.screenshot_requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }

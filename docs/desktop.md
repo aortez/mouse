@@ -18,7 +18,27 @@ cargo run --locked -p mouse-desktop -- \
   --station "Two boxes=recordings/two-boxes.bin@0,0,0" \
   --station "Boxes removed=recordings/wall.bin@0,0,0" \
   --station "Right turn=recordings/right-turn.bin@0,0,86.7"
+
+# Stream live 10 Hz LiDAR + 20 Hz telemetry from moused over SSH or TCP
+cargo run --locked -p mouse-desktop -- --connect ssh://rover-host
+cargo run --locked -p mouse-desktop -- --connect 127.0.0.1:7420
 ```
+
+## Live streaming (`moused` -> `Live Rover`)
+
+`moused` runs on the Raspberry Pi (build a static ARM64 binary with
+`CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc cargo build --locked --release --target aarch64-unknown-linux-musl -p moused`
+and install at `~/.local/bin/moused`) or locally in `--replay FILE.bin` mock mode:
+
+- Opens `/dev/ttyUSB0` (`230400` LD19) and `/dev/ttyAMA0` (`115200` ESP32 telemetry)
+  strictly **`O_RDONLY`**—no wheel or gimbal commands can ever be written.
+- With `--pause-service`, briefly pauses a stock background service (`SIGSTOP`)
+  **only while a live stream is connected** and unconditionally resumes it
+  (`SIGCONT`) on disconnect or signal exit.
+- In **`Live Rover`**, uncheck **Integrate into map** while moving or rotating
+  the rover by hand, update **Pose** (or click **Set pose = A**), re-enable
+  integration to fuse the new station live, and click **Save raw .bin** to keep
+  an exact packet capture in `work/`.
 
 ## Modes and controls
 

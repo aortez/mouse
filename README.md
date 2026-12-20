@@ -89,6 +89,7 @@ cargo run --locked -- gym explore
 - [mouse-sim](crates/mouse-sim) contains the simulated scenes, decoder and occupancy grid.
 - [mouse](crates/mouse-cli) runs headless experiments from the command line.
 - [mouse-desktop](crates/mouse-desktop) provides the interactive native GUI workbench.
+- [moused](crates/moused) streams read-only live LiDAR revolutions and telemetry from the rover.
 
 ```sh
 cargo fmt --all --check
