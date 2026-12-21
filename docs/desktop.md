@@ -50,11 +50,13 @@ and install at `~/.local/bin/moused`) or locally in `--replay FILE.bin` mock mod
 - For `ssh://` rover targets with `~/.local/bin/mouse-motion` and
   `~/.local/bin/step_guard.py` installed, checking **Arm single-step moves**
   reveals bounded Pi-supervised step buttons (**Pivot ±45° / ±90°**,
-  **Step 10 / 15 cm**, **Step -> A**, plus an immediate **STOP / Release** button
-  and `Space`/`Esc` abort). Each step runs through `StepSupervisor` (`0.10 m/s`,
-  `125 ms` deadman lease, `300 ms` ESP32 watchdog, live 10 Hz LiDAR Reflex),
-  auto-aligns the post-step scan onto the map, records it into the `.ndjson`
-  session, and reconnects read-only streaming.
+  **Step 10 / 15 / 20 cm**, **Step -> A**, **Auto-Step (3 / 5 / 8)** multi-step
+  frontier exploration, plus an immediate **STOP / Release** button and
+  `Space`/`Esc` abort). Each step runs through `StepSupervisor` (smooth ramps,
+  gyro-closed-loop pivots, yaw-stabilized `0.16 m/s` forward steps, `125 ms`
+  deadman lease, `300 ms` ESP32 watchdog, live 10 Hz LiDAR Reflex), auto-aligns
+  the post-step scan onto the map, records it into the `.ndjson` session, and
+  reconnects read-only streaming once the single step or Auto-Step tour ends.
 
 ## Modes and controls
 

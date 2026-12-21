@@ -13,33 +13,51 @@ use serde::{Deserialize, Serialize};
 
 use crate::{FEEDBACK_MS, Feedback, LEASE_MS, MIN_INTERVAL_MS, Prompt, REPLY_MS, Request, Ticket};
 
-/// Fixed creep speed for supervised forward steps (`0.10 m/s`).
-pub const STEP_LINEAR_MPS: f64 = 0.10;
-/// Fixed per-wheel speed for supervised in-place pivots (`±0.10 m/s`, ~`65°/s`).
-pub const STEP_PIVOT_WHEEL_MPS: f64 = 0.10;
+/// Cruise speed for supervised forward steps (`0.16 m/s`, cleanly above gearbox stiction).
+pub const STEP_LINEAR_MPS: f64 = 0.16;
+/// Minimum tapered forward speed during final deceleration (`0.09 m/s`).
+const STEP_LINEAR_MIN_MPS: f64 = 0.09;
+/// Cruise per-wheel speed for supervised in-place pivots (`±0.18 m/s`, smooth ~65°/s skid-steer).
+pub const STEP_PIVOT_WHEEL_MPS: f64 = 0.18;
+/// Minimum tapered pivot wheel speed during final deceleration (`0.10 m/s`).
+const STEP_PIVOT_MIN_MPS: f64 = 0.10;
+/// Maximum symmetric differential trim during gyro-stabilized forward steps (`±0.04 m/s`).
+const FORWARD_YAW_TRIM_MAX_MPS: f64 = 0.04;
+/// Proportional heading-hold gain during forward steps (`m/s` per degree of yaw drift).
+const FORWARD_YAW_KP: f64 = 0.012;
+/// Hard per-wheel command ceiling allowed by `StepSupervisor` and `step_guard.py`.
+pub const STEP_MAX_CMD_MPS: f64 = 0.21;
 /// Hard per-step forward distance bounds (metres).
 pub const MIN_FORWARD_M: f64 = 0.02;
 pub const MAX_FORWARD_M: f64 = 0.25;
 /// Hard per-step pivot angle bounds (degrees).
 pub const MIN_PIVOT_DEG: f64 = 5.0;
 pub const MAX_PIVOT_DEG: f64 = 90.0;
-/// Effective differential-drive track width on Mouse (metres).
+/// Geometric differential-drive track width on Mouse (metres).
 pub const STEP_TRACK_WIDTH_M: f64 = 0.175;
+/// Empirically calibrated 4WD skid-steer effective track width on floor surfaces (metres).
+pub const EFFECTIVE_PIVOT_TRACK_WIDTH_M: f64 = 0.31;
+/// Calibrated ICM-20948 gyro Z scale (`±2000 °/s` full scale: `-16.384 LSB` per clockwise `°/s`).
+pub const GYRO_Z_LSB_PER_CW_DPS: f64 = -16.384;
+/// Lead angle subtracted from pivot target to account for deceleration coast (`degrees`).
+const PIVOT_STOP_LEAD_DEG: f64 = 2.0;
+/// Lead distance subtracted from forward target to account for deceleration coast (`cm`).
+const FORWARD_STOP_LEAD_CM: f64 = 1.2;
 /// Hard maximum duration for any single supervised step (milliseconds).
-pub const MAX_STEP_DURATION_MS: u64 = 3_200;
+pub const MAX_STEP_DURATION_MS: u64 = 3_500;
 /// Extra time allowance above nominal kinematic duration for motor ramp-up (milliseconds).
-const DURATION_MARGIN_MS: u64 = 350;
+const DURATION_MARGIN_MS: u64 = 900;
 /// Maximum allowed LiDAR scan age before vetoing a `Forward` step (milliseconds).
 pub const MAX_LIDAR_AGE_MS: u64 = 300;
 /// Minimum required forward corridor clearance before and during a `Forward` step (metres).
 pub const MIN_FORWARD_CLEARANCE_M: f64 = 0.26;
 /// Conservative motion allowance added to clearance when scan is ageing during motion.
-const BRAKING_MARGIN_M: f64 = 0.03;
+const BRAKING_MARGIN_M: f64 = 0.035;
 
 const PREFLIGHT_MS: u64 = 1_500;
 const QUIET_MS: u64 = 350;
 const IMU_MS: u64 = 300;
-const MAX_WHEEL_SPEED_MPS: f64 = 0.25;
+const MAX_WHEEL_SPEED_MPS: f64 = 0.35;
 const PREFLIGHT_MAX_GYRO_Z: u16 = 250;
 const ACTIVE_MAX_GYRO_Z: u16 = 12_000;
 
@@ -90,7 +108,7 @@ impl StepMove {
                     return Err(StepStop::InvalidMove);
                 }
                 let sign = if angle_deg >= 0.0 { 1.0 } else { -1.0 };
-                let arc_m = angle_deg.abs().to_radians() * (STEP_TRACK_WIDTH_M * 0.5);
+                let arc_m = angle_deg.abs().to_radians() * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5);
                 let nominal_ms = ((arc_m / STEP_PIVOT_WHEEL_MPS) * 1000.0).ceil() as u64;
                 Ok(StepPlan {
                     mv: self,
@@ -211,6 +229,14 @@ pub struct StepSupervisor {
     changes: usize,
     start_odo_cm: Option<[f64; 2]>,
     last_lidar: Option<(u64, LidarClearance)>,
+    /// Sum & count of stationary preflight `gz` readings used for per-session gyro bias cancellation.
+    preflight_gz_sum: f64,
+    preflight_gz_count: u32,
+    gz_bias: f64,
+    /// Integrated clockwise yaw change (degrees) during the active step from calibrated `gz`.
+    integrated_yaw_deg: f64,
+    /// Latest encoder progress along the commanded step (centimetres).
+    progress_cm: f64,
 }
 
 impl StepSupervisor {
@@ -234,11 +260,21 @@ impl StepSupervisor {
             changes: 0,
             start_odo_cm: None,
             last_lidar: None,
+            preflight_gz_sum: 0.0,
+            preflight_gz_count: 0,
+            gz_bias: 0.0,
+            integrated_yaw_deg: 0.0,
+            progress_cm: 0.0,
         }
     }
 
     pub fn plan(&self) -> Option<StepPlan> {
         self.plan
+    }
+
+    /// Integrated clockwise yaw change (degrees) measured from calibrated gyro Z during this step.
+    pub fn integrated_yaw_deg(&self) -> f64 {
+        self.integrated_yaw_deg
     }
 
     pub fn stopped(&self) -> Option<StepStop> {
@@ -375,39 +411,94 @@ impl StepSupervisor {
         {
             return Err(StepStop::NotStationary);
         }
-        if let Some((_, old)) = self.last_feedback {
+        if let Some((old_ms, old)) = self.last_feedback {
             if f.axes != old.axes {
                 self.changed_ms = self.now_ms;
                 self.changes += 1;
             }
+            if matches!(self.state, StepState::Driving { .. }) {
+                let dt_s = self.now_ms.saturating_sub(old_ms) as f64 / 1000.0;
+                if dt_s > 0.0 && dt_s < 0.25 {
+                    let rate_prev = (f64::from(old.axes[5]) - self.gz_bias) / GYRO_Z_LSB_PER_CW_DPS;
+                    let rate_curr = (f64::from(f.axes[5]) - self.gz_bias) / GYRO_Z_LSB_PER_CW_DPS;
+                    self.integrated_yaw_deg += 0.5 * (rate_prev + rate_curr) * dt_s;
+                }
+            }
         } else {
             self.changed_ms = self.now_ms;
+        }
+        if !matches!(self.state, StepState::Driving { .. }) {
+            self.preflight_gz_sum += f64::from(f.axes[5]);
+            self.preflight_gz_count += 1;
+            self.gz_bias = self.preflight_gz_sum / f64::from(self.preflight_gz_count);
         }
         self.samples += 1;
         self.last_feedback = Some((self.now_ms, f));
         let _ = self.first_sample_ms.get_or_insert(self.now_ms);
 
-        // Check closed-loop encoder target completion while driving.
+        // Check closed-loop target completion while driving.
         if matches!(self.state, StepState::Driving { .. })
             && let Some(start_odo) = self.start_odo_cm
         {
             let plan = self.plan_or_err()?;
             let dl = f.odometers_cm[0] - start_odo[0];
             let dr = f.odometers_cm[1] - start_odo[1];
-            let progress_cm = match plan.mv {
-                StepMove::Forward { .. } => 0.5 * (dl + dr),
+            match plan.mv {
+                StepMove::Forward { .. } => {
+                    self.progress_cm = 0.5 * (dl + dr);
+                    let stop_cm = (plan.target_arc_cm - FORWARD_STOP_LEAD_CM).max(0.8);
+                    if self.progress_cm >= stop_cm {
+                        return Err(StepStop::TargetReached);
+                    }
+                }
                 StepMove::Pivot { angle_deg } => {
                     let sign = if angle_deg >= 0.0 { 1.0 } else { -1.0 };
-                    0.5 * (sign * dl - sign * dr)
+                    self.progress_cm = 0.5 * (sign * dl - sign * dr);
+                    let turned_deg = sign * self.integrated_yaw_deg;
+                    let stop_deg = (angle_deg.abs() - PIVOT_STOP_LEAD_DEG).max(2.0);
+                    // Primary closed-loop pivot target from calibrated gyro Z; encoder arc serves
+                    // as a conservative upper fallback if gyro ever under-reports.
+                    if turned_deg >= stop_deg || self.progress_cm >= plan.target_arc_cm * 1.25 {
+                        return Err(StepStop::TargetReached);
+                    }
                 }
-            };
-            if progress_cm >= plan.target_arc_cm - 1e-6 {
-                return Err(StepStop::TargetReached);
             }
         }
 
         self.try_complete_preflight()?;
         Ok(())
+    }
+
+    /// Compute smooth trapezoidal + gyro-stabilized wheel speeds for the next drive grant.
+    fn compute_drive_speeds(&self, plan: StepPlan, elapsed_ms: u64) -> (f64, f64) {
+        let ramp_up = ((elapsed_ms as f64 + 40.0) / 180.0).clamp(0.55, 1.0);
+        let (left, right) = match plan.mv {
+            StepMove::Forward { .. } => {
+                let rem_cm = (plan.target_arc_cm - self.progress_cm).max(0.0);
+                let decel = (rem_cm / 6.0).clamp(0.0, 1.0);
+                let cruise = STEP_LINEAR_MIN_MPS + (STEP_LINEAR_MPS - STEP_LINEAR_MIN_MPS) * decel;
+                let base = (cruise * ramp_up).max(STEP_LINEAR_MIN_MPS);
+                // Negative yaw trim counteracts clockwise (+yaw) drift so both sides track straight.
+                let trim = (-FORWARD_YAW_KP * self.integrated_yaw_deg)
+                    .clamp(-FORWARD_YAW_TRIM_MAX_MPS, FORWARD_YAW_TRIM_MAX_MPS);
+                (
+                    (base + trim).clamp(0.04, STEP_MAX_CMD_MPS),
+                    (base - trim).clamp(0.04, STEP_MAX_CMD_MPS),
+                )
+            }
+            StepMove::Pivot { angle_deg } => {
+                let sign = if angle_deg >= 0.0 { 1.0 } else { -1.0 };
+                let rem_deg = (angle_deg.abs() - sign * self.integrated_yaw_deg).max(0.0);
+                let decel = (rem_deg / 18.0).clamp(0.0, 1.0);
+                let cruise =
+                    STEP_PIVOT_MIN_MPS + (STEP_PIVOT_WHEEL_MPS - STEP_PIVOT_MIN_MPS) * decel;
+                let mag = (cruise * ramp_up).clamp(STEP_PIVOT_MIN_MPS, STEP_MAX_CMD_MPS);
+                (sign * mag, -sign * mag)
+            }
+        };
+        // Round to 0.005 m/s increments for clean compact JSON commands.
+        let round = |v: f64| (v * 200.0).round() / 200.0;
+        (round(left), round(right))
     }
 
     fn try_complete_preflight(&mut self) -> Result<(), StepStop> {
@@ -492,9 +583,11 @@ impl StepSupervisor {
                     last_ms: self.now_ms,
                     expires_ms,
                 };
+                let (left_mps, right_mps) =
+                    self.compute_drive_speeds(plan, self.now_ms.saturating_sub(first_ms));
                 Ok(Some(StepDecision::Drive {
-                    left_mps: plan.left_mps,
-                    right_mps: plan.right_mps,
+                    left_mps,
+                    right_mps,
                     issued_ms: self.now_ms,
                     expires_ms,
                 }))
@@ -613,7 +706,14 @@ mod tests {
                         right_mps,
                         ..
                     }) => {
-                        assert_eq!((left_mps, right_mps), (STEP_LINEAR_MPS, STEP_LINEAR_MPS));
+                        assert!(
+                            (STEP_LINEAR_MIN_MPS..=STEP_MAX_CMD_MPS).contains(&left_mps),
+                            "left_mps={left_mps}"
+                        );
+                        assert!(
+                            (STEP_LINEAR_MIN_MPS..=STEP_MAX_CMD_MPS).contains(&right_mps),
+                            "right_mps={right_mps}"
+                        );
                         grants += 1;
                     }
                     Some(StepDecision::Stop { reason }) => {
@@ -717,7 +817,7 @@ mod tests {
                 left_mps,
                 right_mps,
                 ..
-            }) if left_mps == -STEP_PIVOT_WHEEL_MPS && right_mps == STEP_PIVOT_WHEEL_MPS
+            }) if left_mps < 0.0 && right_mps > 0.0 && (left_mps + right_mps).abs() < 1e-6
         ));
         // Operator release terminates immediately.
         assert_eq!(
@@ -725,6 +825,110 @@ mod tests {
             Some(StepDecision::Stop {
                 reason: StepStop::Released
             })
+        );
+    }
+
+    #[test]
+    fn pivot_closes_loop_on_calibrated_gyro_and_forward_trims_yaw_drift() {
+        // Test 1: gyro-driven 45° clockwise pivot stops at TargetReached right near 45°
+        // even if wheel encoders slip (0 cm progress), proving skid-steer invariance.
+        let mut sup = StepSupervisor::new(21, 0, StepMove::Pivot { angle_deg: 45.0 });
+        let (mut t, arm) = run_preflight(&mut sup, false);
+        assert!(
+            sup.step(t + 5, StepInput::Request(Request::Arm { ticket: arm }))
+                .is_none()
+        );
+        let mut stop_reason = None;
+        let mut speeds = Vec::new();
+        for i in 1..=60 {
+            t += 25;
+            // Real ICM-20948 clockwise turn at 50°/s -> gz = bias(-8) + (-16.384 * 50) = -827.
+            let (spd, gz) = if speeds.is_empty() {
+                ([0.0, 0.0], -8)
+            } else {
+                ([0.12, -0.12], -827)
+            };
+            if let Some(StepDecision::Stop { reason }) =
+                sup.step(t, StepInput::Feedback(fb(spd, [0.0, 0.0], gz, i)))
+            {
+                stop_reason = Some(reason);
+                break;
+            }
+            if let Some(StepDecision::Prompt {
+                prompt: Prompt::Hold { ticket },
+            }) = sup.step(t, StepInput::Tick)
+            {
+                match sup.step(t + 5, StepInput::Request(Request::Hold { ticket })) {
+                    Some(StepDecision::Drive {
+                        left_mps,
+                        right_mps,
+                        ..
+                    }) => {
+                        assert!(left_mps > 0.0 && right_mps < 0.0);
+                        speeds.push(left_mps);
+                    }
+                    Some(StepDecision::Stop { reason }) => {
+                        stop_reason = Some(reason);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(stop_reason, Some(StepStop::TargetReached));
+        assert!(
+            (sup.integrated_yaw_deg() - 43.0).abs() < 3.0,
+            "expected gyro stop near 43° (45° - 2° lead), got {:.2}°",
+            sup.integrated_yaw_deg()
+        );
+        // Verify smooth ramp-up and final deceleration taper.
+        assert!(
+            *speeds.last().unwrap() < *speeds.iter().max_by(|a, b| a.total_cmp(b)).unwrap(),
+            "expected pivot speed taper before stop: {speeds:?}"
+        );
+
+        // Test 2: during a Forward step, clockwise (+yaw) drift causes left < right steering trim.
+        let mut fwd = StepSupervisor::new(22, 0, StepMove::Forward { distance_m: 0.20 });
+        let (mut t, arm) = run_preflight(&mut fwd, true);
+        assert!(
+            fwd.step(t + 5, StepInput::Request(Request::Arm { ticket: arm }))
+                .is_none()
+        );
+        let Some(StepDecision::Prompt {
+            prompt: Prompt::Hold { ticket },
+        }) = fwd.step(t + 10, StepInput::Tick)
+        else {
+            panic!("expected Hold");
+        };
+        assert!(matches!(
+            fwd.step(t + 15, StepInput::Request(Request::Hold { ticket })),
+            Some(StepDecision::Drive { .. })
+        ));
+        // Inject 200 ms of clockwise yaw drift (-400 LSB ≈ +24°/s -> ~+4.8° drift) while renewing Hold.
+        let mut last_drive = None;
+        for i in 1..=8 {
+            t += 25;
+            let _ = fwd.step(t, StepInput::Lidar(clear_lidar(1.20)));
+            let _ = fwd.step(
+                t,
+                StepInput::Feedback(fb([0.12, 0.10], [1.0, 1.0], -408, i)),
+            );
+            if let Some(StepDecision::Prompt {
+                prompt: Prompt::Hold { ticket },
+            }) = fwd.step(t, StepInput::Tick)
+                && let Some(StepDecision::Drive {
+                    left_mps,
+                    right_mps,
+                    ..
+                }) = fwd.step(t + 5, StepInput::Request(Request::Hold { ticket }))
+            {
+                last_drive = Some((left_mps, right_mps));
+            }
+        }
+        let (left_mps, right_mps) = last_drive.expect("expected renewed Drive");
+        assert!(
+            right_mps > left_mps + 0.02,
+            "expected corrective CCW trim (R > L) for clockwise drift, got L={left_mps} R={right_mps}"
         );
     }
 }

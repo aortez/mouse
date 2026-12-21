@@ -502,7 +502,7 @@ fn live_rover_step_controls_require_explicit_arming_and_plan_bounded_steps() {
     };
     assert_eq!(
         next_step_spec_for_candidate(pose, &forward_cand).as_deref(),
-        Some("forward:0.15")
+        Some("forward:0.20")
     );
 
     let turn_cand = CandidateView {
@@ -525,4 +525,21 @@ fn live_rover_step_controls_require_explicit_arming_and_plan_bounded_steps() {
         next_step_spec_for_candidate(pose, &turn_cand).as_deref(),
         Some("pivot:90")
     );
+
+    // Auto-Step refuses while unarmed and refuses before a map with frontiers exists.
+    let mount = Mount::mouse();
+    assert!(
+        live.start_auto_steps(5, ExplorePolicy::Geometry, &mount)
+            .is_err(),
+        "Auto-Step must be refused while unarmed"
+    );
+    live.step_armed = true;
+    assert!(
+        live.start_auto_steps(5, ExplorePolicy::Geometry, &mount)
+            .is_err(),
+        "Auto-Step must be refused when no frontier viewpoints exist"
+    );
+    assert!(!live.is_auto_stepping());
+    live.stop_auto_steps();
+    assert_eq!(live.auto_steps_remaining(), 0);
 }

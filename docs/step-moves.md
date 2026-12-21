@@ -10,25 +10,32 @@ followed by a stationary settle scan and 2D scan-to-map pose alignment.
 (no arbitrary velocity streaming and no blind reverse into the rear gimbal
 occlusion zone):
 
-- **`forward:DIST`** — `0.02..=0.25 m` straight ahead at fixed `0.10 m/s`.
-  Requires fresh LiDAR (`< 300 ms`) with unobstructed swept-corridor forward
-  clearance (`>= 0.26 m` plus braking margin) both before arming and on every
-  tick while moving.
-- **`pivot:DEG`** — `|DEG|` in `5°..=90°` in place (`±0.10 m/s` opposite wheel
-  speeds, positive = clockwise right).
+- **`forward:DIST`** — `0.02..=0.25 m` straight ahead with smooth ramp-up,
+  `0.16 m/s` cruise (cleanly above low-speed gearbox stiction), closed-loop
+  calibrated gyro yaw-hold trim (`±0.04 m/s`), and final deceleration taper to
+  `0.09 m/s` (`<= 0.21 m/s` hard per-wheel cap). Requires fresh LiDAR
+  (`< 300 ms`) with unobstructed swept-corridor forward clearance
+  (`>= 0.26 m` plus braking margin) both before arming and on every tick while
+  moving.
+- **`pivot:DEG`** — `|DEG|` in `5°..=90°` in place with smooth ramp-up to
+  `±0.18 m/s`, closed-loop gyro Z stopping (`-16.384 LSB/(°/s)` ICM-20948 scale
+  with per-step stationary bias removal and `2°` deceleration lead), and smooth
+  final taper to `±0.10 m/s` (positive = clockwise right).
 
 Every single step runs as its own isolated session:
 
 1. **Quiet preflight:** `>= 7` stationary ESP32 `T=1001` reports over `>= 350 ms`
-   with fixed odometers, `>= 3` IMU axis changes, battery in `10.50–12.80 V`,
-   and (for `forward`) fresh clear LiDAR.
+   with fixed odometers, `>= 3` IMU axis changes (averaging stationary `gz`
+   bias), battery in `10.50–12.80 V`, and (for `forward`) fresh clear LiDAR.
 2. **Deadman hold lease:** `Arm` followed by `Hold` prompts every `50 ms` with
    `90 ms` reply limit and `125 ms` lease expiry. Any release, disconnect,
    expired lease, stale feedback (`125 ms`), frozen IMU (`300 ms`), stale LiDAR
    (`300 ms`), or obstacle entry terminates the session immediately.
 3. **Closed-loop completion + hard cap:** Stops cleanly (`TargetReached`) as
-   soon as the wheel odometer arc reaches the requested step, or unconditionally
-   at `nominal_ms + 350 ms` (`<= 3,200 ms`), whichever happens first.
+   soon as the gyro-integrated angle (for `pivot`, with `1.25×` skid-steer
+   encoder fallback) or odometer arc (for `forward`) reaches the requested step,
+   or unconditionally at `nominal_ms + 900 ms` (`<= 3,500 ms`), whichever
+   happens first.
 
 ## Offline closed-loop gym (without ground-truth pose)
 
@@ -48,5 +55,7 @@ cargo run --release --locked -- gym step --layout two-boxes --scenario drive-bia
 cargo run --release --locked -- gym step --move pivot:85 --move forward:0.20 --move forward:0.20
 ```
 
-Physical floor execution stays gated until the wheels-clear stand check from
-[docs/supervisor.md](supervisor.md) is resolved.
+Physical floor moves execute through `scripts/step_guard.py --live --enable-motors`
+(either directly over SSH or from the armed **Live Rover** toolbar in
+`mouse-desktop`), keeping every move gated by the `300 ms` ESP32 watchdog,
+`125 ms` deadman lease, `<= 0.215 m/s` wheel cap, and live 10 Hz LD19 Reflex.

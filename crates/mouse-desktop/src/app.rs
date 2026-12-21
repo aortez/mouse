@@ -400,14 +400,14 @@ impl MouseApp {
             }
             ctx.request_repaint();
         }
-        if self.live.is_connected() || self.live.is_stepping() {
+        if self.live.is_connected() || self.live.is_stepping() || self.live.is_auto_stepping() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
         if self.mode == WorkbenchMode::Live {
-            if self.live.is_stepping()
+            if (self.live.is_stepping() || self.live.is_auto_stepping())
                 && ctx.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Escape))
             {
-                self.live.release_step();
+                self.live.stop_auto_steps();
             }
             return;
         }
@@ -1018,29 +1018,40 @@ impl MouseApp {
             }
         });
 
-        // Bounded supervised single-step controls (only for ssh:// targets, explicitly armed).
+        // Bounded supervised single-step & Auto-Step controls (only for ssh:// targets, explicitly armed).
         if self.live.is_ssh_target() {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.live.step_armed, "Arm single-step moves")
                     .on_hover_text(
-                        "Enable bounded Pi-supervised moves (0.10 m/s, 125 ms deadman lease, 10 Hz LiDAR Reflex)",
+                        "Enable bounded gyro-stabilized Pi-supervised moves (0.16 m/s fwd, ±0.18 m/s gyro pivot, 125 ms deadman lease, 10 Hz LiDAR Reflex)",
                     );
-                if let Some(active) = self.live.active_step_label().map(ToOwned::to_owned) {
+                if self.live.is_stepping() || self.live.is_auto_stepping() {
+                    let active = self.live.active_step_label().map(ToOwned::to_owned);
+                    let remaining = self.live.auto_steps_remaining();
+                    let label = if remaining > 0 {
+                        match &active {
+                            Some(spec) => format!("STOP Auto-Step ({remaining} left · {spec})"),
+                            None => format!("STOP Auto-Step ({remaining} left · pausing)"),
+                        }
+                    } else {
+                        format!(
+                            "STOP / Release ({})",
+                            active.as_deref().unwrap_or("step")
+                        )
+                    };
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new(format!("STOP / Release ({active})"))
-                                    .color(Color32::WHITE)
-                                    .strong(),
-                            )
-                            .fill(Color32::from_rgb(175, 48, 48)),
+                            egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
+                                .fill(Color32::from_rgb(175, 48, 48)),
                         )
                         .clicked()
                     {
-                        self.live.release_step();
-                        self.logger
-                            .record("live_step_release", json!({"move": active}));
+                        self.live.stop_auto_steps();
+                        self.logger.record(
+                            "live_step_release",
+                            json!({"move": active, "auto_remaining": remaining}),
+                        );
                     }
                 } else {
                     let can_step = self.live.step_armed && !self.live.is_stepping();
@@ -1050,6 +1061,7 @@ impl MouseApp {
                         ("Pivot -45°", "pivot:-45"),
                         ("Step 10 cm", "forward:0.10"),
                         ("Step 15 cm", "forward:0.15"),
+                        ("Step 20 cm", "forward:0.20"),
                         ("Pivot +45°", "pivot:45"),
                         ("Pivot +90°", "pivot:90"),
                     ] {
@@ -1070,6 +1082,47 @@ impl MouseApp {
                             .clicked()
                     {
                         requested = Some(spec);
+                    }
+                    ui.separator();
+                    for budget in [3usize, 5, 8] {
+                        if ui
+                            .selectable_label(
+                                self.live.auto_step_budget == budget,
+                                format!("{budget}"),
+                            )
+                            .on_hover_text("Number of consecutive supervised Auto-Steps")
+                            .clicked()
+                        {
+                            self.live.auto_step_budget = budget;
+                        }
+                    }
+                    let budget = self.live.auto_step_budget;
+                    if ui
+                        .add_enabled(
+                            can_step && !self.cached_candidates.is_empty(),
+                            egui::Button::new(format!("Auto-Step ({budget})")),
+                        )
+                        .on_hover_text(
+                            "Run up to N consecutive scan-aligned supervised steps toward top frontier viewpoints (Space/Esc stops immediately)",
+                        )
+                        .clicked()
+                    {
+                        let mount = self.mount.clone();
+                        match self.live.start_auto_steps(budget, self.policy, &mount) {
+                            Ok(first_spec) => {
+                                self.logger.record(
+                                    "live_auto_step_start",
+                                    json!({
+                                        "budget": budget,
+                                        "policy": format!("{:?}", self.policy),
+                                        "first_move": first_spec,
+                                    }),
+                                );
+                            }
+                            Err(err) => {
+                                self.live.saved_notice = Some(format!("Auto-Step error: {err}"));
+                            }
+                        }
                     }
                     if let Some(spec) = requested {
                         match self.live.start_supervised_step(spec.clone()) {

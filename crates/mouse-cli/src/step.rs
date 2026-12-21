@@ -399,7 +399,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 imu_tick = imu_tick.wrapping_add(1);
                 let omega_deg_s =
                     ((actual_wheels.0 - actual_wheels.1) / STEP_TRACK_WIDTH_M).to_degrees();
-                let gz = (omega_deg_s * 16.0).clamp(-8000.0, 8000.0).round() as i16;
+                // Match real ICM-20948 sign & scale: negative gz = clockwise right (-16.384 LSB/(deg/s)).
+                let gz = (-omega_deg_s * 16.384).clamp(-8000.0, 8000.0).round() as i16;
                 let fb = Feedback {
                     speeds_mps: [actual_wheels.0, actual_wheels.1],
                     odometers_cm: [true_odl_cm.trunc(), true_odr_cm.trunc()],

@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mouse_sim::{
     comparison::bearing_deg,
-    frontier::CandidateView,
+    frontier::{CandidateView, ExplorePolicy, recommend_views},
     ld19::{self, Sample},
     occupancy::{DEFAULT_CELL_M, Mount, OccupancyGrid, Pose},
     scan_match::{ScanMatchResult, SearchWindow, match_scan_to_grid},
@@ -97,8 +97,8 @@ impl Drop for ActiveStep {
     }
 }
 
-/// Convert a frontier candidate viewpoint into a single conservative supervised step
-/// (`pivot:±DEG` in `5..=90°` or `forward:DIST` in `0.05..=0.15 m`).
+/// Convert a frontier candidate viewpoint into a single bounded supervised step
+/// (`pivot:±DEG` in `5..=90°` or `forward:DIST` in `0.05..=0.20 m`).
 pub fn next_step_spec_for_candidate(pose: Pose, cand: &CandidateView) -> Option<String> {
     let goal_dist = (cand.pose.x_m - pose.x_m).hypot(cand.pose.y_m - pose.y_m);
     if goal_dist <= 0.10 {
@@ -122,7 +122,7 @@ pub fn next_step_spec_for_candidate(pose: Pose, cand: &CandidateView) -> Option<
     if yaw_err.abs() >= 15.0 {
         Some(format!("pivot:{:.0}", yaw_err.clamp(-90.0, 90.0)))
     } else {
-        Some(format!("forward:{:.2}", dist.clamp(0.05, 0.15)))
+        Some(format!("forward:{:.2}", dist.clamp(0.05, 0.20)))
     }
 }
 
@@ -164,6 +164,11 @@ pub struct LiveRoverState {
     pub telemetry: Option<LiveTelemetry>,
     pub saved_notice: Option<String>,
     pub step_armed: bool,
+    pub auto_step_budget: usize,
+    auto_steps_remaining: usize,
+    auto_step_policy: ExplorePolicy,
+    auto_step_reconnect_at_end: bool,
+    auto_step_cooldown_until: Option<Instant>,
     extent_m: f64,
     cell_m: f64,
     stream_source: String,
@@ -195,6 +200,11 @@ impl LiveRoverState {
             telemetry: None,
             saved_notice: None,
             step_armed: false,
+            auto_step_budget: 5,
+            auto_steps_remaining: 0,
+            auto_step_policy: ExplorePolicy::Geometry,
+            auto_step_reconnect_at_end: false,
+            auto_step_cooldown_until: None,
             extent_m,
             cell_m,
             stream_source: "live".to_owned(),
@@ -220,21 +230,100 @@ impl LiveRoverState {
         self.active_step.is_some()
     }
 
+    pub fn is_auto_stepping(&self) -> bool {
+        self.auto_steps_remaining > 0
+    }
+
+    pub fn auto_steps_remaining(&self) -> usize {
+        self.auto_steps_remaining
+    }
+
     pub fn active_step_label(&self) -> Option<&str> {
         self.active_step.as_ref().map(|s| s.move_spec.as_str())
     }
 
-    /// Request immediate deadman release (`{"op":"release"}`) on any active supervised step.
+    /// Request immediate deadman release (`{"op":"release"}`) on any active supervised step
+    /// and cancel any remaining queued Auto-Step moves.
     pub fn release_step(&mut self) {
-        if let Some(step) = &self.active_step {
+        let was_auto = self.auto_steps_remaining > 0;
+        self.auto_steps_remaining = 0;
+        self.auto_step_cooldown_until = None;
+        if let Some(step) = &mut self.active_step {
+            if was_auto && self.auto_step_reconnect_at_end {
+                step.reconnect_after = true;
+                self.auto_step_reconnect_at_end = false;
+            }
             step.release.store(true, Ordering::Relaxed);
             self.saved_notice = Some(format!("Release requested for {}...", step.move_spec));
+        } else if was_auto {
+            let reconnect = std::mem::take(&mut self.auto_step_reconnect_at_end);
+            self.saved_notice = Some("Auto-Step tour stopped by operator".into());
+            if reconnect {
+                self.connect();
+            }
         }
+    }
+
+    /// Stop an active Auto-Step tour immediately (releasing any in-flight move too).
+    pub fn stop_auto_steps(&mut self) {
+        self.release_step();
+    }
+
+    /// Start a bounded multi-step autonomous exploration tour (1..=N consecutive supervised steps),
+    /// auto-aligning and re-planning from the updated occupancy grid after each step without
+    /// churning the read-only `moused` stream in between.
+    pub fn start_auto_steps(
+        &mut self,
+        count: usize,
+        policy: ExplorePolicy,
+        mount: &Mount,
+    ) -> Result<String, String> {
+        if !self.step_armed {
+            return Err("arm single-step moves before starting Auto-Step".into());
+        }
+        if self.active_step.is_some() || self.auto_steps_remaining > 0 {
+            return Err("a supervised step is already running".into());
+        }
+        if !self.is_ssh_target() {
+            return Err("supervised steps require an ssh://HOST target".into());
+        }
+        if count == 0 {
+            return Err("auto-step budget must be at least 1".into());
+        }
+        let spec = self
+            .plan_next_auto_step(policy, mount)
+            .ok_or_else(|| "no reachable frontier viewpoint yet (scan first)".to_owned())?;
+        self.auto_step_reconnect_at_end = self.is_connected();
+        self.auto_steps_remaining = count;
+        self.auto_step_policy = policy;
+        self.auto_step_cooldown_until = None;
+        if let Err(err) = self.launch_supervised_step(spec.clone(), false) {
+            self.auto_steps_remaining = 0;
+            self.auto_step_reconnect_at_end = false;
+            return Err(err);
+        }
+        Ok(spec)
+    }
+
+    fn plan_next_auto_step(&self, policy: ExplorePolicy, mount: &Mount) -> Option<String> {
+        let views = recommend_views(&self.grid, self.pose, mount, policy);
+        views
+            .iter()
+            .find_map(|cand| next_step_spec_for_candidate(self.pose, cand))
     }
 
     /// Execute one bounded supervised single-step move on the SSH rover via `step_guard.py`,
     /// auto-aligning the post-step LiDAR scan onto the occupancy grid upon completion.
     pub fn start_supervised_step(&mut self, move_spec: impl Into<String>) -> Result<(), String> {
+        let reconnect_after = self.is_connected();
+        self.launch_supervised_step(move_spec.into(), reconnect_after)
+    }
+
+    fn launch_supervised_step(
+        &mut self,
+        move_spec: String,
+        reconnect_after: bool,
+    ) -> Result<(), String> {
         if !self.step_armed {
             return Err("arm single-step moves before executing a step".into());
         }
@@ -250,13 +339,18 @@ impl LiveRoverState {
         else {
             return Err("supervised steps require an ssh://HOST target".into());
         };
-        let move_spec = move_spec.into();
-        let reconnect_after = self.is_connected();
         // Disconnect read-only moused first so step_guard.py has exclusive serial ownership.
         self.integrate_map = false;
         self.disconnect();
-        self.status = LiveStatus::Streaming(format!("step {move_spec}"));
-        self.saved_notice = Some(format!("Running supervised step `{move_spec}`..."));
+        let tour_note = if self.auto_steps_remaining > 0 {
+            format!(" · Auto-Step ({} left)", self.auto_steps_remaining)
+        } else {
+            String::new()
+        };
+        self.status = LiveStatus::Streaming(format!("step {move_spec}{tour_note}"));
+        self.saved_notice = Some(format!(
+            "Running supervised step `{move_spec}`{tour_note}..."
+        ));
 
         let release = Arc::new(AtomicBool::new(false));
         let release_bg = Arc::clone(&release);
@@ -583,12 +677,44 @@ impl LiveRoverState {
         if ended {
             self.worker = None;
         }
+        if self.active_step.is_none()
+            && self.auto_steps_remaining > 0
+            && self
+                .auto_step_cooldown_until
+                .is_none_or(|deadline| Instant::now() >= deadline)
+        {
+            self.auto_step_cooldown_until = None;
+            updated = true;
+            if let Some(next_spec) = self.plan_next_auto_step(self.auto_step_policy, mount) {
+                if let Err(err) = self.launch_supervised_step(next_spec, false) {
+                    self.auto_steps_remaining = 0;
+                    let reconnect = std::mem::take(&mut self.auto_step_reconnect_at_end);
+                    self.saved_notice = Some(format!("Auto-Step stopped: {err}"));
+                    if reconnect {
+                        self.connect();
+                    }
+                }
+            } else {
+                self.auto_steps_remaining = 0;
+                let reconnect = std::mem::take(&mut self.auto_step_reconnect_at_end);
+                self.saved_notice =
+                    Some("Auto-Step tour complete: no reachable frontier viewpoints left".into());
+                if reconnect {
+                    self.connect();
+                }
+            }
+        }
         updated
     }
 
     fn finish_supervised_step(&mut self, msg: StepOutcomeMsg, mount: &Mount, reconnect: bool) {
+        let in_tour = self.auto_steps_remaining > 0;
         match msg.result {
             Ok(done) => {
+                let nominal = matches!(
+                    done.stop_reason.as_str(),
+                    "target_reached" | "duration_limit"
+                ) && !done.post_samples.is_empty();
                 let mut notice = format!(
                     "Step `{}` -> {} ({} drives)",
                     msg.move_spec, done.stop_reason, done.drive_writes
@@ -671,16 +797,53 @@ impl LiveRoverState {
                         last_scan,
                     });
                 }
-                self.status = LiveStatus::Disconnected;
+
+                let mut should_reconnect = reconnect;
+                if in_tour {
+                    if nominal {
+                        self.auto_steps_remaining = self.auto_steps_remaining.saturating_sub(1);
+                        if self.auto_steps_remaining > 0 {
+                            self.auto_step_cooldown_until =
+                                Some(Instant::now() + Duration::from_millis(650));
+                            notice.push_str(&format!(
+                                " · Auto-Step ({} left)",
+                                self.auto_steps_remaining
+                            ));
+                            should_reconnect = false;
+                        } else {
+                            notice.push_str(" · Auto-Step tour complete");
+                            should_reconnect = std::mem::take(&mut self.auto_step_reconnect_at_end);
+                        }
+                    } else {
+                        self.auto_steps_remaining = 0;
+                        self.auto_step_cooldown_until = None;
+                        notice.push_str(" · Auto-Step halted");
+                        should_reconnect = std::mem::take(&mut self.auto_step_reconnect_at_end);
+                    }
+                }
+                self.status = if self.auto_steps_remaining > 0 {
+                    LiveStatus::Streaming(format!(
+                        "Auto-Step pause ({} left)",
+                        self.auto_steps_remaining
+                    ))
+                } else {
+                    LiveStatus::Disconnected
+                };
                 self.saved_notice = Some(notice);
-                if reconnect {
+                if should_reconnect {
                     self.connect();
                 }
             }
             Err(err) => {
+                let mut should_reconnect = reconnect;
+                if in_tour {
+                    self.auto_steps_remaining = 0;
+                    self.auto_step_cooldown_until = None;
+                    should_reconnect = std::mem::take(&mut self.auto_step_reconnect_at_end);
+                }
                 self.status = LiveStatus::Error(format!("step failed: {err}"));
                 self.saved_notice = Some(format!("Step `{}` error: {err}", msg.move_spec));
-                if reconnect {
+                if should_reconnect {
                     self.connect();
                 }
             }

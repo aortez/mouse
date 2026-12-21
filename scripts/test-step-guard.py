@@ -80,7 +80,8 @@ def exercise(worker, case, move_spec):
                     if abs(cur_l) > 0.01 or abs(cur_r) > 0.01:
                         odl += cur_l * 0.045 * 100.0
                         odr += cur_r * 0.045 * 100.0
-                    gz = int(round((cur_l - cur_r) / 0.175 * 57.3 * 16.0))
+                    # Match real ICM-20948 sign & scale: negative gz = clockwise right (-16.384 LSB/(deg/s)).
+                    gz = int(round(-(cur_l - cur_r) / 0.31 * 57.2958 * 16.384))
                     msg = {
                         "T": 1001,
                         "L": round(cur_l, 3),
@@ -183,7 +184,7 @@ def exercise(worker, case, move_spec):
     else:
         require(len(drives) >= 1, f"{case}: expected >= 1 drive write")
         for d in drives:
-            require(abs(d["L"]) <= 0.105 and abs(d["R"]) <= 0.105, f"speed cap exceeded: {d}")
+            require(abs(d["L"]) <= 0.215 and abs(d["R"]) <= 0.215, f"speed cap exceeded: {d}")
             if case == "pivot-right":
                 require(d["L"] > 0 and d["R"] < 0, f"expected right pivot, got {d}")
             elif case == "pivot-left":

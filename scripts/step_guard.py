@@ -22,8 +22,8 @@ import termios
 import time
 
 ZERO = b'{"T":1,"L":0.0,"R":0.0}\n'
-MAX_SPEED_MPS = 0.105
-MAX_STEP_DURATION_US = 3_250_000
+MAX_SPEED_MPS = 0.215
+MAX_STEP_DURATION_US = 3_550_000
 MAX_LIDAR_AGE_US = 300_000
 MIN_FORWARD_CLEARANCE_M = 0.26
 STOP_CLEARANCE_M = 0.21
@@ -74,7 +74,7 @@ def send_uart(fd, line, events):
 
 
 def format_drive(left_mps, right_mps):
-    return f'{{"T":1,"L":{left_mps:.2f},"R":{right_mps:.2f}}}\n'.encode("ascii")
+    return f'{{"T":1,"L":{left_mps:.3f},"R":{right_mps:.3f}}}\n'.encode("ascii")
 
 
 def parse_feedback(raw, *, moving):
@@ -91,7 +91,7 @@ def parse_feedback(raw, *, moving):
         )
         and 1050 <= data["v"] <= 1280
         and abs(data["gz"]) < max_gz
-        and all(abs(data[k]) <= 0.25 for k in ("L", "R")),
+        and all(abs(data[k]) <= 0.35 for k in ("L", "R")),
         "invalid wheel, voltage or gyro reading",
     )
     return data
@@ -280,12 +280,33 @@ class StepGuard:
             self.samples += 1
             self.last_report = us()
             pkt = json.dumps({"kind": "feedback", "data": state}).encode("ascii")
-            require(channel.send(pkt) == len(pkt), "feedback channel failed")
+            if not self._send_worker(channel, pkt):
+                return False
+        return True
+
+    def _send_worker(self, channel, pkt):
+        try:
+            require(channel.send(pkt) == len(pkt), "worker channel failed")
+            return True
+        except (BrokenPipeError, ConnectionResetError):
+            return False
+
+    def _drain_worker_stop(self, channel):
+        while select.select([channel], [], [], 0)[0]:
+            packet = channel.recv(1025)
+            if not packet:
+                return "worker_exit"
+            require(len(packet) <= 1024, "oversized worker message")
+            msg = json.loads(packet)
+            record(self.events, "worker", msg)
+            if msg.get("action") == "stop":
+                return msg["reason"]
+        return "worker_exit"
 
     def _receive_lidar(self, channel):
         chunk = os.read(self.lidar_fd, 8192)
         if not chunk:
-            return
+            return True
         for rev in self.framer.push(chunk):
             if self.first_scan is None:
                 self.first_scan = rev
@@ -295,7 +316,9 @@ class StepGuard:
             self.last_clearance = clearance
             record(self.events, "lidar", clearance)
             pkt = json.dumps({"kind": "lidar", "data": clearance}).encode("ascii")
-            require(channel.send(pkt) == len(pkt), "lidar channel failed")
+            if not self._send_worker(channel, pkt):
+                return False
+        return True
 
     def _drive(self, command):
         require(self.enabled, "wheel output disabled")
@@ -381,9 +404,11 @@ class StepGuard:
                     return msg["reason"]
                 require(msg["action"] == "drive", "invalid worker action")
             if self.uart_fd in readable:
-                self._receive_uart(channel)
+                if not self._receive_uart(channel):
+                    return self._drain_worker_stop(channel)
             if self.lidar_fd is not None and self.lidar_fd in readable:
-                self._receive_lidar(channel)
+                if not self._receive_lidar(channel):
+                    return self._drain_worker_stop(channel)
             if msg is not None:
                 if select.select([channel], [], [], 0)[0]:
                     follow = channel.recv(1025)
