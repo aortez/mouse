@@ -1728,6 +1728,7 @@ dependencies = [
 name = "mouse"
 version = "0.1.0"
 dependencies = [
+ "mouse-motion",
  "mouse-sim",
  "moused",
  "serde",
@@ -1743,6 +1744,15 @@ dependencies = [
  "image",
  "mouse-sim",
  "moused",
+ "serde_json",
+]
+
+[[package]]
+name = "mouse-motion"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
  "serde_json",
 ]
 

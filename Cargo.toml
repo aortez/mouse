@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/mouse-cli", "crates/mouse-desktop", "crates/mouse-sim", "crates/moused"]
+members = ["crates/mouse-cli", "crates/mouse-desktop", "crates/mouse-motion", "crates/mouse-sim", "crates/moused"]
 default-members = ["crates/mouse-cli"]
 
 [workspace.package]
@@ -11,4 +11,5 @@ repository = "https://github.com/aortez/mouse"
 
 [workspace.dependencies]
 mouse-sim = { path = "crates/mouse-sim" }
+mouse-motion = { path = "crates/mouse-motion" }
 rapier2d = { version = "0.34", features = ["enhanced-determinism"] }
