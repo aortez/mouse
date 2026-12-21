@@ -15,16 +15,18 @@ use crate::{FEEDBACK_MS, Feedback, LEASE_MS, MIN_INTERVAL_MS, Prompt, REPLY_MS, 
 
 /// Cruise speed for supervised forward steps (`0.16 m/s`, cleanly above gearbox stiction).
 pub const STEP_LINEAR_MPS: f64 = 0.16;
-/// Minimum tapered forward speed during final deceleration (`0.09 m/s`).
-const STEP_LINEAR_MIN_MPS: f64 = 0.09;
-/// Cruise per-wheel speed for supervised in-place pivots (`±0.18 m/s`, smooth ~65°/s skid-steer).
-pub const STEP_PIVOT_WHEEL_MPS: f64 = 0.18;
-/// Minimum tapered pivot wheel speed during final deceleration (`0.10 m/s`).
-const STEP_PIVOT_MIN_MPS: f64 = 0.10;
-/// Maximum symmetric differential trim during gyro-stabilized forward steps (`±0.04 m/s`).
-const FORWARD_YAW_TRIM_MAX_MPS: f64 = 0.04;
+/// Minimum tapered forward speed during final deceleration (`0.10 m/s`).
+const STEP_LINEAR_MIN_MPS: f64 = 0.10;
+/// Cruise per-wheel speed for supervised in-place pivots (`±0.15 m/s`, smooth ~65°/s skid-steer).
+pub const STEP_PIVOT_WHEEL_MPS: f64 = 0.15;
+/// Minimum tapered pivot wheel speed during final deceleration (`0.08 m/s`).
+const STEP_PIVOT_MIN_MPS: f64 = 0.08;
+/// Maximum symmetric differential trim during gyro-stabilized forward steps (`±0.14 m/s`).
+const FORWARD_YAW_TRIM_MAX_MPS: f64 = 0.14;
 /// Proportional heading-hold gain during forward steps (`m/s` per degree of yaw drift).
-const FORWARD_YAW_KP: f64 = 0.012;
+const FORWARD_YAW_KP: f64 = 0.025;
+/// Derivative heading-hold damping gain during forward steps (`m/s` per `°/s` yaw rate).
+const FORWARD_YAW_KD: f64 = 0.003;
 /// Hard per-wheel command ceiling allowed by `StepSupervisor` and `step_guard.py`.
 pub const STEP_MAX_CMD_MPS: f64 = 0.21;
 /// Hard per-step forward distance bounds (metres).
@@ -39,10 +41,12 @@ pub const STEP_TRACK_WIDTH_M: f64 = 0.175;
 pub const EFFECTIVE_PIVOT_TRACK_WIDTH_M: f64 = 0.31;
 /// Calibrated ICM-20948 gyro Z scale (`±2000 °/s` full scale: `-16.384 LSB` per clockwise `°/s`).
 pub const GYRO_Z_LSB_PER_CW_DPS: f64 = -16.384;
-/// Lead angle subtracted from pivot target to account for deceleration coast (`degrees`).
-const PIVOT_STOP_LEAD_DEG: f64 = 2.0;
+/// Base lead angle subtracted from pivot target before adding velocity-proportional coast lead.
+const PIVOT_STOP_LEAD_BASE_DEG: f64 = 1.5;
+/// Measured ESP32 PID spin-down coast time constant for pivots (`seconds`, ~120 ms).
+const PIVOT_COAST_TIME_S: f64 = 0.12;
 /// Lead distance subtracted from forward target to account for deceleration coast (`cm`).
-const FORWARD_STOP_LEAD_CM: f64 = 1.2;
+const FORWARD_STOP_LEAD_CM: f64 = 1.8;
 /// Hard maximum duration for any single supervised step (milliseconds).
 pub const MAX_STEP_DURATION_MS: u64 = 3_500;
 /// Extra time allowance above nominal kinematic duration for motor ramp-up (milliseconds).
@@ -235,6 +239,8 @@ pub struct StepSupervisor {
     gz_bias: f64,
     /// Integrated clockwise yaw change (degrees) during the active step from calibrated `gz`.
     integrated_yaw_deg: f64,
+    /// Latest calibrated clockwise angular rate (`°/s`) for PD damping & coast prediction.
+    last_yaw_rate_dps: f64,
     /// Latest encoder progress along the commanded step (centimetres).
     progress_cm: f64,
 }
@@ -264,6 +270,7 @@ impl StepSupervisor {
             preflight_gz_count: 0,
             gz_bias: 0.0,
             integrated_yaw_deg: 0.0,
+            last_yaw_rate_dps: 0.0,
             progress_cm: 0.0,
         }
     }
@@ -422,6 +429,7 @@ impl StepSupervisor {
                     let rate_prev = (f64::from(old.axes[5]) - self.gz_bias) / GYRO_Z_LSB_PER_CW_DPS;
                     let rate_curr = (f64::from(f.axes[5]) - self.gz_bias) / GYRO_Z_LSB_PER_CW_DPS;
                     self.integrated_yaw_deg += 0.5 * (rate_prev + rate_curr) * dt_s;
+                    self.last_yaw_rate_dps = rate_curr;
                 }
             }
         } else {
@@ -455,7 +463,12 @@ impl StepSupervisor {
                     let sign = if angle_deg >= 0.0 { 1.0 } else { -1.0 };
                     self.progress_cm = 0.5 * (sign * dl - sign * dr);
                     let turned_deg = sign * self.integrated_yaw_deg;
-                    let stop_deg = (angle_deg.abs() - PIVOT_STOP_LEAD_DEG).max(2.0);
+                    // Velocity-predictive stop lead accounts for the ESP32 PID's ~120 ms spin-down coast.
+                    let active_rate_dps = (sign * self.last_yaw_rate_dps).max(0.0);
+                    let lead_deg = (PIVOT_STOP_LEAD_BASE_DEG
+                        + PIVOT_COAST_TIME_S * active_rate_dps)
+                        .clamp(PIVOT_STOP_LEAD_BASE_DEG, 14.0);
+                    let stop_deg = (angle_deg.abs() - lead_deg).max(2.0);
                     // Primary closed-loop pivot target from calibrated gyro Z; encoder arc serves
                     // as a conservative upper fallback if gyro ever under-reports.
                     if turned_deg >= stop_deg || self.progress_cm >= plan.target_arc_cm * 1.25 {
@@ -469,30 +482,35 @@ impl StepSupervisor {
         Ok(())
     }
 
-    /// Compute smooth trapezoidal + gyro-stabilized wheel speeds for the next drive grant.
-    fn compute_drive_speeds(&self, plan: StepPlan, elapsed_ms: u64) -> (f64, f64) {
-        let ramp_up = ((elapsed_ms as f64 + 40.0) / 180.0).clamp(0.55, 1.0);
+    /// Compute stiction-breaking, PD-stabilized, and smoothly tapered wheel speeds.
+    fn compute_drive_speeds(&self, plan: StepPlan, _elapsed_ms: u64) -> (f64, f64) {
         let (left, right) = match plan.mv {
             StepMove::Forward { .. } => {
+                // Start cleanly at cruise speed so both left/right gearboxes break stiction together,
+                // then taper smoothly over the final 5.5 cm.
                 let rem_cm = (plan.target_arc_cm - self.progress_cm).max(0.0);
-                let decel = (rem_cm / 6.0).clamp(0.0, 1.0);
-                let cruise = STEP_LINEAR_MIN_MPS + (STEP_LINEAR_MPS - STEP_LINEAR_MIN_MPS) * decel;
-                let base = (cruise * ramp_up).max(STEP_LINEAR_MIN_MPS);
-                // Negative yaw trim counteracts clockwise (+yaw) drift so both sides track straight.
-                let trim = (-FORWARD_YAW_KP * self.integrated_yaw_deg)
+                let decel = (rem_cm / 5.5).clamp(0.0, 1.0);
+                let base = STEP_LINEAR_MIN_MPS + (STEP_LINEAR_MPS - STEP_LINEAR_MIN_MPS) * decel;
+                // Critically damped PD yaw-hold trim counteracts asymmetric breakaway & floor drag.
+                let trim = (-FORWARD_YAW_KP * self.integrated_yaw_deg
+                    - FORWARD_YAW_KD * self.last_yaw_rate_dps)
                     .clamp(-FORWARD_YAW_TRIM_MAX_MPS, FORWARD_YAW_TRIM_MAX_MPS);
                 (
-                    (base + trim).clamp(0.04, STEP_MAX_CMD_MPS),
-                    (base - trim).clamp(0.04, STEP_MAX_CMD_MPS),
+                    (base + trim).clamp(0.01, STEP_MAX_CMD_MPS),
+                    (base - trim).clamp(0.01, STEP_MAX_CMD_MPS),
                 )
             }
             StepMove::Pivot { angle_deg } => {
                 let sign = if angle_deg >= 0.0 { 1.0 } else { -1.0 };
-                let rem_deg = (angle_deg.abs() - sign * self.integrated_yaw_deg).max(0.0);
-                let decel = (rem_deg / 18.0).clamp(0.0, 1.0);
-                let cruise =
-                    STEP_PIVOT_MIN_MPS + (STEP_PIVOT_WHEEL_MPS - STEP_PIVOT_MIN_MPS) * decel;
-                let mag = (cruise * ramp_up).clamp(STEP_PIVOT_MIN_MPS, STEP_MAX_CMD_MPS);
+                let turned_deg = sign * self.integrated_yaw_deg;
+                let rem_deg = (angle_deg.abs() - turned_deg).max(0.0);
+                // Break stiction cleanly at >= 0.13 m/s until motion begins, then taper over last 28°.
+                let mag = if turned_deg < 1.5 {
+                    STEP_PIVOT_WHEEL_MPS.max(0.13)
+                } else {
+                    let decel = (rem_deg / 28.0).clamp(0.0, 1.0);
+                    STEP_PIVOT_MIN_MPS + (STEP_PIVOT_WHEEL_MPS - STEP_PIVOT_MIN_MPS) * decel
+                };
                 (sign * mag, -sign * mag)
             }
         };
@@ -876,9 +894,10 @@ mod tests {
             }
         }
         assert_eq!(stop_reason, Some(StepStop::TargetReached));
+        // At 50°/s, velocity-predictive lead is 1.5° + 0.12 * 50° = 7.5° -> stops near 37.5° so coast settles at 45°.
         assert!(
-            (sup.integrated_yaw_deg() - 43.0).abs() < 3.0,
-            "expected gyro stop near 43° (45° - 2° lead), got {:.2}°",
+            (sup.integrated_yaw_deg() - 37.5).abs() < 3.0,
+            "expected gyro stop near 37.5° (45° - 7.5° coast lead), got {:.2}°",
             sup.integrated_yaw_deg()
         );
         // Verify smooth ramp-up and final deceleration taper.

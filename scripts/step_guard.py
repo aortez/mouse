@@ -291,9 +291,15 @@ class StepGuard:
         except (BrokenPipeError, ConnectionResetError):
             return False
 
+    def _recv_worker(self, channel):
+        try:
+            return channel.recv(1025)
+        except ConnectionResetError:
+            return b""
+
     def _drain_worker_stop(self, channel):
         while select.select([channel], [], [], 0)[0]:
-            packet = channel.recv(1025)
+            packet = self._recv_worker(channel)
             if not packet:
                 return "worker_exit"
             require(len(packet) <= 1024, "oversized worker message")
@@ -394,7 +400,7 @@ class StepGuard:
                 return "guard_session_limit"
             msg = None
             if channel in readable:
-                packet = channel.recv(1025)
+                packet = self._recv_worker(channel)
                 if not packet:
                     return "worker_exit"
                 require(len(packet) <= 1024, "oversized worker message")
@@ -411,7 +417,7 @@ class StepGuard:
                     return self._drain_worker_stop(channel)
             if msg is not None:
                 if select.select([channel], [], [], 0)[0]:
-                    follow = channel.recv(1025)
+                    follow = self._recv_worker(channel)
                     if not follow:
                         return "worker_exit"
                     require(len(follow) <= 1024, "oversized worker message")

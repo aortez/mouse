@@ -139,7 +139,10 @@ def exercise(worker, case, move_spec):
                                 os.kill(pid, signal.SIGKILL)
 
                 if active and ctrl in ready:
-                    packet = ctrl.recv(2048)
+                    try:
+                        packet = ctrl.recv(2048)
+                    except ConnectionResetError:
+                        packet = b""
                     if not packet:
                         active = False
                         continue

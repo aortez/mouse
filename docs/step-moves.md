@@ -10,17 +10,18 @@ followed by a stationary settle scan and 2D scan-to-map pose alignment.
 (no arbitrary velocity streaming and no blind reverse into the rear gimbal
 occlusion zone):
 
-- **`forward:DIST`** — `0.02..=0.25 m` straight ahead with smooth ramp-up,
-  `0.16 m/s` cruise (cleanly above low-speed gearbox stiction), closed-loop
-  calibrated gyro yaw-hold trim (`±0.04 m/s`), and final deceleration taper to
-  `0.09 m/s` (`<= 0.21 m/s` hard per-wheel cap). Requires fresh LiDAR
-  (`< 300 ms`) with unobstructed swept-corridor forward clearance
-  (`>= 0.26 m` plus braking margin) both before arming and on every tick while
-  moving.
-- **`pivot:DEG`** — `|DEG|` in `5°..=90°` in place with smooth ramp-up to
-  `±0.18 m/s`, closed-loop gyro Z stopping (`-16.384 LSB/(°/s)` ICM-20948 scale
-  with per-step stationary bias removal and `2°` deceleration lead), and smooth
-  final taper to `±0.10 m/s` (positive = clockwise right).
+- **`forward:DIST`** — `0.02..=0.25 m` straight ahead launching cleanly at
+  `0.16 m/s` cruise (above low-speed gearbox stiction), with critically-damped
+  PD gyro heading-hold trim (`±0.14 m/s`, clamped to `[0.01, 0.21] m/s` so a
+  leading wheel pauses while a lagging side unwinds), and smooth final
+  deceleration taper to `0.10 m/s`. Requires fresh LiDAR (`< 300 ms`) with
+  unobstructed swept-corridor forward clearance (`>= 0.26 m` plus braking
+  margin) both before arming and on every tick while moving.
+- **`pivot:DEG`** — `|DEG|` in `5°..=90°` in place launching cleanly at
+  `±0.15 m/s`, smoothly tapering over the final `28°` down to `±0.08 m/s`, and
+  stopping closed-loop on calibrated ICM-20948 gyro Z (`-16.384 LSB/(°/s)` with
+  per-step stationary bias removal and velocity-predictive coast lead
+  `1.5° + 0.12 s × |ω|`; positive = clockwise right).
 
 Every single step runs as its own isolated session:
 

@@ -245,6 +245,21 @@ pub fn run(ctrl: RawFd, guard: RawFd, mv: StepMove, watch_wlan: bool) -> io::Res
     let stop_sent = session.guard.send(&end);
     let at = boot_us()?;
     let _ = session.ctrl.send(&end);
+    // Drain any unread inbound packets on `guard` and `ctrl` before closing so Linux AF_UNIX
+    // SOCK_SEQPACKET delivers our final Stop message cleanly without ECONNRESET.
+    let mut discard = [0u8; 1024];
+    for fd in [session.guard.0, session.ctrl.0] {
+        unsafe {
+            let _ = libc::shutdown(fd, libc::SHUT_WR);
+            while libc::recv(
+                fd,
+                discard.as_mut_ptr().cast(),
+                discard.len(),
+                libc::MSG_DONTWAIT,
+            ) > 0
+            {}
+        }
+    }
     session
         .events
         .push(json!({"us": at, "decision": end, "delivered": stop_sent.is_ok()}));
