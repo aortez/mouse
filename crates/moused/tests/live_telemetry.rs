@@ -1,15 +1,16 @@
 #![cfg(target_os = "linux")]
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use moused::{StreamEvent, stream_live_session};
+use moused::{ServicePauseGuard, StreamEvent, stream_live_session};
 
 fn pseudo_terminal() -> (File, String) {
     let (mut master, mut slave) = (-1, -1);
@@ -101,4 +102,237 @@ fn live_uart_skips_incomplete_feedback_and_preserves_the_full_imu_line() {
     assert_eq!(l_mps, 0.125);
     assert_eq!(gz_raw, -231);
     assert_eq!(raw_esp32.as_deref(), Some(complete));
+}
+
+fn feed_uart_until_pipe_fills(
+    mut uart: File,
+    stop_feed: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    let line = concat!(
+        r#"{"T":1001,"L":0,"R":0,"v":1180,"odl":0,"odr":0,"#,
+        r#""ax":0,"ay":0,"az":8700,"gx":0,"gy":0,"gz":-5,"mx":0,"my":0,"mz":0}"#,
+        "\r\n"
+    );
+    // Keep the PTY master nonblocking so the test feeder never blocks in kernel write()
+    // once moused stops draining the slave side.
+    unsafe {
+        let flags = libc::fcntl(uart.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(uart.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    thread::spawn(move || {
+        // Send enough telemetry to overflow a 64 KiB Linux stdout pipe while keeping the writer
+        // alive until the test ends.
+        while !stop_feed.load(Ordering::Relaxed) {
+            match uart.write(line.as_bytes()) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    })
+}
+
+fn wait_exit(child: &mut std::process::Child, max_wait: Duration) -> std::process::ExitStatus {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "moused remained blocked past {max_wait:?}"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[test]
+fn stalled_stdout_exits_promptly_on_stdin_close_sigterm_and_write_timeout() {
+    let bin = env!("CARGO_BIN_EXE_moused");
+
+    // Case 1: stalled stdout reader + stdin closed -> clean exit well under 1.5 s.
+    {
+        let (_lidar, lidar_path) = pseudo_terminal();
+        let (uart, uart_path) = pseudo_terminal();
+        let stop_feed = Arc::new(AtomicBool::new(false));
+        let mut child = Command::new(bin)
+            .args(["--stdio", "--lidar", &lidar_path, "--uart", &uart_path])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()) // Intentionally never read!
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let feeder = feed_uart_until_pipe_fills(uart, Arc::clone(&stop_feed));
+        thread::sleep(Duration::from_millis(250));
+        drop(stdin);
+        let status = wait_exit(&mut child, Duration::from_millis(1500));
+        stop_feed.store(true, Ordering::Relaxed);
+        let _ = feeder.join();
+        assert!(
+            status.success(),
+            "expected clean exit on stdin EOF, got {status:?}"
+        );
+    }
+
+    // Case 2: stalled stdout reader + SIGTERM while stdin stays open -> clean exit under 1.5 s.
+    {
+        let (_lidar, lidar_path) = pseudo_terminal();
+        let (uart, uart_path) = pseudo_terminal();
+        let stop_feed = Arc::new(AtomicBool::new(false));
+        let mut child = Command::new(bin)
+            .args(["--stdio", "--lidar", &lidar_path, "--uart", &uart_path])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()) // Intentionally never read!
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _stdin = child.stdin.take().unwrap();
+        let feeder = feed_uart_until_pipe_fills(uart, Arc::clone(&stop_feed));
+        thread::sleep(Duration::from_millis(250));
+        // SAFETY: sending SIGTERM to our own spawned child process.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let status = wait_exit(&mut child, Duration::from_millis(1500));
+        stop_feed.store(true, Ordering::Relaxed);
+        let _ = feeder.join();
+        assert!(
+            status.success(),
+            "expected clean exit on SIGTERM, got {status:?}"
+        );
+    }
+
+    // Case 3: stalled stdout reader with open stdin and no signal -> bounded write timeout exits under 2 s.
+    {
+        let (_lidar, lidar_path) = pseudo_terminal();
+        let (uart, uart_path) = pseudo_terminal();
+        let stop_feed = Arc::new(AtomicBool::new(false));
+        let mut child = Command::new(bin)
+            .args(["--stdio", "--lidar", &lidar_path, "--uart", &uart_path])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()) // Intentionally never read!
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _stdin = child.stdin.take().unwrap();
+        let feeder = feed_uart_until_pipe_fills(uart, Arc::clone(&stop_feed));
+        let status = wait_exit(&mut child, Duration::from_secs(3));
+        stop_feed.store(true, Ordering::Relaxed);
+        let _ = feeder.join();
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "expected non-zero stalled-client timeout exit, got {status:?}"
+        );
+    }
+}
+
+fn proc_state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    after_comm.split_whitespace().next()?.chars().next()
+}
+
+fn wait_proc_state(pid: u32, want_stopped: bool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(st) = proc_state(pid) {
+            let is_stopped = st == 'T' || st == 't';
+            if is_stopped == want_stopped {
+                return true;
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    false
+}
+
+#[test]
+#[ignore = "helper subprocess invoked by service_pause_guard_recovers_target_process_even_after_sigkill"]
+fn pause_target_until_killed() {
+    let pid: i32 = std::env::var("MOUSED_TEST_PAUSE_PID")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let _guard = ServicePauseGuard::acquire_pid(pid).unwrap();
+    println!("PAUSED");
+    let _ = io::stdout().flush();
+    thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
+fn service_pause_guard_recovers_target_process_even_after_sigkill() {
+    let mut target = Command::new("/bin/sleep")
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let target_pid = target.id();
+
+    // First verify normal RAII pause and resume.
+    {
+        let _guard = ServicePauseGuard::acquire_pid(target_pid as i32).unwrap();
+        assert!(
+            wait_proc_state(target_pid, true, Duration::from_secs(1)),
+            "target did not enter stopped state T"
+        );
+    }
+    assert!(
+        wait_proc_state(target_pid, false, Duration::from_secs(1)),
+        "target did not resume on normal Drop"
+    );
+
+    // Next verify independent out-of-process recovery when the holder is killed with SIGKILL.
+    let exe = std::env::current_exe().unwrap();
+    let mut holder = Command::new(exe)
+        .args([
+            "--exact",
+            "pause_target_until_killed",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("MOUSED_TEST_PAUSE_PID", target_pid.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(holder.stdout.take().unwrap());
+    let mut line = String::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "helper exited before printing PAUSED");
+        if line.trim() == "PAUSED" {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+    }
+    assert!(
+        wait_proc_state(target_pid, true, Duration::from_secs(1)),
+        "target did not enter stopped state T under helper"
+    );
+
+    // Send uncatchable SIGKILL to holder so its Drop cannot execute.
+    // SAFETY: sending SIGKILL to our spawned test helper process.
+    assert_eq!(
+        unsafe { libc::kill(holder.id() as libc::pid_t, libc::SIGKILL) },
+        0
+    );
+    let _ = holder.wait();
+
+    assert!(
+        wait_proc_state(target_pid, false, Duration::from_millis(1500)),
+        "independent recovery watchdog failed to SIGCONT target after SIGKILL"
+    );
+
+    let _ = target.kill();
+    let _ = target.wait();
 }

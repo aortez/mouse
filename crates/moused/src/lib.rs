@@ -4,6 +4,12 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::net::TcpListener;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(unix)]
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -14,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const FRAME_LEN: usize = 47;
 const HEADER: [u8; 2] = [0x54, 0x2c];
 
@@ -184,9 +191,140 @@ impl RevolutionFramer {
 }
 
 fn write_event(writer: &mut impl Write, event: &StreamEvent) -> io::Result<()> {
-    let line = serde_json::to_string(event).map_err(io::Error::other)?;
-    writeln!(writer, "{line}")?;
+    let mut line = serde_json::to_string(event).map_err(io::Error::other)?;
+    line.push('\n');
+    writer.write_all(line.as_bytes())?;
     writer.flush()
+}
+
+/// Nonblocking, time-bounded Unix descriptor writer that aborts promptly on
+/// `stop` (`SIGTERM`/`SIGINT`), `stdin` EOF (when streaming over SSH stdio), or
+/// a stalled downstream reader so a wedged client can never block `moused` or
+/// leave a paused systemd service stuck in `SIGSTOP`.
+#[cfg(unix)]
+pub struct BoundedFdWriter<'a> {
+    fd: libc::c_int,
+    stop: &'a AtomicBool,
+    check_stdin_eof: bool,
+    timeout: Duration,
+    orig_flags: Option<libc::c_int>,
+}
+
+#[cfg(unix)]
+impl<'a> BoundedFdWriter<'a> {
+    pub fn new(
+        fd: libc::c_int,
+        stop: &'a AtomicBool,
+        check_stdin_eof: bool,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        // SAFETY: querying and setting O_NONBLOCK on a valid open file descriptor.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let orig_flags = if flags >= 0 {
+            if (flags & libc::O_NONBLOCK) == 0 {
+                let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+                if rc < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Some(flags)
+        } else {
+            return Err(io::Error::last_os_error());
+        };
+        Ok(Self {
+            fd,
+            stop,
+            check_stdin_eof,
+            timeout,
+            orig_flags,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BoundedFdWriter<'_> {
+    fn drop(&mut self) {
+        if let Some(flags) = self.orig_flags {
+            // SAFETY: restoring original descriptor status flags on drop.
+            unsafe {
+                let _ = libc::fcntl(self.fd, libc::F_SETFL, flags);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Write for BoundedFdWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                // Never return ErrorKind::Interrupted here: std::io::Write::write_all retries
+                // Interrupted in an infinite loop!
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "stop requested",
+                ));
+            }
+            if self.check_stdin_eof && stdin_closed() {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdin closed"));
+            }
+            // SAFETY: nonblocking write from caller slice into valid descriptor.
+            let n = unsafe { libc::write(self.fd, buf.as_ptr().cast(), buf.len()) };
+            if n > 0 {
+                return Ok(n as usize);
+            }
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "zero write"));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() != io::ErrorKind::WouldBlock {
+                return Err(err);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "output client stalled",
+                ));
+            }
+            let rem_ms = (deadline - now).as_millis().clamp(1, 25) as libc::c_int;
+            let mut pfds = [
+                libc::pollfd {
+                    fd: self.fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: if self.check_stdin_eof {
+                        libc::STDIN_FILENO
+                    } else {
+                        -1
+                    },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: polling valid output descriptor (and stdin when requested) with bounded timeout.
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, rem_ms) };
+            if rc > 0 && (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "output peer closed",
+                ));
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Stream a recorded `.bin` file repeatedly at 10 Hz for testing and offline simulation.
@@ -282,9 +420,24 @@ pub fn serve_replay_tcp(
             break;
         }
         match listener.accept() {
-            Ok((mut stream, _peer)) => {
+            Ok((stream, _peer)) => {
                 let _ = stream.set_nodelay(true);
-                let _ = stream_replay_session(&mut stream, &raw_bytes, &stop, false);
+                #[cfg(unix)]
+                {
+                    if let Ok(mut bounded) = BoundedFdWriter::new(
+                        stream.as_raw_fd(),
+                        &stop,
+                        false,
+                        DEFAULT_WRITE_TIMEOUT,
+                    ) {
+                        let _ = stream_replay_session(&mut bounded, &raw_bytes, &stop, false);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let mut stream = stream;
+                    let _ = stream_replay_session(&mut stream, &raw_bytes, &stop, false);
+                }
                 served += 1;
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -327,32 +480,85 @@ pub fn stdin_closed() -> bool {
 
 /// Crash-safe RAII guard that pauses a systemd service (`SIGSTOP`) while `moused`
 /// streams a live session and unconditionally resumes it (`SIGCONT`) on `Drop`.
+///
+/// An independent out-of-process watchdog inherits the read end of a pipe held
+/// open by this guard: if `moused` is killed with `SIGKILL` or otherwise exits
+/// without running `Drop`, the kernel closes the pipe and the watchdog issues
+/// `kill -CONT <pid>` automatically.
 #[cfg(unix)]
 pub struct ServicePauseGuard {
     pid: Option<i32>,
+    watchdog_stdin: Option<ChildStdin>,
+    watchdog: Option<Child>,
 }
 
 #[cfg(unix)]
 impl ServicePauseGuard {
     pub fn acquire(service_name: Option<&str>) -> io::Result<Self> {
         let Some(unit) = service_name else {
-            return Ok(Self { pid: None });
+            return Ok(Self {
+                pid: None,
+                watchdog_stdin: None,
+                watchdog: None,
+            });
         };
-        let output = std::process::Command::new("systemctl")
+        let output = Command::new("systemctl")
             .args(["show", "-p", "MainPID", "--value", unit])
             .output()?;
         let text = String::from_utf8_lossy(&output.stdout);
         let pid = text.trim().parse::<i32>().unwrap_or(0);
         if pid <= 1 {
-            return Ok(Self { pid: None });
+            return Ok(Self {
+                pid: None,
+                watchdog_stdin: None,
+                watchdog: None,
+            });
         }
-        // SAFETY: sending SIGSTOP to a verified systemd service PID owned by same user.
+        Self::acquire_pid(pid)
+    }
+
+    pub fn acquire_pid(pid: i32) -> io::Result<Self> {
+        if pid <= 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to pause invalid pid",
+            ));
+        }
+        // Start independent recovery watchdog in its own process group BEFORE sending SIGSTOP,
+        // so even an uncatchable SIGKILL of moused immediately closes the pipe and resumes `pid`.
+        let mut watchdog = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap '' HUP INT TERM; IFS= read -r status; [ \"$status\" = \"ok\" ] || kill -CONT \"$1\" 2>/dev/null || true",
+                "moused-resume-guard",
+                &pid.to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .ok();
+        let watchdog_stdin = watchdog.as_mut().and_then(|c| c.stdin.take());
+
+        // SAFETY: sending SIGSTOP to a verified target process owned by the same user.
         let rc = unsafe { libc::kill(pid, libc::SIGSTOP) };
         if rc != 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            if let Some(mut stdin) = watchdog_stdin {
+                let _ = stdin.write_all(b"ok\n");
+            }
+            if let Some(mut child) = watchdog {
+                let _ = child.wait();
+            }
+            return Err(err);
         }
         thread::sleep(Duration::from_millis(35));
-        Ok(Self { pid: Some(pid) })
+        Ok(Self {
+            pid: Some(pid),
+            watchdog_stdin,
+            watchdog,
+        })
     }
 }
 
@@ -364,6 +570,12 @@ impl Drop for ServicePauseGuard {
             unsafe {
                 let _ = libc::kill(pid, libc::SIGCONT);
             }
+        }
+        if let Some(mut stdin) = self.watchdog_stdin.take() {
+            let _ = stdin.write_all(b"ok\n");
+        }
+        if let Some(mut child) = self.watchdog.take() {
+            let _ = child.wait();
         }
     }
 }
@@ -490,9 +702,21 @@ pub fn stream_live_session(
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: if check_stdin_eof {
+                    libc::STDIN_FILENO
+                } else {
+                    -1
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        // SAFETY: polling owned serial descriptors with 25 ms timeout.
+        // SAFETY: polling owned serial descriptors (and stdin when requested) with 25 ms timeout.
         let _ = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 25) };
+        if stop.load(Ordering::Relaxed) || (check_stdin_eof && stdin_closed()) {
+            break;
+        }
 
         if (pfds[0].revents & libc::POLLIN) != 0 {
             let n = lidar.read_chunk(&mut scratch)?;

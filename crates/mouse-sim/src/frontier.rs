@@ -1,7 +1,7 @@
 //! Frontier clustering, safe candidate viewpoint generation, and next-best-view
 //! scoring (`Geometry` vs `Nearest`) using only the robot's partial occupancy belief.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use crate::comparison::bearing_deg;
 use crate::occupancy::{CellState, Mount, OccupancyGrid, Pose};
@@ -487,7 +487,11 @@ pub fn recommend_views(
     let mut raw_candidates: Vec<CandidateView> = Vec::new();
 
     // 1. Check in-place turns (+90°, -90°, 180°) to clear the rear gimbal blind wedge cheaply.
-    let current_baseline = predict_unknown_cells(grid, current_pose, mount).len();
+    // Compute exact set difference against unknown cells already visible from `current_pose`
+    // so highlighted cells, cell count, and predicted area always match exactly.
+    let current_visible: HashSet<(usize, usize)> = predict_unknown_cells(grid, current_pose, mount)
+        .into_iter()
+        .collect();
     let mut best_pivot: Option<CandidateView> = None;
     for delta_deg in [90.0, -90.0, 180.0] {
         let heading_deg = (current_pose.heading_deg + delta_deg + 180.0).rem_euclid(360.0) - 180.0;
@@ -496,9 +500,11 @@ pub fn recommend_views(
             y_m: current_pose.y_m,
             heading_deg,
         };
-        let revealed = predict_unknown_cells(grid, pose, mount);
-        let extra_cells = revealed.len().saturating_sub(current_baseline);
-        let unknown_m2 = extra_cells as f64 * cell_area;
+        let revealed: Vec<(usize, usize)> = predict_unknown_cells(grid, pose, mount)
+            .into_iter()
+            .filter(|cell| !current_visible.contains(cell))
+            .collect();
+        let unknown_m2 = revealed.len() as f64 * cell_area;
         if unknown_m2 >= min_useful_m2 {
             let turn_deg = bearing_deg(heading_deg, current_pose.heading_deg).abs();
             let cost = turn_cost_m(turn_deg);
@@ -592,7 +598,10 @@ pub fn recommend_views(
                 y_m: gy,
                 heading_deg,
             };
-            let revealed = predict_unknown_cells(grid, pose, mount);
+            let revealed: Vec<(usize, usize)> = predict_unknown_cells(grid, pose, mount)
+                .into_iter()
+                .filter(|cell| !current_visible.contains(cell))
+                .collect();
             let unknown_m2 = revealed.len() as f64 * cell_area;
             if unknown_m2 < min_useful_m2 {
                 continue;
@@ -830,6 +839,59 @@ mod tests {
                     euclid
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pivot_and_frontier_predictions_match_exact_set_difference_and_area() {
+        let mount = Mount::mouse();
+        let room = DynamicRoom::default();
+        let start = Pose {
+            x_m: 0.0,
+            y_m: -0.35,
+            heading_deg: 0.0,
+        };
+        let mut grid = OccupancyGrid::centered(2.0, DEFAULT_CELL_M);
+        let scan = room.simulate_scan(start, &mount);
+        grid.integrate_scan(start, &mount, &scan);
+
+        let current_visible: HashSet<(usize, usize)> = predict_unknown_cells(&grid, start, &mount)
+            .into_iter()
+            .collect();
+        let cell_area = grid.cell_m() * grid.cell_m();
+        let views = recommend_views(&grid, start, &mount, ExplorePolicy::Geometry);
+        let pivot = views
+            .iter()
+            .find(|v| v.kind == "Turn in place")
+            .expect("expected initial pivot candidate");
+
+        let expected_diff: HashSet<(usize, usize)> =
+            predict_unknown_cells(&grid, pivot.pose, &mount)
+                .into_iter()
+                .filter(|cell| !current_visible.contains(cell))
+                .collect();
+        let actual_set: HashSet<(usize, usize)> =
+            pivot.predicted_unknown_cells.iter().copied().collect();
+
+        assert_eq!(actual_set, expected_diff);
+        assert_eq!(pivot.predicted_unknown_cells.len(), expected_diff.len());
+        assert!(
+            (pivot.predicted_unknown_m2 - expected_diff.len() as f64 * cell_area).abs() < 1e-12
+        );
+        for v in &views {
+            assert!(
+                (v.predicted_unknown_m2 - v.predicted_unknown_cells.len() as f64 * cell_area).abs()
+                    < 1e-12,
+                "predicted area must match highlighted cell count for {}",
+                v.id
+            );
+            assert!(
+                v.predicted_unknown_cells
+                    .iter()
+                    .all(|c| !current_visible.contains(c)),
+                "candidate {} included cells already visible from start",
+                v.id
+            );
         }
     }
 }

@@ -188,6 +188,7 @@ struct Event {
 #[derive(Default)]
 struct Evidence {
     release: Option<u64>,
+    stop_us: Option<u64>,
     foreign_hold: Option<Request>,
     expiry: Option<u64>,
     reason: Option<mouse_motion::Stop>,
@@ -285,12 +286,26 @@ fn replay(c: &Capture) -> Result<Evidence, String> {
                     return Err("stop decision mismatch".into());
                 }
                 evidence.reason = Some(reason);
+                evidence.stop_us = Some(event.us);
             }
             _ => return Err("inconsistent worker trace".into()),
         }
     }
     if count != c.forwards.len() || evidence.reason.is_none() {
         return Err("wheel writes or stop unaccounted for".into());
+    }
+    if c.forwards.iter().any(|&t| t >= c.zero) {
+        return Err("forward write not before primary stop".into());
+    }
+    if let Some(release_us) = evidence.release
+        && c.forwards.iter().any(|&t| t > release_us)
+    {
+        return Err("forward write after release".into());
+    }
+    if let Some(stop_us) = evidence.stop_us
+        && c.forwards.iter().any(|&t| t > stop_us)
+    {
+        return Err("forward write after stop decision".into());
     }
     Ok(evidence)
 }

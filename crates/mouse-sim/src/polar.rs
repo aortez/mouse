@@ -129,11 +129,12 @@ impl PolarObservation {
     }
 }
 
-/// Compute differential-drive wheel commands `(left_mps, right_mps)` to follow
-/// a safe waypoint path and settle onto `final_heading_deg`, using body-frame
-/// polar clearance checks to slow or pivot away from close obstacles.
-/// Returns `None` once position (`<= 0.05 m`) and heading (`<= 3.0°`) have settled.
-pub fn drive_toward_view(
+/// Compute unsupervised differential-drive wheel commands `(left_mps, right_mps)` to follow
+/// a safe waypoint path and settle onto `final_heading_deg`. Callers that route through an
+/// external `reflex::supervise` choke point (such as `ExperimentRuntime`) should use this so
+/// Reflex vetoes are never masked by double supervision.
+/// Returns `None` once position (`<= 0.055 m`) and heading (`<= 3.0°`) have settled.
+pub fn drive_toward_view_raw(
     pose: Pose,
     polar: &PolarObservation,
     next_waypoint: (f64, f64),
@@ -192,7 +193,20 @@ pub fn drive_toward_view(
     };
 
     let half_diff = 0.5 * omega * TRACK_WIDTH_M;
-    let supervised = reflex::supervise(speed + half_diff, speed - half_diff, Some(polar), 0.0);
+    Some((speed + half_diff, speed - half_diff))
+}
+
+/// Compute Reflex-supervised differential-drive wheel commands `(left_mps, right_mps)` to
+/// follow a safe waypoint path and settle onto `final_heading_deg`.
+pub fn drive_toward_view(
+    pose: Pose,
+    polar: &PolarObservation,
+    next_waypoint: (f64, f64),
+    final_goal: (f64, f64),
+    final_heading_deg: f64,
+) -> Option<(f64, f64)> {
+    let (l, r) = drive_toward_view_raw(pose, polar, next_waypoint, final_goal, final_heading_deg)?;
+    let supervised = reflex::supervise(l, r, Some(polar), 0.0);
     Some((supervised.left_mps, supervised.right_mps))
 }
 

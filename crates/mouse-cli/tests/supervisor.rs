@@ -179,6 +179,56 @@ fn early_intervention_and_writes_after_release_cannot_pass() {
 }
 
 #[test]
+fn forward_uart_write_after_release_before_zero_cannot_pass() {
+    // Reproduces a grant issued at 1515 ms whose UART forward write lands at 1528 ms —
+    // 8 ms after the Pi already processed Release and emitted Stop at 1520 ms, but still
+    // within WRITE_MARGIN_MS (15 ms) of issued_ms and before the primary zero write at 1529 ms.
+    let mut trial = recording();
+    trial.events.retain(|e| {
+        !(e["kind"] == "worker_trace"
+            || e["kind"] == "worker"
+            || (e["kind"] == "tx" && e["raw"] == forward())
+            || (e["kind"] == "tx" && e["raw"] == stop())
+            || (e["kind"] == "phase" && e["raw"] == "post"))
+    });
+    let mut trace = Vec::new();
+    for (turn, ms, req_ms) in [
+        (0, 1400_u64, 1405_u64),
+        (1, 1405, 1410),
+        (2, 1510, 1515),
+        (3, 1517, 1520),
+    ] {
+        let ticket = json!({"session":78,"turn":turn,"issued_ms":ms});
+        let op = if turn == 0 { "arm" } else { "hold" };
+        trace.push(json!({"us":ms*1000,"decision":{"action":"prompt","prompt":{"prompt":op,"ticket":ticket}}}));
+        let request = if turn == 3 {
+            json!({"op":"release"})
+        } else {
+            json!({"op":op,"ticket":ticket})
+        };
+        trace.push(json!({"us":req_ms*1000,"request":request}));
+        if matches!(turn, 1 | 2) {
+            let grant = json!({"action":"forward","issued_ms":req_ms,"expires_ms":req_ms+120});
+            trace.push(json!({"us":req_ms*1000,"decision":grant}));
+            trial.events.push(event(req_ms, "worker", grant));
+            // Turn 1 writes promptly at 1411 ms; turn 2 writes late at 1528 ms (+8 ms after Release!).
+            let write_ms = if turn == 1 { 1411 } else { 1528 };
+            trial.events.push(event(write_ms, "tx", forward()));
+        }
+    }
+    let end = json!({"action":"stop","reason":"released"});
+    trace.push(json!({"us":1520000,"decision":end,"delivered":true}));
+    trial.events.push(event(1521, "worker", end));
+    trial.events.push(event(1529, "tx", stop()));
+    trial
+        .events
+        .push(event(1530, "worker_trace", lines(&trace)));
+    trial.events.push(event(1531, "phase", "post"));
+    trial.events.sort_by_key(|e| e["us"].as_u64());
+    trial.replay(2);
+}
+
+#[test]
 fn missing_feedback_and_altered_tickets_cannot_pass() {
     let mut trial = recording();
     trial

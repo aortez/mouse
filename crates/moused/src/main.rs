@@ -1,12 +1,16 @@
 use std::fs;
 use std::io;
 use std::net::TcpListener;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(unix)]
+use moused::{BoundedFdWriter, DEFAULT_WRITE_TIMEOUT};
 use moused::{serve_replay_tcp, stream_replay_session};
 
 const HELP: &str = "Usage: moused [OPTIONS]
@@ -36,8 +40,13 @@ extern "C" fn on_signal(_sig: libc::c_int) {
 fn install_signal_handlers() {
     unsafe {
         let _ = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_signal as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut sa.sa_mask);
+        // Explicitly omit SA_RESTART so SIGTERM/SIGINT/SIGHUP interrupt blocking syscalls immediately.
+        sa.sa_flags = 0;
         for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            let _ = libc::signal(sig, on_signal as *const () as libc::sighandler_t);
+            let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
         }
     }
 }
@@ -106,6 +115,11 @@ fn main() -> ExitCode {
         stop_bg.store(true, Ordering::Relaxed);
     });
 
+    let is_clean_stop = |e: &io::Error| {
+        e.kind() == io::ErrorKind::BrokenPipe
+            || (e.kind() == io::ErrorKind::ConnectionAborted && STOP_FLAG.load(Ordering::Relaxed))
+    };
+
     if let Some(replay_path) = replay {
         let bytes = match fs::read(&replay_path) {
             Ok(b) => b,
@@ -115,8 +129,16 @@ fn main() -> ExitCode {
             }
         };
         let res = if stdio {
-            let mut out = io::stdout().lock();
-            stream_replay_session(&mut out, &bytes, &stop, true)
+            #[cfg(unix)]
+            {
+                BoundedFdWriter::new(libc::STDOUT_FILENO, &STOP_FLAG, true, DEFAULT_WRITE_TIMEOUT)
+                    .and_then(|mut out| stream_replay_session(&mut out, &bytes, &STOP_FLAG, true))
+            }
+            #[cfg(not(unix))]
+            {
+                let mut out = io::stdout().lock();
+                stream_replay_session(&mut out, &bytes, &stop, true)
+            }
         } else {
             match TcpListener::bind(&listen) {
                 Ok(listener) => serve_replay_tcp(listener, bytes, max_clients, stop),
@@ -124,7 +146,7 @@ fn main() -> ExitCode {
             }
         };
         if let Err(e) = res
-            && e.kind() != io::ErrorKind::BrokenPipe
+            && !is_clean_stop(&e)
         {
             eprintln!("moused replay error: {e}");
             return ExitCode::from(1);
@@ -137,10 +159,15 @@ fn main() -> ExitCode {
         let uart_opt = (uart != "none").then_some(uart.as_str());
         let pause_opt = pause_service.as_deref();
         if stdio {
-            let mut out = io::stdout().lock();
-            if let Err(e) =
-                moused::stream_live_session(&mut out, &lidar, uart_opt, pause_opt, &stop, true)
-                && e.kind() != io::ErrorKind::BrokenPipe
+            let res =
+                BoundedFdWriter::new(libc::STDOUT_FILENO, &STOP_FLAG, true, DEFAULT_WRITE_TIMEOUT)
+                    .and_then(|mut out| {
+                        moused::stream_live_session(
+                            &mut out, &lidar, uart_opt, pause_opt, &STOP_FLAG, true,
+                        )
+                    });
+            if let Err(e) = res
+                && !is_clean_stop(&e)
             {
                 eprintln!("moused live stream error: {e}");
                 return ExitCode::from(1);
@@ -157,23 +184,25 @@ fn main() -> ExitCode {
         };
         let _ = listener.set_nonblocking(true);
         let mut served = 0usize;
-        while !stop.load(Ordering::Relaxed) {
+        while !STOP_FLAG.load(Ordering::Relaxed) {
             if let Some(limit) = max_clients
                 && served >= limit
             {
                 break;
             }
             match listener.accept() {
-                Ok((mut stream, _peer)) => {
+                Ok((stream, _peer)) => {
                     let _ = stream.set_nodelay(true);
-                    let _ = moused::stream_live_session(
-                        &mut stream,
-                        &lidar,
-                        uart_opt,
-                        pause_opt,
-                        &stop,
+                    if let Ok(mut out) = BoundedFdWriter::new(
+                        stream.as_raw_fd(),
+                        &STOP_FLAG,
                         false,
-                    );
+                        DEFAULT_WRITE_TIMEOUT,
+                    ) {
+                        let _ = moused::stream_live_session(
+                            &mut out, &lidar, uart_opt, pause_opt, &STOP_FLAG, false,
+                        );
+                    }
                     served += 1;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {

@@ -9,7 +9,10 @@ pub const MAX_SCAN_AGE_S: f64 = 0.35;
 pub const STOP_CLEARANCE_M: f32 = 0.21;
 const SCANNER_FORWARD_OFFSET_M: f32 = 0.058;
 const SWEPT_SHOULDER_RADIUS_M: f32 = ROVER_RADIUS_M + 0.022;
-const SWEPT_FORWARD_MARGIN_M: f32 = 0.075;
+const SWEPT_FORWARD_MARGIN_M: f32 = 0.045;
+const MIN_EFFECTIVE_RANGE_M: f32 = 0.154;
+const CONTROL_HORIZON_S: f64 = 0.04;
+const MAX_BRAKE_DECEL_MPS2: f64 = 3.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReflexVeto {
@@ -37,7 +40,23 @@ pub fn supervise(
     polar: Option<&PolarObservation>,
     scan_age_s: f64,
 ) -> SupervisedCommand {
-    if !desired_left_mps.is_finite() || !desired_right_mps.is_finite() {
+    supervise_with_motion(desired_left_mps, desired_right_mps, polar, scan_age_s, 0.0)
+}
+
+/// Motion-aware Reflex gate that shrinks observed obstacle clearance by both the measured
+/// distance traveled since the last scan (`travel_since_scan_m`) and the worst-case
+/// displacement over `scan_age_s` plus control latency and braking distance.
+pub fn supervise_with_motion(
+    desired_left_mps: f64,
+    desired_right_mps: f64,
+    polar: Option<&PolarObservation>,
+    scan_age_s: f64,
+    travel_since_scan_m: f64,
+) -> SupervisedCommand {
+    if !desired_left_mps.is_finite()
+        || !desired_right_mps.is_finite()
+        || !travel_since_scan_m.is_finite()
+    {
         return SupervisedCommand {
             left_mps: 0.0,
             right_mps: 0.0,
@@ -65,6 +84,12 @@ pub fn supervise(
         }
     };
 
+    let speed_abs = linear.abs();
+    let motion_since_scan_m = travel_since_scan_m.max(0.0).max(speed_abs * scan_age_s);
+    let braking_dist_m =
+        speed_abs * CONTROL_HORIZON_S + (speed_abs * speed_abs) / (2.0 * MAX_BRAKE_DECEL_MPS2);
+    let clearance_loss_m = (motion_since_scan_m + braking_dist_m) as f32;
+
     if linear > 1e-4 {
         // Require positive range evidence across the central forward [-25°, +25°] swept arc.
         let forward_blind = obs
@@ -80,18 +105,21 @@ pub fn supervise(
             let Some(r) = b.range_m else {
                 return false;
             };
-            if (-35.0..=35.0).contains(&b.bearing_deg) && r < STOP_CLEARANCE_M {
+            let eff_r = (r - clearance_loss_m).max(0.0);
+            if (-35.0..=35.0).contains(&b.bearing_deg)
+                && (r < STOP_CLEARANCE_M || eff_r < MIN_EFFECTIVE_RANGE_M)
+            {
                 return true;
             }
             if b.bearing_deg.abs() <= 95.0 {
                 let (sin, cos) = b.bearing_deg.to_radians().sin_cos();
                 let ox = r * sin;
-                let oy = r * cos + SCANNER_FORWARD_OFFSET_M;
-                if oy > 0.0 && ox.abs() < SWEPT_SHOULDER_RADIUS_M {
+                let oy_eff = r * cos + SCANNER_FORWARD_OFFSET_M - clearance_loss_m;
+                if oy_eff > -0.02 && ox.abs() < SWEPT_SHOULDER_RADIUS_M {
                     let chord = (SWEPT_SHOULDER_RADIUS_M * SWEPT_SHOULDER_RADIUS_M - ox * ox)
                         .max(0.0)
                         .sqrt();
-                    if oy - chord < SWEPT_FORWARD_MARGIN_M {
+                    if oy_eff - chord < SWEPT_FORWARD_MARGIN_M {
                         return true;
                     }
                 }
@@ -115,7 +143,12 @@ pub fn supervise(
             .bins
             .iter()
             .filter(|b| b.bearing_deg.abs() >= 145.0)
-            .any(|b| b.range_m.is_some_and(|r| r < STOP_CLEARANCE_M));
+            .any(|b| {
+                b.range_m.is_some_and(|r| {
+                    let eff_r = (r - clearance_loss_m).max(0.0);
+                    r < STOP_CLEARANCE_M || eff_r < MIN_EFFECTIVE_RANGE_M
+                })
+            });
         if rear_blocked {
             return pivot_only(ReflexVeto::ReverseObstacle);
         }
@@ -183,5 +216,21 @@ mod tests {
         let rev = supervise(-0.25, -0.25, Some(&obs), 0.02);
         assert_eq!(rev.veto, Some(ReflexVeto::InsufficientReverseCoverage));
         assert_eq!((rev.left_mps, rev.right_mps), (0.0, 0.0));
+    }
+
+    #[test]
+    fn stops_before_wall_when_scans_drop_starting_at_211mm_and_038_mps() {
+        let mount = Mount::mouse();
+        let obs = PolarObservation::from_scan(Pose::default(), &mount, &uniform_scan(211), None);
+
+        // Immediately at t=0, 211 mm with 0.38 m/s has enough braking margin to start moving.
+        let t0 = supervise_with_motion(0.38, 0.38, Some(&obs), 0.0, 0.0);
+        assert_eq!(t0.veto, None);
+
+        // After advancing 60 mm during dropped scans (well under 350 ms freshness limit),
+        // remaining clearance must trigger ForwardObstacle before the 124 mm nose gap closes.
+        let t160 = supervise_with_motion(0.38, 0.38, Some(&obs), 0.16, 0.06);
+        assert_eq!(t160.veto, Some(ReflexVeto::ForwardObstacle));
+        assert_eq!((t160.left_mps, t160.right_mps), (0.0, 0.0));
     }
 }

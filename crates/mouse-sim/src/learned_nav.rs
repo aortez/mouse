@@ -136,11 +136,9 @@ impl NavNet {
         [v_norm, w_norm]
     }
 
-    /// Compute Reflex-supervised differential-drive wheel commands toward a viewpoint.
-    /// During transit (`dist_final > 0.055 m`), all steering and obstacle-avoidance commands
-    /// come strictly from the 111-float ego-centric neural network; once arrived at the
-    /// viewpoint position, Mouse settles onto `final_heading_deg` before returning `None`.
-    pub fn drive_toward_view(
+    /// Compute raw (unsupervised) differential-drive wheel commands toward a viewpoint so
+    /// `ExperimentRuntime` can apply a single authoritative `reflex::supervise_with_motion` gate.
+    pub fn drive_toward_view_raw(
         &self,
         pose: Pose,
         polar: &PolarObservation,
@@ -160,7 +158,22 @@ impl NavNet {
 
         let features = polar.to_features();
         let raw = self.forward(&features);
-        let (left_mps, right_mps) = Self::raw_to_wheels(raw);
+        Some(Self::raw_to_wheels(raw))
+    }
+
+    /// Compute Reflex-supervised differential-drive wheel commands toward a viewpoint.
+    /// During transit (`dist_final > 0.055 m`), all steering and obstacle-avoidance commands
+    /// come strictly from the 111-float ego-centric neural network; once arrived at the
+    /// viewpoint position, Mouse settles onto `final_heading_deg` before returning `None`.
+    pub fn drive_toward_view(
+        &self,
+        pose: Pose,
+        polar: &PolarObservation,
+        final_goal: (f64, f64),
+        final_heading_deg: f64,
+    ) -> Option<(f64, f64)> {
+        let (left_mps, right_mps) =
+            self.drive_toward_view_raw(pose, polar, final_goal, final_heading_deg)?;
         let supervised = reflex::supervise(left_mps, right_mps, Some(polar), 0.0);
         Some((supervised.left_mps, supervised.right_mps))
     }

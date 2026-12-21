@@ -7,7 +7,8 @@ use mouse_sim::{
     occupancy::{DEFAULT_CELL_M, Mount, OccupancyGrid, Pose},
     patrol::{DynamicRoom, RoomLayout},
     runtime::{
-        ExperimentRuntime, NavControllerKind, RuntimeCommand, RuntimeConfig, score_against_room,
+        ExperimentRuntime, GoalOutcome, NavControllerKind, RuntimeCommand, RuntimeConfig,
+        score_against_room,
     },
 };
 
@@ -331,7 +332,6 @@ fn run_stations_benchmark(opts: &Options, layout: RoomLayout, mount: &Mount, sta
 }
 
 fn run_drive_benchmark(opts: &Options, layout: RoomLayout, mount: &Mount, start: Pose) {
-    const MAX_LEG_TICKS: u64 = 900; // 18.0 s per leg safeguard
     let controllers: &[NavControllerKind] = match opts.controller {
         ControllerChoice::Scripted => &[NavControllerKind::Scripted],
         ControllerChoice::Learned => &[NavControllerKind::Learned],
@@ -346,8 +346,15 @@ fn run_drive_benchmark(opts: &Options, layout: RoomLayout, mount: &Mount, start:
         ] {
             println!("\nPolicy: {name} · Controller: {}", controller.label());
             println!(
-                "{:<7}{:<16}{:<24}{:<10}{:<9}{:<13}{:<13}True floor",
-                "Leg", "Action", "Pose (x, y, deg)", "Driven", "Turned", "Predicted", "True gain"
+                "{:<7}{:<16}{:<24}{:<9}{:<8}{:<11}{:<11}{:<11}True floor",
+                "Leg",
+                "Action",
+                "Pose (x, y, deg)",
+                "Driven",
+                "Turned",
+                "Predicted",
+                "True gain",
+                "Outcome"
             );
             let mut rt = ExperimentRuntime::new(RuntimeConfig {
                 room: DynamicRoom::from_layout(layout),
@@ -360,7 +367,7 @@ fn run_drive_benchmark(opts: &Options, layout: RoomLayout, mount: &Mount, start:
             });
             let s0_truth = rt.score();
             println!(
-                "{:<7}{:<16}{:<24}{:<10}{:<9}{:<13}{:<13}{:5.1}% ({:.2} m²)",
+                "{:<7}{:<16}{:<24}{:<9}{:<8}{:<11}{:<11}{:<11}{:5.1}% ({:.2} m²)",
                 "Start",
                 "Initial scan",
                 format!(
@@ -371,10 +378,14 @@ fn run_drive_benchmark(opts: &Options, layout: RoomLayout, mount: &Mount, start:
                 "0°",
                 "-",
                 "-",
+                "-",
                 s0_truth.free_coverage_ratio * 100.0,
                 s0_truth.true_free_m2,
             );
 
+            let mut failed_goals: Vec<(f64, f64)> = Vec::new();
+            let mut arrived_legs = 0usize;
+            let mut non_arrived_legs = 0usize;
             for leg in 1..=opts.stops {
                 if opts
                     .budget_m
@@ -382,22 +393,25 @@ fn run_drive_benchmark(opts: &Options, layout: RoomLayout, mount: &Mount, start:
                 {
                     break;
                 }
-                let Some(choice) = rt.candidates().into_iter().next() else {
+                let Some(choice) = rt.candidates().into_iter().find(|cand| {
+                    !failed_goals
+                        .iter()
+                        .any(|&(fx, fy)| (cand.pose.x_m - fx).hypot(cand.pose.y_m - fy) < 0.35)
+                }) else {
                     break;
                 };
                 let prev_snap = rt.snapshot();
                 let prev_truth = rt.score();
 
                 rt.execute(RuntimeCommand::DispatchGoal(choice.clone()));
-                for _ in 0..MAX_LEG_TICKS {
-                    if !rt.snapshot().has_active_goal {
-                        break;
-                    }
+                let mut hit_budget = false;
+                while rt.snapshot().has_active_goal {
                     if opts
                         .budget_m
                         .is_some_and(|b| rt.snapshot().actual_travel_m >= b)
                     {
                         rt.execute(RuntimeCommand::CancelGoal);
+                        hit_budget = true;
                         break;
                     }
                     rt.step_ticks(1);
@@ -405,11 +419,23 @@ fn run_drive_benchmark(opts: &Options, layout: RoomLayout, mount: &Mount, start:
 
                 let snap = rt.snapshot();
                 let truth = rt.score();
+                let outcome = snap.last_goal_outcome.unwrap_or(GoalOutcome::Cancelled);
+                let outcome_label = if hit_budget {
+                    "Budget"
+                } else {
+                    outcome.label()
+                };
+                if outcome == GoalOutcome::Arrived {
+                    arrived_legs += 1;
+                } else if !hit_budget {
+                    non_arrived_legs += 1;
+                    failed_goals.push((choice.pose.x_m, choice.pose.y_m));
+                }
                 let leg_travel = (snap.actual_travel_m - prev_snap.actual_travel_m).max(0.0);
                 let leg_turn = (snap.actual_turn_deg - prev_snap.actual_turn_deg).max(0.0);
                 let true_gain = (truth.true_free_m2 - prev_truth.true_free_m2).max(0.0);
                 println!(
-                    "{:<7}{:<16}{:<24}{:<10}{:<9}{:<13}{:<13}{:5.1}% ({:.2} m²)",
+                    "{:<7}{:<16}{:<24}{:<9}{:<8}{:<11}{:<11}{:<11}{:5.1}% ({:.2} m²)",
                     format!("#{leg} {}", choice.id),
                     choice.kind,
                     format!(
@@ -420,6 +446,7 @@ fn run_drive_benchmark(opts: &Options, layout: RoomLayout, mount: &Mount, start:
                     format!("{leg_turn:.0}°"),
                     format!("+{:.2} m²", choice.predicted_unknown_m2),
                     format!("+{true_gain:.2} m²"),
+                    outcome_label,
                     truth.free_coverage_ratio * 100.0,
                     truth.true_free_m2,
                 );
@@ -428,7 +455,7 @@ fn run_drive_benchmark(opts: &Options, layout: RoomLayout, mount: &Mount, start:
             let snap = rt.snapshot();
             let truth = rt.score();
             println!(
-                "Summary: {:.1}% true floor ({:.2} m²) · {:.1}% wall recall · {} false-free · {} contacts · {:.1} s · {:.2} m driven · {:.0}° turned",
+                "Summary: {:.1}% true floor ({:.2} m²) · {:.1}% wall recall · {} false-free · {} contacts · {arrived_legs} arrived / {non_arrived_legs} stalled-or-blocked · {:.1} s · {:.2} m driven · {:.0}° turned",
                 truth.free_coverage_ratio * 100.0,
                 truth.true_free_m2,
                 truth.wall_recall_ratio * 100.0,

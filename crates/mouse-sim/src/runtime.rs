@@ -12,14 +12,39 @@ use crate::occupancy::{
     CellCounts, CellState, DEFAULT_CELL_M, IntegrateStats, Mount, OccupancyGrid, Pose,
 };
 use crate::patrol::{DynamicRoom, RoomLayout, SCAN_DT_S};
-use crate::polar::{PolarObservation, drive_toward_view};
-use crate::reflex::{MAX_SCAN_AGE_S, ReflexVeto, supervise};
+use crate::polar::{PolarObservation, drive_toward_view_raw};
+use crate::reflex::{MAX_SCAN_AGE_S, ReflexVeto, supervise_with_motion};
 
 /// Fixed 50 Hz physics & control quantum (`5 * 0.02 s = 0.10 s = SCAN_DT_S`).
 pub const FIXED_STEP_S: f64 = 0.02;
 const SCAN_TICKS: u64 = 5;
 const MAX_SERIES_LEN: usize = 600;
-const STALL_REPLAN_TICKS: u32 = 15;
+const BLOCKED_GOAL_TICKS: u32 = 35; // 0.70 s continuously vetoed with fresh scans
+const NO_PROGRESS_STALL_TICKS: u32 = 140; // 2.80 s without spatial or angular progress
+const MAX_GOAL_TICKS: u32 = 750; // 15.0 s hard per-goal timeout
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoalOutcome {
+    InProgress,
+    Arrived,
+    Blocked,
+    Stalled,
+    TimedOut,
+    Cancelled,
+}
+
+impl GoalOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::InProgress => "InProgress",
+            Self::Arrived => "Arrived",
+            Self::Blocked => "Blocked",
+            Self::Stalled => "Stalled",
+            Self::TimedOut => "TimedOut",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum NavControllerKind {
@@ -117,9 +142,11 @@ pub struct RuntimeSnapshot {
     pub policy: ExplorePolicy,
     pub controller: NavControllerKind,
     pub has_active_goal: bool,
+    pub last_goal_outcome: Option<GoalOutcome>,
     pub completed_goals: usize,
     pub actual_travel_m: f64,
     pub actual_turn_deg: f64,
+    pub travel_since_scan_m: f64,
     pub wall_contacts: u64,
     pub last_commanded_wheels: (f64, f64),
     pub last_veto: Option<ReflexVeto>,
@@ -196,10 +223,17 @@ struct RuntimeState {
     manual_wheels: (f64, f64),
     active_goal: Option<CandidateView>,
     waypoint_idx: usize,
-    goal_stall_ticks: u32,
+    goal_elapsed_ticks: u32,
+    goal_blocked_ticks: u32,
+    goal_no_progress_ticks: u32,
+    goal_best_dist_m: f64,
+    goal_best_yaw_err_deg: f64,
+    last_goal_outcome: Option<GoalOutcome>,
+    failed_goals: Vec<(f64, f64)>,
     completed_goals: usize,
     actual_travel_m: f64,
     actual_turn_deg: f64,
+    travel_since_scan_m: f64,
     wall_contacts: u64,
     last_commanded_wheels: (f64, f64),
     last_veto: Option<ReflexVeto>,
@@ -248,10 +282,17 @@ impl ExperimentRuntime {
                 manual_wheels: (0.0, 0.0),
                 active_goal: None,
                 waypoint_idx: 0,
-                goal_stall_ticks: 0,
+                goal_elapsed_ticks: 0,
+                goal_blocked_ticks: 0,
+                goal_no_progress_ticks: 0,
+                goal_best_dist_m: 0.0,
+                goal_best_yaw_err_deg: 0.0,
+                last_goal_outcome: None,
+                failed_goals: Vec::new(),
                 completed_goals: 0,
                 actual_travel_m: 0.0,
                 actual_turn_deg: 0.0,
+                travel_since_scan_m: 0.0,
                 wall_contacts: 0,
                 last_commanded_wheels: (0.0, 0.0),
                 last_veto: None,
@@ -304,9 +345,11 @@ impl ExperimentRuntime {
             policy: self.state.policy,
             controller: self.state.controller,
             has_active_goal: self.state.active_goal.is_some(),
+            last_goal_outcome: self.state.last_goal_outcome,
             completed_goals: self.state.completed_goals,
             actual_travel_m: self.state.actual_travel_m,
             actual_turn_deg: self.state.actual_turn_deg,
+            travel_since_scan_m: self.state.travel_since_scan_m,
             wall_contacts: self.state.wall_contacts,
             last_commanded_wheels: self.state.last_commanded_wheels,
             last_veto: self.state.last_veto,
@@ -418,8 +461,9 @@ impl ExperimentRuntime {
                 self.state.manual_wheels = (left_mps, right_mps);
                 if moving {
                     self.state.auto_explore = false;
-                    self.state.active_goal = None;
-                    self.state.goal_stall_ticks = 0;
+                    if self.state.active_goal.is_some() {
+                        self.finish_goal(GoalOutcome::Cancelled, false);
+                    }
                 }
             }
             RuntimeCommand::TriggerSingleScan { advance_time_s } => {
@@ -433,9 +477,10 @@ impl ExperimentRuntime {
             }
             RuntimeCommand::SetAutoExplore(enabled) => {
                 self.state.auto_explore = enabled;
-                if !enabled {
-                    self.state.active_goal = None;
-                    self.state.goal_stall_ticks = 0;
+                if enabled {
+                    self.state.failed_goals.clear();
+                } else if self.state.active_goal.is_some() {
+                    self.finish_goal(GoalOutcome::Cancelled, false);
                 }
             }
             RuntimeCommand::SetPolicy(policy) => {
@@ -445,20 +490,20 @@ impl ExperimentRuntime {
                 self.state.controller = controller;
             }
             RuntimeCommand::DispatchGoal(goal) => {
-                self.state.active_goal = Some(goal);
-                self.state.waypoint_idx = 0;
-                self.state.goal_stall_ticks = 0;
+                self.start_goal(goal);
             }
             RuntimeCommand::CancelGoal => {
-                self.state.active_goal = None;
-                self.state.waypoint_idx = 0;
-                self.state.goal_stall_ticks = 0;
+                if self.state.active_goal.is_some() {
+                    self.finish_goal(GoalOutcome::Cancelled, false);
+                }
             }
             RuntimeCommand::SetMovableBoxPresent(present) => {
                 self.state.room.movable_box_present = present;
+                self.state.failed_goals.clear();
             }
             RuntimeCommand::SetMovableBoxCenter { x_m, y_m } => {
                 self.state.room.set_movable_box_center(x_m, y_m);
+                self.state.failed_goals.clear();
             }
             RuntimeCommand::SetEstimatedMount(mount) => {
                 self.state.estimated_mount = mount;
@@ -508,15 +553,48 @@ impl ExperimentRuntime {
         self.state.manual_wheels = (0.0, 0.0);
         self.state.active_goal = None;
         self.state.waypoint_idx = 0;
-        self.state.goal_stall_ticks = 0;
+        self.state.goal_elapsed_ticks = 0;
+        self.state.goal_blocked_ticks = 0;
+        self.state.goal_no_progress_ticks = 0;
+        self.state.goal_best_dist_m = 0.0;
+        self.state.goal_best_yaw_err_deg = 0.0;
+        self.state.last_goal_outcome = None;
+        self.state.failed_goals.clear();
         self.state.completed_goals = 0;
         self.state.actual_travel_m = 0.0;
         self.state.actual_turn_deg = 0.0;
+        self.state.travel_since_scan_m = 0.0;
         self.state.wall_contacts = 0;
         self.state.last_commanded_wheels = (0.0, 0.0);
         self.state.last_veto = None;
         self.state.overrides = overrides;
         self.capture_scan();
+    }
+
+    fn start_goal(&mut self, goal: CandidateView) {
+        self.state.goal_best_dist_m =
+            (goal.pose.x_m - self.state.pose.x_m).hypot(goal.pose.y_m - self.state.pose.y_m);
+        self.state.goal_best_yaw_err_deg =
+            bearing_deg(goal.pose.heading_deg, self.state.pose.heading_deg).abs();
+        self.state.goal_elapsed_ticks = 0;
+        self.state.goal_blocked_ticks = 0;
+        self.state.goal_no_progress_ticks = 0;
+        self.state.waypoint_idx = 0;
+        self.state.active_goal = Some(goal);
+        self.state.last_goal_outcome = Some(GoalOutcome::InProgress);
+    }
+
+    fn finish_goal(&mut self, outcome: GoalOutcome, record_failure: bool) {
+        if let Some(goal) = self.state.active_goal.take()
+            && record_failure
+        {
+            self.state.failed_goals.push((goal.pose.x_m, goal.pose.y_m));
+        }
+        self.state.waypoint_idx = 0;
+        self.state.goal_elapsed_ticks = 0;
+        self.state.goal_blocked_ticks = 0;
+        self.state.goal_no_progress_ticks = 0;
+        self.state.last_goal_outcome = Some(outcome);
     }
 
     /// True if the runtime has continuous scanning, manual input, or autonomous goals active.
@@ -559,10 +637,15 @@ impl ExperimentRuntime {
 
         if !manual_moving && self.state.auto_explore && self.state.active_goal.is_none() {
             let views = self.candidates();
-            if let Some(first) = views.into_iter().next() {
-                self.state.active_goal = Some(first);
-                self.state.waypoint_idx = 0;
-                self.state.goal_stall_ticks = 0;
+            let next = views.into_iter().find(|cand| {
+                !self
+                    .state
+                    .failed_goals
+                    .iter()
+                    .any(|&(fx, fy)| (cand.pose.x_m - fx).hypot(cand.pose.y_m - fy) < 0.35)
+            });
+            if let Some(first) = next {
+                self.start_goal(first);
             } else {
                 self.state.auto_explore = false;
             }
@@ -584,15 +667,17 @@ impl ExperimentRuntime {
                 .copied()
                 .unwrap_or((goal.pose.x_m, goal.pose.y_m));
             let polar = self.polar_observation(Some(next_wp));
+            // Request unsupervised wheel speeds so `ExperimentRuntime` is the single Reflex choke
+            // point and never loses the obstacle veto behind a double supervision pass.
             let nav_cmd = match self.state.controller {
-                NavControllerKind::Scripted => drive_toward_view(
+                NavControllerKind::Scripted => drive_toward_view_raw(
                     self.state.pose,
                     &polar,
                     next_wp,
                     (goal.pose.x_m, goal.pose.y_m),
                     goal.pose.heading_deg,
                 ),
-                NavControllerKind::Learned => self.nav_net.drive_toward_view(
+                NavControllerKind::Learned => self.nav_net.drive_toward_view_raw(
                     self.state.pose,
                     &polar,
                     (goal.pose.x_m, goal.pose.y_m),
@@ -602,13 +687,12 @@ impl ExperimentRuntime {
             match nav_cmd {
                 Some(cmd) => auto_cmd = Some(cmd),
                 None => {
-                    // Arrived at goal viewpoint: advance clock slightly if needed and settle-scan.
+                    // Arrived at goal viewpoint: settle-scan. Keep prior failed goals blacklisted
+                    // until the environment clears an obstacle or exploration is restarted.
                     self.state.sim_time_s += SCAN_DT_S;
                     self.capture_scan();
                     self.state.completed_goals += 1;
-                    self.state.active_goal = None;
-                    self.state.waypoint_idx = 0;
-                    self.state.goal_stall_ticks = 0;
+                    self.finish_goal(GoalOutcome::Arrived, false);
                 }
             }
         }
@@ -621,11 +705,12 @@ impl ExperimentRuntime {
 
         let scan_age_s = self.scan_age_s();
         let reflex_polar = self.polar_observation(None);
-        let supervised = supervise(
+        let supervised = supervise_with_motion(
             desired_l,
             desired_r,
             (!self.state.last_samples.is_empty()).then_some(&reflex_polar),
             scan_age_s,
+            self.state.travel_since_scan_m,
         );
         self.state.last_veto = supervised.veto;
         self.state.last_commanded_wheels = (supervised.left_mps, supervised.right_mps);
@@ -639,22 +724,66 @@ impl ExperimentRuntime {
                 supervised.right_mps,
                 FIXED_STEP_S,
             );
-            self.state.actual_travel_m +=
-                (next_pose.x_m - prev.x_m).hypot(next_pose.y_m - prev.y_m);
+            let step_dist = (next_pose.x_m - prev.x_m).hypot(next_pose.y_m - prev.y_m);
+            self.state.actual_travel_m += step_dist;
+            self.state.travel_since_scan_m += step_dist;
             self.state.actual_turn_deg +=
                 bearing_deg(next_pose.heading_deg, prev.heading_deg).abs();
             if contact {
                 self.state.wall_contacts += 1;
             }
             self.state.pose = next_pose;
-            self.state.goal_stall_ticks = 0;
-        } else if self.state.active_goal.is_some() && scan_age_s <= MAX_SCAN_AGE_S {
-            // Replan if a newly observed obstacle blocks the active route while scans are fresh.
-            self.state.goal_stall_ticks += 1;
-            if self.state.goal_stall_ticks >= STALL_REPLAN_TICKS {
-                self.state.active_goal = None;
-                self.state.waypoint_idx = 0;
-                self.state.goal_stall_ticks = 0;
+        }
+
+        // Monitor true spatial/angular goal progress (never treating in-place oscillation as progress).
+        if let Some(goal) = self.state.active_goal.clone() {
+            self.state.goal_elapsed_ticks += 1;
+
+            let dist =
+                (goal.pose.x_m - self.state.pose.x_m).hypot(goal.pose.y_m - self.state.pose.y_m);
+            let yaw_err = bearing_deg(goal.pose.heading_deg, self.state.pose.heading_deg).abs();
+
+            let made_progress = if dist > 0.055 {
+                if dist + 0.02 < self.state.goal_best_dist_m {
+                    self.state.goal_best_dist_m = dist;
+                    true
+                } else {
+                    false
+                }
+            } else if yaw_err + 2.0 < self.state.goal_best_yaw_err_deg {
+                self.state.goal_best_yaw_err_deg = yaw_err;
+                true
+            } else {
+                false
+            };
+
+            if made_progress {
+                self.state.goal_no_progress_ticks = 0;
+            } else {
+                self.state.goal_no_progress_ticks += 1;
+            }
+
+            let obstacle_veto = matches!(
+                supervised.veto,
+                Some(
+                    ReflexVeto::ForwardObstacle
+                        | ReflexVeto::ReverseObstacle
+                        | ReflexVeto::InsufficientForwardCoverage
+                        | ReflexVeto::InsufficientReverseCoverage
+                )
+            );
+            if obstacle_veto && scan_age_s <= MAX_SCAN_AGE_S {
+                self.state.goal_blocked_ticks += 1;
+            } else {
+                self.state.goal_blocked_ticks = 0;
+            }
+
+            if self.state.goal_blocked_ticks >= BLOCKED_GOAL_TICKS {
+                self.finish_goal(GoalOutcome::Blocked, true);
+            } else if self.state.goal_no_progress_ticks >= NO_PROGRESS_STALL_TICKS {
+                self.finish_goal(GoalOutcome::Stalled, true);
+            } else if self.state.goal_elapsed_ticks >= MAX_GOAL_TICKS {
+                self.finish_goal(GoalOutcome::TimedOut, true);
             }
         }
 
@@ -727,6 +856,7 @@ impl ExperimentRuntime {
         self.state.frontiers = self.state.grid.frontiers();
         self.state.last_samples = samples;
         self.state.last_scan_time_s = Some(self.state.sim_time_s);
+        self.state.travel_since_scan_m = 0.0;
 
         if self.state.trail.last().is_none_or(|p| {
             (p.x_m - self.state.pose.x_m).hypot(p.y_m - self.state.pose.y_m) > 0.02
@@ -1053,5 +1183,95 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn reflex_stops_before_wall_when_three_scans_drop_from_211mm_at_038_mps() {
+        // Place Mouse facing the north wall (y = 1.60) with scanner at y = 1.60 - 0.211 = 1.389 m
+        // (chassis y = 1.389 - 0.058 = 1.331 m, 124 mm chassis-nose clearance).
+        let mut cfg = RuntimeConfig::for_layout(RoomLayout::TwoBoxes);
+        cfg.start_pose = Pose {
+            x_m: -0.90,
+            y_m: 1.331,
+            heading_deg: 0.0,
+        };
+        let mut rt = ExperimentRuntime::new(cfg);
+        let ahead_m = rt.polar_observation(None).bins[0]
+            .range_m
+            .expect("valid initial wall return");
+        assert!(
+            (ahead_m - 0.211).abs() < 0.005,
+            "expected ~211 mm initial forward clearance, got {:.1} mm",
+            ahead_m * 1000.0
+        );
+
+        // Drop the next 3 scans (scan_seq 2, 3, 4) while commanding 0.38 m/s forward.
+        for seq in 2..=4 {
+            rt.execute(RuntimeCommand::AddSensorOverride(
+                SensorOverride::DropScan { scan_seq: seq },
+            ));
+        }
+        rt.execute(RuntimeCommand::SetManualWheels {
+            left_mps: 0.38,
+            right_mps: 0.38,
+        });
+        let mut saw_forward_obstacle = false;
+        for _ in 0..20 {
+            rt.step_ticks(1);
+            if rt.snapshot().last_veto == Some(ReflexVeto::ForwardObstacle) {
+                saw_forward_obstacle = true;
+            }
+        }
+        let snap = rt.snapshot();
+        assert_eq!(
+            snap.wall_contacts, 0,
+            "motion-aware Reflex must stop before contacting the wall during 3 dropped scans"
+        );
+        assert!(
+            saw_forward_obstacle,
+            "expected ForwardObstacle veto before stale timeout, last_veto={:?}",
+            snap.last_veto
+        );
+    }
+
+    #[test]
+    fn learned_controller_on_two_rooms_terminates_cleanly_without_oscillating_indefinitely() {
+        let mut rt = ExperimentRuntime::new(RuntimeConfig {
+            controller: NavControllerKind::Learned,
+            policy: ExplorePolicy::Geometry,
+            ..RuntimeConfig::for_layout(RoomLayout::TwoRooms)
+        });
+        rt.execute(RuntimeCommand::SetAutoExplore(true));
+        // Simulate up to 60 s (3000 ticks); auto-explore must finish cleanly rather than spinning forever.
+        let mut finished_at_s = None;
+        for _ in 0..3000 {
+            rt.step_ticks(1);
+            let snap = rt.snapshot();
+            if !snap.auto_explore && !snap.has_active_goal {
+                finished_at_s = Some(snap.sim_time_s);
+                break;
+            }
+        }
+        let snap = rt.snapshot();
+        let score = rt.score();
+        assert!(
+            finished_at_s.is_some(),
+            "Learned controller on Two Rooms stayed active at 60 s (travel={:.2}m turn={:.0}° outcome={:?})",
+            snap.actual_travel_m,
+            snap.actual_turn_deg,
+            snap.last_goal_outcome
+        );
+        assert_eq!(snap.wall_contacts, 0);
+        assert_eq!(score.false_free_obstacles, 0);
+        assert!(
+            score.free_coverage_ratio >= 0.93,
+            "expected >= 93% coverage on Two Rooms, got {:.1}%",
+            score.free_coverage_ratio * 100.0
+        );
+        assert!(
+            snap.actual_turn_deg < 1100.0,
+            "excessive oscillation turning {:.0}° on Two Rooms",
+            snap.actual_turn_deg
+        );
     }
 }
