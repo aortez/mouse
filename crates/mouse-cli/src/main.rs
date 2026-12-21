@@ -6,6 +6,7 @@ mod lidar;
 mod map;
 mod motion;
 mod report;
+mod step;
 mod stress;
 mod supervisor;
 mod train_nav;
@@ -37,6 +38,9 @@ const HELP: &str = "Usage: mouse gym one-more-scan
        mouse gym watchdog --recording FILE.ndjson [--json]
        mouse gym supervisor [--recording TRIAL_DIR] [--json]
        mouse gym supervisor --recording TRIAL_DIR [--recording TRIAL_DIR ...] --html
+       mouse gym step [--layout two-boxes|two-rooms|l-corridor|slalom|crossroads]
+                      [--scenario nominal|sensor-noise|drive-bias|sim-to-real]
+                      [--move forward:M|pivot:DEG]... [--steps N] [--no-align] [--json]
 
 One More Scan compares three stations in four cardboard layouts.
 Two Boxes compares simulated or raw LD19 readings with the measured box faces.
@@ -51,6 +55,7 @@ Gimbal Timing compares telemetry and serial echoes with gimbal polling on, off a
 Bench Stop checks the recorded wheel response to one pulse and an explicit stop.
 Watchdog checks whether the wheels settled before any backup stop, with and without serial traffic.
 Supervisor tests local stop rules under a virtual clock with no hardware access.
+Step executes bounded supervised single-step moves (forward <= 0.25 m, pivot <= 90°) with 2D scan-to-map alignment.
 Scan numbers start at 1. Use --html to write a standalone viewer to stdout.";
 
 fn main() -> ExitCode {
@@ -83,6 +88,12 @@ fn main() -> ExitCode {
         }
         [cmd, gym, rest @ ..] if cmd == "gym" && gym == "stress" => {
             if let Err(message) = stress::run(rest) {
+                eprintln!("{message}\n\n{HELP}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, gym, rest @ ..] if cmd == "gym" && gym == "step" => {
+            if let Err(message) = step::run(rest) {
                 eprintln!("{message}\n\n{HELP}");
                 return ExitCode::from(2);
             }

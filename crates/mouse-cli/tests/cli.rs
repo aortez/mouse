@@ -414,3 +414,52 @@ fn align_recovers_pose_in_simulation_and_rejects_single_station() {
         .unwrap();
     assert_eq!(bad.status.code(), Some(2));
 }
+
+#[test]
+fn step_executes_supervised_moves_and_scan_alignment_controls_drift() {
+    let aligned = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args([
+            "gym",
+            "step",
+            "--layout",
+            "two-boxes",
+            "--scenario",
+            "drive-bias",
+            "--move",
+            "pivot:85",
+            "--move",
+            "forward:0.20",
+            "--move",
+            "forward:0.20",
+            "--move",
+            "pivot:-45",
+            "--move",
+            "forward:0.20",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        aligned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&aligned.stderr)
+    );
+    let a: serde_json::Value = serde_json::from_slice(&aligned.stdout).unwrap();
+    assert_eq!(a["wall_contacts"], 0);
+    assert_eq!(a["steps_run"], 5);
+    assert!(
+        a["final_pose_err_mm"].as_f64().unwrap() < 45.0,
+        "expected tight aligned pose error, got {a}"
+    );
+    assert!(
+        a["final_pose_err_deg"].as_f64().unwrap() < 2.5,
+        "expected tight aligned yaw error, got {a}"
+    );
+
+    // Out-of-bounds single-step move must be rejected with exit code 2.
+    let bad = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args(["gym", "step", "--move", "forward:0.50"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+}

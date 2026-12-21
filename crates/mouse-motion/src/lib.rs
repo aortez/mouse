@@ -2,6 +2,7 @@
 //! No sockets, devices, timers, sleeping or motor writes in the decision path.
 
 mod feedback;
+pub mod step;
 
 use serde::{Deserialize, Serialize};
 

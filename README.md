@@ -142,7 +142,13 @@ cargo run --locked -- gym supervisor --json
 mkdir -p work
 cargo run --locked -- gym supervisor --recording recordings/RUN/release \
   --recording recordings/RUN/death --html > work/stops.html
+# Run bounded supervised single-step moves with 2D scan-to-map alignment
+cargo run --release --locked -- gym step --layout two-boxes --scenario drive-bias --steps 10
 ```
+
+[Supervised single-step moves](docs/step-moves.md) extend the deadman-lease
+supervisor to discrete `forward <= 0.25 m` and `pivot <= 90°` primitives with
+LiDAR clearance gating and post-step pose alignment.
 
 A flagged recording still produces a report and returns exit code 1. The
 viewer shows the stop writes, reported wheel speeds and raw gyro readings.
