@@ -22,3 +22,4 @@ jobs:
         run: |
           cargo build --locked -p mouse-motion
           python3 -B scripts/test-motion-guard.py target/debug/mouse-motion
+          python3 -B scripts/test-step-guard.py target/debug/mouse-motion
