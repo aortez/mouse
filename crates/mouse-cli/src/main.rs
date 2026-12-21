@@ -5,6 +5,7 @@ mod lidar;
 mod map;
 mod motion;
 mod report;
+mod stress;
 mod supervisor;
 mod train_nav;
 
@@ -21,6 +22,10 @@ const HELP: &str = "Usage: mouse gym one-more-scan
                          [--mode both|stations|drive] [--controller scripted|learned|both]
                          [--stops N] [--budget-m N]
        mouse gym explore --station FILE[@X,Y,DEG]...
+       mouse gym stress [--scenario nominal|sensor-noise|latency-100ms|latency-200ms|drive-bias|miscalibrated|sim-to-real|all]
+                        [--layout two-boxes|two-rooms|l-corridor|slalom|crossroads|all]
+                        [--controller scripted|learned|both] [--policy geometry|nearest]
+                        [--seeds N] [--time-s N] [--detail] [--json]
        mouse gym train-nav [--seed N] [--epochs N] [--dagger-rounds N] [--write-weights PATH]
        mouse gym motion-baseline --recording FILE.ndjson [--json]
        mouse gym gimbal-timing --recording FILE.ndjson [--json]
@@ -34,6 +39,7 @@ Two Boxes compares simulated or raw LD19 readings with the measured box faces.
 Wall fits a ±10° wall sector and can compare against an earlier capture or turn.
 Map fuses simulated or recorded stations into a 2D occupancy grid.
 Explore ranks frontier viewpoints and compares Geometry vs Nearest policies across layouts and controllers.
+Stress tests Scripted vs Learned navigation under noise, dropouts, latency, drive bias, and calibration errors.
 Train Nav trains the 111-float ego-centric polar MLP navigation controller via multi-layout DAgger.
 Motion Baseline checks a parked rover's recorded wheel, gyro and sensor timing data.
 Gimbal Timing compares telemetry and serial echoes with gimbal polling on, off and restored.
@@ -60,6 +66,12 @@ fn main() -> ExitCode {
         }
         [cmd, gym, rest @ ..] if cmd == "gym" && gym == "explore" => {
             if let Err(message) = explore::run(rest) {
+                eprintln!("{message}\n\n{HELP}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, gym, rest @ ..] if cmd == "gym" && gym == "stress" => {
+            if let Err(message) = stress::run(rest) {
                 eprintln!("{message}\n\n{HELP}");
                 return ExitCode::from(2);
             }

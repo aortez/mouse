@@ -84,6 +84,8 @@ cargo run --locked -p mouse-desktop -- --session work/session.ndjson
 # Dual exploration benchmark across layouts and controllers (Scripted vs 111-float MLP)
 cargo run --locked -- gym explore
 cargo run --locked -- gym explore --layout two-rooms --mode drive --controller both --stops 4 --budget-m 2.4
+# Sim-to-real robustness stress suite (noise, dropouts, latency, drive bias, miscalibration)
+cargo run --release --locked -- gym stress --layout all --controller both
 # Retrain the pure-Rust 111->32->16->2 polar navigation MLP via multi-layout DAgger
 cargo run --release --locked -- gym train-nav
 ```

@@ -326,3 +326,63 @@ fn supervisor_runs_without_hardware_and_rejects_partial_recordings() {
         assert_eq!(gym(args).status.code(), Some(2));
     }
 }
+
+#[test]
+fn stress_benchmarks_scripted_and_learned_under_sim_to_real_perturbations() {
+    let run = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args([
+            "gym",
+            "stress",
+            "--scenario",
+            "sim-to-real",
+            "--layout",
+            "two-boxes",
+            "--controller",
+            "both",
+            "--seeds",
+            "1",
+            "--time-s",
+            "15",
+            "--detail",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let text = String::from_utf8(run.stdout).unwrap();
+    assert!(
+        text.contains("Sim-to-Real Robustness Stress Suite"),
+        "{text}"
+    );
+    assert!(text.contains("Combined sim-to-real"), "{text}");
+    assert!(text.contains("Scripted"), "{text}");
+    assert!(text.contains("Learned (MLP)"), "{text}");
+
+    let json_run = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args([
+            "gym",
+            "stress",
+            "--scenario",
+            "nominal",
+            "--layout",
+            "crossroads",
+            "--controller",
+            "learned",
+            "--seeds",
+            "1",
+            "--time-s",
+            "12",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(json_run.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&json_run.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["scenario"], "nominal");
+    assert_eq!(rows[0]["layout"], "crossroads");
+    assert_eq!(rows[0]["wall_contacts"], 0);
+}

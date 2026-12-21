@@ -2,6 +2,8 @@
 //! runtime sensor overrides, Mouse's occupancy belief, navigation controller,
 //! and the controller-independent Reflex motion supervisor.
 
+use std::collections::VecDeque;
+
 use rapier2d::prelude::{PointQuery, Segment, Vector};
 
 use crate::comparison::bearing_deg;
@@ -81,6 +83,115 @@ pub struct StepMetrics {
     pub last_scan: IntegrateStats,
 }
 
+/// Deterministic hardware-imperfection model for sim-to-real robustness experiments.
+///
+/// World truth stays physically exact while sensor observations and wheel actuation
+/// experience repeatable seeded perturbations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PerturbationModel {
+    /// Seed for deterministic per-scan and per-tick perturbations.
+    pub seed: u64,
+    /// Additive Gaussian range noise std in metres applied to non-masked hits.
+    pub range_noise_std_m: f64,
+    /// Fraction `[0.0, 1.0)` of non-masked LiDAR rays randomly dropped (`range_mm = 0`).
+    pub ray_dropout_prob: f64,
+    /// Fraction `[0.0, 1.0)` of full 10 Hz scans randomly dropped after the initial scan.
+    pub scan_drop_prob: f64,
+    /// Observation pipeline delay in fixed `20 ms` ticks (e.g. `5` = `100 ms`).
+    pub scan_delay_ticks: u64,
+    /// Multiplicative left wheel gain (`1.0` = nominal).
+    pub left_wheel_scale: f64,
+    /// Multiplicative right wheel gain (`1.0` = nominal).
+    pub right_wheel_scale: f64,
+    /// Additive Gaussian wheel-speed slip std in `m/s` while wheels are moving.
+    pub wheel_slip_std_mps: f64,
+    /// First-order actuator lag time constant in seconds (`0.0` = instantaneous).
+    pub motor_lag_s: f64,
+}
+
+impl Default for PerturbationModel {
+    fn default() -> Self {
+        Self::ideal()
+    }
+}
+
+impl PerturbationModel {
+    pub const fn ideal() -> Self {
+        Self {
+            seed: 1,
+            range_noise_std_m: 0.0,
+            ray_dropout_prob: 0.0,
+            scan_drop_prob: 0.0,
+            scan_delay_ticks: 0,
+            left_wheel_scale: 1.0,
+            right_wheel_scale: 1.0,
+            wheel_slip_std_mps: 0.0,
+            motor_lag_s: 0.0,
+        }
+    }
+
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    pub fn is_stochastic(&self) -> bool {
+        self.range_noise_std_m > 0.0
+            || self.ray_dropout_prob > 0.0
+            || self.scan_drop_prob > 0.0
+            || self.wheel_slip_std_mps > 0.0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SimRng {
+    state: u64,
+}
+
+impl SimRng {
+    fn new(seed: u64) -> Self {
+        let mixed = seed ^ 0x9e37_79b9_7f4a_7c15;
+        Self {
+            state: if mixed == 0 {
+                0xdead_beef_cafe_babe
+            } else {
+                mixed
+            },
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// Uniform in `[0.0, 1.0)`.
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+    }
+
+    /// Standard normal `N(0, 1)` via Box-Muller transform.
+    fn next_normal(&mut self) -> f64 {
+        let u1 = self.next_f64().max(1e-12);
+        let u2 = self.next_f64();
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DelayedScan {
+    deliver_tick: u64,
+    seq: u64,
+    captured_at_s: f64,
+    captured_pose: Pose,
+    captured_travel_m: f64,
+    samples: Vec<Sample>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SensorOverride {
     /// Drop the entire scan at 1-based `scan_seq` (clock advances, no scan arrives).
@@ -148,6 +259,7 @@ pub struct RuntimeSnapshot {
     pub actual_turn_deg: f64,
     pub travel_since_scan_m: f64,
     pub wall_contacts: u64,
+    pub reflex_veto_ticks: u64,
     pub last_commanded_wheels: (f64, f64),
     pub last_veto: Option<ReflexVeto>,
     pub movable_box_present: bool,
@@ -164,6 +276,7 @@ pub struct RuntimeConfig {
     pub live_scanning: bool,
     pub policy: ExplorePolicy,
     pub controller: NavControllerKind,
+    pub perturbation: PerturbationModel,
 }
 
 impl RuntimeConfig {
@@ -188,6 +301,7 @@ impl Default for RuntimeConfig {
             live_scanning: true,
             policy: ExplorePolicy::Geometry,
             controller: NavControllerKind::Scripted,
+            perturbation: PerturbationModel::ideal(),
         }
     }
 }
@@ -237,9 +351,14 @@ struct RuntimeState {
     actual_turn_deg: f64,
     travel_since_scan_m: f64,
     wall_contacts: u64,
+    reflex_veto_ticks: u64,
     last_commanded_wheels: (f64, f64),
+    actual_wheels: (f64, f64),
     last_veto: Option<ReflexVeto>,
     overrides: Vec<SensorOverride>,
+    perturbation: PerturbationModel,
+    rng: SimRng,
+    pending_scans: VecDeque<DelayedScan>,
 }
 
 #[derive(Clone, Debug)]
@@ -296,14 +415,19 @@ impl ExperimentRuntime {
                 actual_turn_deg: 0.0,
                 travel_since_scan_m: 0.0,
                 wall_contacts: 0,
+                reflex_veto_ticks: 0,
                 last_commanded_wheels: (0.0, 0.0),
+                actual_wheels: (0.0, 0.0),
                 last_veto: None,
                 overrides: Vec::new(),
+                perturbation: config.perturbation,
+                rng: SimRng::new(config.perturbation.seed),
+                pending_scans: VecDeque::new(),
             },
             nav_net: NavNet::pretrained(),
             recorded_commands: Vec::new(),
         };
-        rt.capture_scan();
+        rt.capture_scan_inner(true);
         rt
     }
 
@@ -357,6 +481,7 @@ impl ExperimentRuntime {
             actual_turn_deg: self.state.actual_turn_deg,
             travel_since_scan_m: self.state.travel_since_scan_m,
             wall_contacts: self.state.wall_contacts,
+            reflex_veto_ticks: self.state.reflex_veto_ticks,
             last_commanded_wheels: self.state.last_commanded_wheels,
             last_veto: self.state.last_veto,
             movable_box_present: self.state.room.movable_box_present,
@@ -575,10 +700,14 @@ impl ExperimentRuntime {
         self.state.actual_turn_deg = 0.0;
         self.state.travel_since_scan_m = 0.0;
         self.state.wall_contacts = 0;
+        self.state.reflex_veto_ticks = 0;
         self.state.last_commanded_wheels = (0.0, 0.0);
+        self.state.actual_wheels = (0.0, 0.0);
         self.state.last_veto = None;
         self.state.overrides = overrides;
-        self.capture_scan();
+        self.state.rng = SimRng::new(self.state.perturbation.seed);
+        self.state.pending_scans.clear();
+        self.capture_scan_inner(true);
     }
 
     fn start_goal(&mut self, goal: CandidateView) {
@@ -642,6 +771,7 @@ impl ExperimentRuntime {
     }
 
     fn step_single_tick(&mut self) {
+        self.deliver_due_scans();
         let (manual_l, manual_r) = self.state.manual_wheels;
         let manual_moving = manual_l.abs() > 1e-4 || manual_r.abs() > 1e-4;
 
@@ -724,16 +854,48 @@ impl ExperimentRuntime {
         );
         self.state.last_veto = supervised.veto;
         self.state.last_commanded_wheels = (supervised.left_mps, supervised.right_mps);
+        let desired_moving = desired_l.abs() > 1e-4 || desired_r.abs() > 1e-4;
+        if desired_moving && supervised.veto.is_some() {
+            self.state.reflex_veto_ticks += 1;
+        }
 
-        let moving = supervised.left_mps.abs() > 1e-4 || supervised.right_mps.abs() > 1e-4;
+        // Apply simulated actuator asymmetry, first-order motor lag, and wheel slip.
+        let pert = self.state.perturbation;
+        let target_l = supervised.left_mps * pert.left_wheel_scale;
+        let target_r = supervised.right_mps * pert.right_wheel_scale;
+        let (mut actual_l, mut actual_r) = if pert.motor_lag_s > 1e-6 {
+            let alpha = (FIXED_STEP_S / (pert.motor_lag_s + FIXED_STEP_S)).clamp(0.0, 1.0);
+            let nl = self.state.actual_wheels.0 + alpha * (target_l - self.state.actual_wheels.0);
+            let nr = self.state.actual_wheels.1 + alpha * (target_r - self.state.actual_wheels.1);
+            (
+                if target_l == 0.0 && nl.abs() < 1e-4 {
+                    0.0
+                } else {
+                    nl
+                },
+                if target_r == 0.0 && nr.abs() < 1e-4 {
+                    0.0
+                } else {
+                    nr
+                },
+            )
+        } else {
+            (target_l, target_r)
+        };
+        self.state.actual_wheels = (actual_l, actual_r);
+
+        if pert.wheel_slip_std_mps > 0.0 && (actual_l.abs() > 1e-4 || actual_r.abs() > 1e-4) {
+            actual_l += self.state.rng.next_normal() * pert.wheel_slip_std_mps;
+            actual_r += self.state.rng.next_normal() * pert.wheel_slip_std_mps;
+        }
+
+        let moving = actual_l.abs() > 1e-4 || actual_r.abs() > 1e-4;
         if moving {
             let prev = self.state.pose;
-            let (next_pose, contact) = self.state.room.step_drive_checked(
-                prev,
-                supervised.left_mps,
-                supervised.right_mps,
-                FIXED_STEP_S,
-            );
+            let (next_pose, contact) =
+                self.state
+                    .room
+                    .step_drive_checked(prev, actual_l, actual_r, FIXED_STEP_S);
             let step_dist = (next_pose.x_m - prev.x_m).hypot(next_pose.y_m - prev.y_m);
             self.state.actual_travel_m += step_dist;
             self.state.travel_since_scan_m += step_dist;
@@ -799,6 +961,7 @@ impl ExperimentRuntime {
 
         self.state.tick_count += 1;
         self.state.sim_time_s += FIXED_STEP_S;
+        self.deliver_due_scans();
 
         if self.state.live_scanning || moving || self.state.auto_explore {
             self.state.scan_tick_accum += 1;
@@ -810,15 +973,22 @@ impl ExperimentRuntime {
     }
 
     fn capture_scan(&mut self) {
+        self.capture_scan_inner(false);
+    }
+
+    fn capture_scan_inner(&mut self, immediate: bool) {
         self.state.scan_seq += 1;
         let seq = self.state.scan_seq;
 
-        // Check for a DropScan override: clock advances, no observation arrives.
+        // Check for a DropScan override or stochastic scan drop (never drop initial startup scan).
         let dropped = self
             .state
             .overrides
             .iter()
-            .any(|ov| matches!(ov, SensorOverride::DropScan { scan_seq } if *scan_seq == seq));
+            .any(|ov| matches!(ov, SensorOverride::DropScan { scan_seq } if *scan_seq == seq))
+            || (!immediate
+                && self.state.perturbation.scan_drop_prob > 0.0
+                && self.state.rng.next_f64() < self.state.perturbation.scan_drop_prob);
         if dropped {
             return;
         }
@@ -827,6 +997,27 @@ impl ExperimentRuntime {
             .state
             .room
             .simulate_scan(self.state.pose, &self.state.physical_mount);
+
+        let pert = self.state.perturbation;
+        if pert.ray_dropout_prob > 0.0 || pert.range_noise_std_m > 0.0 {
+            let max_mm = (self.state.physical_mount.max_range_m * 1000.0).round();
+            for s in &mut samples {
+                if s.range_mm == 0 || self.state.physical_mount.is_masked(s.angle_deg) {
+                    continue;
+                }
+                if pert.ray_dropout_prob > 0.0 && self.state.rng.next_f64() < pert.ray_dropout_prob
+                {
+                    s.range_mm = 0;
+                    s.confidence = 0;
+                    continue;
+                }
+                if pert.range_noise_std_m > 0.0 {
+                    let noisy = f64::from(s.range_mm)
+                        + self.state.rng.next_normal() * (pert.range_noise_std_m * 1000.0);
+                    s.range_mm = noisy.clamp(20.0, max_mm).round() as u16;
+                }
+            }
+        }
 
         for ov in &self.state.overrides {
             match *ov {
@@ -859,14 +1050,46 @@ impl ExperimentRuntime {
             }
         }
 
-        let last_scan =
-            self.state
-                .grid
-                .integrate_scan(self.state.pose, &self.state.estimated_mount, &samples);
+        let delay_ticks = if immediate { 0 } else { pert.scan_delay_ticks };
+        let scan = DelayedScan {
+            deliver_tick: self.state.tick_count + delay_ticks,
+            seq,
+            captured_at_s: self.state.sim_time_s,
+            captured_pose: self.state.pose,
+            captured_travel_m: self.state.actual_travel_m,
+            samples,
+        };
+        if delay_ticks == 0 {
+            self.apply_delivered_scan(scan);
+        } else {
+            self.state.pending_scans.push_back(scan);
+        }
+    }
+
+    fn deliver_due_scans(&mut self) {
+        while self
+            .state
+            .pending_scans
+            .front()
+            .is_some_and(|s| s.deliver_tick <= self.state.tick_count)
+        {
+            if let Some(scan) = self.state.pending_scans.pop_front() {
+                self.apply_delivered_scan(scan);
+            }
+        }
+    }
+
+    fn apply_delivered_scan(&mut self, scan: DelayedScan) {
+        let last_scan = self.state.grid.integrate_scan(
+            scan.captured_pose,
+            &self.state.estimated_mount,
+            &scan.samples,
+        );
         self.state.frontiers = self.state.grid.frontiers();
-        self.state.last_samples = samples;
-        self.state.last_scan_time_s = Some(self.state.sim_time_s);
-        self.state.travel_since_scan_m = 0.0;
+        self.state.last_samples = scan.samples;
+        self.state.last_scan_time_s = Some(scan.captured_at_s);
+        self.state.travel_since_scan_m =
+            (self.state.actual_travel_m - scan.captured_travel_m).max(0.0);
 
         if self.state.trail.last().is_none_or(|p| {
             (p.x_m - self.state.pose.x_m).hypot(p.y_m - self.state.pose.y_m) > 0.02
@@ -878,7 +1101,7 @@ impl ExperimentRuntime {
             self.state.series.remove(0);
         }
         self.state.series.push(StepMetrics {
-            scan_seq: seq,
+            scan_seq: scan.seq,
             time_s: self.state.sim_time_s,
             counts: self.state.grid.counts(),
             frontiers: self.state.frontiers.len(),
@@ -1325,5 +1548,45 @@ mod tests {
         rt.step_ticks(60);
         assert_eq!(rt.pose(), branch_a_pose);
         assert_eq!(rt.snapshot().last_commanded_wheels, branch_a_wheels);
+    }
+
+    #[test]
+    fn perturbed_runtime_checkpoint_and_delayed_scan_age_are_deterministic() {
+        let pert = PerturbationModel {
+            seed: 42,
+            range_noise_std_m: 0.015,
+            ray_dropout_prob: 0.06,
+            scan_drop_prob: 0.05,
+            scan_delay_ticks: 4, // 80 ms scan pipeline latency
+            left_wheel_scale: 0.94,
+            right_wheel_scale: 1.05,
+            wheel_slip_std_mps: 0.02,
+            motor_lag_s: 0.06,
+        };
+        let mut rt = ExperimentRuntime::new(RuntimeConfig {
+            controller: NavControllerKind::Learned,
+            perturbation: pert,
+            ..RuntimeConfig::for_layout(RoomLayout::TwoBoxes)
+        });
+        rt.execute(RuntimeCommand::SetAutoExplore(true));
+        rt.step_ticks(30);
+
+        // Delayed scans preserve real capture age (`>= 0.08 s` right after delivery).
+        let snap_mid = rt.snapshot();
+        assert!(
+            snap_mid.scan_age_s >= 0.079,
+            "expected >= 80 ms scan age under 4-tick delay, got {:.3} s",
+            snap_mid.scan_age_s
+        );
+
+        let ckpt = rt.checkpoint();
+        rt.step_ticks(80);
+        let pose_a = rt.pose();
+        let travel_a = rt.snapshot().actual_travel_m;
+
+        rt.restore(ckpt);
+        rt.step_ticks(80);
+        assert_eq!(rt.pose(), pose_a);
+        assert_eq!(rt.snapshot().actual_travel_m.to_bits(), travel_a.to_bits());
     }
 }
