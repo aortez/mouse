@@ -49,6 +49,38 @@ For a rover already using module 0, run the read-only
 The three-phase recorder below expects to start in module 2 and ends in
 module 2. Its preflight rejects missing angles before changing settings.
 
+## Firmware root cause
+
+Comparing the `T=1001` schema (`ax..mz`, `odl`/`odr` in cm, integer centivolt
+`v`) against Waveshare's published repositories identifies the base controller
+as the `ugv_base_ros` (`ROS_Driver`) firmware family rather than
+`ugv_base_general`. Two firmware defects combine to produce both the ~100 ms
+telemetry stalls and the stationary gyro spikes whenever `module = 2` is active:
+
+1. **Half-duplex TX echo & bus collisions (`T=1005` + 100 ms timeouts):**
+   The ST3215 pan/tilt servos share a single-wire half-duplex 1 Mbaud UART
+   (`S_RXD`/`S_TXD`). In Waveshare's bundled `SCServo/SCSerial.cpp`
+   (`waveshareteam/ugv_base_general#4`), `SCSerial::wFlushSCS()` has an empty
+   body, so `SCS::Read()` consumes the `0xFF 0xFF` header of the ESP32's own
+   8-byte TX echo ahead of the servo's 21-byte reply. Checksum validation fails
+   fast (~2.8 ms) while the trailing reply bytes are still on the wire; the
+   unthrottled next `st.FeedBack()` poll in `getGimbalFeedback()` collides on
+   the shared wire, suppresses the servo reply, and blocks `SCSerial::readSCS()`
+   for the full `IOTimeOut = 100 ms` per servo.
+2. **ICM-20948 DMP FIFO overflow (stationary IMU word shift):**
+   `ROS_Driver.ino:setup()` enables ~110 DMP packets/s into the ICM-20948
+   hardware FIFO, while `loop()` calls `myICM.readDMPdataFromFIFO()` once per
+   pass. Under `module = 0` (`loop()` > 500 Hz) the FIFO stays drained; under
+   `module = 2` (`loop()` slowed to ~5.7 Hz by servo timeouts) the FIFO
+   overflows mid-packet, shifting magnetometer readings and DMP header bitmaps
+   (`0x1010 = 4112`, `0x0440 = 1088`, `0xE000 = -8192`) into `az`, `gx`, `gy`,
+   and `gz`.
+
+Additionally, `movtion_module.h` computes wheel speed from per-loop encoder
+deltas (~2 ms in `module = 0`), giving `π × 0.08 m / 2100 / 0.002 s ≈ 0.05984 m/s`
+per single Hall tick (`0.12 mm`), and leaves the PID integral state unreset
+across stops (`waveshareteam/ugv_base_ros#10/#11`).
+
 ## Record on the Pi
 
 This separate diagnostic script **writes temporary settings**. The ordinary

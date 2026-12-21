@@ -127,7 +127,7 @@ records.
 | --- | --- |
 | `events.ndjson` | Pi boot time in microseconds (`us`), event `kind` and `raw` data. Includes serial lines, worker decisions, nested worker trace, phases and recovery. |
 | `backup.ndjson` | Independent zero writes on the same clock. |
-| `process.json` | Exit status of the synthetic controller and SSH transport. Fish timestamps are never subtracted from Pi timestamps. |
+| `process.json` | Exit status of the synthetic controller and SSH transport. Workstation timestamps are never subtracted from Pi timestamps. |
 | `observation.json` | Optional operator observation with a boolean `rover_shifted`. Absence leaves the observation unknown. |
 | `link.ndjson` | Network helper observations for `wifi`. The UART and the network can be independently real or simulated. |
 | `journal-nm.txt` | When the carrier check fails, a clock comparison followed by NetworkManager journal records can establish disassociation and reconnection independently. The monitor failure stays flagged. |
