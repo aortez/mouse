@@ -18,6 +18,7 @@ use mouse_sim::{
         ExperimentRuntime, GoalOutcome, NavControllerKind, RuntimeCheckpoint, RuntimeCommand,
         RuntimeConfig,
     },
+    scan_match::SearchWindow,
 };
 use moused::session::SessionRecord;
 use serde_json::json;
@@ -927,6 +928,60 @@ impl MouseApp {
                     .set_pose_with_label(cand.pose, format!("Candidate {}", cand.id));
                 self.candidates_key = None;
                 self.refresh_candidates();
+            }
+            if ui
+                .add_enabled(
+                    !self.live.last_samples.is_empty() && self.live.grid.counts().occupied >= 8,
+                    egui::Button::new("Align pose"),
+                )
+                .on_hover_text(
+                    "Match the latest live scan against the occupancy map (±28 cm, ±25°) to refine pose",
+                )
+                .clicked()
+            {
+                let mount = self.mount.clone();
+                if let Some(res) = self.live.align_pose(&mount, SearchWindow::local_step()) {
+                    self.candidates_key = None;
+                    self.refresh_candidates();
+                    self.logger.record(
+                        "live_align_pose",
+                        json!({
+                            "window": "local",
+                            "accepted": res.accepted,
+                            "delta_xy_m": res.delta_xy_m,
+                            "delta_deg": res.delta_deg,
+                            "inlier_ratio": res.inlier_ratio,
+                            "score": res.score,
+                        }),
+                    );
+                }
+            }
+            if ui
+                .add_enabled(
+                    !self.live.last_samples.is_empty() && self.live.grid.counts().occupied >= 8,
+                    egui::Button::new("Align turn"),
+                )
+                .on_hover_text(
+                    "Wide scan-to-map alignment (±45 cm, ±105°) after rotating or carrying Mouse",
+                )
+                .clicked()
+            {
+                let mount = self.mount.clone();
+                if let Some(res) = self.live.align_pose(&mount, SearchWindow::wide_turn()) {
+                    self.candidates_key = None;
+                    self.refresh_candidates();
+                    self.logger.record(
+                        "live_align_pose",
+                        json!({
+                            "window": "turn",
+                            "accepted": res.accepted,
+                            "delta_xy_m": res.delta_xy_m,
+                            "delta_deg": res.delta_deg,
+                            "inlier_ratio": res.inlier_ratio,
+                            "score": res.score,
+                        }),
+                    );
+                }
             }
             if ui.button("Clear map").clicked() {
                 self.live.clear_map();

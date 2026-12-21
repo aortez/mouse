@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mouse_sim::{
     ld19::{self, Sample},
     occupancy::{DEFAULT_CELL_M, Mount, OccupancyGrid, Pose},
+    scan_match::{ScanMatchResult, SearchWindow, match_scan_to_grid},
 };
 use moused::{
     StreamEvent, hex_decode,
@@ -162,6 +163,34 @@ impl LiveRoverState {
     pub fn set_pose_with_label(&mut self, pose: Pose, label: impl Into<String>) {
         self.pose = pose;
         self.pending_pose_label = Some(label.into());
+    }
+
+    /// Align the latest live scan against the current occupancy map and snap `self.pose`
+    /// if the correlative scan match passes its confidence gate.
+    pub fn align_pose(&mut self, mount: &Mount, window: SearchWindow) -> Option<ScanMatchResult> {
+        if self.last_samples.is_empty() {
+            self.saved_notice = Some("Align skipped: no live scan received yet".into());
+            return None;
+        }
+        let res = match_scan_to_grid(&self.grid, mount, &self.last_samples, self.pose, window);
+        if res.accepted {
+            self.set_pose_with_label(res.pose, "Aligned");
+            self.sync_session_controls(mount);
+            self.saved_notice = Some(format!(
+                "Aligned pose: Δ{:.1} cm, {:+.1}° (inliers {:.0}%, score {:.2})",
+                res.delta_xy_m * 100.0,
+                res.delta_deg,
+                res.inlier_ratio * 100.0,
+                res.score
+            ));
+        } else {
+            self.saved_notice = Some(format!(
+                "Align rejected: inliers {:.0}%, score {:.2} (pose unchanged)",
+                res.inlier_ratio * 100.0,
+                res.score
+            ));
+        }
+        Some(res)
     }
 
     /// Record any calibration change immediately so history is preserved even before the next scan.

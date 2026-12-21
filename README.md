@@ -68,6 +68,10 @@ cargo run --locked -- gym map \
   --station recordings/wall.bin@0,0,0 \
   --station recordings/right-turn.bin@0,0,86.7 \
   --html > work/fused-map.html
+# Or recover station poses automatically via 2D scan-to-map alignment
+cargo run --locked -- gym align \
+  --station recordings/wall.bin@0,0,0 \
+  --station recordings/right-turn.bin --window turn
 ```
 
 ## Native desktop workbench

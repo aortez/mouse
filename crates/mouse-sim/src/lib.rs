@@ -12,6 +12,7 @@ pub mod polar;
 pub mod reflex;
 pub mod room;
 pub mod runtime;
+pub mod scan_match;
 pub mod stress;
 pub mod two_boxes;
 pub mod wall;

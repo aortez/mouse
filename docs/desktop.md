@@ -41,8 +41,9 @@ and install at `~/.local/bin/moused`) or locally in `--replay FILE.bin` mock mod
   independent out-of-process recovery watchdog so the service resumes even on
   `SIGKILL`.
 - In **`Live Rover`**, uncheck **Integrate into map** while moving or rotating
-  the rover by hand, update **Pose** (or click **Set pose = A**), re-enable
-  integration to fuse the new station live, and click **Save session .ndjson**
+  the rover by hand, update **Pose** (or click **Align pose** / **Align turn**
+  to snap the new scan onto the occupancy grid automatically, or **Set pose = A**),
+  re-enable integration to fuse the new station live, and click **Save session .ndjson**
   to write a self-contained replayable recording (`work/session-*.ndjson`)
   preserving pose changes, integration decisions, calibration history,
   telemetry timing, and raw scans.

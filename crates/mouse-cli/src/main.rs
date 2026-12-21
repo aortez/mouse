@@ -1,3 +1,4 @@
+mod align;
 mod bench;
 mod explore;
 mod gimbal;
@@ -18,6 +19,9 @@ const HELP: &str = "Usage: mouse gym one-more-scan
        mouse gym wall --recording FILE [--before FILE [--turn-deg N]] [--scans FIRST-LAST] [--forward-deg N] [--html]
        mouse gym map [--station FILE[@X,Y,DEG]]... [--scans FIRST-LAST] [--cell-cm N] [--extent-m N]
                      [--forward-deg N] [--offset-cm N] [--mask START-END|none] [--html]
+       mouse gym align [--station FILE[@X,Y,DEG]]... [--window local|turn|full]
+                       [--cell-cm N] [--extent-m N] [--forward-deg N] [--offset-cm N]
+                       [--mask START-END|none] [--json]
        mouse gym explore [--layout two-boxes|two-rooms|l-corridor|slalom|crossroads|all]
                          [--mode both|stations|drive] [--controller scripted|learned|both]
                          [--stops N] [--budget-m N]
@@ -38,6 +42,7 @@ One More Scan compares three stations in four cardboard layouts.
 Two Boxes compares simulated or raw LD19 readings with the measured box faces.
 Wall fits a ±10° wall sector and can compare against an earlier capture or turn.
 Map fuses simulated or recorded stations into a 2D occupancy grid.
+Align matches subsequent LiDAR scans against the occupancy grid to recover pose without ground truth.
 Explore ranks frontier viewpoints and compares Geometry vs Nearest policies across layouts and controllers.
 Stress tests Scripted vs Learned navigation under noise, dropouts, latency, drive bias, and calibration errors.
 Train Nav trains the 111-float ego-centric polar MLP navigation controller via multi-layout DAgger.
@@ -60,6 +65,12 @@ fn main() -> ExitCode {
         }
         [cmd, gym, rest @ ..] if cmd == "gym" && gym == "map" => {
             if let Err(message) = map::run(rest) {
+                eprintln!("{message}\n\n{HELP}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, gym, rest @ ..] if cmd == "gym" && gym == "align" => {
+            if let Err(message) = align::run(rest) {
                 eprintln!("{message}\n\n{HELP}");
                 return ExitCode::from(2);
             }

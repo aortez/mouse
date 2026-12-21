@@ -386,3 +386,31 @@ fn stress_benchmarks_scripted_and_learned_under_sim_to_real_perturbations() {
     assert_eq!(rows[0]["layout"], "crossroads");
     assert_eq!(rows[0]["wall_contacts"], 0);
 }
+
+#[test]
+fn align_recovers_pose_in_simulation_and_rejects_single_station() {
+    let run = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args(["gym", "align", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    assert_eq!(arr[1]["accepted"], true);
+    assert!(arr[1]["truth_err_mm"].as_f64().unwrap() < 30.0);
+    assert!(arr[1]["truth_err_deg"].as_f64().unwrap() < 1.5);
+    assert_eq!(arr[2]["accepted"], true);
+    assert!(arr[2]["truth_err_mm"].as_f64().unwrap() < 35.0);
+    assert!(arr[2]["truth_err_deg"].as_f64().unwrap() < 1.5);
+
+    let bad = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args(["gym", "align", "--station", "only-one.bin"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+}
