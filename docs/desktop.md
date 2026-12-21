@@ -47,6 +47,14 @@ and install at `~/.local/bin/moused`) or locally in `--replay FILE.bin` mock mod
   to write a self-contained replayable recording (`work/session-*.ndjson`)
   preserving pose changes, integration decisions, calibration history,
   telemetry timing, and raw scans.
+- For `ssh://` rover targets with `~/.local/bin/mouse-motion` and
+  `~/.local/bin/step_guard.py` installed, checking **Arm single-step moves**
+  reveals bounded Pi-supervised step buttons (**Pivot ±45° / ±90°**,
+  **Step 10 / 15 cm**, **Step -> A**, plus an immediate **STOP / Release** button
+  and `Space`/`Esc` abort). Each step runs through `StepSupervisor` (`0.10 m/s`,
+  `125 ms` deadman lease, `300 ms` ESP32 watchdog, live 10 Hz LiDAR Reflex),
+  auto-aligns the post-step scan onto the map, records it into the `.ndjson`
+  session, and reconnects read-only streaming.
 
 ## Modes and controls
 

@@ -465,3 +465,64 @@ fn live_session_ndjson_round_trip_reproduces_exact_map_recommendations_and_contr
     assert!(!replay_app.recorded_timeline().unwrap().current_integrated());
     assert_eq!(replay_app.active_grid().counts(), counts_before_paused);
 }
+
+#[test]
+fn live_rover_step_controls_require_explicit_arming_and_plan_bounded_steps() {
+    use mouse_desktop::live::{LiveRoverState, next_step_spec_for_candidate};
+    use mouse_sim::frontier::CandidateView;
+
+    let mut live = LiveRoverState::new(3.5, 0.05, Some("ssh://rover-host".into()));
+    assert!(live.is_ssh_target());
+    assert!(!live.step_armed);
+    assert!(
+        live.start_supervised_step("pivot:45").is_err(),
+        "step execution must be refused while unarmed"
+    );
+
+    let pose = Pose {
+        x_m: 0.0,
+        y_m: 0.0,
+        heading_deg: 0.0,
+    };
+    let forward_cand = CandidateView {
+        id: 'A',
+        kind: "Frontier view",
+        pose: Pose {
+            x_m: 0.0,
+            y_m: 0.60,
+            heading_deg: 0.0,
+        },
+        path: vec![(0.0, 0.0), (0.0, 0.30), (0.0, 0.60)],
+        travel_m: 0.60,
+        turn_deg: 0.0,
+        cost: 0.60,
+        predicted_unknown_cells: Vec::new(),
+        predicted_unknown_m2: 1.0,
+        geometry_score: 1.0,
+    };
+    assert_eq!(
+        next_step_spec_for_candidate(pose, &forward_cand).as_deref(),
+        Some("forward:0.15")
+    );
+
+    let turn_cand = CandidateView {
+        id: 'B',
+        kind: "Turn in place",
+        pose: Pose {
+            x_m: 0.0,
+            y_m: 0.0,
+            heading_deg: 90.0,
+        },
+        path: vec![(0.0, 0.0)],
+        travel_m: 0.0,
+        turn_deg: 90.0,
+        cost: 0.25,
+        predicted_unknown_cells: Vec::new(),
+        predicted_unknown_m2: 1.0,
+        geometry_score: 4.0,
+    };
+    assert_eq!(
+        next_step_spec_for_candidate(pose, &turn_cand).as_deref(),
+        Some("pivot:90")
+    );
+}

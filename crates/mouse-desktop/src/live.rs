@@ -12,6 +12,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mouse_sim::{
+    comparison::bearing_deg,
+    frontier::CandidateView,
     ld19::{self, Sample},
     occupancy::{DEFAULT_CELL_M, Mount, OccupancyGrid, Pose},
     scan_match::{ScanMatchResult, SearchWindow, match_scan_to_grid},
@@ -59,6 +61,71 @@ enum WorkerMsg {
     },
 }
 
+struct StepOutcomeMsg {
+    move_spec: String,
+    result: Result<CompletedStep, String>,
+}
+
+struct CompletedStep {
+    stop_reason: String,
+    drive_writes: usize,
+    post_raw: Option<Vec<u8>>,
+    post_samples: Vec<Sample>,
+    tail_tel: Option<LiveTelemetry>,
+}
+
+struct ActiveStep {
+    move_spec: String,
+    release: Arc<AtomicBool>,
+    rx: Receiver<StepOutcomeMsg>,
+    reconnect_after: bool,
+    child_slot: Arc<std::sync::Mutex<Option<Child>>>,
+    _handle: JoinHandle<()>,
+}
+
+impl Drop for ActiveStep {
+    fn drop(&mut self) {
+        self.release.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.child_slot.lock()
+            && let Some(mut child) = guard.take()
+        {
+            drop(child.stdin.take());
+            thread::sleep(Duration::from_millis(40));
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Convert a frontier candidate viewpoint into a single conservative supervised step
+/// (`pivot:±DEG` in `5..=90°` or `forward:DIST` in `0.05..=0.15 m`).
+pub fn next_step_spec_for_candidate(pose: Pose, cand: &CandidateView) -> Option<String> {
+    let goal_dist = (cand.pose.x_m - pose.x_m).hypot(cand.pose.y_m - pose.y_m);
+    if goal_dist <= 0.10 {
+        let yaw_err = bearing_deg(cand.pose.heading_deg, pose.heading_deg);
+        if yaw_err.abs() < 5.0 {
+            return None;
+        }
+        return Some(format!("pivot:{:.0}", yaw_err.clamp(-90.0, 90.0)));
+    }
+    let wp = cand
+        .path
+        .iter()
+        .copied()
+        .find(|&(wx, wy)| (wx - pose.x_m).hypot(wy - pose.y_m) >= 0.12)
+        .unwrap_or((cand.pose.x_m, cand.pose.y_m));
+    let dx = wp.0 - pose.x_m;
+    let dy = wp.1 - pose.y_m;
+    let dist = dx.hypot(dy);
+    let target_heading = dx.atan2(dy).to_degrees();
+    let yaw_err = bearing_deg(target_heading, pose.heading_deg);
+    if yaw_err.abs() >= 15.0 {
+        Some(format!("pivot:{:.0}", yaw_err.clamp(-90.0, 90.0)))
+    } else {
+        Some(format!("forward:{:.2}", dist.clamp(0.05, 0.15)))
+    }
+}
+
 struct ActiveWorker {
     stop: Arc<AtomicBool>,
     rx: Receiver<WorkerMsg>,
@@ -96,6 +163,7 @@ pub struct LiveRoverState {
     pub crc_errors: u64,
     pub telemetry: Option<LiveTelemetry>,
     pub saved_notice: Option<String>,
+    pub step_armed: bool,
     extent_m: f64,
     cell_m: f64,
     stream_source: String,
@@ -106,6 +174,7 @@ pub struct LiveRoverState {
     last_recorded_mount: Option<Mount>,
     pending_pose_label: Option<String>,
     worker: Option<ActiveWorker>,
+    active_step: Option<ActiveStep>,
 }
 
 impl LiveRoverState {
@@ -125,6 +194,7 @@ impl LiveRoverState {
             crc_errors: 0,
             telemetry: None,
             saved_notice: None,
+            step_armed: false,
             extent_m,
             cell_m,
             stream_source: "live".to_owned(),
@@ -135,7 +205,84 @@ impl LiveRoverState {
             last_recorded_mount: None,
             pending_pose_label: None,
             worker: None,
+            active_step: None,
         }
+    }
+
+    pub fn is_ssh_target(&self) -> bool {
+        self.target
+            .trim()
+            .strip_prefix("ssh://")
+            .is_some_and(|h| !h.is_empty() && !h.starts_with('-'))
+    }
+
+    pub fn is_stepping(&self) -> bool {
+        self.active_step.is_some()
+    }
+
+    pub fn active_step_label(&self) -> Option<&str> {
+        self.active_step.as_ref().map(|s| s.move_spec.as_str())
+    }
+
+    /// Request immediate deadman release (`{"op":"release"}`) on any active supervised step.
+    pub fn release_step(&mut self) {
+        if let Some(step) = &self.active_step {
+            step.release.store(true, Ordering::Relaxed);
+            self.saved_notice = Some(format!("Release requested for {}...", step.move_spec));
+        }
+    }
+
+    /// Execute one bounded supervised single-step move on the SSH rover via `step_guard.py`,
+    /// auto-aligning the post-step LiDAR scan onto the occupancy grid upon completion.
+    pub fn start_supervised_step(&mut self, move_spec: impl Into<String>) -> Result<(), String> {
+        if !self.step_armed {
+            return Err("arm single-step moves before executing a step".into());
+        }
+        if self.active_step.is_some() {
+            return Err("a supervised step is already running".into());
+        }
+        let Some(ssh_host) = self
+            .target
+            .trim()
+            .strip_prefix("ssh://")
+            .filter(|h| !h.is_empty() && !h.starts_with('-'))
+            .map(ToOwned::to_owned)
+        else {
+            return Err("supervised steps require an ssh://HOST target".into());
+        };
+        let move_spec = move_spec.into();
+        let reconnect_after = self.is_connected();
+        // Disconnect read-only moused first so step_guard.py has exclusive serial ownership.
+        self.integrate_map = false;
+        self.disconnect();
+        self.status = LiveStatus::Streaming(format!("step {move_spec}"));
+        self.saved_notice = Some(format!("Running supervised step `{move_spec}`..."));
+
+        let release = Arc::new(AtomicBool::new(false));
+        let release_bg = Arc::clone(&release);
+        let child_slot: Arc<std::sync::Mutex<Option<Child>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let child_slot_bg = Arc::clone(&child_slot);
+        let (tx, rx) = mpsc::channel();
+        let spec_bg = move_spec.clone();
+
+        let handle = thread::spawn(move || {
+            let result = run_ssh_step_worker(&ssh_host, &spec_bg, &release_bg, &child_slot_bg);
+            let _ = tx.send(StepOutcomeMsg {
+                move_spec: spec_bg,
+                result,
+            });
+        });
+
+        self.active_step = Some(ActiveStep {
+            move_spec,
+            release,
+            rx,
+            reconnect_after,
+            child_slot,
+            _handle: handle,
+        });
+        Ok(())
     }
 
     pub fn is_connected(&self) -> bool {
@@ -340,17 +487,26 @@ impl LiveRoverState {
         Ok(path)
     }
 
-    /// Drain any newly arrived scans/telemetry from the background stream thread.
+    /// Drain any newly arrived scans/telemetry from the background stream thread
+    /// and handle completion of any in-flight supervised single-step move.
     /// Returns `true` if at least one event updated UI state.
     pub fn poll(&mut self, mount: &Mount) -> bool {
         self.sync_session_controls(mount);
+        let mut updated = false;
+
+        if let Some(step_done) = self.active_step.as_ref().and_then(|s| s.rx.try_recv().ok()) {
+            updated = true;
+            let reconnect = self.active_step.take().is_some_and(|s| s.reconnect_after);
+            self.finish_supervised_step(step_done, mount, reconnect);
+        }
+
         let mut pending = Vec::new();
         if let Some(worker) = &self.worker {
             while let Ok(msg) = worker.rx.try_recv() {
                 pending.push(msg);
             }
         }
-        let updated = !pending.is_empty();
+        updated |= !pending.is_empty();
         let mut ended = false;
         for msg in pending {
             match msg {
@@ -428,6 +584,107 @@ impl LiveRoverState {
             self.worker = None;
         }
         updated
+    }
+
+    fn finish_supervised_step(&mut self, msg: StepOutcomeMsg, mount: &Mount, reconnect: bool) {
+        match msg.result {
+            Ok(done) => {
+                let mut notice = format!(
+                    "Step `{}` -> {} ({} drives)",
+                    msg.move_spec, done.stop_reason, done.drive_writes
+                );
+                if !done.post_samples.is_empty() {
+                    self.last_samples = done.post_samples;
+                    if self.grid.counts().occupied >= 8 {
+                        let m = match_scan_to_grid(
+                            &self.grid,
+                            mount,
+                            &self.last_samples,
+                            self.pose,
+                            SearchWindow::wide_turn(),
+                        );
+                        if m.accepted {
+                            self.set_pose_with_label(m.pose, format!("After {}", msg.move_spec));
+                            notice.push_str(&format!(
+                                " · aligned Δ{:.1} cm, {:+.1}° ({:.0}% inliers)",
+                                m.delta_xy_m * 100.0,
+                                m.delta_deg,
+                                m.inlier_ratio * 100.0
+                            ));
+                        } else {
+                            notice.push_str(&format!(
+                                " · align skipped ({:.0}% inliers)",
+                                m.inlier_ratio * 100.0
+                            ));
+                        }
+                    }
+
+                    // Record stationary post-step scan & telemetry and fuse into belief grid.
+                    self.integrate_map = true;
+                    self.ensure_session_meta(mount);
+                    self.sync_session_controls(mount);
+                    self.last_stream_mono_ms += 100;
+                    if let Some(tel) = done.tail_tel {
+                        self.telemetry = Some(tel);
+                        self.session_events
+                            .push(SessionEvent::Telemetry(SessionTelemetry {
+                                mono_ms: self.last_stream_mono_ms,
+                                v_volts: tel.v_volts,
+                                pan_deg: tel.pan_deg,
+                                tilt_deg: tel.tilt_deg,
+                                odl_cm: tel.odl_cm,
+                                odr_cm: tel.odr_cm,
+                                l_mps: tel.l_mps,
+                                r_mps: tel.r_mps,
+                                gz_raw: tel.gz_raw,
+                                raw_esp32: None,
+                            }));
+                    }
+                    if let Some(raw) = done.post_raw {
+                        self.scans_received += 1;
+                        self.session_events.push(SessionRecord::scan_event(
+                            self.scans_received,
+                            self.last_stream_mono_ms,
+                            0,
+                            &raw,
+                        ));
+                    }
+                    let last_scan = self
+                        .grid
+                        .integrate_scan(self.pose, mount, &self.last_samples);
+                    self.frontiers = self.grid.frontiers();
+                    if self.trail.last().is_none_or(|p| {
+                        (p.x_m - self.pose.x_m).hypot(p.y_m - self.pose.y_m) > 0.02
+                            || bearing_deg(self.pose.heading_deg, p.heading_deg).abs() > 2.0
+                    }) {
+                        self.trail.push(self.pose);
+                    }
+                    if self.series.len() >= 600 {
+                        self.series.remove(0);
+                    }
+                    self.series.push(StepMetrics {
+                        scan_seq: self.scans_received,
+                        time_s: self.last_stream_mono_ms as f64 / 1000.0,
+                        counts: self.grid.counts(),
+                        frontiers: self.frontiers.len(),
+                        cleared_obstacles: self.grid.cleared_obstacle_count(),
+                        last_scan,
+                    });
+                }
+                self.status = LiveStatus::Disconnected;
+                self.saved_notice = Some(notice);
+                if reconnect {
+                    self.connect();
+                }
+            }
+            Err(err) => {
+                self.status = LiveStatus::Error(format!("step failed: {err}"));
+                self.saved_notice = Some(format!("Step `{}` error: {err}", msg.move_spec));
+                if reconnect {
+                    self.connect();
+                }
+            }
+        }
     }
 }
 
@@ -615,4 +872,162 @@ fn run_ssh_worker(
             }
         }
     }
+}
+
+fn run_ssh_step_worker(
+    host: &str,
+    move_spec: &str,
+    release: &AtomicBool,
+    child_slot: &Arc<std::sync::Mutex<Option<Child>>>,
+) -> Result<CompletedStep, String> {
+    use std::io::Write as _;
+
+    // Allow remote moused to exit cleanly and resume rasprover.service before taking the UART.
+    thread::sleep(Duration::from_millis(220));
+
+    let remote_cmd = format!(
+        "python3 ~/.local/bin/step_guard.py --live --worker ~/.local/bin/mouse-motion --move {move_spec} --enable-motors"
+    );
+    let mut child = Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-T",
+            host,
+            &remote_cmd,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot spawn ssh: {e}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "missing ssh stdin".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "missing ssh stdout".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "missing ssh stderr".to_owned())?;
+
+    if let Ok(mut guard) = child_slot.lock() {
+        *guard = Some(child);
+    }
+
+    let stderr_handle = thread::spawn(move || {
+        let mut text = String::new();
+        let mut reader = BufReader::new(stderr);
+        let _ = std::io::Read::read_to_string(&mut reader, &mut text);
+        text
+    });
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut sent_release = false;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    continue;
+                };
+                if v.get("action").and_then(|a| a.as_str()) == Some("stop") {
+                    break;
+                }
+                if let Some(prompt) = v.get("prompt").and_then(|p| p.as_str()) {
+                    let reply = if release.load(Ordering::Relaxed) {
+                        sent_release = true;
+                        serde_json::json!({"op": "release"})
+                    } else {
+                        serde_json::json!({"op": prompt, "ticket": v["ticket"]})
+                    };
+                    if writeln!(stdin, "{reply}").is_err() || stdin.flush().is_err() {
+                        break;
+                    }
+                    if sent_release {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    drop(stdin);
+
+    let status = if let Ok(mut guard) = child_slot.lock()
+        && let Some(mut child) = guard.take()
+    {
+        child.wait().ok()
+    } else {
+        None
+    };
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    let report = stderr_text
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+        .filter(|v| v.get("stop_reason").is_some())
+        .ok_or_else(|| {
+            let tail = stderr_text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("step_guard exited without report");
+            format!("{tail} (status {status:?})")
+        })?;
+
+    let stop_reason = report["stop_reason"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_owned();
+    let drive_writes = report["drive_writes"].as_u64().unwrap_or(0) as usize;
+    let post_raw = report["post_scan_hex"].as_str().and_then(hex_decode);
+    let post_samples = post_raw
+        .as_deref()
+        .map(|raw| {
+            ld19::decode(raw)
+                .frames
+                .into_iter()
+                .flat_map(|f| f.samples)
+                .collect()
+        })
+        .unwrap_or_default();
+    let tail_tel = report["settle_tail"]
+        .as_array()
+        .and_then(|arr| arr.last())
+        .and_then(|last| {
+            let raw_v = last.get("v")?.as_f64()?;
+            Some(LiveTelemetry {
+                mono_ms: 0,
+                v_volts: if raw_v > 40.0 { raw_v / 100.0 } else { raw_v },
+                pan_deg: None,
+                tilt_deg: None,
+                odl_cm: last.get("odl")?.as_f64()?,
+                odr_cm: last.get("odr")?.as_f64()?,
+                l_mps: last.get("L")?.as_f64()?,
+                r_mps: last.get("R")?.as_f64()?,
+                gz_raw: last.get("gz")?.as_i64()?,
+            })
+        });
+
+    Ok(CompletedStep {
+        stop_reason,
+        drive_writes,
+        post_raw,
+        post_samples,
+        tail_tel,
+    })
 }

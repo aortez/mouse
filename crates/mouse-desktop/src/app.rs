@@ -23,7 +23,7 @@ use mouse_sim::{
 use moused::session::SessionRecord;
 use serde_json::json;
 
-use crate::live::{LiveRoverState, LiveStatus};
+use crate::live::{LiveRoverState, LiveStatus, next_step_spec_for_candidate};
 use crate::log::Logger;
 use crate::timeline::{RecordingInput, TimelinePlayer};
 use crate::views::{draw_candidates_on_map, render_candidates_panel, render_polar_ring};
@@ -400,10 +400,15 @@ impl MouseApp {
             }
             ctx.request_repaint();
         }
-        if self.live.is_connected() {
+        if self.live.is_connected() || self.live.is_stepping() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
         if self.mode == WorkbenchMode::Live {
+            if self.live.is_stepping()
+                && ctx.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Escape))
+            {
+                self.live.release_step();
+            }
             return;
         }
 
@@ -1012,6 +1017,74 @@ impl MouseApp {
                 }
             }
         });
+
+        // Bounded supervised single-step controls (only for ssh:// targets, explicitly armed).
+        if self.live.is_ssh_target() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.live.step_armed, "Arm single-step moves")
+                    .on_hover_text(
+                        "Enable bounded Pi-supervised moves (0.10 m/s, 125 ms deadman lease, 10 Hz LiDAR Reflex)",
+                    );
+                if let Some(active) = self.live.active_step_label().map(ToOwned::to_owned) {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("STOP / Release ({active})"))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(175, 48, 48)),
+                        )
+                        .clicked()
+                    {
+                        self.live.release_step();
+                        self.logger
+                            .record("live_step_release", json!({"move": active}));
+                    }
+                } else {
+                    let can_step = self.live.step_armed && !self.live.is_stepping();
+                    let mut requested: Option<String> = None;
+                    for (label, spec) in [
+                        ("Pivot -90°", "pivot:-90"),
+                        ("Pivot -45°", "pivot:-45"),
+                        ("Step 10 cm", "forward:0.10"),
+                        ("Step 15 cm", "forward:0.15"),
+                        ("Pivot +45°", "pivot:45"),
+                        ("Pivot +90°", "pivot:90"),
+                    ] {
+                        if ui.add_enabled(can_step, egui::Button::new(label)).clicked() {
+                            requested = Some(spec.to_owned());
+                        }
+                    }
+                    if let Some(cand) = self.cached_candidates.get(self.selected_candidate)
+                        && let Some(spec) = next_step_spec_for_candidate(self.live.pose, cand)
+                        && ui
+                            .add_enabled(
+                                can_step,
+                                egui::Button::new(format!("Step -> {} ({spec})", cand.id)),
+                            )
+                            .on_hover_text(
+                                "Execute one bounded supervised step toward the selected viewpoint",
+                            )
+                            .clicked()
+                    {
+                        requested = Some(spec);
+                    }
+                    if let Some(spec) = requested {
+                        match self.live.start_supervised_step(spec.clone()) {
+                            Ok(()) => {
+                                self.logger
+                                    .record("live_step_start", json!({"move": spec}));
+                            }
+                            Err(err) => {
+                                self.live.saved_notice = Some(format!("Step error: {err}"));
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
 
     fn render_inspector(&mut self, ui: &mut Ui) {
