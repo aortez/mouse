@@ -978,61 +978,96 @@ fn run_ssh_worker(
         )));
         return;
     }
-    let mut child = match Command::new("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=5",
-            "-T",
-            host,
-            ".local/bin/moused --stdio --pause-service rasprover.service",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(format!(
-                "cannot spawn ssh: {e}"
-            ))));
-            return;
-        }
-    };
-    let Some(stdout) = child.stdout.take() else {
-        let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(
-            "missing ssh stdout".into(),
-        )));
-        return;
-    };
-    if let Ok(mut guard) = child_slot.lock() {
-        *guard = Some(child);
-    }
-
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    while !stop.load(Ordering::Relaxed) {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => {
-                if !stop.load(Ordering::Relaxed) {
-                    let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(
-                        "remote moused stream closed (is ~/.local/bin/moused installed?)".into(),
-                    )));
-                }
-                return;
-            }
-            Ok(_) => process_ndjson_line(&line, tx),
+    for attempt in 0..2 {
+        let mut child = match Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                "-T",
+                host,
+                ".local/bin/moused --stdio --pause-service rasprover.service",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
             Err(e) => {
-                if !stop.load(Ordering::Relaxed) {
-                    let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(format!(
-                        "ssh stream error: {e}"
-                    ))));
-                }
+                let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(format!(
+                    "cannot spawn ssh: {e}"
+                ))));
                 return;
             }
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(
+                "missing ssh stdout".into(),
+            )));
+            return;
+        };
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            thread::spawn(move || {
+                let mut text = String::new();
+                let mut reader = BufReader::new(stderr);
+                let _ = std::io::Read::read_to_string(&mut reader, &mut text);
+                text
+            })
+        });
+        if let Ok(mut guard) = child_slot.lock() {
+            *guard = Some(child);
+        }
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut got_output = false;
+        while !stop.load(Ordering::Relaxed) {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let stderr_text = stderr_handle
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    let detail = stderr_text
+                        .lines()
+                        .rev()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or(
+                            "remote moused stream closed (is ~/.local/bin/moused installed?)",
+                        );
+                    // Retry once on transient mDNS `.local` name-resolution hiccups before failing.
+                    if attempt == 0
+                        && !got_output
+                        && detail.contains("Temporary failure in name resolution")
+                    {
+                        thread::sleep(Duration::from_millis(450));
+                        break;
+                    }
+                    let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(detail.to_owned())));
+                    return;
+                }
+                Ok(_) => {
+                    got_output = true;
+                    process_ndjson_line(&line, tx);
+                }
+                Err(e) => {
+                    if !stop.load(Ordering::Relaxed) {
+                        let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(format!(
+                            "ssh stream error: {e}"
+                        ))));
+                    }
+                    return;
+                }
+            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
         }
     }
 }
