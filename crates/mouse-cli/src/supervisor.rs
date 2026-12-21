@@ -160,7 +160,11 @@ pub fn run(args: &[String]) -> Result<bool, String> {
             if flag == "--html"
                 && !pairs.is_empty()
                 && pairs.len().is_multiple_of(2)
-                && pairs.chunks_exact(2).all(|p| p[0] == "--recording") =>
+                && pairs
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|[k, _]| k == "--recording") =>
         {
             return replay::html(pairs.iter().skip(1).step_by(2));
         }
