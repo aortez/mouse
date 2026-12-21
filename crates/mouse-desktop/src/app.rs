@@ -12,9 +12,11 @@ use mouse_sim::{
     frontier::{CandidateView, ExplorePolicy, recommend_views},
     ld19::Sample,
     occupancy::{CellState, DEFAULT_CELL_M, Mount, OccupancyGrid, Pose, RayKind},
-    patrol::{ROVER_RADIUS_M, SCAN_DT_S, TRACK_WIDTH_M},
+    patrol::{ROVER_RADIUS_M, RoomLayout, SCAN_DT_S, TRACK_WIDTH_M},
     polar::PolarObservation,
-    runtime::{ExperimentRuntime, RuntimeCheckpoint, RuntimeCommand, RuntimeConfig},
+    runtime::{
+        ExperimentRuntime, NavControllerKind, RuntimeCheckpoint, RuntimeCommand, RuntimeConfig,
+    },
 };
 use serde_json::json;
 
@@ -33,6 +35,8 @@ pub enum WorkbenchMode {
 
 pub struct DesktopConfig {
     pub mode: WorkbenchMode,
+    pub layout: RoomLayout,
+    pub controller: NavControllerKind,
     pub recordings: Vec<RecordingInput>,
     pub connect_target: Option<String>,
     pub initial_step: Option<usize>,
@@ -51,6 +55,8 @@ impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
             mode: WorkbenchMode::Patrol,
+            layout: RoomLayout::TwoBoxes,
+            controller: NavControllerKind::Scripted,
             recordings: Vec::new(),
             connect_target: None,
             initial_step: None,
@@ -160,7 +166,8 @@ impl MouseApp {
             estimated_mount: config.mount.clone(),
             extent_m: sim_extent,
             cell_m: config.cell_m,
-            ..RuntimeConfig::default()
+            controller: config.controller,
+            ..RuntimeConfig::for_layout(config.layout)
         });
 
         config.logger.record(
@@ -620,12 +627,48 @@ impl MouseApp {
                 }
                 ui.separator();
                 ui.label(
-                    RichText::new(
-                        "WASD / Arrows · Click A/B/C or Auto-Explore · Drag west amber box",
-                    )
-                    .size(12.5)
-                    .color(Color32::from_rgb(162, 182, 199)),
+                    RichText::new("WASD / Arrows · Click A/B/C or Auto-Explore · Drag amber box")
+                        .size(12.5)
+                        .color(Color32::from_rgb(162, 182, 199)),
                 );
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let snap = self.runtime.snapshot();
+                ui.label(
+                    RichText::new("Layout:")
+                        .size(12.0)
+                        .color(Color32::from_rgb(162, 182, 199)),
+                );
+                for layout in RoomLayout::ALL {
+                    if ui
+                        .selectable_label(snap.layout == layout, layout.label())
+                        .clicked()
+                    {
+                        self.runtime.execute(RuntimeCommand::SetLayout(layout));
+                        self.saved_checkpoint = None;
+                        self.candidates_key = None;
+                        self.refresh_candidates();
+                        self.logger
+                            .record("layout_change", json!({"layout": layout.slug()}));
+                    }
+                }
+                ui.separator();
+                ui.label(
+                    RichText::new("Controller:")
+                        .size(12.0)
+                        .color(Color32::from_rgb(162, 182, 199)),
+                );
+                for ctrl in [NavControllerKind::Scripted, NavControllerKind::Learned] {
+                    if ui
+                        .selectable_label(snap.controller == ctrl, ctrl.label())
+                        .clicked()
+                    {
+                        self.runtime.execute(RuntimeCommand::SetController(ctrl));
+                        self.logger
+                            .record("controller_change", json!({"controller": ctrl.slug()}));
+                    }
+                }
             });
             return;
         }
@@ -863,13 +906,15 @@ impl MouseApp {
             WorkbenchMode::Playground => {
                 let m = self.runtime.series().last().copied().unwrap_or_default();
                 let g = self.runtime.grid();
+                let snap = self.runtime.snapshot();
+                let box_state = if snap.movable_box_present {
+                    "Box present"
+                } else {
+                    "Box removed"
+                };
                 (
                     self.runtime.pose(),
-                    if self.runtime.snapshot().movable_box_present {
-                        "Interactive · West Box present".to_owned()
-                    } else {
-                        "Interactive · West Box removed".to_owned()
-                    },
+                    format!("Interactive · {} · {box_state}", snap.layout.label()),
                     m,
                     g.cell_m(),
                     g.cols() * g.rows(),
@@ -1061,6 +1106,22 @@ impl MouseApp {
                 .size(14.5)
                 .strong(),
         );
+        if self.mode == WorkbenchMode::Playground {
+            let ctrl = self.runtime.snapshot().controller;
+            let desc = match ctrl {
+                NavControllerKind::Scripted => {
+                    "Active controller: Scripted polar follower + Reflex"
+                }
+                NavControllerKind::Learned => {
+                    "Active controller: Learned 111->32->16->2 MLP + Reflex"
+                }
+            };
+            ui.label(
+                RichText::new(desc)
+                    .font(FontId::monospace(11.0))
+                    .color(Color32::from_rgb(105, 227, 206)),
+            );
+        }
         let goal_xy = self
             .runtime
             .active_goal()

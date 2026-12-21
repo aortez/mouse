@@ -7,7 +7,11 @@ use mouse_desktop::{
     log::Logger,
     timeline::RecordingInput,
 };
-use mouse_sim::occupancy::{DEFAULT_CELL_M, Mount, Pose};
+use mouse_sim::{
+    occupancy::{DEFAULT_CELL_M, Mount, Pose},
+    patrol::RoomLayout,
+    runtime::NavControllerKind,
+};
 
 const HELP: &str = "Usage: mouse-desktop [OPTIONS]
 
@@ -15,6 +19,9 @@ Native desktop workbench for inspecting Mouse's evolving 2D occupancy belief.
 
 Options:
   --mode patrol|playground|live  Initial workbench mode (default: patrol)
+  --layout two-boxes|two-rooms|l-corridor|slalom|crossroads
+                                 Playground room layout (default: two-boxes)
+  --controller scripted|learned  Playground nav controller (default: scripted)
   --connect HOST:PORT|ssh://HOST Connect directly to a live or replay moused stream
   --station [LABEL=]FILE[@X,Y,D] Append a raw LD19 capture at chassis pose (m, m, clockwise deg)
   --step N                       Start at 1-based scan step N
@@ -130,6 +137,25 @@ fn main() -> ExitCode {
                         "playground" => WorkbenchMode::Playground,
                         "live" => WorkbenchMode::Live,
                         other => return Err(format!("unknown --mode {other}")),
+                    };
+                }
+                "--layout" => {
+                    let spec = val()?;
+                    config.layout = RoomLayout::parse(spec).ok_or_else(|| {
+                        format!(
+                            "unknown --layout {spec} (expected two-boxes, two-rooms, l-corridor, slalom, or crossroads)"
+                        )
+                    })?;
+                }
+                "--controller" => {
+                    config.controller = match val()? {
+                        "scripted" => NavControllerKind::Scripted,
+                        "learned" => NavControllerKind::Learned,
+                        other => {
+                            return Err(format!(
+                                "unknown --controller {other} (expected scripted or learned)"
+                            ));
+                        }
                     };
                 }
                 "--connect" => config.connect_target = Some(val()?.to_owned()),

@@ -13,12 +13,108 @@ pub const TRACK_WIDTH_M: f64 = 0.175;
 const RAY_COUNT: usize = 501;
 const MASKED_SELF_HIT_MM: u16 = 30;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RoomLayout {
+    /// Original 3.2 m × 2.8 m room with fixed east box and movable west box.
+    #[default]
+    TwoBoxes,
+    /// Two rooms split by a partition wall with an 0.80 m doorway plus a close decoy alcove.
+    TwoRooms,
+    /// L-shaped corridor with a 90° bend and mid-corridor chicane obstacles.
+    LCorridor,
+    /// Staggered four-pillar obstacle field testing tight local steering.
+    Slalom,
+    /// Held-out four-quadrant island layout with offset side baffles for generalization tests.
+    Crossroads,
+}
+
+impl RoomLayout {
+    pub const ALL: [Self; 5] = [
+        Self::TwoBoxes,
+        Self::TwoRooms,
+        Self::LCorridor,
+        Self::Slalom,
+        Self::Crossroads,
+    ];
+
+    pub const BENCHMARK_LAYOUTS: [Self; 4] = [
+        Self::TwoBoxes,
+        Self::TwoRooms,
+        Self::LCorridor,
+        Self::Slalom,
+    ];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::TwoBoxes => "two-boxes",
+            Self::TwoRooms => "two-rooms",
+            Self::LCorridor => "l-corridor",
+            Self::Slalom => "slalom",
+            Self::Crossroads => "crossroads",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TwoBoxes => "Two Boxes",
+            Self::TwoRooms => "Two Rooms",
+            Self::LCorridor => "L-Corridor",
+            Self::Slalom => "Slalom",
+            Self::Crossroads => "Crossroads",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "two-boxes" => Some(Self::TwoBoxes),
+            "two-rooms" => Some(Self::TwoRooms),
+            "l-corridor" => Some(Self::LCorridor),
+            "slalom" => Some(Self::Slalom),
+            "crossroads" => Some(Self::Crossroads),
+            _ => None,
+        }
+    }
+
+    pub fn default_start_pose(self) -> Pose {
+        match self {
+            Self::TwoBoxes => Pose {
+                x_m: 0.0,
+                y_m: -0.35,
+                heading_deg: 0.0,
+            },
+            Self::TwoRooms => Pose {
+                x_m: -0.15,
+                y_m: -0.85,
+                heading_deg: 0.0,
+            },
+            Self::LCorridor => Pose {
+                x_m: -1.05,
+                y_m: -0.95,
+                heading_deg: 90.0,
+            },
+            Self::Slalom => Pose {
+                x_m: 0.0,
+                y_m: -1.10,
+                heading_deg: 0.0,
+            },
+            Self::Crossroads => Pose {
+                x_m: -0.95,
+                y_m: -1.05,
+                heading_deg: 45.0,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DynamicRoom {
+    pub layout: RoomLayout,
     pub outer_min: [f32; 2],
     pub outer_max: [f32; 2],
     pub fixed_box_center: [f32; 2],
     pub fixed_box_half: [f32; 2],
+    /// Additional static interior partitions, pillars, or solid L-corridor cutouts `(center, half)`.
+    pub extra_boxes: Vec<([f32; 2], [f32; 2])>,
     pub movable_box_center: [f32; 2],
     pub movable_box_half: [f32; 2],
     pub movable_box_present: bool,
@@ -26,15 +122,7 @@ pub struct DynamicRoom {
 
 impl Default for DynamicRoom {
     fn default() -> Self {
-        Self {
-            outer_min: [-1.60, -1.20],
-            outer_max: [1.60, 1.60],
-            fixed_box_center: [0.35, 0.70],
-            fixed_box_half: [0.30, 0.15],
-            movable_box_center: [-0.60, 0.35],
-            movable_box_half: [0.22, 0.14],
-            movable_box_present: true,
-        }
+        Self::from_layout(RoomLayout::TwoBoxes)
     }
 }
 
@@ -48,30 +136,118 @@ fn push_rect(out: &mut Vec<[f32; 4]>, cx: f32, cy: f32, hx: f32, hy: f32) {
 }
 
 impl DynamicRoom {
+    pub fn from_layout(layout: RoomLayout) -> Self {
+        match layout {
+            RoomLayout::TwoBoxes => Self {
+                layout,
+                outer_min: [-1.60, -1.20],
+                outer_max: [1.60, 1.60],
+                fixed_box_center: [0.35, 0.70],
+                fixed_box_half: [0.30, 0.15],
+                extra_boxes: Vec::new(),
+                movable_box_center: [-0.60, 0.35],
+                movable_box_half: [0.22, 0.14],
+                movable_box_present: true,
+            },
+            RoomLayout::TwoRooms => Self {
+                layout,
+                outer_min: [-1.70, -1.60],
+                outer_max: [1.70, 1.60],
+                // Inner obstacle inside the north-east half of the upper room.
+                fixed_box_center: [0.75, 0.90],
+                fixed_box_half: [0.22, 0.15],
+                extra_boxes: vec![
+                    // Horizontal partition splitting south and north rooms with an 0.80 m doorway [-0.35, +0.45].
+                    ([-1.025, 0.05], [0.675, 0.05]),
+                    ([1.075, 0.05], [0.625, 0.05]),
+                    // Short west decoy baffle near the south start creating a close small alcove.
+                    ([-0.80, -0.70], [0.05, 0.35]),
+                ],
+                movable_box_center: [-0.95, 0.85],
+                movable_box_half: [0.20, 0.14],
+                movable_box_present: true,
+            },
+            RoomLayout::LCorridor => Self {
+                layout,
+                outer_min: [-1.60, -1.60],
+                outer_max: [1.60, 1.60],
+                // East-wing baffle forcing a path west around it to see the north-east corner.
+                fixed_box_center: [1.15, 0.55],
+                fixed_box_half: [0.25, 0.14],
+                extra_boxes: vec![
+                    // Solid NW structural cutout forming the L-shaped corridor (1.45 m wide legs).
+                    ([-0.725, 0.725], [0.875, 0.875]),
+                ],
+                movable_box_center: [-0.15, -0.58],
+                movable_box_half: [0.18, 0.14],
+                movable_box_present: true,
+            },
+            RoomLayout::Slalom => Self {
+                layout,
+                outer_min: [-1.65, -1.55],
+                outer_max: [1.65, 1.55],
+                fixed_box_center: [0.55, -0.35],
+                fixed_box_half: [0.22, 0.15],
+                extra_boxes: vec![([-0.05, 0.35], [0.24, 0.15]), ([0.95, 0.85], [0.20, 0.16])],
+                movable_box_center: [-0.65, -0.45],
+                movable_box_half: [0.20, 0.16],
+                movable_box_present: true,
+            },
+            RoomLayout::Crossroads => Self {
+                layout,
+                outer_min: [-1.65, -1.65],
+                outer_max: [1.65, 1.65],
+                // Central island creating four connected avenues around the room.
+                fixed_box_center: [0.0, 0.0],
+                fixed_box_half: [0.35, 0.35],
+                extra_boxes: vec![
+                    // Asymmetric side baffles leaving 0.75 m portals on opposite sides.
+                    ([-1.375, 0.35], [0.275, 0.06]),
+                    ([1.375, -0.35], [0.275, 0.06]),
+                ],
+                movable_box_center: [0.85, 0.85],
+                movable_box_half: [0.18, 0.14],
+                movable_box_present: true,
+            },
+        }
+    }
+
+    /// All currently active solid interior rectangles `(center, half)` in metres.
+    pub fn active_boxes(&self) -> Vec<([f32; 2], [f32; 2])> {
+        let mut boxes = Vec::with_capacity(self.extra_boxes.len() + 2);
+        boxes.push((self.fixed_box_center, self.fixed_box_half));
+        boxes.extend_from_slice(&self.extra_boxes);
+        if self.movable_box_present {
+            boxes.push((self.movable_box_center, self.movable_box_half));
+        }
+        boxes
+    }
+
+    /// True if `(x_m, y_m)` lies outside the outer enclosure or inside any active solid box.
+    pub fn point_is_solid(&self, x_m: f32, y_m: f32) -> bool {
+        if x_m < self.outer_min[0]
+            || x_m > self.outer_max[0]
+            || y_m < self.outer_min[1]
+            || y_m > self.outer_max[1]
+        {
+            return true;
+        }
+        self.active_boxes()
+            .into_iter()
+            .any(|(c, h)| (x_m - c[0]).abs() <= h[0] && (y_m - c[1]).abs() <= h[1])
+    }
+
     /// Active wall and obstacle line segments `[x1, y1, x2, y2]` in metres.
     pub fn segments(&self) -> Vec<[f32; 4]> {
-        let mut out = Vec::with_capacity(12);
+        let mut out = Vec::with_capacity(4 + 4 * (self.extra_boxes.len() + 2));
         let [min_x, min_y] = self.outer_min;
         let [max_x, max_y] = self.outer_max;
         out.push([min_x, min_y, max_x, min_y]);
         out.push([max_x, min_y, max_x, max_y]);
         out.push([max_x, max_y, min_x, max_y]);
         out.push([min_x, max_y, min_x, min_y]);
-        push_rect(
-            &mut out,
-            self.fixed_box_center[0],
-            self.fixed_box_center[1],
-            self.fixed_box_half[0],
-            self.fixed_box_half[1],
-        );
-        if self.movable_box_present {
-            push_rect(
-                &mut out,
-                self.movable_box_center[0],
-                self.movable_box_center[1],
-                self.movable_box_half[0],
-                self.movable_box_half[1],
-            );
+        for (center, half) in self.active_boxes() {
+            push_rect(&mut out, center[0], center[1], half[0], half[1]);
         }
         out
     }

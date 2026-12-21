@@ -79,10 +79,12 @@ when objects move or are removed.
 
 ```sh
 cargo run --locked -p mouse-desktop
-cargo run --locked -p mouse-desktop -- --mode playground
-# Dual exploration benchmark: ideal station jumps + 10 Hz closed-loop driving
+cargo run --locked -p mouse-desktop -- --mode playground --layout two-rooms --controller learned
+# Dual exploration benchmark across layouts and controllers (Scripted vs 111-float MLP)
 cargo run --locked -- gym explore
-cargo run --locked -- gym explore --mode drive --stops 6 --budget-m 1.8
+cargo run --locked -- gym explore --layout two-rooms --mode drive --controller both --stops 4 --budget-m 2.4
+# Retrain the pure-Rust 111->32->16->2 polar navigation MLP via multi-layout DAgger
+cargo run --release --locked -- gym train-nav
 ```
 
 ## Measure a parked rover

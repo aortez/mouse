@@ -5,6 +5,7 @@ use mouse_desktop::{
     app::{DesktopConfig, MouseApp, WorkbenchMode},
     log::Logger,
 };
+use mouse_sim::{patrol::RoomLayout, runtime::NavControllerKind};
 
 #[test]
 fn cli_help_and_invalid_flag_exit_cleanly() {
@@ -139,6 +140,29 @@ fn gui_drives_timeline_phases_playground_and_persistent_logs() {
     );
     harness.get_by_label("Remove West Box");
 
+    // Switch layout to Two Rooms and controller to Learned (MLP), then step autonomous navigation.
+    harness.get_by_label("Live 10 Hz LiDAR").click();
+    harness.step();
+    harness.get_by_label("Two Rooms").click();
+    harness.step();
+    harness.get_by_label("Learned (MLP)").click();
+    harness.step();
+    assert_eq!(
+        harness.state().runtime().snapshot().layout,
+        RoomLayout::TwoRooms
+    );
+    assert_eq!(
+        harness.state().runtime().snapshot().controller,
+        NavControllerKind::Learned
+    );
+    let two_rooms_free_0 = harness.state().active_grid().counts().free;
+    harness.get_by_label("Go A").click();
+    for _ in 0..80 {
+        harness.step();
+    }
+    assert!(harness.state().active_grid().counts().free > two_rooms_free_0);
+    assert_eq!(harness.state().runtime().snapshot().wall_contacts, 0);
+
     let log_contents = std::fs::read_to_string(log_dir.join("desktop.jsonl")).unwrap();
     let _ = std::fs::remove_dir_all(&log_dir);
     assert!(log_contents.contains("\"startup\""));
@@ -148,6 +172,8 @@ fn gui_drives_timeline_phases_playground_and_persistent_logs() {
     assert!(log_contents.contains("\"obstacle_toggle\""));
     assert!(log_contents.contains("\"runtime_checkpoint\""));
     assert!(log_contents.contains("\"runtime_restore\""));
+    assert!(log_contents.contains("\"layout_change\""));
+    assert!(log_contents.contains("\"controller_change\""));
 }
 
 fn crc8(bytes: &[u8]) -> u8 {

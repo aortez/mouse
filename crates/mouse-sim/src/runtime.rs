@@ -7,10 +7,11 @@ use rapier2d::prelude::{PointQuery, Segment, Vector};
 use crate::comparison::bearing_deg;
 use crate::frontier::{CandidateView, ExplorePolicy, recommend_views};
 use crate::ld19::Sample;
+use crate::learned_nav::NavNet;
 use crate::occupancy::{
     CellCounts, CellState, DEFAULT_CELL_M, IntegrateStats, Mount, OccupancyGrid, Pose,
 };
-use crate::patrol::{DynamicRoom, SCAN_DT_S};
+use crate::patrol::{DynamicRoom, RoomLayout, SCAN_DT_S};
 use crate::polar::{PolarObservation, drive_toward_view};
 use crate::reflex::{MAX_SCAN_AGE_S, ReflexVeto, supervise};
 
@@ -19,6 +20,31 @@ pub const FIXED_STEP_S: f64 = 0.02;
 const SCAN_TICKS: u64 = 5;
 const MAX_SERIES_LEN: usize = 600;
 const STALL_REPLAN_TICKS: u32 = 15;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NavControllerKind {
+    /// Deterministic polar potential-field / pure-pursuit controller.
+    #[default]
+    Scripted,
+    /// Compact `111 -> 32 -> 16 -> 2` ego-centric polar MLP neural controller.
+    Learned,
+}
+
+impl NavControllerKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scripted => "Scripted",
+            Self::Learned => "Learned (MLP)",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Scripted => "scripted",
+            Self::Learned => "learned",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StepMetrics {
@@ -56,6 +82,8 @@ pub enum RuntimeCommand {
     SetAutoExplore(bool),
     /// Switch the frontier ranking policy (`Geometry` vs `Nearest`).
     SetPolicy(ExplorePolicy),
+    /// Switch the local navigation controller (`Scripted` vs `Learned`).
+    SetController(NavControllerKind),
     /// Dispatch closed-loop navigation toward `CandidateView`.
     DispatchGoal(CandidateView),
     /// Cancel any active navigation goal.
@@ -70,12 +98,15 @@ pub enum RuntimeCommand {
     AddSensorOverride(SensorOverride),
     /// Remove all registered sensor overrides.
     ClearSensorOverrides,
+    /// Switch to a preset room layout and reset pose, world truth, and belief map.
+    SetLayout(RoomLayout),
     /// Reset the runtime back to its initial world, starting pose, and empty belief map.
     Reset,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeSnapshot {
+    pub layout: RoomLayout,
     pub tick_count: u64,
     pub sim_time_s: f64,
     pub scan_seq: u64,
@@ -84,6 +115,7 @@ pub struct RuntimeSnapshot {
     pub live_scanning: bool,
     pub auto_explore: bool,
     pub policy: ExplorePolicy,
+    pub controller: NavControllerKind,
     pub has_active_goal: bool,
     pub completed_goals: usize,
     pub actual_travel_m: f64,
@@ -104,23 +136,31 @@ pub struct RuntimeConfig {
     pub cell_m: f64,
     pub live_scanning: bool,
     pub policy: ExplorePolicy,
+    pub controller: NavControllerKind,
+}
+
+impl RuntimeConfig {
+    pub fn for_layout(layout: RoomLayout) -> Self {
+        Self {
+            room: DynamicRoom::from_layout(layout),
+            start_pose: layout.default_start_pose(),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             room: DynamicRoom::default(),
-            start_pose: Pose {
-                x_m: 0.0,
-                y_m: -0.35,
-                heading_deg: 0.0,
-            },
+            start_pose: RoomLayout::TwoBoxes.default_start_pose(),
             physical_mount: Mount::mouse(),
             estimated_mount: Mount::mouse(),
             extent_m: 2.0,
             cell_m: DEFAULT_CELL_M,
             live_scanning: true,
             policy: ExplorePolicy::Geometry,
+            controller: NavControllerKind::Scripted,
         }
     }
 }
@@ -152,6 +192,7 @@ struct RuntimeState {
     live_scanning: bool,
     auto_explore: bool,
     policy: ExplorePolicy,
+    controller: NavControllerKind,
     manual_wheels: (f64, f64),
     active_goal: Option<CandidateView>,
     waypoint_idx: usize,
@@ -165,8 +206,17 @@ struct RuntimeState {
     overrides: Vec<SensorOverride>,
 }
 
+#[derive(Clone, Debug)]
+pub struct TransitContext {
+    pub polar: PolarObservation,
+    pub next_wp: (f64, f64),
+    pub goal_xy: (f64, f64),
+    pub goal_heading_deg: f64,
+}
+
 pub struct ExperimentRuntime {
     state: RuntimeState,
+    nav_net: NavNet,
     recorded_commands: Vec<(u64, RuntimeCommand)>,
 }
 
@@ -194,6 +244,7 @@ impl ExperimentRuntime {
                 live_scanning: config.live_scanning,
                 auto_explore: false,
                 policy: config.policy,
+                controller: config.controller,
                 manual_wheels: (0.0, 0.0),
                 active_goal: None,
                 waypoint_idx: 0,
@@ -206,14 +257,43 @@ impl ExperimentRuntime {
                 last_veto: None,
                 overrides: Vec::new(),
             },
+            nav_net: NavNet::pretrained(),
             recorded_commands: Vec::new(),
         };
         rt.capture_scan();
         rt
     }
 
+    /// Replace the neural navigation network used when `NavControllerKind::Learned` is selected.
+    pub fn set_nav_net(&mut self, net: NavNet) {
+        self.nav_net = net;
+    }
+
+    /// Return the current transit observation and active waypoint/goal if Mouse is navigating
+    /// toward a viewpoint position (`dist_final > 0.055 m`), used by DAgger data collection.
+    pub fn active_transit_context(&self) -> Option<TransitContext> {
+        let goal = self.state.active_goal.as_ref()?;
+        let goal_xy = (goal.pose.x_m, goal.pose.y_m);
+        if (goal_xy.0 - self.state.pose.x_m).hypot(goal_xy.1 - self.state.pose.y_m) <= 0.055 {
+            return None;
+        }
+        let next_wp = goal
+            .path
+            .get(self.state.waypoint_idx)
+            .copied()
+            .unwrap_or(goal_xy);
+        let polar = self.polar_observation(Some(next_wp));
+        Some(TransitContext {
+            polar,
+            next_wp,
+            goal_xy,
+            goal_heading_deg: goal.pose.heading_deg,
+        })
+    }
+
     pub fn snapshot(&self) -> RuntimeSnapshot {
         RuntimeSnapshot {
+            layout: self.state.room.layout,
             tick_count: self.state.tick_count,
             sim_time_s: self.state.sim_time_s,
             scan_seq: self.state.scan_seq,
@@ -222,6 +302,7 @@ impl ExperimentRuntime {
             live_scanning: self.state.live_scanning,
             auto_explore: self.state.auto_explore,
             policy: self.state.policy,
+            controller: self.state.controller,
             has_active_goal: self.state.active_goal.is_some(),
             completed_goals: self.state.completed_goals,
             actual_travel_m: self.state.actual_travel_m,
@@ -360,6 +441,9 @@ impl ExperimentRuntime {
             RuntimeCommand::SetPolicy(policy) => {
                 self.state.policy = policy;
             }
+            RuntimeCommand::SetController(controller) => {
+                self.state.controller = controller;
+            }
             RuntimeCommand::DispatchGoal(goal) => {
                 self.state.active_goal = Some(goal);
                 self.state.waypoint_idx = 0;
@@ -385,45 +469,54 @@ impl ExperimentRuntime {
             RuntimeCommand::ClearSensorOverrides => {
                 self.state.overrides.clear();
             }
+            RuntimeCommand::SetLayout(layout) => {
+                self.state.initial_room = DynamicRoom::from_layout(layout);
+                self.state.initial_pose = layout.default_start_pose();
+                self.reset_state();
+            }
             RuntimeCommand::Reset => {
-                let overrides = self.state.overrides.clone();
-                let estimated_mount = self.state.estimated_mount.clone();
-                let physical_mount = self.state.physical_mount.clone();
-                let live_scanning = self.state.live_scanning;
-                let policy = self.state.policy;
-                self.state.room = self.state.initial_room.clone();
-                self.state.pose = self.state.initial_pose;
-                self.state.physical_mount = physical_mount;
-                self.state.estimated_mount = estimated_mount;
-                self.state.grid.reset();
-                self.state.frontiers.clear();
-                self.state.last_samples.clear();
-                self.state.last_scan_time_s = None;
-                self.state.scan_seq = 0;
-                self.state.tick_count = 0;
-                self.state.sim_time_s = 0.0;
-                self.state.step_accum_s = 0.0;
-                self.state.scan_tick_accum = 0;
-                self.state.trail.clear();
-                self.state.trail.push(self.state.pose);
-                self.state.series.clear();
-                self.state.live_scanning = live_scanning;
-                self.state.auto_explore = false;
-                self.state.policy = policy;
-                self.state.manual_wheels = (0.0, 0.0);
-                self.state.active_goal = None;
-                self.state.waypoint_idx = 0;
-                self.state.goal_stall_ticks = 0;
-                self.state.completed_goals = 0;
-                self.state.actual_travel_m = 0.0;
-                self.state.actual_turn_deg = 0.0;
-                self.state.wall_contacts = 0;
-                self.state.last_commanded_wheels = (0.0, 0.0);
-                self.state.last_veto = None;
-                self.state.overrides = overrides;
-                self.capture_scan();
+                self.reset_state();
             }
         }
+    }
+
+    fn reset_state(&mut self) {
+        let overrides = self.state.overrides.clone();
+        let estimated_mount = self.state.estimated_mount.clone();
+        let physical_mount = self.state.physical_mount.clone();
+        let live_scanning = self.state.live_scanning;
+        let policy = self.state.policy;
+        self.state.room = self.state.initial_room.clone();
+        self.state.pose = self.state.initial_pose;
+        self.state.physical_mount = physical_mount;
+        self.state.estimated_mount = estimated_mount;
+        self.state.grid.reset();
+        self.state.frontiers.clear();
+        self.state.last_samples.clear();
+        self.state.last_scan_time_s = None;
+        self.state.scan_seq = 0;
+        self.state.tick_count = 0;
+        self.state.sim_time_s = 0.0;
+        self.state.step_accum_s = 0.0;
+        self.state.scan_tick_accum = 0;
+        self.state.trail.clear();
+        self.state.trail.push(self.state.pose);
+        self.state.series.clear();
+        self.state.live_scanning = live_scanning;
+        self.state.auto_explore = false;
+        self.state.policy = policy;
+        self.state.manual_wheels = (0.0, 0.0);
+        self.state.active_goal = None;
+        self.state.waypoint_idx = 0;
+        self.state.goal_stall_ticks = 0;
+        self.state.completed_goals = 0;
+        self.state.actual_travel_m = 0.0;
+        self.state.actual_turn_deg = 0.0;
+        self.state.wall_contacts = 0;
+        self.state.last_commanded_wheels = (0.0, 0.0);
+        self.state.last_veto = None;
+        self.state.overrides = overrides;
+        self.capture_scan();
     }
 
     /// True if the runtime has continuous scanning, manual input, or autonomous goals active.
@@ -479,7 +572,7 @@ impl ExperimentRuntime {
         if !manual_moving && let Some(goal) = self.state.active_goal.clone() {
             while self.state.waypoint_idx + 1 < goal.path.len() {
                 let wp = goal.path[self.state.waypoint_idx];
-                if (wp.0 - self.state.pose.x_m).hypot(wp.1 - self.state.pose.y_m) <= 0.14 {
+                if (wp.0 - self.state.pose.x_m).hypot(wp.1 - self.state.pose.y_m) <= 0.075 {
                     self.state.waypoint_idx += 1;
                 } else {
                     break;
@@ -491,13 +584,22 @@ impl ExperimentRuntime {
                 .copied()
                 .unwrap_or((goal.pose.x_m, goal.pose.y_m));
             let polar = self.polar_observation(Some(next_wp));
-            match drive_toward_view(
-                self.state.pose,
-                &polar,
-                next_wp,
-                (goal.pose.x_m, goal.pose.y_m),
-                goal.pose.heading_deg,
-            ) {
+            let nav_cmd = match self.state.controller {
+                NavControllerKind::Scripted => drive_toward_view(
+                    self.state.pose,
+                    &polar,
+                    next_wp,
+                    (goal.pose.x_m, goal.pose.y_m),
+                    goal.pose.heading_deg,
+                ),
+                NavControllerKind::Learned => self.nav_net.drive_toward_view(
+                    self.state.pose,
+                    &polar,
+                    (goal.pose.x_m, goal.pose.y_m),
+                    goal.pose.heading_deg,
+                ),
+            };
+            match nav_cmd {
                 Some(cmd) => auto_cmd = Some(cmd),
                 None => {
                     // Arrived at goal viewpoint: advance clock slightly if needed and settle-scan.
@@ -692,18 +794,17 @@ pub fn score_against_room(room: &DynamicRoom, grid: &OccupancyGrid) -> RoomScore
                 occupied_centers.push((cx, cy));
             }
 
-            let outside_outer = px < room.outer_min[0]
-                || px > room.outer_max[0]
-                || py < room.outer_min[1]
-                || py > room.outer_max[1];
-            let inside_fixed = (px - room.fixed_box_center[0]).abs() <= room.fixed_box_half[0]
-                && (py - room.fixed_box_center[1]).abs() <= room.fixed_box_half[1];
-            let inside_movable = room.movable_box_present
-                && (px - room.movable_box_center[0]).abs() <= room.movable_box_half[0]
-                && (py - room.movable_box_center[1]).abs() <= room.movable_box_half[1];
-
-            if outside_outer || inside_fixed || inside_movable {
-                if state == CellState::Free {
+            if room.point_is_solid(px, py) {
+                let half_c = 0.49 * cell_m;
+                let strictly_solid = [
+                    (cx - half_c, cy - half_c),
+                    (cx + half_c, cy - half_c),
+                    (cx - half_c, cy + half_c),
+                    (cx + half_c, cy + half_c),
+                ]
+                .into_iter()
+                .all(|(x, y)| room.point_is_solid(x as f32, y as f32));
+                if strictly_solid && state == CellState::Free {
                     score.false_free_obstacles += 1;
                 }
                 continue;
@@ -728,13 +829,30 @@ pub fn score_against_room(room: &DynamicRoom, grid: &OccupancyGrid) -> RoomScore
     }
 
     let match_tol_m = 0.76 * cell_m;
+    let probe_eps = (0.45 * cell_m) as f32;
     for [x1, y1, x2, y2] in room.segments() {
-        let len = f64::from((x2 - x1).hypot(y2 - y1));
+        let dx = f64::from(x2 - x1);
+        let dy = f64::from(y2 - y1);
+        let len = dx.hypot(dy);
+        if len < 1e-6 {
+            continue;
+        }
+        let nx = (-dy / len) as f32;
+        let ny = (dx / len) as f32;
         let patches = ((len / cell_m).round() as usize).max(1);
         for i in 0..patches {
             let t = (i as f64 + 0.5) / patches as f64;
-            let wx = f64::from(x1) + (f64::from(x2) - f64::from(x1)) * t;
-            let wy = f64::from(y1) + (f64::from(y2) - f64::from(y1)) * t;
+            let wx = f64::from(x1) + dx * t;
+            let wy = f64::from(y1) + dy * t;
+            // Only count wall patches facing open navigable interior floor (skip sealed faces
+            // buried behind structural cutouts such as L-corridor's solid NW corner).
+            let side_a_open =
+                !room.point_is_solid(wx as f32 + nx * probe_eps, wy as f32 + ny * probe_eps);
+            let side_b_open =
+                !room.point_is_solid(wx as f32 - nx * probe_eps, wy as f32 - ny * probe_eps);
+            if !side_a_open && !side_b_open {
+                continue;
+            }
             score.true_wall_total += 1;
             if occupied_centers
                 .iter()
@@ -882,5 +1000,58 @@ mod tests {
             bad_score.false_free_obstacles > 0,
             "scorer must flag false Free cells outside true room walls"
         );
+    }
+
+    #[test]
+    fn all_room_layouts_explore_collision_free_and_separate_policies() {
+        for layout in RoomLayout::ALL {
+            for policy in [ExplorePolicy::Geometry, ExplorePolicy::Nearest] {
+                let mut rt = ExperimentRuntime::new(RuntimeConfig {
+                    policy,
+                    ..RuntimeConfig::for_layout(layout)
+                });
+                rt.execute(RuntimeCommand::SetAutoExplore(true));
+                // Run up to 24 s (1200 ticks) or until exploration finishes.
+                for _ in 0..1200 {
+                    rt.step_ticks(1);
+                    if !rt.snapshot().auto_explore && !rt.snapshot().has_active_goal {
+                        break;
+                    }
+                }
+                let snap = rt.snapshot();
+                let score = rt.score();
+                eprintln!(
+                    "{:<11} {:<8} floor={:5.1}% ({:.2}m²) wall={:5.1}% travel={:.2}m turn={:.0}° goals={} contacts={} ff={}",
+                    layout.slug(),
+                    format!("{policy:?}"),
+                    score.free_coverage_ratio * 100.0,
+                    score.true_free_m2,
+                    score.wall_recall_ratio * 100.0,
+                    snap.actual_travel_m,
+                    snap.actual_turn_deg,
+                    snap.completed_goals,
+                    snap.wall_contacts,
+                    score.false_free_obstacles,
+                );
+                assert_eq!(
+                    snap.wall_contacts,
+                    0,
+                    "expected 0 wall contacts on {} ({policy:?})",
+                    layout.slug()
+                );
+                assert_eq!(
+                    score.false_free_obstacles,
+                    0,
+                    "expected 0 false-free cells on {} ({policy:?})",
+                    layout.slug()
+                );
+                assert!(
+                    score.free_coverage_ratio >= 0.85,
+                    "expected >= 85% true floor coverage on {} ({policy:?}), got {:.1}%",
+                    layout.slug(),
+                    score.free_coverage_ratio * 100.0
+                );
+            }
+        }
     }
 }

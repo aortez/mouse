@@ -5,8 +5,10 @@ use mouse_sim::{
     frontier::{ExplorePolicy, recommend_views},
     ld19,
     occupancy::{DEFAULT_CELL_M, Mount, OccupancyGrid, Pose},
-    patrol::DynamicRoom,
-    runtime::{ExperimentRuntime, RuntimeCommand, RuntimeConfig, score_against_room},
+    patrol::{DynamicRoom, RoomLayout},
+    runtime::{
+        ExperimentRuntime, NavControllerKind, RuntimeCommand, RuntimeConfig, score_against_room,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,8 +18,17 @@ enum BenchMode {
     Drive,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControllerChoice {
+    Scripted,
+    Learned,
+    Both,
+}
+
 struct Options {
+    layouts: Vec<RoomLayout>,
     mode: BenchMode,
+    controller: ControllerChoice,
     stops: usize,
     budget_m: Option<f64>,
     stations: Vec<(String, Pose)>,
@@ -53,12 +64,16 @@ fn parse_station(spec: &str) -> Result<(String, Pose), String> {
 
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut opts = Options {
+        layouts: vec![RoomLayout::TwoBoxes],
         mode: BenchMode::Both,
+        controller: ControllerChoice::Scripted,
         stops: 3,
         budget_m: None,
         stations: Vec::new(),
     };
+    let mut seen_layout = false;
     let mut seen_mode = false;
+    let mut seen_controller = false;
     let mut seen_stops = false;
     let mut seen_budget = false;
     let mut iter = args.iter().map(String::as_str);
@@ -69,6 +84,20 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 .ok_or_else(|| format!("{flag} requires a value"))
         };
         match flag {
+            "--layout" if !seen_layout => {
+                seen_layout = true;
+                let spec = val()?;
+                opts.layouts = if spec == "all" {
+                    RoomLayout::ALL.to_vec()
+                } else if let Some(layout) = RoomLayout::parse(spec) {
+                    vec![layout]
+                } else {
+                    return Err(format!(
+                        "unknown --layout {spec} (expected two-boxes, two-rooms, l-corridor, slalom, crossroads, or all)"
+                    ));
+                };
+            }
+            "--layout" => return Err("duplicate option --layout".into()),
             "--mode" if !seen_mode => {
                 seen_mode = true;
                 opts.mode = match val()? {
@@ -83,6 +112,20 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 };
             }
             "--mode" => return Err("duplicate option --mode".into()),
+            "--controller" if !seen_controller => {
+                seen_controller = true;
+                opts.controller = match val()? {
+                    "scripted" => ControllerChoice::Scripted,
+                    "learned" => ControllerChoice::Learned,
+                    "both" => ControllerChoice::Both,
+                    other => {
+                        return Err(format!(
+                            "unknown --controller {other} (expected scripted, learned, or both)"
+                        ));
+                    }
+                };
+            }
+            "--controller" => return Err("duplicate option --controller".into()),
             "--stops" if !seen_stops => {
                 seen_stops = true;
                 opts.stops = val()?
@@ -107,9 +150,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
             other => return Err(format!("unknown option {other}")),
         }
     }
-    if (seen_stops || seen_mode || seen_budget) && !opts.stations.is_empty() {
+    if (seen_layout || seen_stops || seen_mode || seen_controller || seen_budget)
+        && !opts.stations.is_empty()
+    {
         return Err(
-            "--mode, --stops, and --budget-m only apply to the simulated room benchmark".into(),
+            "--layout, --mode, --controller, --stops, and --budget-m only apply to the simulated room benchmark".into(),
         );
     }
     Ok(opts)
@@ -167,34 +212,41 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let start = Pose {
-        x_m: 0.0,
-        y_m: -0.35,
-        heading_deg: 0.0,
-    };
     let budget_note = opts
         .budget_m
         .map_or_else(String::new, |b| format!(" · travel budget {b:.2} m"));
-    println!(
-        "Frontier Exploration Benchmark — {} stops from ({:+.2}, {:+.2}, {:+.1}°){budget_note}",
-        opts.stops, start.x_m, start.y_m, start.heading_deg
-    );
 
-    if matches!(opts.mode, BenchMode::Both | BenchMode::Stations) {
-        run_stations_benchmark(&opts, &mount, start);
-    }
-    if opts.mode == BenchMode::Both {
-        println!();
-    }
-    if matches!(opts.mode, BenchMode::Both | BenchMode::Drive) {
-        run_drive_benchmark(&opts, &mount, start);
+    for (idx, &layout) in opts.layouts.iter().enumerate() {
+        if idx > 0 {
+            println!("\n{}", "=".repeat(86));
+        }
+        let start = layout.default_start_pose();
+        let layout_note = if opts.layouts.len() > 1 || layout != RoomLayout::TwoBoxes {
+            format!(" [{}]", layout.label())
+        } else {
+            String::new()
+        };
+        println!(
+            "Frontier Exploration Benchmark{layout_note} — {} stops from ({:+.2}, {:+.2}, {:+.1}°){budget_note}",
+            opts.stops, start.x_m, start.y_m, start.heading_deg
+        );
+
+        if matches!(opts.mode, BenchMode::Both | BenchMode::Stations) {
+            run_stations_benchmark(&opts, layout, &mount, start);
+        }
+        if opts.mode == BenchMode::Both {
+            println!();
+        }
+        if matches!(opts.mode, BenchMode::Both | BenchMode::Drive) {
+            run_drive_benchmark(&opts, layout, &mount, start);
+        }
     }
 
     Ok(())
 }
 
-fn run_stations_benchmark(opts: &Options, mount: &Mount, start: Pose) {
-    let room = DynamicRoom::default();
+fn run_stations_benchmark(opts: &Options, layout: RoomLayout, mount: &Mount, start: Pose) {
+    let room = DynamicRoom::from_layout(layout);
     println!("\n=== Benchmark 1: Ideal Viewpoint Selection (discrete station jumps) ===");
     for (name, policy) in [
         ("Geometry (gain / cost)", ExplorePolicy::Geometry),
@@ -278,104 +330,114 @@ fn run_stations_benchmark(opts: &Options, mount: &Mount, start: Pose) {
     }
 }
 
-fn run_drive_benchmark(opts: &Options, mount: &Mount, start: Pose) {
+fn run_drive_benchmark(opts: &Options, layout: RoomLayout, mount: &Mount, start: Pose) {
     const MAX_LEG_TICKS: u64 = 900; // 18.0 s per leg safeguard
+    let controllers: &[NavControllerKind] = match opts.controller {
+        ControllerChoice::Scripted => &[NavControllerKind::Scripted],
+        ControllerChoice::Learned => &[NavControllerKind::Learned],
+        ControllerChoice::Both => &[NavControllerKind::Scripted, NavControllerKind::Learned],
+    };
+
     println!("=== Benchmark 2: Closed-Loop Navigation (10 Hz LiDAR + controller + Reflex) ===");
-    for (name, policy) in [
-        ("Geometry (gain / cost)", ExplorePolicy::Geometry),
-        ("Nearest (min travel + turn)", ExplorePolicy::Nearest),
-    ] {
-        println!("\nPolicy: {name}");
-        println!(
-            "{:<7}{:<16}{:<24}{:<10}{:<9}{:<13}{:<13}True floor",
-            "Leg", "Action", "Pose (x, y, deg)", "Driven", "Turned", "Predicted", "True gain"
-        );
-        let mut rt = ExperimentRuntime::new(RuntimeConfig {
-            start_pose: start,
-            physical_mount: mount.clone(),
-            estimated_mount: mount.clone(),
-            policy,
-            ..RuntimeConfig::default()
-        });
-        let s0_truth = rt.score();
-        println!(
-            "{:<7}{:<16}{:<24}{:<10}{:<9}{:<13}{:<13}{:5.1}% ({:.2} m²)",
-            "Start",
-            "Initial scan",
-            format!(
-                "({:+.2}, {:+.2}, {:+.1}°)",
-                start.x_m, start.y_m, start.heading_deg
-            ),
-            "0.00 m",
-            "0°",
-            "-",
-            "-",
-            s0_truth.free_coverage_ratio * 100.0,
-            s0_truth.true_free_m2,
-        );
+    for &controller in controllers {
+        for (name, policy) in [
+            ("Geometry (gain / cost)", ExplorePolicy::Geometry),
+            ("Nearest (min travel + turn)", ExplorePolicy::Nearest),
+        ] {
+            println!("\nPolicy: {name} · Controller: {}", controller.label());
+            println!(
+                "{:<7}{:<16}{:<24}{:<10}{:<9}{:<13}{:<13}True floor",
+                "Leg", "Action", "Pose (x, y, deg)", "Driven", "Turned", "Predicted", "True gain"
+            );
+            let mut rt = ExperimentRuntime::new(RuntimeConfig {
+                room: DynamicRoom::from_layout(layout),
+                start_pose: start,
+                physical_mount: mount.clone(),
+                estimated_mount: mount.clone(),
+                policy,
+                controller,
+                ..RuntimeConfig::default()
+            });
+            let s0_truth = rt.score();
+            println!(
+                "{:<7}{:<16}{:<24}{:<10}{:<9}{:<13}{:<13}{:5.1}% ({:.2} m²)",
+                "Start",
+                "Initial scan",
+                format!(
+                    "({:+.2}, {:+.2}, {:+.1}°)",
+                    start.x_m, start.y_m, start.heading_deg
+                ),
+                "0.00 m",
+                "0°",
+                "-",
+                "-",
+                s0_truth.free_coverage_ratio * 100.0,
+                s0_truth.true_free_m2,
+            );
 
-        for leg in 1..=opts.stops {
-            if opts
-                .budget_m
-                .is_some_and(|b| rt.snapshot().actual_travel_m >= b - 1e-6)
-            {
-                break;
-            }
-            let Some(choice) = rt.candidates().into_iter().next() else {
-                break;
-            };
-            let prev_snap = rt.snapshot();
-            let prev_truth = rt.score();
-
-            rt.execute(RuntimeCommand::DispatchGoal(choice.clone()));
-            for _ in 0..MAX_LEG_TICKS {
-                if !rt.snapshot().has_active_goal {
-                    break;
-                }
+            for leg in 1..=opts.stops {
                 if opts
                     .budget_m
-                    .is_some_and(|b| rt.snapshot().actual_travel_m >= b)
+                    .is_some_and(|b| rt.snapshot().actual_travel_m >= b - 1e-6)
                 {
-                    rt.execute(RuntimeCommand::CancelGoal);
                     break;
                 }
-                rt.step_ticks(1);
+                let Some(choice) = rt.candidates().into_iter().next() else {
+                    break;
+                };
+                let prev_snap = rt.snapshot();
+                let prev_truth = rt.score();
+
+                rt.execute(RuntimeCommand::DispatchGoal(choice.clone()));
+                for _ in 0..MAX_LEG_TICKS {
+                    if !rt.snapshot().has_active_goal {
+                        break;
+                    }
+                    if opts
+                        .budget_m
+                        .is_some_and(|b| rt.snapshot().actual_travel_m >= b)
+                    {
+                        rt.execute(RuntimeCommand::CancelGoal);
+                        break;
+                    }
+                    rt.step_ticks(1);
+                }
+
+                let snap = rt.snapshot();
+                let truth = rt.score();
+                let leg_travel = (snap.actual_travel_m - prev_snap.actual_travel_m).max(0.0);
+                let leg_turn = (snap.actual_turn_deg - prev_snap.actual_turn_deg).max(0.0);
+                let true_gain = (truth.true_free_m2 - prev_truth.true_free_m2).max(0.0);
+                println!(
+                    "{:<7}{:<16}{:<24}{:<10}{:<9}{:<13}{:<13}{:5.1}% ({:.2} m²)",
+                    format!("#{leg} {}", choice.id),
+                    choice.kind,
+                    format!(
+                        "({:+.2}, {:+.2}, {:+.1}°)",
+                        snap.pose.x_m, snap.pose.y_m, snap.pose.heading_deg
+                    ),
+                    format!("{leg_travel:.2} m"),
+                    format!("{leg_turn:.0}°"),
+                    format!("+{:.2} m²", choice.predicted_unknown_m2),
+                    format!("+{true_gain:.2} m²"),
+                    truth.free_coverage_ratio * 100.0,
+                    truth.true_free_m2,
+                );
             }
 
             let snap = rt.snapshot();
             let truth = rt.score();
-            let leg_travel = (snap.actual_travel_m - prev_snap.actual_travel_m).max(0.0);
-            let leg_turn = (snap.actual_turn_deg - prev_snap.actual_turn_deg).max(0.0);
-            let true_gain = (truth.true_free_m2 - prev_truth.true_free_m2).max(0.0);
             println!(
-                "{:<7}{:<16}{:<24}{:<10}{:<9}{:<13}{:<13}{:5.1}% ({:.2} m²)",
-                format!("#{leg} {}", choice.id),
-                choice.kind,
-                format!(
-                    "({:+.2}, {:+.2}, {:+.1}°)",
-                    snap.pose.x_m, snap.pose.y_m, snap.pose.heading_deg
-                ),
-                format!("{leg_travel:.2} m"),
-                format!("{leg_turn:.0}°"),
-                format!("+{:.2} m²", choice.predicted_unknown_m2),
-                format!("+{true_gain:.2} m²"),
+                "Summary: {:.1}% true floor ({:.2} m²) · {:.1}% wall recall · {} false-free · {} contacts · {:.1} s · {:.2} m driven · {:.0}° turned",
                 truth.free_coverage_ratio * 100.0,
                 truth.true_free_m2,
+                truth.wall_recall_ratio * 100.0,
+                truth.false_free_obstacles,
+                snap.wall_contacts,
+                snap.sim_time_s,
+                snap.actual_travel_m,
+                snap.actual_turn_deg
             );
         }
-
-        let snap = rt.snapshot();
-        let truth = rt.score();
-        println!(
-            "Summary: {:.1}% true floor ({:.2} m²) · {:.1}% wall recall · {} false-free · {} contacts · {:.1} s · {:.2} m driven · {:.0}° turned",
-            truth.free_coverage_ratio * 100.0,
-            truth.true_free_m2,
-            truth.wall_recall_ratio * 100.0,
-            truth.false_free_obstacles,
-            snap.wall_contacts,
-            snap.sim_time_s,
-            snap.actual_travel_m,
-            snap.actual_turn_deg
-        );
     }
 }

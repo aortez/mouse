@@ -277,6 +277,29 @@ fn explore_compares_geometry_and_nearest_policies() {
     let btext = String::from_utf8(budgeted.stdout).unwrap();
     assert!(btext.contains("travel budget 1.60 m"), "{btext}");
     assert!(btext.contains("0 false-free"), "{btext}");
+
+    // Multi-room layout comparing Scripted vs Learned (111-float MLP) closed-loop controllers.
+    let learned = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args([
+            "gym",
+            "explore",
+            "--layout",
+            "crossroads",
+            "--mode",
+            "drive",
+            "--controller",
+            "both",
+            "--stops",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert!(learned.status.success());
+    let ltext = String::from_utf8(learned.stdout).unwrap();
+    assert!(ltext.contains("[Crossroads]"), "{ltext}");
+    assert!(ltext.contains("Controller: Scripted"), "{ltext}");
+    assert!(ltext.contains("Controller: Learned (MLP)"), "{ltext}");
+    assert!(ltext.contains("0 false-free · 0 contacts"), "{ltext}");
 }
 
 #[test]

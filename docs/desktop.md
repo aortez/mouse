@@ -10,8 +10,8 @@ Rapier 2D room simulations and across multi-recording LD19 timelines.
 # 16-second (160-scan at 10 Hz) simulated patrol with mid-run box removal
 cargo run --locked -p mouse-desktop
 
-# Start directly in the interactive WASD / draggable-obstacle playground
-cargo run --locked -p mouse-desktop -- --mode playground
+# Start directly in the interactive playground with a multi-room layout and learned MLP controller
+cargo run --locked -p mouse-desktop -- --mode playground --layout two-rooms --controller learned
 
 # Replay a chronological sequence of real LD19 captures at 10 Hz
 cargo run --locked -p mouse-desktop -- \
@@ -49,13 +49,16 @@ and install at `~/.local/bin/moused`) or locally in `--replay FILE.bin` mock mod
 - **Live Playground:** Thin UI client over `mouse_sim::runtime::ExperimentRuntime`
   (fixed `20 ms` virtual clock, `Checkpoint` / `Restore`, runtime sensor
   overrides, ground-truth floor/wall scoring, and the controller-independent
-  `Reflex` motion supervisor). Drive Mouse manually with `WASD` or arrow keys,
-  click any lettered frontier viewpoint (**`A`, `B`, `C`**) or enable
-  **Auto-Explore** (`Geometry` vs `Nearest`) to watch Mouse plan swept-footprint
-  routes through known free cells, or drag/remove the west box live. Physical
-  sensor-mount truth stays separate from the sidebar's estimated calibration so
-  toggling the rear mask or forward offset tests real miscalibration without
-  altering simulated hardware returns.
+  `Reflex` motion supervisor). Switch live between five room layouts
+  (**Two Boxes**, **Two Rooms**, **L-Corridor**, **Slalom**, and held-out
+  **Crossroads**) and toggle between the **Scripted** polar follower and the
+  **Learned (MLP)** `111 -> 32 -> 16 -> 2` neural navigation controller. Drive
+  manually with `WASD` or arrow keys, click any lettered frontier viewpoint
+  (**`A`, `B`, `C`**) or enable **Auto-Explore** (`Geometry` vs `Nearest`), or
+  drag/remove the amber movable box live. Physical sensor-mount truth stays
+  separate from the sidebar's estimated calibration so toggling the rear mask
+  or forward offset tests real miscalibration without altering simulated
+  hardware returns.
 - **Recorded Captures:** Enabled automatically when one or more `--station`
   captures are supplied. Phase buttons jump straight to each capture while
   live calibration controls (**Mask rear gimbal `[66°, 148°)`** and **Forward
