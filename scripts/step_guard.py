@@ -527,6 +527,7 @@ def _run_live(args):
     watchdog = None
     uart_fd = None
     lidar_fd = None
+    watchdog_changed = False
     events = []
     pre_scan = None
     post_scan = None
@@ -560,18 +561,21 @@ def _run_live(args):
         pre_clear = evaluate_ld19_clearance(pre_scan)
         record(events, "pre_lidar", pre_clear)
 
-        # Configure temporary 300 ms ESP32 watchdog verified by echo.
-        require(
-            _uart_exchange(uart_fd, {"T": 143, "cmd": 1}, "cmd", 1, events),
-            "ESP32 echo enable failed",
-        )
+        # Enable ESP32 command echo (echo checks flag BEFORE dispatch, so T=143 cmd=1 itself
+        # is not echoed; the following T=136 cmd=300 echo proves receipt of the 300 ms watchdog).
+        send_uart(uart_fd, b'{"T":143,"cmd":1}\n', events)
+        time.sleep(0.05)
         require(
             _uart_exchange(uart_fd, {"T": 136, "cmd": 300}, "cmd", 300, events),
             "ESP32 300 ms watchdog echo failed",
         )
-        # Turn echo off before motion loop so only T=1001 feedback arrives on UART RX.
-        send_uart(uart_fd, b'{"T":143,"cmd":0}\n', events)
-        time.sleep(0.06)
+        watchdog_changed = True
+        # Turn echo off before motion loop (this disable request echoes once, then silence).
+        require(
+            _uart_exchange(uart_fd, {"T": 143, "cmd": 0}, "cmd", 0, events),
+            "ESP32 echo disable confirmation failed",
+        )
+        time.sleep(0.04)
         while True:
             try:
                 if not os.read(uart_fd, 4096):
@@ -679,15 +683,21 @@ def _run_live(args):
             record(events, "post_lidar", evaluate_ld19_clearance(post_scan))
 
         # Restore stock 3,000 ms watchdog (verified by echo) and disable echo.
-        _uart_exchange(uart_fd, {"T": 143, "cmd": 1}, "cmd", 1, events)
-        _uart_exchange(uart_fd, {"T": 136, "cmd": 3000}, "cmd", 3000, events)
-        send_uart(uart_fd, b'{"T":143,"cmd":0}\n', events)
+        send_uart(uart_fd, b'{"T":143,"cmd":1}\n', events)
         time.sleep(0.05)
+        _uart_exchange(uart_fd, {"T": 136, "cmd": 3000}, "cmd", 3000, events)
+        _uart_exchange(uart_fd, {"T": 143, "cmd": 0}, "cmd", 0, events)
+        watchdog_changed = False
+        time.sleep(0.04)
 
     finally:
         if uart_fd is not None:
             try:
                 os.write(uart_fd, ZERO)
+                if watchdog_changed:
+                    os.write(uart_fd, b'{"T":136,"cmd":3000}\n')
+                    os.write(uart_fd, b'{"T":143,"cmd":0}\n')
+                    time.sleep(0.05)
             except OSError:
                 pass
             os.close(uart_fd)

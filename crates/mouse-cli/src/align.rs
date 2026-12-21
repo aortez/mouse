@@ -296,12 +296,13 @@ fn run_recordings(opts: &Options) -> Result<Vec<AlignRow>, String> {
         let bytes = fs::read(&st.path).map_err(|e| format!("cannot read {}: {e}", st.path))?;
         let decoded = ld19::decode(&bytes);
         let scans = comparison::revolutions(&decoded);
-        if scans.is_empty() {
+        let full_scans: Vec<_> = scans.into_iter().filter(|s| s.len() >= 100).collect();
+        if full_scans.is_empty() {
             return Err(format!("{} contains no complete LiDAR rotations", st.path));
         }
         let prior = st.prior.unwrap_or(prev_pose);
         if idx == 0 {
-            for samples in &scans {
+            for samples in &full_scans {
                 grid.integrate_scan(prior, &opts.mount, samples);
             }
             prev_pose = prior;
@@ -314,16 +315,16 @@ fn run_recordings(opts: &Options) -> Result<Vec<AlignRow>, String> {
                 delta_deg: 0.0,
                 score: 1.0,
                 inlier_ratio: 1.0,
-                valid_hits: scans[0].len(),
+                valid_hits: full_scans[0].len(),
                 accepted: true,
                 truth_err_mm: None,
                 truth_err_deg: None,
             });
         } else {
-            // Align the median/middle scan of the station, then fuse all scans at the aligned pose.
-            let probe = &scans[scans.len() / 2];
+            // Align the middle full revolution of the station, then fuse all scans at the aligned pose.
+            let probe = &full_scans[full_scans.len() / 2];
             let m = match_scan_to_grid(&grid, &opts.mount, probe, prior, opts.window.to_window());
-            for samples in &scans {
+            for samples in &full_scans {
                 grid.integrate_scan(m.pose, &opts.mount, samples);
             }
             prev_pose = m.pose;
