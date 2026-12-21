@@ -13,7 +13,10 @@ cargo run --locked -p mouse-desktop
 # Start directly in the interactive playground with a multi-room layout and learned MLP controller
 cargo run --locked -p mouse-desktop -- --mode playground --layout two-rooms --controller learned
 
-# Replay a chronological sequence of real LD19 captures at 10 Hz
+# Replay a saved first-class live session recording (preserving pose, calibration, integration pauses, and telemetry)
+cargo run --locked -p mouse-desktop -- --session work/session.ndjson
+
+# Replay a chronological sequence of raw LD19 captures at 10 Hz
 cargo run --locked -p mouse-desktop -- \
   --station "Two boxes=recordings/two-boxes.bin@0,0,0" \
   --station "Boxes removed=recordings/wall.bin@0,0,0" \
@@ -33,12 +36,16 @@ and install at `~/.local/bin/moused`) or locally in `--replay FILE.bin` mock mod
 - Opens `/dev/ttyUSB0` (`230400` LD19) and `/dev/ttyAMA0` (`115200` ESP32 telemetry)
   strictly **`O_RDONLY`**—no wheel or gimbal commands can ever be written.
 - With `--pause-service`, briefly pauses a stock background service (`SIGSTOP`)
-  **only while a live stream is connected** and unconditionally resumes it
-  (`SIGCONT`) on disconnect or signal exit.
+  **only while a live stream is connected**, uses bounded nonblocking writes so
+  a stalled client cannot wedge the stream, and pairs RAII `SIGCONT` with an
+  independent out-of-process recovery watchdog so the service resumes even on
+  `SIGKILL`.
 - In **`Live Rover`**, uncheck **Integrate into map** while moving or rotating
   the rover by hand, update **Pose** (or click **Set pose = A**), re-enable
-  integration to fuse the new station live, and click **Save raw .bin** to keep
-  an exact packet capture in `work/`.
+  integration to fuse the new station live, and click **Save session .ndjson**
+  to write a self-contained replayable recording (`work/session-*.ndjson`)
+  preserving pose changes, integration decisions, calibration history,
+  telemetry timing, and raw scans.
 
 ## Modes and controls
 
@@ -59,10 +66,12 @@ and install at `~/.local/bin/moused`) or locally in `--replay FILE.bin` mock mod
   separate from the sidebar's estimated calibration so toggling the rear mask
   or forward offset tests real miscalibration without altering simulated
   hardware returns.
-- **Recorded Captures:** Enabled automatically when one or more `--station`
-  captures are supplied. Phase buttons jump straight to each capture while
-  live calibration controls (**Mask rear gimbal `[66°, 148°)`** and **Forward
-  offset**) recompute the entire belief timeline and next-best viewpoints.
+- **Recorded Captures:** Enabled automatically when `--session FILE.ndjson` or
+  one or more `--station` captures are supplied. First-class `.ndjson` sessions
+  replay recorded pose updates, calibration history, map-integration pauses,
+  and ESP32 telemetry verbatim; phase buttons jump straight to each capture
+  while live calibration controls (**Mask rear gimbal `[66°, 148°)`** and
+  **Forward offset**) let you re-interpret the timeline under alternative mounts.
 
 ## Next-best viewpoints and polar brain input
 

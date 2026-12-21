@@ -5,7 +5,14 @@ use mouse_desktop::{
     app::{DesktopConfig, MouseApp, WorkbenchMode},
     log::Logger,
 };
-use mouse_sim::{patrol::RoomLayout, runtime::NavControllerKind};
+use mouse_sim::{
+    frontier::{ExplorePolicy, recommend_views},
+    learned_nav::NavNet,
+    occupancy::{Mount, Pose},
+    patrol::RoomLayout,
+    polar::{PolarObservation, drive_toward_view},
+    runtime::NavControllerKind,
+};
 
 #[test]
 fn cli_help_and_invalid_flag_exit_cleanly() {
@@ -260,4 +267,201 @@ fn live_rover_streams_scans_and_telemetry_from_moused_over_tcp() {
     harness.step();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = server.join();
+}
+
+#[test]
+fn live_session_ndjson_round_trip_reproduces_exact_map_recommendations_and_controller() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = std::sync::Arc::clone(&stop);
+    let raw = synthetic_ld19_stream();
+    let server = std::thread::spawn(move || {
+        let _ = moused::serve_replay_tcp(listener, raw, Some(1), stop_srv);
+    });
+
+    let app = MouseApp::new(DesktopConfig {
+        connect_target: Some(addr.to_string()),
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+
+    let mut harness = Harness::builder()
+        .with_size([1280.0, 960.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+
+    // Phase 1: integrate at least 2 scans at initial pose (0, 0, 0°) and default Mount::mouse().
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        harness.step();
+        if harness.state().live_state().scans_received >= 2 {
+            break;
+        }
+    }
+    let scans_after_p1 = harness.state().live_state().scans_received;
+    assert!(scans_after_p1 >= 2);
+
+    // Phase 2: pause map integration, verify scans keep arriving without changing grid epoch!
+    harness.state_mut().live_state_mut().integrate_map = false;
+    let epoch_when_paused = harness.state().active_grid().epoch();
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        harness.step();
+        if harness.state().live_state().scans_received >= scans_after_p1 + 2 {
+            break;
+        }
+    }
+    let scans_after_pause = harness.state().live_state().scans_received;
+    assert!(scans_after_pause >= scans_after_p1 + 2);
+    assert_eq!(
+        harness.state().active_grid().epoch(),
+        epoch_when_paused,
+        "scans arriving while integrate_map is false must not mutate the live map"
+    );
+
+    // Phase 3: update pose AND calibration, re-enable integration, and receive more scans.
+    let pose_b = Pose {
+        x_m: 0.30,
+        y_m: -0.20,
+        heading_deg: 60.0,
+    };
+    let mount_b = Mount {
+        forward_offset_m: 0.085,
+        masked_raw_deg: vec![(60.0, 155.0)],
+        ..Mount::mouse()
+    };
+    harness
+        .state_mut()
+        .live_state_mut()
+        .set_pose_with_label(pose_b, "Moved Station");
+    harness.state_mut().set_estimated_mount(mount_b.clone());
+    harness.state_mut().live_state_mut().integrate_map = true;
+
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        harness.step();
+        if harness.state().live_state().scans_received >= scans_after_pause + 2 {
+            break;
+        }
+    }
+    assert!(harness.state().live_state().scans_received >= scans_after_pause + 2);
+
+    // Disconnect cleanly and stop the stream before snapshotting & saving.
+    harness.get_by_label("Disconnect").click();
+    harness.step();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = server.join();
+
+    // Snapshot exact live state (grid log-odds, viewpoints, polar ring, scripted & learned outputs).
+    let live_grid = harness.state().active_grid().clone();
+    let live_pose = harness.state().live_state().pose;
+    let live_mount = harness.state().active_mount().clone();
+    let live_samples = harness.state().live_state().last_samples.clone();
+    let live_views = recommend_views(&live_grid, live_pose, &live_mount, ExplorePolicy::Geometry);
+    assert!(!live_views.is_empty());
+
+    let tmp_dir = std::env::temp_dir().join(format!("mouse-session-rt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let saved_path = harness
+        .state_mut()
+        .live_state_mut()
+        .save_session(&tmp_dir)
+        .unwrap();
+    assert!(saved_path.extension().and_then(|s| s.to_str()) == Some("ndjson"));
+
+    // Load the persisted `.ndjson` session into a brand-new desktop app instance.
+    let replay_app = MouseApp::new(DesktopConfig {
+        session_path: Some(saved_path.clone()),
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert_eq!(replay_app.mode(), WorkbenchMode::Recorded);
+    let tl = replay_app.recorded_timeline().unwrap();
+    assert!(tl.len() >= scans_after_pause as usize + 2);
+    assert_eq!(replay_app.active_mount(), &mount_b);
+    assert!(tl.current_telemetry().is_some());
+
+    // Verify exact bit-for-bit occupancy grid log-odds and frontiers.
+    let replay_grid = replay_app.active_grid();
+    assert_eq!(replay_grid.counts(), live_grid.counts());
+    assert_eq!(replay_grid.frontiers(), live_grid.frontiers());
+    for r in 0..live_grid.rows() {
+        for c in 0..live_grid.cols() {
+            assert_eq!(
+                replay_grid.log_odds(c, r).to_bits(),
+                live_grid.log_odds(c, r).to_bits(),
+                "log-odds mismatch at ({c}, {r})"
+            );
+        }
+    }
+
+    // Verify identical next-best viewpoint recommendations.
+    let replay_views = replay_app.candidates();
+    assert_eq!(replay_views.len(), live_views.len());
+    for (a, b) in live_views.iter().zip(replay_views) {
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.kind, b.kind);
+        assert_eq!(a.pose, b.pose);
+        assert_eq!(a.travel_m.to_bits(), b.travel_m.to_bits());
+        assert_eq!(a.predicted_unknown_cells, b.predicted_unknown_cells);
+        assert_eq!(a.geometry_score.to_bits(), b.geometry_score.to_bits());
+    }
+
+    // Verify identical polar features and controller outputs (both Scripted and Learned).
+    let replay_frame = tl.current_frame().unwrap();
+    assert_eq!(replay_frame.pose, live_pose);
+    let goal = (live_views[0].pose.x_m, live_views[0].pose.y_m);
+    let live_polar = PolarObservation::from_scan(live_pose, &live_mount, &live_samples, Some(goal));
+    let replay_polar = PolarObservation::from_scan(
+        replay_frame.pose,
+        replay_app.active_mount(),
+        &replay_frame.samples,
+        Some(goal),
+    );
+    assert_eq!(live_polar.to_features(), replay_polar.to_features());
+
+    let live_scripted = drive_toward_view(
+        live_pose,
+        &live_polar,
+        goal,
+        goal,
+        live_views[0].pose.heading_deg,
+    );
+    let replay_scripted = drive_toward_view(
+        replay_frame.pose,
+        &replay_polar,
+        goal,
+        goal,
+        live_views[0].pose.heading_deg,
+    );
+    assert_eq!(live_scripted, replay_scripted);
+
+    let net = NavNet::pretrained();
+    let live_learned =
+        net.drive_toward_view(live_pose, &live_polar, goal, live_views[0].pose.heading_deg);
+    let replay_learned = net.drive_toward_view(
+        replay_frame.pose,
+        &replay_polar,
+        goal,
+        live_views[0].pose.heading_deg,
+    );
+    assert_eq!(live_learned, replay_learned);
+
+    // Also verify seeking back to the paused mid-session step leaves the grid untouched.
+    let mut replay_app = replay_app;
+    let fallback = Mount::mouse();
+    let paused_step = (scans_after_p1 + 1) as usize;
+    replay_app
+        .recorded_timeline_mut()
+        .unwrap()
+        .seek(scans_after_p1 as usize, &fallback);
+    let counts_before_paused = replay_app.active_grid().counts();
+    replay_app
+        .recorded_timeline_mut()
+        .unwrap()
+        .seek(paused_step, &fallback);
+    assert!(!replay_app.recorded_timeline().unwrap().current_integrated());
+    assert_eq!(replay_app.active_grid().counts(), counts_before_paused);
 }

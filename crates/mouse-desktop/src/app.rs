@@ -15,9 +15,11 @@ use mouse_sim::{
     patrol::{ROVER_RADIUS_M, RoomLayout, SCAN_DT_S, TRACK_WIDTH_M},
     polar::PolarObservation,
     runtime::{
-        ExperimentRuntime, NavControllerKind, RuntimeCheckpoint, RuntimeCommand, RuntimeConfig,
+        ExperimentRuntime, GoalOutcome, NavControllerKind, RuntimeCheckpoint, RuntimeCommand,
+        RuntimeConfig,
     },
 };
+use moused::session::SessionRecord;
 use serde_json::json;
 
 use crate::live::{LiveRoverState, LiveStatus};
@@ -37,6 +39,7 @@ pub struct DesktopConfig {
     pub mode: WorkbenchMode,
     pub layout: RoomLayout,
     pub controller: NavControllerKind,
+    pub session_path: Option<PathBuf>,
     pub recordings: Vec<RecordingInput>,
     pub connect_target: Option<String>,
     pub initial_step: Option<usize>,
@@ -57,6 +60,7 @@ impl Default for DesktopConfig {
             mode: WorkbenchMode::Patrol,
             layout: RoomLayout::TwoBoxes,
             controller: NavControllerKind::Scripted,
+            session_path: None,
             recordings: Vec::new(),
             connect_target: None,
             initial_step: None,
@@ -69,6 +73,19 @@ impl Default for DesktopConfig {
             logger: Logger::noop(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CandidatesKey {
+    mode: WorkbenchMode,
+    epoch: u32,
+    step: usize,
+    policy: ExplorePolicy,
+    offset_key: i64,
+    has_mask: bool,
+    pose_x_mm: i64,
+    pose_y_mm: i64,
+    pose_deg_cdeg: i64,
 }
 
 pub struct MouseApp {
@@ -99,7 +116,7 @@ pub struct MouseApp {
     policy: ExplorePolicy,
     selected_candidate: usize,
     cached_candidates: Vec<CandidateView>,
-    candidates_key: Option<(WorkbenchMode, u32, ExplorePolicy, i64, bool)>,
+    candidates_key: Option<CandidatesKey>,
 
     zoom: f32,
     pan_px: Vec2,
@@ -122,7 +139,10 @@ impl MouseApp {
             sim_extent,
             config.cell_m,
         );
-        let mut recorded = if config.recordings.is_empty() {
+        let mut recorded = if let Some(session_path) = &config.session_path {
+            let session = SessionRecord::load(session_path)?;
+            Some(TimelinePlayer::from_session(&session)?)
+        } else if config.recordings.is_empty() {
             None
         } else {
             Some(TimelinePlayer::from_recordings(
@@ -240,6 +260,36 @@ impl MouseApp {
         &self.live
     }
 
+    pub fn live_state_mut(&mut self) -> &mut LiveRoverState {
+        &mut self.live
+    }
+
+    pub fn recorded_timeline(&self) -> Option<&TimelinePlayer> {
+        self.recorded.as_ref()
+    }
+
+    pub fn recorded_timeline_mut(&mut self) -> Option<&mut TimelinePlayer> {
+        self.recorded.as_mut()
+    }
+
+    pub fn active_mount(&self) -> &Mount {
+        if self.mode == WorkbenchMode::Recorded
+            && let Some(rec) = &self.recorded
+        {
+            return rec.current_mount(&self.mount);
+        }
+        &self.mount
+    }
+
+    pub fn set_estimated_mount(&mut self, mount: Mount) {
+        self.mask_enabled = !mount.masked_raw_deg.is_empty();
+        if self.mask_enabled {
+            self.saved_mask = mount.masked_raw_deg.clone();
+        }
+        self.mount = mount;
+        self.rebuild_after_calibration_change();
+    }
+
     pub fn active_grid(&self) -> &OccupancyGrid {
         match self.mode {
             WorkbenchMode::Patrol => self.patrol.grid(),
@@ -300,13 +350,26 @@ impl MouseApp {
 
     fn refresh_candidates(&mut self) {
         let epoch = self.active_grid().epoch();
-        let offset_key = (self.mount.forward_offset_m * 10_000.0).round() as i64;
-        let key = (self.mode, epoch, self.policy, offset_key, self.mask_enabled);
+        let step = self.current_step();
+        let mount = self.active_mount().clone();
+        let pose = self.active_pose();
+        let offset_key = (mount.forward_offset_m * 10_000.0).round() as i64;
+        let has_mask = !mount.masked_raw_deg.is_empty();
+        let key = CandidatesKey {
+            mode: self.mode,
+            epoch,
+            step,
+            policy: self.policy,
+            offset_key,
+            has_mask,
+            pose_x_mm: (pose.x_m * 1000.0).round() as i64,
+            pose_y_mm: (pose.y_m * 1000.0).round() as i64,
+            pose_deg_cdeg: (pose.heading_deg * 100.0).round() as i64,
+        };
         if self.candidates_key == Some(key) {
             return;
         }
-        let pose = self.active_pose();
-        let views = recommend_views(self.active_grid(), pose, &self.mount, self.policy);
+        let views = recommend_views(self.active_grid(), pose, &mount, self.policy);
         self.cached_candidates = views;
         if self.selected_candidate >= self.cached_candidates.len() {
             self.selected_candidate = 0;
@@ -439,6 +502,7 @@ impl MouseApp {
             let step = rec.current_step();
             rec.rebuild(&self.mount, step);
         }
+        self.live.record_calibration(&self.mount);
         self.runtime
             .execute(RuntimeCommand::SetEstimatedMount(self.mount.clone()));
         self.candidates_key = None;
@@ -851,7 +915,7 @@ impl MouseApp {
                     .speed(1.0)
                     .suffix("°"),
             );
-            if let Some(cand) = self.cached_candidates.get(self.selected_candidate)
+            if let Some(cand) = self.cached_candidates.get(self.selected_candidate).cloned()
                 && ui
                     .button(format!("Set pose = {}", cand.id))
                     .on_hover_text(
@@ -859,7 +923,8 @@ impl MouseApp {
                     )
                     .clicked()
             {
-                self.live.pose = cand.pose;
+                self.live
+                    .set_pose_with_label(cand.pose, format!("Candidate {}", cand.id));
                 self.candidates_key = None;
                 self.refresh_candidates();
             }
@@ -870,16 +935,20 @@ impl MouseApp {
             }
             if ui
                 .add_enabled(
-                    !self.live.raw_recording.is_empty(),
-                    egui::Button::new("Save raw .bin"),
+                    self.live.has_session_data(),
+                    egui::Button::new("Save session .ndjson"),
                 )
                 .clicked()
             {
-                match self.live.save_raw_capture(std::path::Path::new("work")) {
+                match self.live.save_session(std::path::Path::new("work")) {
                     Ok(path) => {
                         self.logger.record(
-                            "live_capture_saved",
-                            json!({"path": path.display().to_string(), "bytes": self.live.raw_recording.len()}),
+                            "live_session_saved",
+                            json!({
+                                "path": path.display().to_string(),
+                                "events": self.live.session_event_count(),
+                                "scans": self.live.scans_received,
+                            }),
                         );
                     }
                     Err(err) => {
@@ -969,11 +1038,53 @@ impl MouseApp {
                 .font(FontId::monospace(11.0))
                 .color(Color32::from_rgb(142, 162, 180)),
             );
+            if let Some(outcome) = snap.last_goal_outcome
+                && outcome != GoalOutcome::InProgress
+            {
+                ui.label(
+                    RichText::new(format!("Last goal outcome: {}", outcome.label()))
+                        .font(FontId::monospace(11.0))
+                        .color(Color32::from_rgb(162, 182, 199)),
+                );
+            }
             if let Some(veto) = snap.last_veto {
                 ui.label(
                     RichText::new(format!("Reflex veto: {veto:?}"))
                         .font(FontId::monospace(11.5))
                         .color(Color32::from_rgb(255, 168, 112)),
+                );
+            }
+        }
+        if self.mode == WorkbenchMode::Recorded
+            && let Some(rec) = &self.recorded
+        {
+            if !rec.current_integrated() {
+                ui.label(
+                    RichText::new("Map integration paused (scan recorded, not integrated)")
+                        .font(FontId::monospace(11.0))
+                        .color(Color32::from_rgb(255, 187, 105)),
+                );
+            }
+            if let Some(tel) = rec.current_telemetry() {
+                let gimbal = match (tel.pan_deg, tel.tilt_deg) {
+                    (Some(pan), Some(tilt)) => format!("· Gimbal pan {pan:+.1}° tilt {tilt:+.1}°"),
+                    _ => "· Gimbal angles unavailable".to_owned(),
+                };
+                ui.label(
+                    RichText::new(format!("Battery {:.2} V {gimbal}", tel.v_volts))
+                        .font(FontId::monospace(11.5))
+                        .color(Color32::from_rgb(162, 182, 199)),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Odom L {:.0} cm R {:.0} cm · gyro gz {} · CRC err {}",
+                        tel.odl_cm,
+                        tel.odr_cm,
+                        tel.gz_raw,
+                        rec.current_crc_errors()
+                    ))
+                    .font(FontId::monospace(11.0))
+                    .color(Color32::from_rgb(142, 162, 180)),
                 );
             }
         }
@@ -1136,7 +1247,8 @@ impl MouseApp {
                 .and_then(TimelinePlayer::current_frame)
                 .map_or(&[], |f| f.samples.as_slice()),
         };
-        let polar_obs = PolarObservation::from_scan(pose, &self.mount, active_samples, goal_xy);
+        let active_mount = self.active_mount().clone();
+        let polar_obs = PolarObservation::from_scan(pose, &active_mount, active_samples, goal_xy);
         render_polar_ring(ui, &polar_obs);
 
         ui.add_space(10.0);
@@ -1590,13 +1702,14 @@ impl MouseApp {
             ));
         }
 
-        let scanner = self.mount.scanner_pose(pose);
+        let active_mount = self.active_mount().clone();
+        let scanner = active_mount.scanner_pose(pose);
         let scanner_pt = to_screen(scanner.x_m, scanner.y_m);
 
         if self.show_mask_wedge {
-            for &(raw_a, raw_b) in &self.mount.masked_raw_deg {
-                let b0 = bearing_deg(raw_a, self.mount.forward_deg);
-                let mut b1 = bearing_deg(raw_b, self.mount.forward_deg);
+            for &(raw_a, raw_b) in &active_mount.masked_raw_deg {
+                let b0 = bearing_deg(raw_a, active_mount.forward_deg);
+                let mut b1 = bearing_deg(raw_b, active_mount.forward_deg);
                 if b1 <= b0 {
                     b1 += 360.0;
                 }
@@ -1617,7 +1730,7 @@ impl MouseApp {
                 if let RayKind::Hit {
                     bearing_deg: b,
                     range_m,
-                } = self.mount.classify(s)
+                } = active_mount.classify(s)
                 {
                     let (sin, cos) = (scanner.heading_deg + b).to_radians().sin_cos();
                     let hp = to_screen(scanner.x_m + range_m * sin, scanner.y_m + range_m * cos);

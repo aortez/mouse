@@ -1,5 +1,7 @@
 //! Core streaming session logic for `moused` (live read-only serial and mock replay).
 
+pub mod session;
+
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};

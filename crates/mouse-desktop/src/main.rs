@@ -23,6 +23,7 @@ Options:
                                  Playground room layout (default: two-boxes)
   --controller scripted|learned  Playground nav controller (default: scripted)
   --connect HOST:PORT|ssh://HOST Connect directly to a live or replay moused stream
+  --session FILE.ndjson          Replay a saved first-class live session recording
   --station [LABEL=]FILE[@X,Y,D] Append a raw LD19 capture at chassis pose (m, m, clockwise deg)
   --step N                       Start at 1-based scan step N
   --autoplay                     Begin timeline playback immediately
@@ -159,6 +160,7 @@ fn main() -> ExitCode {
                     };
                 }
                 "--connect" => config.connect_target = Some(val()?.to_owned()),
+                "--session" => config.session_path = Some(PathBuf::from(val()?)),
                 "--station" => config.recordings.push(parse_station(val()?)?),
                 "--step" => {
                     let s = val()?

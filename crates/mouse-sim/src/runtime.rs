@@ -195,6 +195,8 @@ impl Default for RuntimeConfig {
 #[derive(Clone, Debug)]
 pub struct RuntimeCheckpoint {
     state: RuntimeState,
+    nav_net: NavNet,
+    recorded_commands: Vec<(u64, RuntimeCommand)>,
 }
 
 #[derive(Clone, Debug)]
@@ -310,6 +312,10 @@ impl ExperimentRuntime {
         self.nav_net = net;
     }
 
+    pub fn nav_net(&self) -> &NavNet {
+        &self.nav_net
+    }
+
     /// Return the current transit observation and active waypoint/goal if Mouse is navigating
     /// toward a viewpoint position (`dist_final > 0.055 m`), used by DAgger data collection.
     pub fn active_transit_context(&self) -> Option<TransitContext> {
@@ -360,11 +366,15 @@ impl ExperimentRuntime {
     pub fn checkpoint(&self) -> RuntimeCheckpoint {
         RuntimeCheckpoint {
             state: self.state.clone(),
+            nav_net: self.nav_net.clone(),
+            recorded_commands: self.recorded_commands.clone(),
         }
     }
 
     pub fn restore(&mut self, checkpoint: RuntimeCheckpoint) {
         self.state = checkpoint.state;
+        self.nav_net = checkpoint.nav_net;
+        self.recorded_commands = checkpoint.recorded_commands;
     }
 
     pub fn room(&self) -> &DynamicRoom {
@@ -1273,5 +1283,47 @@ mod tests {
             "excessive oscillation turning {:.0}° on Two Rooms",
             snap.actual_turn_deg
         );
+    }
+
+    #[test]
+    fn checkpoint_restores_nav_net_weights_and_discards_abandoned_branch_commands() {
+        let mut rt = ExperimentRuntime::new(RuntimeConfig {
+            controller: NavControllerKind::Learned,
+            ..RuntimeConfig::for_layout(RoomLayout::TwoBoxes)
+        });
+        rt.execute(RuntimeCommand::SetAutoExplore(true));
+        rt.step_ticks(30);
+
+        let ckpt = rt.checkpoint();
+        let saved_cmd_len = rt.recorded_commands().len();
+        let saved_weights = rt.nav_net().to_flat_params();
+
+        // Advance along Branch A with the pretrained weights.
+        rt.step_ticks(60);
+        let branch_a_pose = rt.pose();
+        let branch_a_wheels = rt.snapshot().last_commanded_wheels;
+
+        // Restore checkpoint, mutate neural weights + issue abandoned-branch commands.
+        rt.restore(ckpt.clone());
+        let alt_net = NavNet::new_seeded(999);
+        assert_ne!(alt_net.to_flat_params(), saved_weights);
+        rt.set_nav_net(alt_net);
+        rt.execute(RuntimeCommand::SetPolicy(ExplorePolicy::Nearest));
+        rt.execute(RuntimeCommand::SetMovableBoxPresent(false));
+        rt.execute(RuntimeCommand::TriggerSingleScan {
+            advance_time_s: 0.1,
+        });
+        rt.step_ticks(40);
+        assert_eq!(rt.recorded_commands().len(), saved_cmd_len + 3);
+        assert_ne!(rt.pose(), branch_a_pose);
+
+        // Restoring the checkpoint must restore pretrained weights AND drop abandoned commands.
+        rt.restore(ckpt);
+        assert_eq!(rt.recorded_commands().len(), saved_cmd_len);
+        assert_eq!(rt.nav_net().to_flat_params(), saved_weights);
+
+        rt.step_ticks(60);
+        assert_eq!(rt.pose(), branch_a_pose);
+        assert_eq!(rt.snapshot().last_commanded_wheels, branch_a_wheels);
     }
 }

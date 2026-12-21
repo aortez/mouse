@@ -6,9 +6,10 @@ use std::path::Path;
 pub use mouse_sim::runtime::StepMetrics;
 use mouse_sim::{
     comparison, ld19,
-    occupancy::{Mount, OccupancyGrid, Pose},
+    occupancy::{IntegrateStats, Mount, OccupancyGrid, Pose},
     patrol::{SCAN_DT_S, ScanFrame, simulated_patrol},
 };
+use moused::session::{SessionRecord, SessionTelemetry};
 
 const CHECKPOINT_STRIDE: usize = 16;
 
@@ -19,8 +20,19 @@ pub struct RecordingInput {
     pub pose: Pose,
 }
 
+#[derive(Clone, Debug)]
+struct FrameControl {
+    mount: Mount,
+    integrate_map: bool,
+    clear_before: bool,
+    crc_errors: u64,
+    telemetry: Option<SessionTelemetry>,
+}
+
 pub struct TimelinePlayer {
     frames: Vec<ScanFrame>,
+    controls: Option<Vec<FrameControl>>,
+    use_recorded_mounts: bool,
     phases: Vec<(usize, String)>,
     extent_m: f64,
     cell_m: f64,
@@ -79,9 +91,55 @@ impl TimelinePlayer {
         Ok(Self::from_frames(frames, mount, extent_m, cell_m))
     }
 
+    /// Build a timeline from a first-class `.ndjson` session recording, honoring
+    /// recorded pose changes, calibration history, map-integration pauses, map clears,
+    /// and ESP32 telemetry timing.
+    pub fn from_session(session: &SessionRecord) -> Result<Self, String> {
+        let (meta, decoded) = session.decode_frames()?;
+        if decoded.is_empty() {
+            return Err("session recording contains no LiDAR scans".into());
+        }
+        let mut frames = Vec::with_capacity(decoded.len());
+        let mut controls = Vec::with_capacity(decoded.len());
+        for sf in decoded {
+            frames.push(ScanFrame {
+                time_s: sf.time_s,
+                phase: sf.phase,
+                pose: sf.pose,
+                samples: sf.samples,
+                world_segments: Vec::new(),
+            });
+            controls.push(FrameControl {
+                mount: sf.mount,
+                integrate_map: sf.integrate_map,
+                clear_before: sf.clear_before,
+                crc_errors: sf.crc_errors,
+                telemetry: sf.telemetry,
+            });
+        }
+        let mut player = Self {
+            frames,
+            controls: Some(controls),
+            use_recorded_mounts: true,
+            phases: Vec::new(),
+            extent_m: meta.extent_m,
+            cell_m: meta.cell_m,
+            grid: OccupancyGrid::centered(meta.extent_m, meta.cell_m),
+            applied_count: 0,
+            checkpoints: Vec::new(),
+            series: Vec::new(),
+            frontiers_cache: Vec::new(),
+        };
+        let target = player.frames.len();
+        player.rebuild_inner(&meta.mount, target);
+        Ok(player)
+    }
+
     pub fn from_frames(frames: Vec<ScanFrame>, mount: &Mount, extent_m: f64, cell_m: f64) -> Self {
         let mut player = Self {
             frames,
+            controls: None,
+            use_recorded_mounts: false,
             phases: Vec::new(),
             extent_m,
             cell_m,
@@ -91,12 +149,42 @@ impl TimelinePlayer {
             series: Vec::new(),
             frontiers_cache: Vec::new(),
         };
-        player.rebuild(mount, 1);
+        player.rebuild_inner(mount, 1);
         player
     }
 
-    /// Recompute checkpoints and full time-series metrics after a mount calibration change.
+    fn apply_frame(
+        grid: &mut OccupancyGrid,
+        frame: &ScanFrame,
+        ctrl: Option<&FrameControl>,
+        use_recorded_mounts: bool,
+        fallback_mount: &Mount,
+    ) -> IntegrateStats {
+        if let Some(c) = ctrl {
+            if c.clear_before {
+                grid.reset();
+            }
+            if !c.integrate_map {
+                return IntegrateStats::default();
+            }
+            let active_mount = if use_recorded_mounts {
+                &c.mount
+            } else {
+                fallback_mount
+            };
+            grid.integrate_scan(frame.pose, active_mount, &frame.samples)
+        } else {
+            grid.integrate_scan(frame.pose, fallback_mount, &frame.samples)
+        }
+    }
+
+    /// Recompute checkpoints and full time-series metrics after an explicit user calibration change.
     pub fn rebuild(&mut self, mount: &Mount, target_count: usize) {
+        self.use_recorded_mounts = false;
+        self.rebuild_inner(mount, target_count);
+    }
+
+    fn rebuild_inner(&mut self, mount: &Mount, target_count: usize) {
         self.phases.clear();
         for (i, frame) in self.frames.iter().enumerate() {
             if self.phases.last().is_none_or(|(_, p)| p != &frame.phase) {
@@ -110,7 +198,9 @@ impl TimelinePlayer {
         self.series.clear();
 
         for (idx, frame) in self.frames.iter().enumerate() {
-            let last_scan = scratch.integrate_scan(frame.pose, mount, &frame.samples);
+            let ctrl = self.controls.as_ref().and_then(|v| v.get(idx));
+            let last_scan =
+                Self::apply_frame(&mut scratch, frame, ctrl, self.use_recorded_mounts, mount);
             let step_count = idx + 1;
             let frontiers = scratch.frontiers().len();
             self.series.push(StepMetrics {
@@ -143,21 +233,23 @@ impl TimelinePlayer {
         if target == self.applied_count {
             return;
         }
-        if target > self.applied_count && target - self.applied_count <= CHECKPOINT_STRIDE {
-            for frame in &self.frames[self.applied_count..target] {
-                self.grid.integrate_scan(frame.pose, mount, &frame.samples);
-            }
-        } else {
-            let (base_count, snapshot) = self
-                .checkpoints
-                .iter()
-                .rev()
-                .find(|(count, _)| *count <= target)
-                .expect("checkpoint 0 always exists");
-            self.grid = snapshot.clone();
-            for frame in &self.frames[*base_count..target] {
-                self.grid.integrate_scan(frame.pose, mount, &frame.samples);
-            }
+        let start_idx =
+            if target > self.applied_count && target - self.applied_count <= CHECKPOINT_STRIDE {
+                self.applied_count
+            } else {
+                let (base_count, snapshot) = self
+                    .checkpoints
+                    .iter()
+                    .rev()
+                    .find(|(count, _)| *count <= target)
+                    .expect("checkpoint 0 always exists");
+                self.grid = snapshot.clone();
+                *base_count
+            };
+        for idx in start_idx..target {
+            let frame = &self.frames[idx];
+            let ctrl = self.controls.as_ref().and_then(|v| v.get(idx));
+            Self::apply_frame(&mut self.grid, frame, ctrl, self.use_recorded_mounts, mount);
         }
         self.applied_count = target;
         self.frontiers_cache = self.grid.frontiers();
@@ -183,6 +275,35 @@ impl TimelinePlayer {
         self.applied_count
             .checked_sub(1)
             .and_then(|i| self.frames.get(i))
+    }
+
+    fn current_control(&self) -> Option<&FrameControl> {
+        self.applied_count
+            .checked_sub(1)
+            .and_then(|i| self.controls.as_ref().and_then(|v| v.get(i)))
+    }
+
+    /// Active mount calibration for the current frame (honoring recorded session calibration
+    /// history unless the user explicitly overrode calibration in the inspector).
+    pub fn current_mount<'a>(&'a self, fallback: &'a Mount) -> &'a Mount {
+        if self.use_recorded_mounts
+            && let Some(ctrl) = self.current_control()
+        {
+            return &ctrl.mount;
+        }
+        fallback
+    }
+
+    pub fn current_integrated(&self) -> bool {
+        self.current_control().is_none_or(|c| c.integrate_map)
+    }
+
+    pub fn current_telemetry(&self) -> Option<&SessionTelemetry> {
+        self.current_control().and_then(|c| c.telemetry.as_ref())
+    }
+
+    pub fn current_crc_errors(&self) -> u64 {
+        self.current_control().map_or(0, |c| c.crc_errors)
     }
 
     pub fn phases(&self) -> &[(usize, String)] {

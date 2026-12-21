@@ -80,6 +80,7 @@ when objects move or are removed.
 ```sh
 cargo run --locked -p mouse-desktop
 cargo run --locked -p mouse-desktop -- --mode playground --layout two-rooms --controller learned
+cargo run --locked -p mouse-desktop -- --session work/session.ndjson
 # Dual exploration benchmark across layouts and controllers (Scripted vs 111-float MLP)
 cargo run --locked -- gym explore
 cargo run --locked -- gym explore --layout two-rooms --mode drive --controller both --stops 4 --budget-m 2.4

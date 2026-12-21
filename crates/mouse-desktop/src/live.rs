@@ -1,10 +1,9 @@
 //! Background client for `moused` live LiDAR + ESP32 telemetry streams
 //! (supports both direct `HOST:PORT` TCP sockets and on-demand `ssh://HOST` sessions).
 
-use std::fs;
 use std::io::{BufRead, BufReader};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,12 +15,16 @@ use mouse_sim::{
     ld19::{self, Sample},
     occupancy::{DEFAULT_CELL_M, Mount, OccupancyGrid, Pose},
 };
-use moused::{StreamEvent, hex_decode};
+use moused::{
+    StreamEvent, hex_decode,
+    session::{SESSION_VERSION, SessionEvent, SessionRecord, SessionTelemetry},
+};
 
 use crate::timeline::StepMetrics;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LiveTelemetry {
+    pub mono_ms: u64,
     pub v_volts: f64,
     pub pan_deg: Option<f64>,
     pub tilt_deg: Option<f64>,
@@ -49,7 +52,10 @@ enum WorkerMsg {
         raw: Vec<u8>,
         samples: Vec<Sample>,
     },
-    Telemetry(LiveTelemetry),
+    Telemetry {
+        tel: LiveTelemetry,
+        raw_esp32: Option<String>,
+    },
 }
 
 struct ActiveWorker {
@@ -88,19 +94,28 @@ pub struct LiveRoverState {
     pub scans_received: u64,
     pub crc_errors: u64,
     pub telemetry: Option<LiveTelemetry>,
-    pub raw_recording: Vec<u8>,
     pub saved_notice: Option<String>,
+    extent_m: f64,
+    cell_m: f64,
+    stream_source: String,
+    session_events: Vec<SessionEvent>,
+    last_stream_mono_ms: u64,
+    last_recorded_pose: Pose,
+    last_recorded_integrate: bool,
+    last_recorded_mount: Option<Mount>,
+    pending_pose_label: Option<String>,
     worker: Option<ActiveWorker>,
 }
 
 impl LiveRoverState {
     pub fn new(extent_m: f64, cell_m: f64, initial_target: Option<String>) -> Self {
+        let cell_m = cell_m.max(0.01);
         Self {
             target: initial_target.unwrap_or_else(|| "127.0.0.1:7420".to_owned()),
             status: LiveStatus::Disconnected,
             pose: Pose::default(),
             integrate_map: true,
-            grid: OccupancyGrid::centered(extent_m, cell_m.max(0.01)),
+            grid: OccupancyGrid::centered(extent_m, cell_m),
             frontiers: Vec::new(),
             last_samples: Vec::new(),
             trail: vec![Pose::default()],
@@ -108,8 +123,16 @@ impl LiveRoverState {
             scans_received: 0,
             crc_errors: 0,
             telemetry: None,
-            raw_recording: Vec::new(),
             saved_notice: None,
+            extent_m,
+            cell_m,
+            stream_source: "live".to_owned(),
+            session_events: Vec::new(),
+            last_stream_mono_ms: 0,
+            last_recorded_pose: Pose::default(),
+            last_recorded_integrate: true,
+            last_recorded_mount: None,
+            pending_pose_label: None,
             worker: None,
         }
     }
@@ -120,6 +143,88 @@ impl LiveRoverState {
                 self.status,
                 LiveStatus::Connecting | LiveStatus::Streaming(_)
             )
+    }
+
+    pub fn has_session_data(&self) -> bool {
+        self.scans_received > 0
+    }
+
+    pub fn session_event_count(&self) -> usize {
+        self.session_events.len()
+    }
+
+    pub fn session_record(&self) -> SessionRecord {
+        SessionRecord {
+            events: self.session_events.clone(),
+        }
+    }
+
+    pub fn set_pose_with_label(&mut self, pose: Pose, label: impl Into<String>) {
+        self.pose = pose;
+        self.pending_pose_label = Some(label.into());
+    }
+
+    /// Record any calibration change immediately so history is preserved even before the next scan.
+    pub fn record_calibration(&mut self, mount: &Mount) {
+        if self.session_events.is_empty() {
+            return;
+        }
+        if self.last_recorded_mount.as_ref() != Some(mount) {
+            self.session_events.push(SessionEvent::Calibration {
+                mono_ms: self.last_stream_mono_ms,
+                mount: mount.into(),
+            });
+            self.last_recorded_mount = Some(mount.clone());
+        }
+    }
+
+    fn ensure_session_meta(&mut self, mount: &Mount) {
+        if !self.session_events.is_empty() {
+            return;
+        }
+        self.session_events.push(SessionEvent::Meta {
+            version: SESSION_VERSION,
+            source: self.stream_source.clone(),
+            extent_m: self.extent_m,
+            cell_m: self.cell_m,
+            pose: self.pose.into(),
+            integrate_map: self.integrate_map,
+            mount: mount.into(),
+        });
+        self.last_recorded_pose = self.pose;
+        self.last_recorded_integrate = self.integrate_map;
+        self.last_recorded_mount = Some(mount.clone());
+        self.pending_pose_label = None;
+    }
+
+    /// Flush any operator pose, integration-toggle, or calibration edits into the session log
+    /// before applying subsequent sensor observations.
+    fn sync_session_controls(&mut self, mount: &Mount) {
+        if self.session_events.is_empty() {
+            return;
+        }
+        if self.last_recorded_mount.as_ref() != Some(mount) {
+            self.session_events.push(SessionEvent::Calibration {
+                mono_ms: self.last_stream_mono_ms,
+                mount: mount.into(),
+            });
+            self.last_recorded_mount = Some(mount.clone());
+        }
+        if self.pose != self.last_recorded_pose || self.pending_pose_label.is_some() {
+            self.session_events.push(SessionEvent::Pose {
+                mono_ms: self.last_stream_mono_ms,
+                pose: self.pose.into(),
+                label: self.pending_pose_label.take(),
+            });
+            self.last_recorded_pose = self.pose;
+        }
+        if self.integrate_map != self.last_recorded_integrate {
+            self.session_events.push(SessionEvent::Integration {
+                mono_ms: self.last_stream_mono_ms,
+                enabled: self.integrate_map,
+            });
+            self.last_recorded_integrate = self.integrate_map;
+        }
     }
 
     pub fn connect(&mut self) {
@@ -171,28 +276,34 @@ impl LiveRoverState {
         self.trail.clear();
         self.trail.push(self.pose);
         self.series.clear();
+        if !self.session_events.is_empty() {
+            self.session_events.push(SessionEvent::ClearMap {
+                mono_ms: self.last_stream_mono_ms,
+            });
+        }
     }
 
     pub fn clear_recording(&mut self) {
-        self.raw_recording.clear();
+        self.session_events.clear();
+        self.last_stream_mono_ms = 0;
+        self.last_recorded_mount = None;
         self.scans_received = 0;
         self.saved_notice = None;
     }
 
-    pub fn save_raw_capture(&mut self, dir: &std::path::Path) -> Result<PathBuf, String> {
-        if self.raw_recording.is_empty() {
-            return Err("no raw LiDAR packets buffered yet".into());
+    pub fn save_session(&mut self, dir: &Path) -> Result<PathBuf, String> {
+        if !self.has_session_data() {
+            return Err("no live scans buffered yet".into());
         }
-        fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let path = dir.join(format!("live-{ts}.bin"));
-        fs::write(&path, &self.raw_recording)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        let path = dir.join(format!("session-{ts}.ndjson"));
+        let record = self.session_record();
+        record.save(&path)?;
         let msg = format!(
-            "Saved {} KB ({} scans) to {}",
-            self.raw_recording.len() / 1024,
+            "Saved {} events ({} scans) to {}",
+            record.events.len(),
             self.scans_received,
             path.display()
         );
@@ -203,56 +314,83 @@ impl LiveRoverState {
     /// Drain any newly arrived scans/telemetry from the background stream thread.
     /// Returns `true` if at least one event updated UI state.
     pub fn poll(&mut self, mount: &Mount) -> bool {
-        let mut updated = false;
-        let mut ended = false;
+        self.sync_session_controls(mount);
+        let mut pending = Vec::new();
         if let Some(worker) = &self.worker {
             while let Ok(msg) = worker.rx.try_recv() {
-                updated = true;
-                match msg {
-                    WorkerMsg::Status(st) => {
-                        if matches!(st, LiveStatus::Disconnected | LiveStatus::Error(_)) {
-                            ended = true;
-                        }
-                        self.status = st;
+                pending.push(msg);
+            }
+        }
+        let updated = !pending.is_empty();
+        let mut ended = false;
+        for msg in pending {
+            match msg {
+                WorkerMsg::Status(st) => {
+                    if let LiveStatus::Streaming(src) = &st {
+                        self.stream_source = src.clone();
                     }
-                    WorkerMsg::Telemetry(tel) => {
-                        self.telemetry = Some(tel);
+                    if matches!(st, LiveStatus::Disconnected | LiveStatus::Error(_)) {
+                        ended = true;
                     }
-                    WorkerMsg::Scan {
-                        seq,
-                        mono_ms,
-                        crc_errors,
-                        raw,
-                        samples,
-                    } => {
-                        self.scans_received = seq;
-                        self.crc_errors = crc_errors;
-                        self.raw_recording.extend_from_slice(&raw);
-                        self.last_samples = samples;
+                    self.status = st;
+                }
+                WorkerMsg::Telemetry { tel, raw_esp32 } => {
+                    self.ensure_session_meta(mount);
+                    self.sync_session_controls(mount);
+                    self.last_stream_mono_ms = self.last_stream_mono_ms.max(tel.mono_ms);
+                    self.telemetry = Some(tel);
+                    self.session_events
+                        .push(SessionEvent::Telemetry(SessionTelemetry {
+                            mono_ms: tel.mono_ms,
+                            v_volts: tel.v_volts,
+                            pan_deg: tel.pan_deg,
+                            tilt_deg: tel.tilt_deg,
+                            odl_cm: tel.odl_cm,
+                            odr_cm: tel.odr_cm,
+                            l_mps: tel.l_mps,
+                            r_mps: tel.r_mps,
+                            gz_raw: tel.gz_raw,
+                            raw_esp32,
+                        }));
+                }
+                WorkerMsg::Scan {
+                    seq,
+                    mono_ms,
+                    crc_errors,
+                    raw,
+                    samples,
+                } => {
+                    self.ensure_session_meta(mount);
+                    self.sync_session_controls(mount);
+                    self.last_stream_mono_ms = self.last_stream_mono_ms.max(mono_ms);
+                    self.scans_received = seq;
+                    self.crc_errors = crc_errors;
+                    self.session_events
+                        .push(SessionRecord::scan_event(seq, mono_ms, crc_errors, &raw));
+                    self.last_samples = samples;
 
-                        if self.integrate_map {
-                            let last_scan =
-                                self.grid
-                                    .integrate_scan(self.pose, mount, &self.last_samples);
-                            self.frontiers = self.grid.frontiers();
-                            if self.trail.last().is_none_or(|p| {
-                                (p.x_m - self.pose.x_m).hypot(p.y_m - self.pose.y_m) > 0.02
-                                    || (p.heading_deg - self.pose.heading_deg).abs() > 2.0
-                            }) {
-                                self.trail.push(self.pose);
-                            }
-                            if self.series.len() >= 600 {
-                                self.series.remove(0);
-                            }
-                            self.series.push(StepMetrics {
-                                scan_seq: seq,
-                                time_s: mono_ms as f64 / 1000.0,
-                                counts: self.grid.counts(),
-                                frontiers: self.frontiers.len(),
-                                cleared_obstacles: self.grid.cleared_obstacle_count(),
-                                last_scan,
-                            });
+                    if self.integrate_map {
+                        let last_scan =
+                            self.grid
+                                .integrate_scan(self.pose, mount, &self.last_samples);
+                        self.frontiers = self.grid.frontiers();
+                        if self.trail.last().is_none_or(|p| {
+                            (p.x_m - self.pose.x_m).hypot(p.y_m - self.pose.y_m) > 0.02
+                                || (p.heading_deg - self.pose.heading_deg).abs() > 2.0
+                        }) {
+                            self.trail.push(self.pose);
                         }
+                        if self.series.len() >= 600 {
+                            self.series.remove(0);
+                        }
+                        self.series.push(StepMetrics {
+                            scan_seq: seq,
+                            time_s: mono_ms as f64 / 1000.0,
+                            counts: self.grid.counts(),
+                            frontiers: self.frontiers.len(),
+                            cleared_obstacles: self.grid.cleared_obstacle_count(),
+                            last_scan,
+                        });
                     }
                 }
             }
@@ -305,6 +443,7 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
             }
         }
         StreamEvent::Telemetry {
+            mono_ms,
             v_volts,
             pan_deg,
             tilt_deg,
@@ -313,18 +452,22 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
             l_mps,
             r_mps,
             gz_raw,
-            ..
+            raw_esp32,
         } => {
-            let _ = tx.send(WorkerMsg::Telemetry(LiveTelemetry {
-                v_volts,
-                pan_deg,
-                tilt_deg,
-                odl_cm,
-                odr_cm,
-                l_mps,
-                r_mps,
-                gz_raw,
-            }));
+            let _ = tx.send(WorkerMsg::Telemetry {
+                tel: LiveTelemetry {
+                    mono_ms,
+                    v_volts,
+                    pan_deg,
+                    tilt_deg,
+                    odl_cm,
+                    odr_cm,
+                    l_mps,
+                    r_mps,
+                    gz_raw,
+                },
+                raw_esp32,
+            });
         }
     }
 }
