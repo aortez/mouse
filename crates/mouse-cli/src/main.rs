@@ -5,6 +5,7 @@ mod lidar;
 mod map;
 mod motion;
 mod report;
+mod supervisor;
 
 use std::{env, process::ExitCode};
 
@@ -21,6 +22,8 @@ const HELP: &str = "Usage: mouse gym one-more-scan
        mouse gym gimbal-timing --recording FILE.ndjson [--json]
        mouse gym bench-stop --recording FILE.ndjson [--json]
        mouse gym watchdog --recording FILE.ndjson [--json]
+       mouse gym supervisor [--recording TRIAL_DIR] [--json]
+       mouse gym supervisor --recording TRIAL_DIR [--recording TRIAL_DIR ...] --html
 
 One More Scan compares three stations in four cardboard layouts.
 Two Boxes compares simulated or raw LD19 readings with the measured box faces.
@@ -31,6 +34,7 @@ Motion Baseline checks a parked rover's recorded wheel, gyro and sensor timing d
 Gimbal Timing compares telemetry and serial echoes with gimbal polling on, off and restored.
 Bench Stop checks the recorded wheel response to one pulse and an explicit stop.
 Watchdog checks whether the wheels settled before any backup stop, with and without serial traffic.
+Supervisor tests local stop rules under a virtual clock with no hardware access.
 Scan numbers start at 1. Use --html to write a standalone viewer to stdout.";
 
 fn main() -> ExitCode {
@@ -57,11 +61,15 @@ fn main() -> ExitCode {
         }
         [cmd, gym, rest @ ..]
             if cmd == "gym"
-                && matches!(gym.as_str(), "motion-baseline" | "bench-stop" | "watchdog") =>
+                && matches!(
+                    gym.as_str(),
+                    "motion-baseline" | "bench-stop" | "watchdog" | "supervisor"
+                ) =>
         {
             let run = match gym.as_str() {
                 "bench-stop" => bench::run,
                 "watchdog" => bench::watchdog::run,
+                "supervisor" => supervisor::run,
                 _ => motion::run,
             };
             match run(rest) {

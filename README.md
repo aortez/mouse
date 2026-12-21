@@ -119,12 +119,32 @@ cargo test --locked -p mouse bench::watchdog
 cargo run --locked -- gym watchdog --recording recordings/RUN/log.ndjson
 ```
 
+## Test the motion supervisor offline
+
+The [supervisor gym](docs/supervisor.md) runs the same Rust decision code
+used on the Pi. A virtual controller releases enable, disappears, goes
+silent or tries to reuse a command. Other cases interrupt sensor feedback
+or hold enable indefinitely. The gym never opens a device.
+
+```sh
+cargo run --locked -- gym supervisor
+cargo run --locked -- gym supervisor --json
+# Review local recordings together in one offline page
+mkdir -p work
+cargo run --locked -- gym supervisor --recording recordings/RUN/release \
+  --recording recordings/RUN/death --html > work/stops.html
+```
+
+A flagged recording still produces a report and returns exit code 1. The
+viewer shows the stop writes, reported wheel speeds and raw gyro readings.
+
 ## Development
 
 - [mouse-sim](crates/mouse-sim) contains the deterministic `ExperimentRuntime`, Reflex supervisor, swept-footprint frontier planner, LD19 decoder and occupancy grid.
 - [mouse](crates/mouse-cli) runs headless experiments from the command line.
 - [mouse-desktop](crates/mouse-desktop) provides the interactive native GUI workbench.
 - [moused](crates/moused) streams read-only live LiDAR revolutions and telemetry from the rover.
+- [mouse-motion](crates/mouse-motion) contains the wheels-clear supervisor and its single-session Linux worker.
 
 ```sh
 cargo fmt --all --check

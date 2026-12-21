@@ -83,9 +83,10 @@ Keep the short test timeout separate from stock operation. An echo of
 so the echo alone cannot verify the effective timeout.
 
 Wheel reports cannot identify the instant the motor controller cut power
-or measure stopping distance. Controller failure, release of the operator's
-enable control and Wi-Fi loss can differ if another process keeps resending
-old motion requests. Test those paths separately before floor trials.
+or measure stopping distance. A process resending cached wheel requests
+can keep the heartbeat alive. The [motion supervisor](supervisor.md)
+tests enable release, controller failure, Wi-Fi loss and stale requests
+separately.
 
 ## Paired log format
 

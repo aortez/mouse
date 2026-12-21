@@ -47,6 +47,8 @@ needed at the start, any overrides and a checkable outcome.
   A survey of fixed stations can also reveal a chosen recorded viewpoint,
   without inventing the journey between stations.
 
-The first hardware integration reads stationary LiDAR recordings.
-Keep physical actuation separate from offline runs. Future motor control
-belongs on the rover with local stop checks and expiring authorization.
+The first hardware integration reads stationary LiDAR recordings. The
+[motion supervisor](supervisor.md) shares its decision code between a
+virtual clock on the host and a short wheels-clear session on the Pi.
+The Pi owns command expiry and the stop path. Replay, the desktop workbench
+and the read-only recorder have no path to the wheel controller.

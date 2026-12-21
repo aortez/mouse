@@ -278,3 +278,28 @@ fn explore_compares_geometry_and_nearest_policies() {
     assert!(btext.contains("travel budget 1.60 m"), "{btext}");
     assert!(btext.contains("0 false-free"), "{btext}");
 }
+
+#[test]
+fn supervisor_runs_without_hardware_and_rejects_partial_recordings() {
+    let gym = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_mouse"))
+            .args(["gym", "supervisor"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let first = gym(&["--json"]);
+    assert!(first.status.success());
+    assert_eq!(first.stdout, gym(&["--json"]).stdout);
+    let cases: Vec<serde_json::Value> = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(cases.len(), 10);
+    assert!(cases.iter().all(|c| c["passed"] == true));
+    let stale = cases
+        .iter()
+        .find(|c| c["scenario"] == "old-session")
+        .unwrap();
+    assert_eq!(stale["forward_ms"], serde_json::json!([]));
+    for args in [&["--recording", "."][..], &["--drive"], &["--recording"]] {
+        assert_eq!(gym(args).status.code(), Some(2));
+    }
+}

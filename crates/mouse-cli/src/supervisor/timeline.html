@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Mouse · Wheel stop review</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f6f4;color:#182d34;font:15px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1120px;margin:auto;padding:24px 30px}
+header,.readout,nav,.title,.legend,.controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header,.title,.readout{justify-content:space-between}
+header{color:#536771;font-size:13px}
+header strong{color:#0d6b61;letter-spacing:1.6px}
+h1{font-size:clamp(26px,4vw,36px);letter-spacing:-1.2px;line-height:1.1;margin:16px 0}
+button{font:inherit;cursor:pointer;border:1px solid #cdd6d8;background:white;color:#293d45;padding:7px 14px;border-radius:7px}
+button:hover{border-color:#0c6b60}
+button[aria-pressed=true]{background:#173941;color:white;border-color:#173941}
+nav{gap:6px;font-size:14px}
+#check{font-size:13px;padding:4px 10px;border-radius:5px;color:#116354;background:#d9eee3;font-weight:600}
+#check.warning{color:#894300;background:#ffe7c5}
+#source{font-weight:600;margin:19px 0 3px}
+#finding{margin:0 0 17px;color:#485a64}
+section{border:1px solid #d2dcdb;background:white;border-radius:12px;overflow:hidden}
+dl{display:grid;grid-template-columns:repeat(4,1fr);margin:0;border-bottom:1px solid #dfe6e6}
+dl div{padding:13px 19px}
+dl div+div{border-left:1px solid #dfe6e6}
+dt,.legend,footer,.controls{color:#536670;font-size:13px}
+dd{margin:0;font-weight:650;font-size:24px}
+.legend{padding:14px 18px 0;gap:6px 18px}
+.legend b{font-size:16px}
+.chart{overflow:auto;padding:0 10px}
+svg{width:100%;min-width:715px;display:block;cursor:crosshair}
+svg text{fill:#536670;font:13px system-ui,sans-serif}
+svg .label{font-size:14px;font-weight:650;fill:#213941}
+.bar{padding:14px 18px;background:#f7faf9;border-top:1px solid #dfe6e6}
+.readout{font:14px ui-monospace,monospace;gap:9px}
+.readout strong{color:#155e59}
+.controls{margin-top:12px;flex-wrap:nowrap;gap:10px}
+.controls button{font-size:16px;line-height:1;padding:5px 10px}
+input{flex:1;min-width:0;accent-color:#145f60;cursor:pointer}
+footer{margin:12px 0}
+@media(max-width:690px){main{padding:16px 12px}dl{grid-template-columns:repeat(2,1fr)}dl div{padding:10px}dd{font-size:20px}.readout{font-size:13px}.hint{display:none}}
+</style>
+<main>
+<header><div><strong>MOUSE</strong> &nbsp; / &nbsp; Motion supervisor</div>Offline replay · Pi clock</header>
+<div class="title"><h1>Wheel stop review</h1><span id="check"></span></div>
+<nav id="cases" aria-label="Recorded trials"></nav>
+<p id="source"></p><p id="finding"></p>
+<section>
+<dl>
+<div><dt>Last forward to stop</dt><dd id="last"></dd></div>
+<div><dt>First zero speeds</dt><dd id="first"></dd></div>
+<div><dt>Quiet from</dt><dd id="quiet"></dd></div>
+<div><dt>Peak absolute gyro Z</dt><dd id="peak"></dd></div>
+</dl>
+<div class="legend"><span><b style="color:#15716c">▲</b> Forward write</span>
+<span><b style="color:#c1432b">◆</b> Primary stop</span>
+<span><b style="color:#756392">■</b> Backup zero</span>
+<span><b style="color:#097665">●</b> Wheel report</span>
+<span><b style="color:#c35c07">●</b> Late speed or gyro outlier</span></div>
+<div class="chart"><svg id="plot" viewBox="0 0 1040 326" role="img" aria-label="Serial writes, wheel speed and gyro reports from 400 milliseconds before the first stop through 800 milliseconds after it"></svg></div>
+<div class="bar">
+<div class="readout" aria-live="polite"><strong id="at"></strong><span id="left"></span><span id="right"></span><span id="odo"></span><span id="gyro"></span></div>
+<div class="controls"><button id="prev" aria-label="Previous sample">←</button>
+<input id="scrub" type="range" min="0" step="1" aria-label="Wheel report">
+<button id="next" aria-label="Next sample">→</button><span class="hint">Select a point or use the arrow keys</span></div>
+</div>
+</section>
+<footer>Time zero is the Pi’s first stop write. Quiet requires both speeds to stay at zero and both odometers to stay fixed through the end of the recording. These samples cannot measure physical stopping distance.</footer>
+</main>
+<script>
+"use strict";
+const trials = /* TRIALS */;
+const $ = id => document.getElementById(id);
+const put = (id, value) => { $(id).textContent = value };
+const ms = t => t == null ? "—" : t.toFixed(1) + " ms";
+const x = t => 158 + (t + 400) * 0.71;
+const wheel = (i,s) => 113 + 77 * i - s * 365;
+const gyro = v => 258 - v * 0.182;
+const plot = $("plot"), scrub = $("scrub");
+let samples, cursor;
+function add(type, attrs, value) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg",type);
+  for (const [k,v] of Object.entries(attrs)) el.setAttribute(k,v);
+  if (value !== undefined) el.textContent = value;
+  plot.appendChild(el);
+  return el;
+}
+function line(x1,y1,x2,y2,stroke,dash="none"){
+  return add("line",{x1,y1,x2,y2,stroke,"stroke-dasharray":dash});
+}
+function label(x,y,text,anchor="start",cls=""){
+  return add("text",{x,y,"text-anchor":anchor,class:cls},text);
+}
+function draw(d){
+  plot.replaceChildren();
+  for(let t=-400;t<=800;t+=100){
+    line(x(t),38,x(t),299,"#edf1f0");
+    if(t%200===0) label(x(t),317,t===0 ? "0 ms" : (t>0?"+":"")+t,"middle");
+  }
+  for(const [y,title,units] of [[29,"Commands",""],[94,"Left wheel","m/s"],[171,"Right wheel","m/s"],[254,"Gyro Z","raw counts"]]){
+    label(10,y,title,"start","label");
+    if(units)label(10,y+17,units);
+  }
+  for(const row of [0,1]){
+    for(const speed of [0,0.06,0.12]){
+      const y=wheel(row,speed);
+      line(x(-400),y,x(800),y,speed?"#edf1f0":"#bfcecf");
+      label(145,y+4,speed||0,"end");
+    }
+  }
+  for(const value of [180,0,-180]){
+    line(x(-400),gyro(value),x(800),gyro(value),value?"#ddae78":"#bfcecf",value?"5 5":"none");
+    label(145,gyro(value)+4,value,"end");
+  }
+  for(const t of d.forward){
+    add("polygon",{points:(x(t)-6)+",31 "+x(t)+",19 "+(x(t)+6)+",31",fill:"#15716c"});
+  }
+  for(const t of d.backup){
+    line(x(t),34,x(t),299,"#c8bed9","3 5");
+    add("rect",{x:x(t)-5,y:20,width:10,height:10,fill:"#756392"});
+  }
+  line(x(0),29,x(0),299,"#c1432b").setAttribute("stroke-width",1.6);
+  add("rect",{x:x(0)-5,y:20,width:10,height:10,fill:"#c1432b",transform:"rotate(45 "+x(0)+" 25)"});
+  for(const [t,s,,g] of d.samples){
+    for(const i of [0,1]){
+      const late=d.summary.first_zero_speed_ms!=null && t>d.summary.first_zero_speed_ms && s[i]!==0;
+      const color=late?"#c35c07":"#097665";
+      line(x(t),wheel(i,0),x(t),wheel(i,s[i]),color);
+      add("circle",{cx:x(t),cy:wheel(i,s[i]),r:late?5:3.6,fill:color});
+    }
+    add("circle",{cx:x(t),cy:gyro(g),r:Math.abs(g)>=180?5:3.6,fill:Math.abs(g)>=180?"#c35c07":"#506e9a"});
+  }
+  cursor=line(0,39,0,299,"#213941","5 3");
+  cursor.setAttribute("stroke-width",1.5);
+}
+function selectSample(index){
+  scrub.value=index;
+  const [t,s,o,g]=samples[Number(scrub.value)];
+  for(const k of ["x1","x2"])cursor.setAttribute(k,x(t));
+  put("at",(t>0?"+":"")+ms(t));
+  put("left","L "+s[0].toFixed(3)+" m/s");
+  put("right","R "+s[1].toFixed(3)+" m/s");
+  put("odo","Odometers "+o.join(" / ")+" cm");
+  put("gyro","Gyro Z "+g);
+}
+function selectTrial(index){
+  const d=trials[index], r=d.summary;
+  [...$("cases").children].forEach((el,i)=>el.setAttribute("aria-pressed",index===i));
+  put("check",r.passed?"Checks passed":"Review required");
+  $("check").className=r.passed?"":"warning";
+  const reason={disconnected:"Controller disconnected",released:"Enable released",guard_deadline:"Local guard deadline",lease_expired:"Authorization expired",link_down:"Link down",unexpected_reply:"Old request rejected"};
+  put("source",[r.simulated_uart?"Simulated wheels":"Physical wheels",reason[r.stop]||r.stop,r.forward_writes+" forward writes"].join("   ·   "));
+  const notes=[];
+  if(!r.stop_verified)notes.push("Stop verification failed.");
+  if(r.rover_shifted)notes.push("The operator saw Mouse move forward. The setup failed the stationary check.");
+  if(r.nonzero_reports_after_first_zero)notes.push("Wheel speed returned after the first pair of zero readings.");
+  if(r.gyro_outliers_after_stop_ms.length)notes.push("Gyro Z crossed the ±180 count limit "+ms(r.gyro_outliers_after_stop_ms[0])+" after the stop.");
+  if(r.network && r.network.source==="supplicant")notes.push("Wi-Fi disconnected while the carrier flag stayed high. The guard wrote zero "+ms(r.network.disconnect_to_zero_ms)+" after disconnection.");
+  if(r.network && r.network.source==="silent_client")notes.push("The connection stayed open while the client stopped replying.");
+  if(r.release_to_zero_ms!=null)notes.push("The Pi wrote zero "+r.release_to_zero_ms.toFixed(3)+" ms after processing the release.");
+  if(r.scenario==="stale" && r.stop_verified)notes.push("The prior session’s last hold was rejected with forward output disabled.");
+  put("finding",notes.join(" ")||("The recording ends with "+r.quiet_reports+" quiet wheel reports."));
+  put("last",ms(r.last_forward_to_zero_ms));
+  put("first",ms(r.first_zero_speed_ms));
+  put("quiet",ms(r.quiet_after_zero_ms));
+  put("peak",r.peak_abs_gz+" counts");
+  samples=d.samples;
+  scrub.max=samples.length-1;
+  draw(d);
+  const outlier=samples.findIndex(([t,s,,g])=>Math.abs(g)>=180 ||
+    (r.first_zero_speed_ms!=null && t>r.first_zero_speed_ms && s.some(v=>v!==0)));
+  selectSample(outlier>=0?outlier:Math.max(0,samples.findIndex(f=>f[0]>=0)));
+}
+const labels=trials.map(({summary:r})=>({release:"Enable release",death:"Controller exit",wifi:r.network?.source==="silent_client"?"Silent client":"Wi-Fi loss",stale:"Reconnect"})[r.scenario]);
+labels.forEach((name,index)=>{
+  const el=document.createElement("button");
+  el.textContent=name+(labels.filter(n=>n===name).length>1?" "+labels.slice(0,index+1).filter(n=>n===name).length:"");
+  el.onclick=()=>selectTrial(index);
+  $("cases").appendChild(el);
+});
+plot.onclick=e=>{
+  const hit=new DOMPoint(e.clientX,e.clientY).matrixTransform(plot.getScreenCTM().inverse());
+  const distance=i=>Math.abs(x(samples[i][0])-hit.x);
+  selectSample(samples.reduce((k,_,i)=>distance(i)<distance(k)?i:k,0));
+};
+scrub.oninput=()=>selectSample(scrub.value);
+$("prev").onclick=()=>selectSample(Number(scrub.value)-1);
+$("next").onclick=()=>selectSample(Number(scrub.value)+1);
+selectTrial(Math.max(0,trials.findIndex(d=>d.summary.rover_shifted)));
+</script>
+</html>
