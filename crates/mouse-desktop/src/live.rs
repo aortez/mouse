@@ -1953,7 +1953,11 @@ impl LiveRoverState {
             match msg {
                 WorkerMsg::Status(st) => {
                     if let LiveStatus::Streaming(src) = &st {
+                        let was_connecting = matches!(self.status, LiveStatus::Connecting);
                         self.stream_source = src.clone();
+                        if was_connecting && let Some(client) = &self.stage2_client {
+                            let _ = client.tx.send(Stage2Cmd::Probe);
+                        }
                     }
                     if matches!(st, LiveStatus::Disconnected | LiveStatus::Error(_)) {
                         ended = true;
@@ -2624,49 +2628,79 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
     }
 }
 
+fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
+    let mut rem = total;
+    let slice = Duration::from_millis(80);
+    while !rem.is_zero() && !stop.load(Ordering::Relaxed) {
+        let step = rem.min(slice);
+        thread::sleep(step);
+        rem = rem.saturating_sub(step);
+    }
+}
+
 fn run_tcp_worker(addr_str: &str, stop: &AtomicBool, tx: &Sender<WorkerMsg>) {
-    let sock_addr = match addr_str.to_socket_addrs().ok().and_then(|mut a| a.next()) {
-        Some(a) => a,
-        None => {
-            let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(format!(
-                "cannot resolve {addr_str}"
-            ))));
-            return;
-        }
-    };
-    let stream = match TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3)) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(format!(
-                "connect {addr_str}: {e}"
-            ))));
-            return;
-        }
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
+    let mut ever_connected = false;
     while !stop.load(Ordering::Relaxed) {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => {
-                let _ = tx.send(WorkerMsg::Status(LiveStatus::Disconnected));
-                return;
+        let sock_addr = match addr_str.to_socket_addrs().ok().and_then(|mut a| a.next()) {
+            Some(a) => a,
+            None => {
+                if !ever_connected {
+                    let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(format!(
+                        "cannot resolve {addr_str}"
+                    ))));
+                    return;
+                }
+                let _ = tx.send(WorkerMsg::Status(LiveStatus::Connecting));
+                sleep_interruptible(stop, Duration::from_millis(1200));
+                continue;
             }
-            Ok(_) => process_ndjson_line(&line, tx),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
+        };
+        let stream = match TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3)) {
+            Ok(s) => s,
             Err(e) => {
-                let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(format!(
-                    "stream read error: {e}"
-                ))));
-                return;
+                if !ever_connected {
+                    let _ = tx.send(WorkerMsg::Status(LiveStatus::Error(format!(
+                        "connect {addr_str}: {e}"
+                    ))));
+                    return;
+                }
+                let _ = tx.send(WorkerMsg::Status(LiveStatus::Connecting));
+                sleep_interruptible(stop, Duration::from_millis(1200));
+                continue;
+            }
+        };
+        ever_connected = true;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while !stop.load(Ordering::Relaxed) {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    // Remote moused restarted or dropped the socket; auto-reconnect cleanly.
+                    if !stop.load(Ordering::Relaxed) {
+                        let _ = tx.send(WorkerMsg::Status(LiveStatus::Connecting));
+                        sleep_interruptible(stop, Duration::from_millis(1000));
+                    }
+                    break;
+                }
+                Ok(_) => process_ndjson_line(&line, tx),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => {
+                    if !stop.load(Ordering::Relaxed) {
+                        let _ = tx.send(WorkerMsg::Status(LiveStatus::Connecting));
+                        sleep_interruptible(stop, Duration::from_millis(1000));
+                    }
+                    break;
+                }
             }
         }
     }
+    let _ = tx.send(WorkerMsg::Status(LiveStatus::Disconnected));
 }
 
 fn run_ssh_worker(
@@ -3326,5 +3360,70 @@ mod tests {
         let (brg, range) = live.landmark_relative_polar(&lm);
         assert!(brg.abs() < 1e-4, "expected bearing ~ 0°, got {brg}");
         assert!((range - 0.40).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tcp_worker_auto_reconnects_after_remote_restart() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let hello1 = serde_json::to_string(&StreamEvent::Hello {
+                version: 1,
+                source: "live".to_owned(),
+            })
+            .unwrap();
+            let hello2 = serde_json::to_string(&StreamEvent::Hello {
+                version: 1,
+                source: "live-reconnected".to_owned(),
+            })
+            .unwrap();
+            // Connection #1: send hello, then close immediately (simulating moused restart).
+            if let Ok((mut s1, _)) = listener.accept() {
+                let _ = writeln!(s1, "{hello1}");
+                let _ = s1.flush();
+            }
+            // Connection #2: worker should reconnect automatically and resume streaming!
+            if let Ok((mut s2, _)) = listener.accept() {
+                let _ = writeln!(s2, "{hello2}");
+                let _ = s2.flush();
+                thread::sleep(Duration::from_millis(250));
+            }
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let (tx, rx) = mpsc::channel();
+        let addr_s = addr.to_string();
+        let worker = thread::spawn(move || run_tcp_worker(&addr_s, &stop_bg, &tx));
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut saw_initial = false;
+        let mut saw_reconnecting = false;
+        let mut saw_reconnected = false;
+        while Instant::now() < deadline && !saw_reconnected {
+            if let Ok(WorkerMsg::Status(st)) = rx.recv_timeout(Duration::from_millis(100)) {
+                match st {
+                    LiveStatus::Streaming(ref s) if s == "live" => saw_initial = true,
+                    LiveStatus::Connecting if saw_initial => saw_reconnecting = true,
+                    LiveStatus::Streaming(ref s) if s == "live-reconnected" => {
+                        saw_reconnected = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        server.join().unwrap();
+
+        assert!(saw_initial, "expected initial hello");
+        assert!(
+            saw_reconnecting,
+            "expected Connecting status while auto-reconnecting"
+        );
+        assert!(
+            saw_reconnected,
+            "expected automatic reconnect to second server instance"
+        );
     }
 }
