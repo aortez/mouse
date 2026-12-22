@@ -1742,6 +1742,7 @@ dependencies = [
  "eframe",
  "egui_kittest",
  "image",
+ "mouse-motion",
  "mouse-sim",
  "moused",
  "serde_json",

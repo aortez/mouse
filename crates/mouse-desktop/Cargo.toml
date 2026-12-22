@@ -9,6 +9,7 @@ description = "Native desktop workbench for Mouse world belief and LiDAR timelin
 [dependencies]
 eframe = { version = "0.34", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+mouse-motion = { path = "../mouse-motion" }
 mouse-sim.workspace = true
 moused = { path = "../moused" }
 serde_json = "1"

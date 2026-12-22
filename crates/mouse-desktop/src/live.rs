@@ -68,10 +68,64 @@ struct StepOutcomeMsg {
 
 struct CompletedStep {
     stop_reason: String,
+    settled_at_rest: bool,
     drive_writes: usize,
     post_raw: Option<Vec<u8>>,
     post_samples: Vec<Sample>,
     tail_tel: Option<LiveTelemetry>,
+    report_json: String,
+}
+
+/// Gate deciding whether a supervised multi-step `Auto-Step` tour may safely queue another move.
+/// Requires nominal completion (`target_reached`), verified stationary rest, a post-step scan,
+/// and (whenever a prior map exists) an accepted scan-to-map pose alignment.
+pub fn can_continue_auto_step(
+    stop_reason: &str,
+    settled_at_rest: bool,
+    has_post_scan: bool,
+    align_required: bool,
+    align_accepted: bool,
+) -> Result<(), &'static str> {
+    if stop_reason != "target_reached" {
+        return Err("step did not reach target");
+    }
+    if !settled_at_rest {
+        return Err("wheels did not settle at rest");
+    }
+    if !has_post_scan {
+        return Err("missing post-step LiDAR scan");
+    }
+    if align_required && !align_accepted {
+        return Err("scan alignment rejected");
+    }
+    Ok(())
+}
+
+fn verify_settle_tail_quiet(tail: &[serde_json::Value]) -> bool {
+    if tail.len() < 5 {
+        return false;
+    }
+    let recent = &tail[tail.len() - 5..];
+    let mut ref_odo: Option<(f64, f64)> = None;
+    for s in recent {
+        let (Some(l), Some(r), Some(odl), Some(odr)) = (
+            s.get("L").and_then(serde_json::Value::as_f64),
+            s.get("R").and_then(serde_json::Value::as_f64),
+            s.get("odl").and_then(serde_json::Value::as_f64),
+            s.get("odr").and_then(serde_json::Value::as_f64),
+        ) else {
+            return false;
+        };
+        if !l.is_finite() || !r.is_finite() || l != 0.0 || r != 0.0 {
+            return false;
+        }
+        match ref_odo {
+            None => ref_odo = Some((odl, odr)),
+            Some(prev) if prev != (odl, odr) => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 struct ActiveStep {
@@ -165,6 +219,8 @@ pub struct LiveRoverState {
     pub saved_notice: Option<String>,
     pub step_armed: bool,
     pub auto_step_budget: usize,
+    /// Full `step_guard.py` JSON reports captured during live supervised steps (for Motion Lab).
+    pub captured_step_reports: Vec<(String, String)>,
     auto_steps_remaining: usize,
     auto_step_policy: ExplorePolicy,
     auto_step_reconnect_at_end: bool,
@@ -201,6 +257,7 @@ impl LiveRoverState {
             saved_notice: None,
             step_armed: false,
             auto_step_budget: 5,
+            captured_step_reports: Vec::new(),
             auto_steps_remaining: 0,
             auto_step_policy: ExplorePolicy::Geometry,
             auto_step_reconnect_at_end: false,
@@ -711,17 +768,32 @@ impl LiveRoverState {
         let in_tour = self.auto_steps_remaining > 0;
         match msg.result {
             Ok(done) => {
-                let nominal = matches!(
-                    done.stop_reason.as_str(),
-                    "target_reached" | "duration_limit"
-                ) && !done.post_samples.is_empty();
-                let mut notice = format!(
-                    "Step `{}` -> {} ({} drives)",
-                    msg.move_spec, done.stop_reason, done.drive_writes
+                let report_label = format!(
+                    "live #{}: {}",
+                    self.captured_step_reports.len() + 1,
+                    msg.move_spec
                 );
-                if !done.post_samples.is_empty() {
+                self.captured_step_reports
+                    .push((report_label, done.report_json));
+
+                let mut notice = format!(
+                    "Step `{}` -> {} ({} drives{})",
+                    msg.move_spec,
+                    done.stop_reason,
+                    done.drive_writes,
+                    if done.settled_at_rest {
+                        ""
+                    } else {
+                        ", NOT settled"
+                    }
+                );
+                let has_post_scan = !done.post_samples.is_empty();
+                let align_required = self.grid.counts().occupied >= 8;
+                let mut align_accepted = false;
+
+                if has_post_scan {
                     self.last_samples = done.post_samples;
-                    if self.grid.counts().occupied >= 8 {
+                    if align_required {
                         let m = match_scan_to_grid(
                             &self.grid,
                             mount,
@@ -729,6 +801,7 @@ impl LiveRoverState {
                             self.pose,
                             SearchWindow::wide_turn(),
                         );
+                        align_accepted = m.accepted;
                         if m.accepted {
                             self.set_pose_with_label(m.pose, format!("After {}", msg.move_spec));
                             notice.push_str(&format!(
@@ -739,14 +812,16 @@ impl LiveRoverState {
                             ));
                         } else {
                             notice.push_str(&format!(
-                                " · align skipped ({:.0}% inliers)",
+                                " · align rejected ({:.0}% inliers; map not fused)",
                                 m.inlier_ratio * 100.0
                             ));
                         }
                     }
 
-                    // Record stationary post-step scan & telemetry and fuse into belief grid.
-                    self.integrate_map = true;
+                    // Record stationary post-step scan & telemetry; fuse into belief grid only
+                    // when rest and (if prior map exists) scan alignment are verified.
+                    let can_fuse = done.settled_at_rest && (!align_required || align_accepted);
+                    self.integrate_map = can_fuse;
                     self.ensure_session_meta(mount);
                     self.sync_session_controls(mount);
                     self.last_stream_mono_ms += 100;
@@ -775,50 +850,62 @@ impl LiveRoverState {
                             &raw,
                         ));
                     }
-                    let last_scan = self
-                        .grid
-                        .integrate_scan(self.pose, mount, &self.last_samples);
-                    self.frontiers = self.grid.frontiers();
-                    if self.trail.last().is_none_or(|p| {
-                        (p.x_m - self.pose.x_m).hypot(p.y_m - self.pose.y_m) > 0.02
-                            || bearing_deg(self.pose.heading_deg, p.heading_deg).abs() > 2.0
-                    }) {
-                        self.trail.push(self.pose);
+                    if can_fuse {
+                        let last_scan =
+                            self.grid
+                                .integrate_scan(self.pose, mount, &self.last_samples);
+                        self.frontiers = self.grid.frontiers();
+                        if self.trail.last().is_none_or(|p| {
+                            (p.x_m - self.pose.x_m).hypot(p.y_m - self.pose.y_m) > 0.02
+                                || bearing_deg(self.pose.heading_deg, p.heading_deg).abs() > 2.0
+                        }) {
+                            self.trail.push(self.pose);
+                        }
+                        if self.series.len() >= 600 {
+                            self.series.remove(0);
+                        }
+                        self.series.push(StepMetrics {
+                            scan_seq: self.scans_received,
+                            time_s: self.last_stream_mono_ms as f64 / 1000.0,
+                            counts: self.grid.counts(),
+                            frontiers: self.frontiers.len(),
+                            cleared_obstacles: self.grid.cleared_obstacle_count(),
+                            last_scan,
+                        });
                     }
-                    if self.series.len() >= 600 {
-                        self.series.remove(0);
-                    }
-                    self.series.push(StepMetrics {
-                        scan_seq: self.scans_received,
-                        time_s: self.last_stream_mono_ms as f64 / 1000.0,
-                        counts: self.grid.counts(),
-                        frontiers: self.frontiers.len(),
-                        cleared_obstacles: self.grid.cleared_obstacle_count(),
-                        last_scan,
-                    });
                 }
 
                 let mut should_reconnect = reconnect;
                 if in_tour {
-                    if nominal {
-                        self.auto_steps_remaining = self.auto_steps_remaining.saturating_sub(1);
-                        if self.auto_steps_remaining > 0 {
-                            self.auto_step_cooldown_until =
-                                Some(Instant::now() + Duration::from_millis(650));
-                            notice.push_str(&format!(
-                                " · Auto-Step ({} left)",
-                                self.auto_steps_remaining
-                            ));
-                            should_reconnect = false;
-                        } else {
-                            notice.push_str(" · Auto-Step tour complete");
+                    match can_continue_auto_step(
+                        &done.stop_reason,
+                        done.settled_at_rest,
+                        has_post_scan,
+                        align_required,
+                        align_accepted,
+                    ) {
+                        Ok(()) => {
+                            self.auto_steps_remaining = self.auto_steps_remaining.saturating_sub(1);
+                            if self.auto_steps_remaining > 0 {
+                                self.auto_step_cooldown_until =
+                                    Some(Instant::now() + Duration::from_millis(650));
+                                notice.push_str(&format!(
+                                    " · Auto-Step ({} left)",
+                                    self.auto_steps_remaining
+                                ));
+                                should_reconnect = false;
+                            } else {
+                                notice.push_str(" · Auto-Step tour complete");
+                                should_reconnect =
+                                    std::mem::take(&mut self.auto_step_reconnect_at_end);
+                            }
+                        }
+                        Err(halt_reason) => {
+                            self.auto_steps_remaining = 0;
+                            self.auto_step_cooldown_until = None;
+                            notice.push_str(&format!(" · Auto-Step halted ({halt_reason})"));
                             should_reconnect = std::mem::take(&mut self.auto_step_reconnect_at_end);
                         }
-                    } else {
-                        self.auto_steps_remaining = 0;
-                        self.auto_step_cooldown_until = None;
-                        notice.push_str(" · Auto-Step halted");
-                        should_reconnect = std::mem::take(&mut self.auto_step_reconnect_at_end);
                     }
                 }
                 self.status = if self.auto_steps_remaining > 0 {
@@ -1173,11 +1260,16 @@ fn run_ssh_step_worker(
     };
     let stderr_text = stderr_handle.join().unwrap_or_default();
 
-    let report = stderr_text
+    let (report_line, report) = stderr_text
         .lines()
         .rev()
-        .find_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
-        .filter(|v| v.get("stop_reason").is_some())
+        .find_map(|l| {
+            let trimmed = l.trim();
+            let v = serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+            v.get("stop_reason")
+                .is_some()
+                .then(|| (trimmed.to_owned(), v))
+        })
         .ok_or_else(|| {
             let tail = stderr_text
                 .lines()
@@ -1191,6 +1283,14 @@ fn run_ssh_step_worker(
         .as_str()
         .unwrap_or("unknown")
         .to_owned();
+    let tail_arr = report["settle_tail"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let tail_quiet = verify_settle_tail_quiet(tail_arr);
+    let settled_at_rest = report["settled_at_rest"]
+        .as_bool()
+        .map_or(tail_quiet, |flag| flag && tail_quiet);
     let drive_writes = report["drive_writes"].as_u64().unwrap_or(0) as usize;
     let post_raw = report["post_scan_hex"].as_str().and_then(hex_decode);
     let post_samples = post_raw
@@ -1203,29 +1303,28 @@ fn run_ssh_step_worker(
                 .collect()
         })
         .unwrap_or_default();
-    let tail_tel = report["settle_tail"]
-        .as_array()
-        .and_then(|arr| arr.last())
-        .and_then(|last| {
-            let raw_v = last.get("v")?.as_f64()?;
-            Some(LiveTelemetry {
-                mono_ms: 0,
-                v_volts: if raw_v > 40.0 { raw_v / 100.0 } else { raw_v },
-                pan_deg: None,
-                tilt_deg: None,
-                odl_cm: last.get("odl")?.as_f64()?,
-                odr_cm: last.get("odr")?.as_f64()?,
-                l_mps: last.get("L")?.as_f64()?,
-                r_mps: last.get("R")?.as_f64()?,
-                gz_raw: last.get("gz")?.as_i64()?,
-            })
-        });
+    let tail_tel = tail_arr.last().and_then(|last| {
+        let raw_v = last.get("v")?.as_f64()?;
+        Some(LiveTelemetry {
+            mono_ms: 0,
+            v_volts: if raw_v > 40.0 { raw_v / 100.0 } else { raw_v },
+            pan_deg: None,
+            tilt_deg: None,
+            odl_cm: last.get("odl")?.as_f64()?,
+            odr_cm: last.get("odr")?.as_f64()?,
+            l_mps: last.get("L")?.as_f64()?,
+            r_mps: last.get("R")?.as_f64()?,
+            gz_raw: last.get("gz")?.as_i64()?,
+        })
+    });
 
     Ok(CompletedStep {
         stop_reason,
+        settled_at_rest,
         drive_writes,
         post_raw,
         post_samples,
         tail_tel,
+        report_json: report_line,
     })
 }

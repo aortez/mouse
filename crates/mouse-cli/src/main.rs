@@ -9,6 +9,7 @@ mod report;
 mod step;
 mod stress;
 mod supervisor;
+mod trace;
 mod train_nav;
 
 use std::{env, process::ExitCode};
@@ -41,6 +42,7 @@ const HELP: &str = "Usage: mouse gym one-more-scan
        mouse gym step [--layout two-boxes|two-rooms|l-corridor|slalom|crossroads]
                       [--scenario nominal|sensor-noise|drive-bias|sim-to-real]
                       [--move forward:M|pivot:DEG]... [--steps N] [--no-align] [--json]
+       mouse gym trace FILE.json [FILE2.json ...] [--json]
 
 One More Scan compares three stations in four cardboard layouts.
 Two Boxes compares simulated or raw LD19 readings with the measured box faces.
@@ -56,6 +58,7 @@ Bench Stop checks the recorded wheel response to one pulse and an explicit stop.
 Watchdog checks whether the wheels settled before any backup stop, with and without serial traffic.
 Supervisor tests local stop rules under a virtual clock with no hardware access.
 Step executes bounded supervised single-step moves (forward <= 0.25 m, pivot <= 90°) with 2D scan-to-map alignment.
+Trace analyzes timestamped step_guard recordings (breakaway asymmetry, coast, rest settling, gyro vs. LiDAR truth).
 Scan numbers start at 1. Use --html to write a standalone viewer to stdout.";
 
 fn main() -> ExitCode {
@@ -94,6 +97,12 @@ fn main() -> ExitCode {
         }
         [cmd, gym, rest @ ..] if cmd == "gym" && gym == "step" => {
             if let Err(message) = step::run(rest) {
+                eprintln!("{message}\n\n{HELP}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, gym, rest @ ..] if cmd == "gym" && gym == "trace" => {
+            if let Err(message) = trace::run(rest) {
                 eprintln!("{message}\n\n{HELP}");
                 return ExitCode::from(2);
             }

@@ -11,7 +11,7 @@ import signal
 import socket
 import tty
 
-from step_guard import ZERO, StepGuard, ld19_crc8, require, us
+from step_guard import ZERO, StepGuard, check_settled_at_rest, ld19_crc8, require, us
 
 
 def synthetic_ld19_revolution(front_mm, surround_mm=1200):
@@ -199,7 +199,18 @@ def exercise(worker, case, move_spec):
     return output
 
 
+def test_settle_checker():
+    quiet = [{"L": 0.0, "R": 0.0, "odl": 12, "odr": -5} for _ in range(5)]
+    require(check_settled_at_rest(quiet, 5), "5 quiet samples should settle")
+    require(not check_settled_at_rest(quiet[:4], 5), "4 samples insufficient")
+    chatter = quiet[:-1] + [{"L": -0.0299, "R": 0.0, "odl": 12, "odr": -5}]
+    require(not check_settled_at_rest(chatter, 5), "nonzero speed must fail settle")
+    creep = quiet[:-1] + [{"L": 0.0, "R": 0.0, "odl": 13, "odr": -5}]
+    require(not check_settled_at_rest(creep, 5), "odometer creep must fail settle")
+
+
 def main():
+    test_settle_checker()
     parser = argparse.ArgumentParser()
     parser.add_argument("worker", type=pathlib.Path)
     args = parser.parse_args()

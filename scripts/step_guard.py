@@ -540,6 +540,29 @@ def _capture_single_rev(lidar_fd, timeout_s=1.0):
     return None
 
 
+def check_settled_at_rest(samples, min_consecutive=5):
+    """Return True iff the last `min_consecutive` T=1001 samples show zero wheel speed
+    and unchanged left/right odometers."""
+    if len(samples) < min_consecutive:
+        return False
+    tail = samples[-min_consecutive:]
+    ref_odo = None
+    for s in tail:
+        try:
+            l_spd = float(s["L"])
+            r_spd = float(s["R"])
+            odo = (float(s["odl"]), float(s["odr"]))
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not (math.isfinite(l_spd) and math.isfinite(r_spd)) or l_spd != 0.0 or r_spd != 0.0:
+            return False
+        if ref_odo is None:
+            ref_odo = odo
+        elif odo != ref_odo:
+            return False
+    return True
+
+
 def _run_live(args):
     # Refuse to run if another moused or mouse-motion process owns the buses.
     for proc_name in ("moused", "mouse-motion"):
@@ -676,15 +699,19 @@ def _run_live(args):
                 pass
             relay.join(timeout=0.5)
 
-        # Backup explicit zero stops + 600 ms settle observation + post-move LD19 capture.
+        # Backup explicit zero stops + verified-rest settle observation (0.35..1.50 s)
+        # before capturing the stationary post-move LD19 revolution.
         time.sleep(0.07)
         send_uart(uart_fd, ZERO, events)
         time.sleep(0.07)
         send_uart(uart_fd, ZERO, events)
 
-        settle_deadline = time.monotonic() + 0.60
+        settle_start = time.monotonic()
+        min_settle_deadline = settle_start + 0.35
+        max_settle_deadline = settle_start + 1.50
         rx_buf = bytearray()
-        while time.monotonic() < settle_deadline:
+        settled_at_rest = False
+        while time.monotonic() < max_settle_deadline:
             if select.select([uart_fd], [], [], 0.02)[0]:
                 try:
                     rx_buf.extend(os.read(uart_fd, 2048))
@@ -701,6 +728,12 @@ def _run_live(args):
                             settle_rx.append(msg)
                     except ValueError:
                         pass
+            if time.monotonic() >= min_settle_deadline and check_settled_at_rest(settle_rx, 5):
+                settled_at_rest = True
+                break
+        if not settled_at_rest:
+            settled_at_rest = check_settled_at_rest(settle_rx, 5)
+        record(events, "settle_check", {"settled_at_rest": settled_at_rest, "samples": len(settle_rx)})
 
         # Drain any stale LiDAR bytes accumulated during motion, then capture fresh stationary scan.
         while True:
@@ -755,6 +788,7 @@ def _run_live(args):
         "move": args.move,
         "enabled": args.enable_motors,
         "stop_reason": reason,
+        "settled_at_rest": settled_at_rest,
         "drive_writes": sum(
             1 for e in events if e["kind"] == "tx" and '"T":1' in e["raw"] and '"L":0.0,"R":0.0' not in e["raw"]
         ),

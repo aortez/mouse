@@ -25,6 +25,7 @@ use serde_json::json;
 
 use crate::live::{LiveRoverState, LiveStatus, next_step_spec_for_candidate};
 use crate::log::Logger;
+use crate::motion_lab::MotionLabState;
 use crate::timeline::{RecordingInput, TimelinePlayer};
 use crate::views::{draw_candidates_on_map, render_candidates_panel, render_polar_ring};
 
@@ -34,6 +35,7 @@ pub enum WorkbenchMode {
     Playground,
     Recorded,
     Live,
+    MotionLab,
 }
 
 pub struct DesktopConfig {
@@ -42,6 +44,7 @@ pub struct DesktopConfig {
     pub controller: NavControllerKind,
     pub session_path: Option<PathBuf>,
     pub recordings: Vec<RecordingInput>,
+    pub trace_paths: Vec<PathBuf>,
     pub connect_target: Option<String>,
     pub initial_step: Option<usize>,
     pub autoplay: bool,
@@ -63,6 +66,7 @@ impl Default for DesktopConfig {
             controller: NavControllerKind::Scripted,
             session_path: None,
             recordings: Vec::new(),
+            trace_paths: Vec::new(),
             connect_target: None,
             initial_step: None,
             autoplay: false,
@@ -100,6 +104,7 @@ pub struct MouseApp {
     saved_checkpoint: Option<RuntimeCheckpoint>,
     dragging_box: bool,
     live: LiveRoverState,
+    motion_lab: MotionLabState,
 
     playing: bool,
     speed: f64,
@@ -154,6 +159,7 @@ impl MouseApp {
             )?)
         };
 
+        let motion_lab = MotionLabState::new(&config.trace_paths)?;
         let auto_connect = config.connect_target.is_some();
         let mut live = LiveRoverState::new(rec_extent, config.cell_m, config.connect_target);
         if auto_connect {
@@ -162,6 +168,8 @@ impl MouseApp {
 
         let mode = if auto_connect {
             WorkbenchMode::Live
+        } else if !config.trace_paths.is_empty() {
+            WorkbenchMode::MotionLab
         } else if recorded.is_some() {
             WorkbenchMode::Recorded
         } else {
@@ -212,6 +220,7 @@ impl MouseApp {
             saved_checkpoint: None,
             dragging_box: false,
             live,
+            motion_lab,
             playing: config.autoplay,
             speed: 1.0,
             play_accum_s: 0.0,
@@ -265,6 +274,10 @@ impl MouseApp {
         &mut self.live
     }
 
+    pub fn motion_lab(&self) -> &MotionLabState {
+        &self.motion_lab
+    }
+
     pub fn recorded_timeline(&self) -> Option<&TimelinePlayer> {
         self.recorded.as_ref()
     }
@@ -293,7 +306,7 @@ impl MouseApp {
 
     pub fn active_grid(&self) -> &OccupancyGrid {
         match self.mode {
-            WorkbenchMode::Patrol => self.patrol.grid(),
+            WorkbenchMode::Patrol | WorkbenchMode::MotionLab => self.patrol.grid(),
             WorkbenchMode::Recorded => self
                 .recorded
                 .as_ref()
@@ -307,7 +320,7 @@ impl MouseApp {
         match self.mode {
             WorkbenchMode::Patrol => Some(&self.patrol),
             WorkbenchMode::Recorded => self.recorded.as_ref(),
-            WorkbenchMode::Playground | WorkbenchMode::Live => None,
+            WorkbenchMode::Playground | WorkbenchMode::Live | WorkbenchMode::MotionLab => None,
         }
     }
 
@@ -315,7 +328,7 @@ impl MouseApp {
         match self.mode {
             WorkbenchMode::Patrol => Some(&mut self.patrol),
             WorkbenchMode::Recorded => self.recorded.as_mut(),
-            WorkbenchMode::Playground | WorkbenchMode::Live => None,
+            WorkbenchMode::Playground | WorkbenchMode::Live | WorkbenchMode::MotionLab => None,
         }
     }
 
@@ -395,6 +408,9 @@ impl MouseApp {
 
     fn tick(&mut self, ctx: &Context) {
         if self.live.poll(&self.mount) {
+            for (label, report_json) in self.live.captured_step_reports.drain(..) {
+                self.motion_lab.ingest_live_report(label, &report_json);
+            }
             if self.mode == WorkbenchMode::Live {
                 self.refresh_candidates();
             }
@@ -402,6 +418,9 @@ impl MouseApp {
         }
         if self.live.is_connected() || self.live.is_stepping() || self.live.is_auto_stepping() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
+        if self.mode == WorkbenchMode::MotionLab {
+            return;
         }
         if self.mode == WorkbenchMode::Live {
             if (self.live.is_stepping() || self.live.is_auto_stepping())
@@ -552,7 +571,11 @@ impl MouseApp {
             )
             .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.render_inspector(ui);
+                    if self.mode == WorkbenchMode::MotionLab {
+                        self.motion_lab.render_inspector(ui);
+                    } else {
+                        self.render_inspector(ui);
+                    }
                 });
             });
 
@@ -563,7 +586,11 @@ impl MouseApp {
                     .inner_margin(Margin::same(12)),
             )
             .show_inside(ui, |ui| {
-                self.render_viewport(&ctx, ui);
+                if self.mode == WorkbenchMode::MotionLab {
+                    self.motion_lab.render_viewport(ui);
+                } else {
+                    self.render_viewport(&ctx, ui);
+                }
             });
 
         self.handle_headless_screenshot(&ctx);
@@ -617,9 +644,18 @@ impl MouseApp {
                 self.refresh_candidates();
                 self.logger.record("mode_change", json!({"mode": "Live"}));
             }
+            if ui
+                .selectable_label(self.mode == WorkbenchMode::MotionLab, "Motion Lab")
+                .clicked()
+            {
+                self.mode = WorkbenchMode::MotionLab;
+                self.playing = false;
+                self.logger
+                    .record("mode_change", json!({"mode": "MotionLab"}));
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Fit view").clicked() {
+                if self.mode != WorkbenchMode::MotionLab && ui.button("Fit view").clicked() {
                     self.zoom = 1.0;
                     self.pan_px = Vec2::ZERO;
                 }
@@ -627,6 +663,10 @@ impl MouseApp {
         });
 
         ui.add_space(6.0);
+        if self.mode == WorkbenchMode::MotionLab {
+            self.motion_lab.render_top_bar(ui);
+            return;
+        }
         if self.mode == WorkbenchMode::Live {
             self.render_live_bar(ui);
             return;

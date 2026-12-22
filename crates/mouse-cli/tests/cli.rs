@@ -463,3 +463,66 @@ fn step_executes_supervised_moves_and_scan_alignment_controls_drift() {
         .unwrap();
     assert_eq!(bad.status.code(), Some(2));
 }
+
+#[test]
+fn trace_analyzes_recorded_step_json_and_flags_unsettled_chatter() {
+    let dir = std::env::temp_dir().join(format!("mouse-cli-trace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok_path = dir.join("ok-step.json");
+    let bad_path = dir.join("chatter-step.json");
+    let base = 50_000_000u64;
+    let ok_payload = serde_json::json!({
+        "move": "forward:0.15",
+        "enabled": true,
+        "stop_reason": "target_reached",
+        "events": [
+            {"us": base, "kind": "rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":0,\"odr\":0,\"v\":1130}\r\n"},
+            {"us": base + 50_000, "kind": "tx", "raw": "{\"T\":1,\"L\":0.16,\"R\":0.16}\n"},
+            {"us": base + 100_000, "kind": "rx", "raw": "{\"T\":1001,\"L\":0.12,\"R\":0.00,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":1,\"odr\":0,\"v\":1130}\r\n"},
+            {"us": base + 250_000, "kind": "rx", "raw": "{\"T\":1001,\"L\":0.16,\"R\":0.16,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":3,\"odr\":1,\"v\":1130}\r\n"},
+            {"us": base + 300_000, "kind": "tx", "raw": "{\"T\":1,\"L\":0.0,\"R\":0.0}\n"},
+            {"us": base + 350_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":4,\"odr\":2,\"v\":1130}\r\n"},
+            {"us": base + 400_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":4,\"odr\":2,\"v\":1130}\r\n"},
+            {"us": base + 450_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":4,\"odr\":2,\"v\":1130}\r\n"},
+            {"us": base + 500_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":4,\"odr\":2,\"v\":1130}\r\n"},
+            {"us": base + 550_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":4,\"odr\":2,\"v\":1130}\r\n"}
+        ]
+    });
+    let chatter_payload = serde_json::json!({
+        "move": "pivot:-45",
+        "enabled": true,
+        "stop_reason": "target_reached",
+        "events": [
+            {"us": base, "kind": "rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":0,\"odr\":0,\"v\":1130}\r\n"},
+            {"us": base + 50_000, "kind": "tx", "raw": "{\"T\":1,\"L\":-0.15,\"R\":0.15}\n"},
+            {"us": base + 150_000, "kind": "tx", "raw": "{\"T\":1,\"L\":0.0,\"R\":0.0}\n"},
+            {"us": base + 200_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":-0.0299,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":-1,\"odr\":1,\"v\":1130}\r\n"},
+            {"us": base + 250_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":-1,\"odr\":1,\"v\":1130}\r\n"}
+        ]
+    });
+    std::fs::write(&ok_path, ok_payload.to_string()).unwrap();
+    std::fs::write(&bad_path, chatter_payload.to_string()).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args([
+            "gym",
+            "trace",
+            ok_path.to_str().unwrap(),
+            bad_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["metrics"]["settled_at_rest"], true);
+    assert_eq!(rows[0]["metrics"]["breakaway_asymmetry_ms"], 150.0);
+    assert_eq!(rows[1]["metrics"]["settled_at_rest"], false);
+}

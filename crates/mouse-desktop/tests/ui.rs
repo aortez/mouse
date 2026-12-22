@@ -542,4 +542,63 @@ fn live_rover_step_controls_require_explicit_arming_and_plan_bounded_steps() {
     assert!(!live.is_auto_stepping());
     live.stop_auto_steps();
     assert_eq!(live.auto_steps_remaining(), 0);
+
+    // Auto-Step continuation gate requires target_reached + settled rest + post-scan + accepted alignment.
+    use mouse_desktop::live::can_continue_auto_step;
+    assert!(can_continue_auto_step("target_reached", true, true, true, true).is_ok());
+    assert!(can_continue_auto_step("target_reached", true, true, false, false).is_ok());
+    assert!(can_continue_auto_step("duration_limit", true, true, true, true).is_err());
+    assert!(can_continue_auto_step("target_reached", false, true, true, true).is_err());
+    assert!(can_continue_auto_step("target_reached", true, false, true, true).is_err());
+    assert!(can_continue_auto_step("target_reached", true, true, true, false).is_err());
+}
+
+#[test]
+fn motion_lab_renders_synchronized_step_traces_and_metrics() {
+    let tmp = std::env::temp_dir().join(format!("mouse-motion-lab-{}.json", std::process::id()));
+    let base = 10_000_000u64;
+    let payload = serde_json::json!({
+        "move": "forward:0.15",
+        "enabled": true,
+        "stop_reason": "target_reached",
+        "settled_at_rest": true,
+        "events": [
+            {"us": base, "kind": "rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":0,\"odr\":0,\"v\":1130}\r\n"},
+            {"us": base + 50_000, "kind": "tx", "raw": "{\"T\":1,\"L\":0.160,\"R\":0.160}\n"},
+            {"us": base + 100_000, "kind": "rx", "raw": "{\"T\":1001,\"L\":0.12,\"R\":0.00,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-200,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":1,\"odr\":0,\"v\":1125}\r\n"},
+            {"us": base + 200_000, "kind": "rx", "raw": "{\"T\":1001,\"L\":0.16,\"R\":0.16,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":3,\"odr\":2,\"v\":1125}\r\n"},
+            {"us": base + 250_000, "kind": "tx", "raw": "{\"T\":1,\"L\":0.0,\"R\":0.0}\n"},
+            {"us": base + 300_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":4,\"odr\":3,\"v\":1130}\r\n"},
+            {"us": base + 350_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":4,\"odr\":3,\"v\":1130}\r\n"},
+            {"us": base + 400_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":4,\"odr\":3,\"v\":1130}\r\n"},
+            {"us": base + 450_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":4,\"odr\":3,\"v\":1130}\r\n"},
+            {"us": base + 500_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":-10,\"mx\":0,\"my\":0,\"mz\":0,\"odl\":4,\"odr\":3,\"v\":1130}\r\n"}
+        ]
+    });
+    std::fs::write(&tmp, payload.to_string()).unwrap();
+
+    let app = MouseApp::new(DesktopConfig {
+        trace_paths: vec![tmp.clone()],
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+    let _ = std::fs::remove_file(&tmp);
+
+    let mut harness = Harness::builder()
+        .with_size([1280.0, 820.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+
+    assert_eq!(harness.state().mode(), WorkbenchMode::MotionLab);
+    assert_eq!(harness.state().motion_lab().traces.len(), 1);
+    let m = &harness
+        .state()
+        .motion_lab()
+        .current()
+        .unwrap()
+        .trace
+        .metrics;
+    assert!(m.settled_at_rest);
+    assert_eq!(m.breakaway_asymmetry_ms, Some(100.0));
+    harness.step();
+    harness.get_by_label("Reload traces");
 }

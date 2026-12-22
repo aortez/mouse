@@ -18,13 +18,15 @@ const HELP: &str = "Usage: mouse-desktop [OPTIONS]
 Native desktop workbench for inspecting Mouse's evolving 2D occupancy belief.
 
 Options:
-  --mode patrol|playground|live  Initial workbench mode (default: patrol)
+  --mode patrol|playground|live|motion-lab
+                                 Initial workbench mode (default: patrol)
   --layout two-boxes|two-rooms|l-corridor|slalom|crossroads
                                  Playground room layout (default: two-boxes)
   --controller scripted|learned  Playground nav controller (default: scripted)
   --connect HOST:PORT|ssh://HOST Connect directly to a live or replay moused stream
   --session FILE.ndjson          Replay a saved first-class live session recording
   --station [LABEL=]FILE[@X,Y,D] Append a raw LD19 capture at chassis pose (m, m, clockwise deg)
+  --trace FILE.json              Open one or more step_guard.py recordings in Motion Lab
   --step N                       Start at 1-based scan step N
   --autoplay                     Begin timeline playback immediately
   --cell-cm N                    Grid cell size in cm (default: 5)
@@ -137,6 +139,7 @@ fn main() -> ExitCode {
                         "patrol" => WorkbenchMode::Patrol,
                         "playground" => WorkbenchMode::Playground,
                         "live" => WorkbenchMode::Live,
+                        "motion-lab" => WorkbenchMode::MotionLab,
                         other => return Err(format!("unknown --mode {other}")),
                     };
                 }
@@ -162,6 +165,7 @@ fn main() -> ExitCode {
                 "--connect" => config.connect_target = Some(val()?.to_owned()),
                 "--session" => config.session_path = Some(PathBuf::from(val()?)),
                 "--station" => config.recordings.push(parse_station(val()?)?),
+                "--trace" => config.trace_paths.push(PathBuf::from(val()?)),
                 "--step" => {
                     let s = val()?
                         .parse::<usize>()

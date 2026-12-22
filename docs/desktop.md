@@ -22,6 +22,9 @@ cargo run --locked -p mouse-desktop -- \
   --station "Boxes removed=recordings/wall.bin@0,0,0" \
   --station "Right turn=recordings/right-turn.bin@0,0,86.7"
 
+# Open step_guard.py recordings in Motion Lab for synchronized velocity/encoder/gyro analysis
+cargo run --locked -p mouse-desktop -- --trace work/floor-test/step9-fwd15.json
+
 # Stream live 10 Hz LiDAR and ESP32 telemetry from moused over SSH or TCP
 cargo run --locked -p mouse-desktop -- --connect ssh://rover-host
 cargo run --locked -p mouse-desktop -- --connect 127.0.0.1:7420
@@ -55,8 +58,11 @@ and install at `~/.local/bin/moused`) or locally in `--replay FILE.bin` mock mod
   `Space`/`Esc` abort). Each step runs through `StepSupervisor` (smooth ramps,
   gyro-closed-loop pivots, yaw-stabilized `0.16 m/s` forward steps, `125 ms`
   deadman lease, `300 ms` ESP32 watchdog, live 10 Hz LiDAR Reflex), auto-aligns
-  the post-step scan onto the map, records it into the `.ndjson` session, and
-  reconnects read-only streaming once the single step or Auto-Step tour ends.
+  the post-step scan onto the map, records it into the `.ndjson` session (and
+  forwards the full timestamped trace into **Motion Lab**), and reconnects
+  read-only streaming once the single step or Auto-Step tour ends. `Auto-Step`
+  requires `target_reached`, verified stationary rest (`5` quiet reports), and
+  accepted scan alignment before queuing another move.
 
 ## Modes and controls
 
@@ -77,6 +83,13 @@ and install at `~/.local/bin/moused`) or locally in `--replay FILE.bin` mock mod
   separate from the sidebar's estimated calibration so toggling the rear mask
   or forward offset tests real miscalibration without altering simulated
   hardware returns.
+- **Motion Lab:** Inspect recorded `step_guard.py` JSON traces (loaded from
+  `work/floor-test`, passed via `--trace FILE.json`, or captured live from
+  **Live Rover**) across three time-synchronized plots—commanded vs. measured
+  wheel velocities, encoder travel + steering trim, and gyro yaw rate /
+  integrated heading against independent 2D LiDAR ground truth—alongside
+  quantitative breakaway asymmetry, coast, settling time, and verified-rest
+  metrics.
 - **Recorded Captures:** Enabled automatically when `--session FILE.ndjson` or
   one or more `--station` captures are supplied. First-class `.ndjson` sessions
   replay recorded pose updates, calibration history, map-integration pauses,

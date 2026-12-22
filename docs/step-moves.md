@@ -59,4 +59,14 @@ cargo run --release --locked -- gym step --move pivot:85 --move forward:0.20 --m
 Physical floor moves execute through `scripts/step_guard.py --live --enable-motors`
 (either directly over SSH or from the armed **Live Rover** toolbar in
 `mouse-desktop`), keeping every move gated by the `300 ms` ESP32 watchdog,
-`125 ms` deadman lease, `<= 0.215 m/s` wheel cap, and live 10 Hz LD19 Reflex.
+`125 ms` deadman lease, `<= 0.215 m/s` wheel cap, live 10 Hz LD19 Reflex, and
+post-stop verified rest (`5` consecutive zero-speed, fixed-odometer reports
+before capturing the stationary post-step scan).
+
+Analyze recorded step traces offline (comparing breakaway asymmetry, coast,
+settle time, gyro heading, and 2D LiDAR ground truth):
+
+```sh
+cargo run --release --locked -- gym trace work/floor-test/step*.json
+cargo run --release --locked -p mouse-desktop -- --mode motion-lab
+```

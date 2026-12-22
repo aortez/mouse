@@ -3,6 +3,7 @@
 
 mod feedback;
 pub mod step;
+pub mod trace;
 
 use serde::{Deserialize, Serialize};
 
