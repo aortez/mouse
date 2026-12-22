@@ -235,6 +235,23 @@ fn parse_esp32_diag(raw: &str) -> Option<Esp32Diag> {
 
 type SafeShutdownHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
+enum ReplanTarget {
+    World {
+        goal_world: [f64; 2],
+        standoff_m: f64,
+    },
+    Landmark {
+        name: String,
+        standoff_m: Option<f64>,
+    },
+}
+
+struct PendingReplan {
+    step_id: u64,
+    target: ReplanTarget,
+    remaining_attempts: u8,
+}
+
 struct HubState {
     source: String,
     started_at: Instant,
@@ -249,6 +266,7 @@ struct HubState {
     devices: DeviceHealthTracker,
     motion: MotionSupervisor,
     world: LiveWorldState,
+    pending_replan: Option<PendingReplan>,
     uart_tx: Option<SyncSender<String>>,
     tether_gpio_file: Option<PathBuf>,
     tether_gpio_active_low: bool,
@@ -352,6 +370,7 @@ impl HubState {
             devices,
             motion,
             world,
+            pending_replan: None,
             uart_tx,
             tether_gpio_file,
             tether_gpio_active_low,
@@ -483,6 +502,11 @@ impl HubState {
             } else {
                 String::new()
             };
+            let nudge_suffix = if step.nudge_ticks > 0 {
+                format!(" nudges={}", step.nudge_ticks)
+            } else {
+                String::new()
+            };
             let detail_suffix = step
                 .veto_detail
                 .as_deref()
@@ -490,7 +514,7 @@ impl HubState {
             log::info(
                 "motion",
                 &format!(
-                    "step #{} {} done reason={} settled={} travel={:.2}cm gyro={:+.1}deg writes={} ({}ms){}{}",
+                    "step #{} {} done reason={} settled={} travel={:.2}cm gyro={:+.1}deg writes={} ({}ms){}{}{}",
                     step.step_id,
                     step.move_spec,
                     step.stop_reason.as_str(),
@@ -500,11 +524,70 @@ impl HubState {
                     step.drive_writes,
                     step.duration_ms,
                     slam_suffix,
+                    nudge_suffix,
                     detail_suffix,
                 ),
             );
+            let completed_id = step.step_id;
+            let completed_reason = step.stop_reason;
+            let completed_settled = step.settled_at_rest;
             let ev = StreamEvent::Motion { mono_ms, step };
             self.broadcast_event(&ev);
+
+            // Bounded 1-shot automatic replanning for `POST /goto` if a newly observed obstacle
+            // caused `ObstacleVeto` and the rover settled cleanly at rest.
+            if let Some(pending) = self.pending_replan.take()
+                && pending.step_id == completed_id
+            {
+                self.refresh_tether_gpio(true);
+                let p = self.power.snapshot();
+                if completed_reason == StopReason::ObstacleVeto
+                    && completed_settled
+                    && pending.remaining_attempts > 0
+                    && p.tether_state.is_safe_for_motion()
+                    && !p.state.is_on_charger()
+                {
+                    let replanned = match pending.target {
+                        ReplanTarget::World {
+                            goal_world,
+                            standoff_m,
+                        } => self
+                            .world
+                            .plan_goto(goal_world[0], goal_world[1], standoff_m),
+                        ReplanTarget::Landmark { name, standoff_m } => {
+                            self.world.plan_goto_landmark(&name, standoff_m)
+                        }
+                    };
+                    match replanned {
+                        Ok(route) => {
+                            let spec = route.move_spec.clone();
+                            match self.motion.start_step(mono_ms, route.step_move) {
+                                Ok((next_id, next_out)) => {
+                                    log::info(
+                                        "planner",
+                                        &format!(
+                                            "1-shot replan around newly mapped obstacle -> step #{next_id}: {spec}"
+                                        ),
+                                    );
+                                    self.apply_motion_outputs(mono_ms, next_out);
+                                }
+                                Err((_, err)) => {
+                                    log::warn(
+                                        "planner",
+                                        &format!("1-shot replan could not start: {err}"),
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            log::info(
+                                "planner",
+                                &format!("1-shot replan found no alternate route: {err}"),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -514,6 +597,7 @@ impl HubState {
         }
         let p = self.power.snapshot();
         if !p.tether_state.is_safe_for_motion() || p.state.is_on_charger() {
+            self.pending_replan = None;
             let stop_out = self.motion.stop(now_ms, StopReason::TetherBlocked);
             self.apply_motion_outputs(now_ms, stop_out);
             log::warn(
@@ -795,6 +879,7 @@ impl HubState {
                 }
 
                 if esp32_reset {
+                    self.pending_replan = None;
                     let out = self.motion.abort_for_esp32_reset(*mono_ms);
                     motion_out = Some((*mono_ms, out));
                 } else {
@@ -2371,6 +2456,46 @@ struct PathHttpBody {
     waypoints: Vec<WaypointHttpBody>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct GotoHttpBody {
+    #[serde(default)]
+    x_m: Option<f64>,
+    #[serde(default)]
+    y_m: Option<f64>,
+    #[serde(default)]
+    dx_m: Option<f64>,
+    #[serde(default)]
+    dy_m: Option<f64>,
+    #[serde(default)]
+    landmark: Option<String>,
+    #[serde(default)]
+    standoff_m: Option<f64>,
+    #[serde(default = "default_true")]
+    replan_on_veto: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+struct OrbitHttpBody {
+    #[serde(default)]
+    landmark: Option<String>,
+    #[serde(default)]
+    x_m: Option<f64>,
+    #[serde(default)]
+    y_m: Option<f64>,
+    #[serde(default)]
+    radius_m: Option<f64>,
+    #[serde(default = "default_true")]
+    clockwise: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
 #[derive(Deserialize)]
 struct DriveHttpBody {
     #[serde(default)]
@@ -2518,6 +2643,7 @@ fn start_step_http(hub: &Arc<Mutex<HubState>>, mv: StepMove) -> (u16, Vec<u8>) {
                 let spec = mv.spec_string();
                 match g.motion.start_step(now_ms, mv) {
                     Ok((step_id, out)) => {
+                        g.pending_replan = None;
                         g.apply_motion_outputs(now_ms, out);
                         let status = g.motion.status(now_ms);
                         log::info("motion", &format!("step #{step_id} started: {spec}"));
@@ -2557,6 +2683,7 @@ fn handle_http_conn(
             "/stop" => {
                 let (code, body) = match hub.lock() {
                     Ok(mut g) => {
+                        g.pending_replan = None;
                         let now_ms = g.mono_ms();
                         let out = g.motion.stop(now_ms, StopReason::OperatorStop);
                         g.apply_motion_outputs(now_ms, out);
@@ -2728,6 +2855,285 @@ fn handle_http_conn(
                     false,
                 );
             }
+            "/goto" => {
+                let parsed: Result<GotoHttpBody, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) => match hub.lock() {
+                        Ok(mut g) => {
+                            let standoff_clamped = req.standoff_m.unwrap_or(0.0).max(0.0);
+                            let (planned, replan_target) = if let Some(ref lm_name) = req.landmark {
+                                (
+                                    g.world
+                                        .plan_goto_landmark(lm_name, req.standoff_m)
+                                        .map_err(|msg| (409u16, msg)),
+                                    Some(ReplanTarget::Landmark {
+                                        name: lm_name.clone(),
+                                        standoff_m: req.standoff_m,
+                                    }),
+                                )
+                            } else if let (Some(x), Some(y)) = (req.x_m, req.y_m) {
+                                if !x.is_finite() || !y.is_finite() {
+                                    (
+                                        Err((
+                                            400u16,
+                                            "world coordinates x_m and y_m must be finite"
+                                                .to_owned(),
+                                        )),
+                                        None,
+                                    )
+                                } else {
+                                    (
+                                        g.world
+                                            .plan_goto(x, y, standoff_clamped)
+                                            .map_err(|msg| (409u16, msg)),
+                                        Some(ReplanTarget::World {
+                                            goal_world: [x, y],
+                                            standoff_m: standoff_clamped,
+                                        }),
+                                    )
+                                }
+                            } else if let (Some(dx), Some(dy)) = (req.dx_m, req.dy_m) {
+                                if let Some(target_world) = g.world.local_to_world(dx, dy) {
+                                    (
+                                        g.world
+                                            .plan_goto(
+                                                target_world[0],
+                                                target_world[1],
+                                                standoff_clamped,
+                                            )
+                                            .map_err(|msg| (409u16, msg)),
+                                        Some(ReplanTarget::World {
+                                            goal_world: target_world,
+                                            standoff_m: standoff_clamped,
+                                        }),
+                                    )
+                                } else {
+                                    (
+                                        Err((
+                                            400u16,
+                                            "local coordinates dx_m and dy_m must be finite"
+                                                .to_owned(),
+                                        )),
+                                        None,
+                                    )
+                                }
+                            } else {
+                                (
+                                    Err((
+                                        400u16,
+                                        "provide (x_m, y_m), (dx_m, dy_m), or landmark".to_owned(),
+                                    )),
+                                    None,
+                                )
+                            };
+                            match planned {
+                                Err((code, msg)) => {
+                                    (code, json!({"error": msg}).to_string().into_bytes())
+                                }
+                                Ok(route) if req.dry_run => (
+                                    200u16,
+                                    serde_json::to_vec(&json!({
+                                        "ok": true,
+                                        "dry_run": true,
+                                        "move": route.move_spec,
+                                        "plan": route,
+                                    }))
+                                    .unwrap_or_default(),
+                                ),
+                                Ok(route) => {
+                                    g.refresh_tether_gpio(true);
+                                    let now_ms = g.mono_ms();
+                                    let p = g.power.snapshot();
+                                    if g.motion.status(now_ms).motion_enabled
+                                        && (!p.tether_state.is_safe_for_motion()
+                                            || p.state.is_on_charger())
+                                    {
+                                        (
+                                            409u16,
+                                            json!({
+                                                "error": format!(
+                                                    "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
+                                                    p.tether_state.as_str(),
+                                                    p.state.as_str()
+                                                ),
+                                                "tether_state": p.tether_state,
+                                                "charging_estimate": p.state,
+                                                "plan": route,
+                                            })
+                                            .to_string()
+                                            .into_bytes(),
+                                        )
+                                    } else {
+                                        let spec = route.move_spec.clone();
+                                        let goal_world = route.goal_world;
+                                        match g.motion.start_step(now_ms, route.step_move.clone()) {
+                                            Ok((step_id, out)) => {
+                                                g.pending_replan = if req.replan_on_veto {
+                                                    replan_target.map(|target| PendingReplan {
+                                                        step_id,
+                                                        target,
+                                                        remaining_attempts: 1,
+                                                    })
+                                                } else {
+                                                    None
+                                                };
+                                                g.apply_motion_outputs(now_ms, out);
+                                                let status = g.motion.status(now_ms);
+                                                log::info(
+                                                    "planner",
+                                                    &format!(
+                                                        "goto step #{step_id} -> ({:+.2},{:+.2}) len={:.2}m min_clr={:.2}m: {spec}",
+                                                        goal_world[0],
+                                                        goal_world[1],
+                                                        route.total_length_m,
+                                                        route.min_clearance_m,
+                                                    ),
+                                                );
+                                                (
+                                                    202u16,
+                                                    serde_json::to_vec(&json!({
+                                                        "ok": true,
+                                                        "step_id": step_id,
+                                                        "move": spec,
+                                                        "plan": route,
+                                                        "status": status,
+                                                    }))
+                                                    .unwrap_or_default(),
+                                                )
+                                            }
+                                            Err((code, msg)) => (
+                                                code,
+                                                json!({"error": msg, "plan": route})
+                                                    .to_string()
+                                                    .into_bytes(),
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                    },
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
+            "/orbit" => {
+                let parsed: Result<OrbitHttpBody, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) => match hub.lock() {
+                        Ok(mut g) => {
+                            let center = req.x_m.zip(req.y_m);
+                            let planned = g.world.plan_orbit(
+                                req.landmark.as_deref(),
+                                center,
+                                req.radius_m,
+                                req.clockwise,
+                            );
+                            match planned {
+                                Err(msg) => {
+                                    (409u16, json!({"error": msg}).to_string().into_bytes())
+                                }
+                                Ok(route) if req.dry_run => (
+                                    200u16,
+                                    serde_json::to_vec(&json!({
+                                        "ok": true,
+                                        "dry_run": true,
+                                        "move": route.move_spec,
+                                        "plan": route,
+                                    }))
+                                    .unwrap_or_default(),
+                                ),
+                                Ok(route) => {
+                                    g.refresh_tether_gpio(true);
+                                    let now_ms = g.mono_ms();
+                                    let p = g.power.snapshot();
+                                    if g.motion.status(now_ms).motion_enabled
+                                        && (!p.tether_state.is_safe_for_motion()
+                                            || p.state.is_on_charger())
+                                    {
+                                        (
+                                            409u16,
+                                            json!({
+                                                "error": format!(
+                                                    "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
+                                                    p.tether_state.as_str(),
+                                                    p.state.as_str()
+                                                ),
+                                                "tether_state": p.tether_state,
+                                                "charging_estimate": p.state,
+                                                "plan": route,
+                                            })
+                                            .to_string()
+                                            .into_bytes(),
+                                        )
+                                    } else {
+                                        let spec = route.move_spec.clone();
+                                        match g.motion.start_step(now_ms, route.step_move.clone()) {
+                                            Ok((step_id, out)) => {
+                                                g.pending_replan = None;
+                                                g.apply_motion_outputs(now_ms, out);
+                                                let status = g.motion.status(now_ms);
+                                                log::info(
+                                                    "planner",
+                                                    &format!(
+                                                        "orbit step #{step_id} cw={} len={:.2}m min_clr={:.2}m: {spec}",
+                                                        req.clockwise,
+                                                        route.total_length_m,
+                                                        route.min_clearance_m,
+                                                    ),
+                                                );
+                                                (
+                                                    202u16,
+                                                    serde_json::to_vec(&json!({
+                                                        "ok": true,
+                                                        "step_id": step_id,
+                                                        "move": spec,
+                                                        "plan": route,
+                                                        "status": status,
+                                                    }))
+                                                    .unwrap_or_default(),
+                                                )
+                                            }
+                                            Err((code, msg)) => (
+                                                code,
+                                                json!({"error": msg, "plan": route})
+                                                    .to_string()
+                                                    .into_bytes(),
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                    },
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
             "/drive" => {
                 let parsed: Result<DriveHttpBody, _> = serde_json::from_slice(&req_body);
                 let (code, body) = match parsed {
@@ -2768,6 +3174,7 @@ fn handle_http_conn(
                                 };
                                 match g.motion.set_drive(now_ms, dreq) {
                                     Ok(out) => {
+                                        g.pending_replan = None;
                                         g.apply_motion_outputs(now_ms, out);
                                         let status = g.motion.status(now_ms);
                                         (
@@ -3811,6 +4218,17 @@ mod tests {
         thread::sleep(Duration::from_millis(60));
         let stop_path = http_post(http_addr, "/stop", "");
         assert!(stop_path.starts_with("HTTP/1.1 200 OK"), "{stop_path}");
+        let settle_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < settle_deadline {
+            if http_get(http_addr, "/motion").contains("\"mode\": \"idle\"") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            http_get(http_addr, "/motion").contains("\"mode\": \"idle\""),
+            "expected step #2 to settle to idle before testing /drive and /goto"
+        );
 
         // Spatial world endpoints (/lidar/sectors, /map, /viewpoints, /landmarks) work live,
         // and pinning a below-LiDAR `low_obstacle` landmark blocks forward /drive with 409!
@@ -3838,9 +4256,60 @@ mod tests {
             r#"{"v_mps":0.14,"omega_rps":0.0,"lease_ms":150}"#,
         );
         assert!(
-            vetoed.starts_with("HTTP/1.1 409 Conflict"),
-            "expected visual low-obstacle veto, got {vetoed}"
+            vetoed.starts_with("HTTP/1.1 409 Conflict") && vetoed.contains("virtual margin="),
+            "expected visual low-obstacle veto mentioning virtual margin, got {vetoed}"
         );
+
+        // Pi-side clearance-centered planner: POST /goto routes around `ldrobot_box`,
+        // rejects unreachable goals with 409, and POST /orbit plans a continuous 360° ring.
+        let goto_dry = http_post(
+            http_addr,
+            "/goto",
+            r#"{"x_m":0.0,"y_m":0.75,"dry_run":true}"#,
+        );
+        assert!(
+            goto_dry.starts_with("HTTP/1.1 200 OK"),
+            "expected dry-run goto route around box, got {goto_dry}"
+        );
+        assert!(goto_dry.contains("\"dry_run\":true"), "{goto_dry}");
+        assert!(goto_dry.contains("\"min_clearance_m\":"), "{goto_dry}");
+
+        let goto_unreachable = http_post(
+            http_addr,
+            "/goto",
+            r#"{"x_m":0.0,"y_m":3.6,"dry_run":true}"#,
+        );
+        assert!(
+            goto_unreachable.starts_with("HTTP/1.1 409 Conflict"),
+            "unreachable goal must return 409, got {goto_unreachable}"
+        );
+
+        let goto_live = http_post(http_addr, "/goto", r#"{"x_m":0.0,"y_m":0.75}"#);
+        assert!(
+            goto_live.starts_with("HTTP/1.1 202 Accepted"),
+            "expected live POST /goto to launch step, got {goto_live}"
+        );
+        thread::sleep(Duration::from_millis(60));
+        let stop_goto = http_post(http_addr, "/stop", "");
+        assert!(stop_goto.starts_with("HTTP/1.1 200 OK"), "{stop_goto}");
+
+        let pin_pylon = http_post(
+            http_addr,
+            "/landmarks",
+            r#"{"name":"bottle_pylon","x_m":0.42,"y_m":0.0,"kind":"pylon","radius_m":0.032,"low_obstacle":true}"#,
+        );
+        assert!(pin_pylon.starts_with("HTTP/1.1 200 OK"), "{pin_pylon}");
+        let orbit_dry = http_post(
+            http_addr,
+            "/orbit",
+            r#"{"landmark":"bottle_pylon","radius_m":0.30,"clockwise":true,"dry_run":true}"#,
+        );
+        assert!(
+            orbit_dry.starts_with("HTTP/1.1 200 OK"),
+            "expected dry-run orbit around bottle_pylon, got {orbit_dry}"
+        );
+        assert!(orbit_dry.contains("\"move\":\"path:"), "{orbit_dry}");
+
         assert!(g1.contains("\"estimated_settle_ms\":"), "{g1}");
         assert!(trace.contains("\"settled_at_rest\":true"), "{trace}");
 

@@ -121,6 +121,11 @@ enum Stage2Cmd {
     Step {
         move_spec: String,
     },
+    Goto {
+        dx_m: f64,
+        dy_m: f64,
+        fallback_spec: String,
+    },
     Drive {
         v_mps: f64,
         omega_rps: f64,
@@ -225,6 +230,87 @@ impl Stage2Client {
                             Err(err) => {
                                 let _ = rep_tx.send(Stage2Reply::StepRejected {
                                     move_spec,
+                                    error: err,
+                                });
+                            }
+                        }
+                    }
+                    Stage2Cmd::Goto {
+                        dx_m,
+                        dy_m,
+                        fallback_spec,
+                    } => {
+                        let body = serde_json::json!({
+                            "dx_m": dx_m,
+                            "dy_m": dy_m,
+                            "replan_on_veto": true,
+                        })
+                        .to_string();
+                        let label = format!("goto:{dx_m:+.2},{dy_m:+.2}");
+                        match stage2_http_request(&addr_bg, "POST", "/goto", Some(&body)) {
+                            Ok((202, resp)) => {
+                                let parsed = serde_json::from_str::<serde_json::Value>(&resp).ok();
+                                let step_id = parsed
+                                    .as_ref()
+                                    .and_then(|v| v["step_id"].as_u64())
+                                    .unwrap_or(0);
+                                let move_spec = parsed
+                                    .as_ref()
+                                    .and_then(|v| v["move"].as_str())
+                                    .unwrap_or(&label)
+                                    .to_owned();
+                                let _ =
+                                    rep_tx.send(Stage2Reply::StepAccepted { step_id, move_spec });
+                            }
+                            Ok((404, _)) => {
+                                let fb_body =
+                                    serde_json::json!({ "move": fallback_spec }).to_string();
+                                match stage2_http_request(&addr_bg, "POST", "/step", Some(&fb_body))
+                                {
+                                    Ok((202, resp)) => {
+                                        let step_id =
+                                            serde_json::from_str::<serde_json::Value>(&resp)
+                                                .ok()
+                                                .and_then(|v| v["step_id"].as_u64())
+                                                .unwrap_or(0);
+                                        let _ = rep_tx.send(Stage2Reply::StepAccepted {
+                                            step_id,
+                                            move_spec: fallback_spec,
+                                        });
+                                    }
+                                    Ok((code, resp)) => {
+                                        let err = serde_json::from_str::<serde_json::Value>(&resp)
+                                            .ok()
+                                            .and_then(|v| {
+                                                v["error"].as_str().map(ToOwned::to_owned)
+                                            })
+                                            .unwrap_or_else(|| format!("HTTP {code}"));
+                                        let _ = rep_tx.send(Stage2Reply::StepRejected {
+                                            move_spec: fallback_spec,
+                                            error: err,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let _ = rep_tx.send(Stage2Reply::StepRejected {
+                                            move_spec: fallback_spec,
+                                            error: err,
+                                        });
+                                    }
+                                }
+                            }
+                            Ok((code, resp)) => {
+                                let err = serde_json::from_str::<serde_json::Value>(&resp)
+                                    .ok()
+                                    .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
+                                    .unwrap_or_else(|| format!("HTTP {code}"));
+                                let _ = rep_tx.send(Stage2Reply::StepRejected {
+                                    move_spec: label,
+                                    error: err,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = rep_tx.send(Stage2Reply::StepRejected {
+                                    move_spec: label,
                                     error: err,
                                 });
                             }
@@ -1389,33 +1475,51 @@ impl LiveRoverState {
             .find_map(|cand| next_step_spec_for_candidate(self.pose, cand))
     }
 
-    /// Convert a clicked world map point `(wx, wy)` into a bounded Pi-local curved waypoint
-    /// `(dx_m forward, dy_m right)` relative to Mouse's current pose and dispatch it via Stage 2.
+    /// Convert a clicked world map point `(wx, wy)` into a rover-local `(dx_m, dy_m)` target
+    /// and dispatch it through `moused`'s Pi-side clearance-centered planner (`POST /goto`),
+    /// routing cleanly around mapped walls and pinned low obstacles.
     pub fn start_click_waypoint(&mut self, wx: f64, wy: f64) -> Result<String, String> {
         if !self.stage2_motion_enabled {
             return Err("Click-to-Go requires Stage 2 moused (--enable-motion)".into());
         }
+        if !self.step_armed {
+            return Err("arm motion controls before using Click-to-Go".into());
+        }
+        if self.is_stepping() {
+            return Err("a supervised step is already running".into());
+        }
         let dw_x = wx - self.pose.x_m;
         let dw_y = wy - self.pose.y_m;
         let raw_dist = dw_x.hypot(dw_y);
-        if raw_dist < 0.05 {
-            return Err("Click at least 5 cm away from Mouse".into());
+        if raw_dist < 0.06 {
+            return Err("Click at least 6 cm away from Mouse".into());
         }
-        let max_dist = 0.55;
-        let scale = if raw_dist > max_dist {
-            max_dist / raw_dist
+        let (sin_h, cos_h) = self.pose.heading_deg.to_radians().sin_cos();
+        let dx_m = dw_x * sin_h + dw_y * cos_h;
+        let dy_m = dw_x * cos_h - dw_y * sin_h;
+
+        let fb_scale = if raw_dist > 0.55 {
+            0.55 / raw_dist
         } else {
             1.0
         };
-        let clamped_wx = self.pose.x_m + dw_x * scale;
-        let clamped_wy = self.pose.y_m + dw_y * scale;
-        let (sin_h, cos_h) = self.pose.heading_deg.to_radians().sin_cos();
-        let dx_m = (dw_x * sin_h + dw_y * cos_h) * scale;
-        let dy_m = (dw_x * cos_h - dw_y * sin_h) * scale;
-        let spec = format!("waypoint:{dx_m:+.3},{dy_m:+.3}");
-        self.start_supervised_step(spec.clone())?;
-        self.click_waypoint_world = Some((clamped_wx, clamped_wy));
-        Ok(spec)
+        let fallback_spec = format!("waypoint:{:+.3},{:+.3}", dx_m * fb_scale, dy_m * fb_scale);
+        let label = format!("goto:{dx_m:+.2},{dy_m:+.2}");
+
+        self.stop_manual_drive();
+        if let Some(client) = &self.stage2_client {
+            self.integrate_map = false;
+            self.stage2_active_step = Some((0, label.clone()));
+            self.saved_notice = Some(format!("Planning route `{label}` on Pi..."));
+            let _ = client.tx.send(Stage2Cmd::Goto {
+                dx_m,
+                dy_m,
+                fallback_spec,
+            });
+            self.click_waypoint_world = Some((wx, wy));
+            return Ok(label);
+        }
+        Err("Stage 2 HTTP client unavailable".into())
     }
 
     /// Execute one bounded supervised single-step move (via Stage 2 `moused` HTTP when available,

@@ -665,6 +665,27 @@ pub fn run_landmarks(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Poll `/status` until the active step completes and settles at rest.
+fn wait_for_idle_step(rover_http: &str, started: Value) -> Result<Value, String> {
+    let deadline = Instant::now() + Duration::from_secs(36);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(120));
+        let st = rover_get_json(rover_http, "/status", Duration::from_secs(3))?;
+        if st["motion"]["mode"].as_str() == Some("idle") {
+            let map = rover_get_json(rover_http, "/map", Duration::from_secs(2)).ok();
+            return Ok(json!({
+                "ok": true,
+                "started": started,
+                "plan": started.get("plan"),
+                "last_step": st["motion"]["last_step"],
+                "forward_clearance_m": st["motion"]["lidar"]["forward_clearance_m"],
+                "pose": map.as_ref().map(|m| &m["pose"]),
+            }));
+        }
+    }
+    Err("timed out waiting for move to settle (send `mouse stop` if needed)".to_owned())
+}
+
 /// Dispatch `forward:M`, `pivot:DEG`, `waypoint:DX,DY`, or `path:DX,DY;...` and optionally wait.
 pub fn execute_go(rover_http: &str, move_spec: &str, wait: bool) -> Result<Value, String> {
     let (code, started) = rover_post_json(
@@ -683,23 +704,278 @@ pub fn execute_go(rover_http: &str, move_spec: &str, wait: bool) -> Result<Value
     if !wait {
         return Ok(started);
     }
+    wait_for_idle_step(rover_http, started)
+}
 
-    let deadline = Instant::now() + Duration::from_secs(32);
-    while Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(120));
-        let st = rover_get_json(rover_http, "/status", Duration::from_secs(3))?;
-        if st["motion"]["mode"].as_str() == Some("idle") {
-            let map = rover_get_json(rover_http, "/map", Duration::from_secs(2)).ok();
-            return Ok(json!({
-                "ok": true,
-                "started": started,
-                "last_step": st["motion"]["last_step"],
-                "forward_clearance_m": st["motion"]["lidar"]["forward_clearance_m"],
-                "pose": map.as_ref().map(|m| &m["pose"]),
-            }));
-        }
+pub fn format_planned_result(v: &Value) -> String {
+    let mut out = String::new();
+    if let Some(plan) = v.get("plan").filter(|p| p.is_object()) {
+        let mv = plan["move_spec"].as_str().unwrap_or("?");
+        let len = plan["total_length_m"].as_f64().unwrap_or(0.0);
+        let clr = plan["min_clearance_m"].as_f64().unwrap_or(0.0);
+        let n_wp = plan["local_waypoints"].as_array().map_or(0, Vec::len);
+        let trunc = if plan["truncated"].as_bool().unwrap_or(false) {
+            " [bounded first leg]"
+        } else {
+            ""
+        };
+        let dry = if v["dry_run"].as_bool().unwrap_or(false) {
+            " (dry-run)"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "Planned{dry}: {n_wp} wp  len={len:.2}m  min_clr={clr:.2}m{trunc}  move={mv}\n"
+        ));
     }
-    Err("timed out waiting for move to settle (send `mouse stop` if needed)".to_owned())
+    if !v["dry_run"].as_bool().unwrap_or(false) {
+        out.push_str(&format_go_result(v));
+    }
+    out
+}
+
+/// `mouse goto [HOST[:7421]] (--x M --y M | --dx M --dy M | --landmark NAME) [--standoff M] [--no-replan] [--dry-run] [--no-wait] [--json]`
+pub fn run_goto(args: &[String]) -> Result<(), String> {
+    let mut rover: Option<String> = None;
+    let mut x_m: Option<f64> = None;
+    let mut y_m: Option<f64> = None;
+    let mut dx_m: Option<f64> = None;
+    let mut dy_m: Option<f64> = None;
+    let mut landmark: Option<String> = None;
+    let mut standoff_m: Option<f64> = None;
+    let mut replan_on_veto = true;
+    let mut dry_run = false;
+    let mut wait = true;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(args.get(i).cloned().ok_or("--rover requires HOST[:7421]")?);
+            }
+            "--x" => {
+                i += 1;
+                x_m = Some(parse_f64_arg(args.get(i), "--x")?);
+            }
+            "--y" => {
+                i += 1;
+                y_m = Some(parse_f64_arg(args.get(i), "--y")?);
+            }
+            "--dx" => {
+                i += 1;
+                dx_m = Some(parse_f64_arg(args.get(i), "--dx")?);
+            }
+            "--dy" => {
+                i += 1;
+                dy_m = Some(parse_f64_arg(args.get(i), "--dy")?);
+            }
+            "--landmark" | "-l" => {
+                i += 1;
+                landmark = Some(
+                    args.get(i)
+                        .filter(|s| !s.trim().is_empty())
+                        .cloned()
+                        .ok_or("--landmark requires NAME")?,
+                );
+            }
+            "--standoff" => {
+                i += 1;
+                standoff_m = Some(parse_f64_arg(args.get(i), "--standoff")?);
+            }
+            "--no-replan" => replan_on_veto = false,
+            "--dry-run" => dry_run = true,
+            "--no-wait" => wait = false,
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: mouse goto [HOST[:7421]] (--x M --y M | --dx M --dy M | --landmark NAME) [--standoff M] [--no-replan] [--dry-run] [--no-wait] [--json]"
+                );
+                return Ok(());
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown goto option: {flag}")),
+            pos if rover.is_none() => rover = Some(pos.to_owned()),
+            other => return Err(format!("unexpected goto argument: {other}")),
+        }
+        i += 1;
+    }
+
+    let mut payload = json!({
+        "replan_on_veto": replan_on_veto,
+        "dry_run": dry_run,
+    });
+    if let Some(lm) = landmark {
+        payload["landmark"] = json!(lm);
+    } else if let (Some(x), Some(y)) = (x_m, y_m) {
+        payload["x_m"] = json!(x);
+        payload["y_m"] = json!(y);
+    } else if let (Some(dx), Some(dy)) = (dx_m, dy_m) {
+        payload["dx_m"] = json!(dx);
+        payload["dy_m"] = json!(dy);
+    } else {
+        return Err("goto requires --x M --y M, --dx M --dy M, or --landmark NAME".to_owned());
+    }
+    if let Some(s) = standoff_m {
+        payload["standoff_m"] = json!(s);
+    }
+
+    let (rover_http, verified_ro) = if dry_run {
+        let r = resolve_rover_readonly(rover)?;
+        (r.base_url.clone(), Some(r))
+    } else {
+        (resolve_rover_mutating(rover)?, None)
+    };
+    let (code, started) = rover_post_json(&rover_http, "/goto", &payload, Duration::from_secs(5))?;
+    if code != 202 && code != 200 {
+        let msg = started["error"]
+            .as_str()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| started.to_string());
+        return Err(format!("goto refused (HTTP {code}): {msg}"));
+    }
+    if let Some(ref r) = verified_ro {
+        record_verified_rover_host(r);
+    }
+    let result = if dry_run || !wait {
+        started
+    } else {
+        wait_for_idle_step(&rover_http, started)?
+    };
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", format_planned_result(&result));
+    }
+    Ok(())
+}
+
+/// `mouse orbit [HOST[:7421]] (LANDMARK | --x M --y M) [--radius M] [--cw | --ccw] [--dry-run] [--no-wait] [--json]`
+pub fn run_orbit(args: &[String]) -> Result<(), String> {
+    let mut rover: Option<String> = None;
+    let mut landmark: Option<String> = None;
+    let mut x_m: Option<f64> = None;
+    let mut y_m: Option<f64> = None;
+    let mut radius_m: Option<f64> = None;
+    let mut clockwise = true;
+    let mut dry_run = false;
+    let mut wait = true;
+    let mut as_json = false;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(args.get(i).cloned().ok_or("--rover requires HOST[:7421]")?);
+            }
+            "--landmark" | "-l" => {
+                i += 1;
+                landmark = Some(
+                    args.get(i)
+                        .filter(|s| !s.trim().is_empty())
+                        .cloned()
+                        .ok_or("--landmark requires NAME")?,
+                );
+            }
+            "--x" => {
+                i += 1;
+                x_m = Some(parse_f64_arg(args.get(i), "--x")?);
+            }
+            "--y" => {
+                i += 1;
+                y_m = Some(parse_f64_arg(args.get(i), "--y")?);
+            }
+            "--radius" => {
+                i += 1;
+                radius_m = Some(parse_f64_arg(args.get(i), "--radius")?);
+            }
+            "--cw" => clockwise = true,
+            "--ccw" => clockwise = false,
+            "--dry-run" => dry_run = true,
+            "--no-wait" => wait = false,
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: mouse orbit [HOST[:7421]] (LANDMARK | --x M --y M) [--radius M] [--cw | --ccw] [--dry-run] [--no-wait] [--json]"
+                );
+                return Ok(());
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown orbit option: {flag}")),
+            pos => positionals.push(pos.to_owned()),
+        }
+        i += 1;
+    }
+
+    if x_m.is_none() && y_m.is_none() && landmark.is_none() {
+        match positionals.as_slice() {
+            [only] => landmark = Some(only.clone()),
+            [host, lm] if rover.is_none() => {
+                rover = Some(host.clone());
+                landmark = Some(lm.clone());
+            }
+            [] => {}
+            _ => {
+                return Err("orbit accepts `[HOST[:7421]] LANDMARK` or `--x M --y M`".to_owned());
+            }
+        }
+    } else if rover.is_none() && positionals.len() == 1 {
+        rover = Some(positionals[0].clone());
+    } else if !positionals.is_empty() {
+        return Err(format!("unexpected orbit argument: {}", positionals[0]));
+    }
+
+    let mut payload = json!({
+        "clockwise": clockwise,
+        "dry_run": dry_run,
+    });
+    if let Some(lm) = landmark {
+        payload["landmark"] = json!(lm);
+    } else if let (Some(x), Some(y)) = (x_m, y_m) {
+        payload["x_m"] = json!(x);
+        payload["y_m"] = json!(y);
+    } else {
+        return Err("orbit requires a landmark name or --x M --y M".to_owned());
+    }
+    if let Some(r) = radius_m {
+        payload["radius_m"] = json!(r);
+    }
+
+    let (rover_http, verified_ro) = if dry_run {
+        let r = resolve_rover_readonly(rover)?;
+        (r.base_url.clone(), Some(r))
+    } else {
+        (resolve_rover_mutating(rover)?, None)
+    };
+    let (code, started) = rover_post_json(&rover_http, "/orbit", &payload, Duration::from_secs(5))?;
+    if code != 202 && code != 200 {
+        let msg = started["error"]
+            .as_str()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| started.to_string());
+        return Err(format!("orbit refused (HTTP {code}): {msg}"));
+    }
+    if let Some(ref r) = verified_ro {
+        record_verified_rover_host(r);
+    }
+    let result = if dry_run || !wait {
+        started
+    } else {
+        wait_for_idle_step(&rover_http, started)?
+    };
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", format_planned_result(&result));
+    }
+    Ok(())
 }
 
 pub fn format_go_result(v: &Value) -> String {
@@ -1144,5 +1420,25 @@ mod tests {
     fn url_encodes_landmark_names() {
         assert_eq!(url_encode_component("ldrobot box"), "ldrobot%20box");
         assert_eq!(url_encode_component("nuka_cola-1.0"), "nuka_cola-1.0");
+    }
+
+    #[test]
+    fn formats_planned_goto_and_orbit_results() {
+        let dry = json!({
+            "ok": true,
+            "dry_run": true,
+            "plan": {
+                "move_spec": "path:+0.30,+0.15;+0.60,+0.00",
+                "total_length_m": 0.67,
+                "min_clearance_m": 0.25,
+                "truncated": false,
+                "local_waypoints": [{"dx_m": 0.30, "dy_m": 0.15}, {"dx_m": 0.60, "dy_m": 0.0}]
+            }
+        });
+        let text = format_planned_result(&dry);
+        assert!(text.contains("Planned (dry-run): 2 wp"));
+        assert!(text.contains("min_clr=0.25m"));
+        assert!(text.contains("path:+0.30,+0.15;+0.60,+0.00"));
+        assert!(!text.contains("Started step"));
     }
 }

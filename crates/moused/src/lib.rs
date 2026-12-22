@@ -5,6 +5,7 @@ pub mod devices;
 pub mod host;
 pub mod log;
 pub mod motion;
+pub mod planner;
 pub mod power;
 pub mod session;
 pub mod world;
