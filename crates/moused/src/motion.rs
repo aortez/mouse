@@ -462,6 +462,8 @@ pub enum StopReason {
     StaleLidar,
     StaleTelemetry,
     LowBattery,
+    TetherBlocked,
+    Esp32Reset,
     LeaseExpired,
     OperatorStop,
     InvalidCommand,
@@ -477,6 +479,8 @@ impl StopReason {
             Self::StaleLidar => "stale_lidar",
             Self::StaleTelemetry => "stale_telemetry",
             Self::LowBattery => "low_battery",
+            Self::TetherBlocked => "tether_blocked",
+            Self::Esp32Reset => "esp32_reset",
             Self::LeaseExpired => "lease_expired",
             Self::OperatorStop => "operator_stop",
             Self::InvalidCommand => "invalid_command",
@@ -1013,6 +1017,8 @@ pub struct MotionSupervisor {
     /// Latest 2D SLAM world pose from `LiveWorldState` (`map_revision > 0` once seeded).
     last_world_pose: Option<WorldPoseSample>,
     last_telemetry: Option<TelemetryInput>,
+    /// Fresh telemetry packets required after an ESP32 reset & reinit before motion resumes.
+    reinit_samples_required: u8,
     idle_gz_ema: f64,
     idle_gz_initialized: bool,
     last_imu_meta: ParsedImuMeta,
@@ -1035,6 +1041,7 @@ impl MotionSupervisor {
             virtual_obstacles: Vec::new(),
             last_world_pose: None,
             last_telemetry: None,
+            reinit_samples_required: 0,
             idle_gz_ema: 0.0,
             idle_gz_initialized: false,
             last_imu_meta: ParsedImuMeta::default(),
@@ -1052,6 +1059,16 @@ impl MotionSupervisor {
 
     pub fn is_idle(&self) -> bool {
         matches!(self.mode, Mode::Idle)
+    }
+
+    /// True while a wheel drive lease or driving step phase is actively issuing wheel commands
+    /// (false when idle or already settling at zero speed).
+    pub fn is_actively_driving(&self) -> bool {
+        match &self.mode {
+            Mode::Drive(_) => true,
+            Mode::Step(st) => matches!(st.phase, StepPhase::Driving),
+            Mode::Idle => false,
+        }
     }
 
     /// Update synthetic body-frame keep-out obstacle points (e.g. below-LiDAR floor boxes
@@ -1289,6 +1306,7 @@ impl MotionSupervisor {
         self.last_yaw_rate_rps = ((gz_for_rate - gz_bias_now) / GYRO_Z_LSB_PER_CW_DPS).to_radians();
         self.last_imu_meta = imu_meta;
         self.last_telemetry = Some(tel.clone());
+        self.reinit_samples_required = self.reinit_samples_required.saturating_sub(1);
 
         enum TelAction {
             None,
@@ -1502,6 +1520,12 @@ impl MotionSupervisor {
         if !matches!(self.mode, Mode::Idle) {
             return Err((409, "motion already active".to_owned()));
         }
+        if self.reinit_samples_required > 0 {
+            return Err((
+                503,
+                "ESP32 reinitializing after reset; waiting for fresh telemetry".to_owned(),
+            ));
+        }
         let tel = self
             .last_telemetry
             .as_ref()
@@ -1673,6 +1697,12 @@ impl MotionSupervisor {
                     .to_owned(),
             ));
         }
+        if self.reinit_samples_required > 0 {
+            return Err((
+                503,
+                "ESP32 reinitializing after reset; waiting for fresh telemetry".to_owned(),
+            ));
+        }
 
         let tel = self
             .last_telemetry
@@ -1749,6 +1779,49 @@ impl MotionSupervisor {
             }
         }
         Ok(self.tick(now_ms))
+    }
+
+    /// Immediately abort any active motion when an unexpected ESP32 reset is detected,
+    /// re-queue the full ESP32 controller init sequence (including the 300 ms watchdog and PI
+    /// gains), and clear cached telemetry so subsequent commands require fresh post-init readings.
+    pub fn abort_for_esp32_reset(&mut self, now_ms: u64) -> SupervisorOutputs {
+        let mut out = SupervisorOutputs::default();
+        match &self.mode {
+            Mode::Idle => {
+                self.cmd_left_mps = 0.0;
+                self.cmd_right_mps = 0.0;
+                self.last_stop_reason = Some(StopReason::Esp32Reset);
+                if self.enabled {
+                    out.uart_lines.push(ESP32_ZERO_CMD.to_owned());
+                }
+            }
+            Mode::Drive(_) => {
+                self.halt_drive(StopReason::Esp32Reset, &mut out);
+            }
+            Mode::Step(_) => {
+                self.begin_step_settle_with_detail(
+                    now_ms,
+                    StopReason::Esp32Reset,
+                    Some(
+                        "ESP32 reset detected; motion halted and controller reinitialized"
+                            .to_owned(),
+                    ),
+                    &mut out,
+                );
+                self.finish_step(now_ms, false, &mut out);
+            }
+        }
+        if self.enabled {
+            for cmd in ESP32_INIT_COMMANDS {
+                out.uart_lines.push(cmd.to_owned());
+            }
+        }
+        self.last_telemetry = None;
+        self.idle_gz_initialized = false;
+        self.last_imu_meta = ParsedImuMeta::default();
+        self.last_yaw_rate_rps = 0.0;
+        self.reinit_samples_required = 2;
+        out
     }
 
     /// Global immediate STOP (cancels any active step or drive lease without smoothing).

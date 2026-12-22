@@ -8,8 +8,8 @@
 # so USB re-enumeration or plugging in an ESP32 flashing cable never shifts /dev/ttyUSB0.
 
 # LD19 LiDAR USB-UART bridge (Silicon Labs CP210x 10c4:ea60 or WCH CH340 1a86:7523).
-SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", SYMLINK+="mouse-lidar", MODE="0660", GROUP="dialout"
-SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="mouse-lidar", MODE="0660", GROUP="dialout"
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", SYMLINK+="mouse-lidar", MODE="0660", GROUP="dialout"
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="mouse-lidar", MODE="0660", GROUP="dialout"
 
-# USB UVC rover camera (primary capture node index 0).
-SUBSYSTEM=="video4linux", ATTR{index}=="0", KERNEL=="video[0-9]*", SYMLINK+="mouse-camera", MODE="0660", GROUP="video"
+# USB UVC rover camera (primary capture node index 0; excludes Pi ISP/codec V4L2 M2M nodes).
+SUBSYSTEM=="video4linux", SUBSYSTEMS=="usb", ATTR{index}=="0", ENV{ID_V4L_CAPABILITIES}=="*:capture:*", KERNEL=="video[0-9]*", SYMLINK+="mouse-camera", MODE="0660", GROUP="video"

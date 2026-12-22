@@ -59,11 +59,30 @@ fi
 cat <<'UDEV' | sudo tee /etc/udev/rules.d/99-mouse-devices.rules.new >/dev/null
 ${UDEV_RULES_CONTENT}
 UDEV
+UDEV_UPDATED=0
 if ! sudo cmp -s /etc/udev/rules.d/99-mouse-devices.rules /etc/udev/rules.d/99-mouse-devices.rules.new 2>/dev/null; then
   sudo mv /etc/udev/rules.d/99-mouse-devices.rules.new /etc/udev/rules.d/99-mouse-devices.rules
-  sudo udevadm control --reload-rules || true
+  UDEV_UPDATED=1
 else
   sudo rm -f /etc/udev/rules.d/99-mouse-devices.rules.new
+fi
+if [ "\${UDEV_UPDATED}" = "1" ] || [ ! -e /dev/mouse-lidar ] || [ ! -e /dev/mouse-camera ]; then
+  sudo udevadm control --reload-rules
+  sudo udevadm trigger --subsystem-match=tty --subsystem-match=video4linux
+  sudo udevadm settle --timeout=5 || true
+fi
+if [ "\${ENABLE_SERVICE}" = "1" ]; then
+  if [ ! -e /dev/mouse-lidar ]; then
+    echo "ERROR: /dev/mouse-lidar symlink did not materialize after udevadm trigger" >&2
+    ls -l /dev/ttyUSB* /dev/mouse-* 2>/dev/null || true
+    exit 1
+  fi
+  ls -l /dev/mouse-lidar
+  if [ -e /dev/mouse-camera ]; then
+    ls -l /dev/mouse-camera
+  else
+    echo "WARN: /dev/mouse-camera not present (camera will stay offline until attached)" >&2
+  fi
 fi
 
 sudo tee /etc/systemd/system/mouse-wifi-powersave.service >/dev/null <<'WUNIT'

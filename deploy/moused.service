@@ -14,9 +14,9 @@ ExecStart=__MOUSE_HOME__/.local/bin/moused \
   --enable-motion \
   --listen 0.0.0.0:7420 \
   --http 0.0.0.0:7421 \
-  --lidar /dev/ttyUSB0 \
+  --lidar /dev/mouse-lidar \
   --uart /dev/ttyAMA0 \
-  --camera /dev/video0 \
+  --camera /dev/mouse-camera \
   --status-interval-secs 900 \
   --power-log __MOUSE_HOME__/.local/state/mouse/power.jsonl \
   --power-state __MOUSE_HOME__/.local/state/mouse/power_state.json \

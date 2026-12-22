@@ -104,8 +104,18 @@ const PERSIST_CYCLE_MAX_AGE_S: u64 = 600;
 const CALIBRATION_START_MIN_V: f64 = 12.15;
 const CALIBRATION_MIN_DISCHARGE_WH: f64 = 6.0;
 const CALIBRATION_LOW_DOD_FRAC: f64 = 0.95;
+/// Maximum uncertain (Unknown power + Unknown tether) span before invalidating a resumed calibration window.
+const CALIBRATION_MAX_UNCERTAIN_MS: u64 = 60_000;
 const MIN_USABLE_PACK_WH: f64 = 8.0;
 const MAX_USABLE_PACK_WH: f64 = 40.0;
+
+/// Fresh-telemetry confirmation and grace-period guards for automatic critical safe shutdown.
+const CRITICAL_CONFIRM_SAMPLES: u64 = 3;
+const CRITICAL_TELEMETRY_STALE_MS: u64 = 5_000;
+/// Maximum bounded pause granted to an inferred voltage rise while voltage remains below `CRIT_EXIT_V`.
+const CRITICAL_INFERRED_CHARGE_GRACE_MS: u64 = 30_000;
+/// Bounded retry delay when host poweroff fails while battery remains critical.
+pub const SAFE_SHUTDOWN_RETRY_SECS: u64 = 15;
 
 fn default_usable_pack_wh() -> f64 {
     USABLE_PACK_WH
@@ -128,6 +138,12 @@ pub struct PersistedPowerState {
     pub cycle_start_v: f64,
     #[serde(default)]
     pub full_start_anchor: bool,
+    #[serde(default)]
+    pub calib_eligible: bool,
+    #[serde(default)]
+    pub calib_discharge_wh: f64,
+    #[serde(default)]
+    pub calib_start_v: f64,
 }
 
 /// Read an optional physical barrel-jack / GPIO tether detection switch value (`"0"` or `"1"`).
@@ -346,8 +362,15 @@ pub struct PowerTracker {
     usable_wh: f64,
     /// True once `usable_wh` has been fitted to a full-to-low discharge cycle.
     soc_calibrated: bool,
-    /// True when the current discharge cycle began near full charge (`Full` or `>= 12.15 V`).
-    full_start_anchor: bool,
+    /// True when a clean, uncontaminated full-to-low battery discharge calibration window is open.
+    calib_eligible: bool,
+    /// Eligible battery-only discharge energy (`Wh`) accumulated during the current calibration window.
+    /// Separate from `snapshot.cycle_wh` (which tracks total DC bus electrical load).
+    calib_discharge_wh: f64,
+    /// Voltage at the start of the active calibration discharge window.
+    calib_start_v: f64,
+    /// Timestamp when an active calibration window entered an uncertain (`Unknown`+`Unknown`) interval.
+    calib_uncertain_since_ms: Option<u64>,
     /// Carried-over cycle duration across a quick daemon restart (`<= 10 min`).
     cycle_duration_offset_s: u64,
     /// Smoothed voltage updated strictly during settled idle periods (immune to motor load sag).
@@ -379,7 +402,11 @@ pub struct PowerTracker {
     last_state_save_ms: Option<u64>,
     critical_shutdown_secs: u64,
     critical_since_ms: Option<u64>,
+    critical_samples: u64,
+    critical_grace_started_ms: Option<u64>,
+    critical_grace_used_ms: u64,
     shutdown_triggered: bool,
+    shutdown_retry_after_ms: Option<u64>,
 }
 
 impl Default for PowerTracker {
@@ -408,7 +435,10 @@ impl PowerTracker {
             soc_exact_pct: 0.0,
             usable_wh: USABLE_PACK_WH,
             soc_calibrated: false,
-            full_start_anchor: false,
+            calib_eligible: false,
+            calib_discharge_wh: 0.0,
+            calib_start_v: 0.0,
+            calib_uncertain_since_ms: None,
             cycle_duration_offset_s: 0,
             idle_ema_v: 0.0,
             cycle_peak_v: 0.0,
@@ -431,7 +461,11 @@ impl PowerTracker {
             last_state_save_ms: None,
             critical_shutdown_secs,
             critical_since_ms: None,
+            critical_samples: 0,
+            critical_grace_started_ms: None,
+            critical_grace_used_ms: 0,
             shutdown_triggered: false,
+            shutdown_retry_after_ms: None,
         }
     }
 
@@ -467,7 +501,7 @@ impl PowerTracker {
             return;
         }
         let state = PersistedPowerState {
-            version: 1,
+            version: 2,
             saved_unix_s: self.snapshot.last_unix_s,
             soc_pct: (self.soc_exact_pct * 100.0).round() / 100.0,
             usable_wh: (self.usable_wh * 100.0).round() / 100.0,
@@ -478,28 +512,121 @@ impl PowerTracker {
             cycle_ah: self.snapshot.cycle_ah,
             cycle_duration_s: self.snapshot.cycle_duration_s,
             cycle_start_v: self.snapshot.cycle_start_v,
-            full_start_anchor: self.full_start_anchor,
+            full_start_anchor: self.calib_eligible,
+            calib_eligible: self.calib_eligible,
+            calib_discharge_wh: self.calib_discharge_wh,
+            calib_start_v: self.calib_start_v,
         };
         if write_json_atomic(&path, &state).is_ok() {
             self.last_state_save_ms = Some(self.snapshot.last_mono_ms);
         }
     }
 
-    /// Check whether sustained `BatteryLevel::Critical` off-charger has reached
-    /// `critical_shutdown_secs`. Fires at most once, persists fuel-gauge state, and emits
-    /// `PowerEventKind::SafeShutdown` so the daemon can safely power off the host.
+    fn has_gpio_disconnected(&self) -> bool {
+        self.snapshot.tether_source == "gpio_switch"
+            && self.snapshot.tether_state == TetherState::Disconnected
+    }
+
+    fn invalidate_calibration(&mut self) {
+        self.calib_eligible = false;
+        self.calib_discharge_wh = 0.0;
+        self.calib_start_v = 0.0;
+        self.calib_uncertain_since_ms = None;
+    }
+
+    fn start_calibration_window(&mut self, start_v: f64) {
+        self.calib_eligible = true;
+        self.calib_discharge_wh = 0.0;
+        self.calib_start_v = start_v;
+        self.calib_uncertain_since_ms = None;
+    }
+
+    /// Record a failed host poweroff attempt so safe shutdown retries after a bounded delay
+    /// while critical battery conditions remain active (instead of latching permanently at 0 s).
+    pub fn report_safe_shutdown_failed(
+        &mut self,
+        mono_ms: u64,
+        unix_s: u64,
+        err: &str,
+    ) -> PowerEvent {
+        self.shutdown_triggered = false;
+        self.shutdown_retry_after_ms =
+            Some(mono_ms.saturating_add(SAFE_SHUTDOWN_RETRY_SECS * 1000));
+        self.snapshot.critical_shutdown_in_s = Some(SAFE_SHUTDOWN_RETRY_SECS);
+        let mut emitted = Vec::new();
+        self.push_event(
+            &mut emitted,
+            PowerEvent {
+                unix_s,
+                mono_ms,
+                kind: PowerEventKind::SafeShutdown,
+                v_volts: self.snapshot.ema_v,
+                prev_v_volts: None,
+                detail: format!(
+                    "safe poweroff failed ({err}); retrying in {SAFE_SHUTDOWN_RETRY_SECS}s while critical"
+                ),
+            },
+        );
+        emitted.into_iter().next().expect("event pushed")
+    }
+
+    /// Check whether sustained, freshly confirmed `BatteryLevel::Critical` has reached
+    /// `critical_shutdown_secs`. Telemetry silence alone never triggers shutdown.
     pub fn poll_safe_shutdown(&mut self, mono_ms: u64, unix_s: u64) -> Option<PowerEvent> {
         if self.critical_shutdown_secs == 0 || self.shutdown_triggered {
             return None;
         }
+        if self.snapshot.level != BatteryLevel::Critical
+            || self.critical_samples < CRITICAL_CONFIRM_SAMPLES
+        {
+            self.snapshot.critical_shutdown_in_s = None;
+            return None;
+        }
+        // Separate loss of telemetry from confirmed sustained critical voltage.
+        if mono_ms.saturating_sub(self.snapshot.last_mono_ms) > CRITICAL_TELEMETRY_STALE_MS {
+            self.snapshot.critical_shutdown_in_s = None;
+            return None;
+        }
+        // Respect bounded retry delay after a failed host poweroff attempt.
+        if let Some(retry_at) = self.shutdown_retry_after_ms {
+            if mono_ms < retry_at {
+                let rem_s = retry_at.saturating_sub(mono_ms).div_ceil(1000);
+                self.snapshot.critical_shutdown_in_s = Some(rem_s);
+                return None;
+            }
+            self.shutdown_retry_after_ms = None;
+            self.shutdown_triggered = true;
+            self.snapshot.critical_shutdown_in_s = Some(0);
+            self.save_state();
+            let mut emitted = Vec::new();
+            self.push_event(
+                &mut emitted,
+                PowerEvent {
+                    unix_s,
+                    mono_ms,
+                    kind: PowerEventKind::SafeShutdown,
+                    v_volts: self.snapshot.ema_v,
+                    prev_v_volts: None,
+                    detail: format!(
+                        "retrying safe shutdown at sustained critical {:.2} V ({:.0}%)",
+                        self.snapshot.ema_v, self.snapshot.soc_pct
+                    ),
+                },
+            );
+            return emitted.into_iter().next();
+        }
         let since = self.critical_since_ms?;
-        let elapsed_s = mono_ms.saturating_sub(since) / 1000;
+        let grace_ms = self.active_critical_grace_ms(mono_ms);
+        let in_grace = self.is_in_critical_grace(mono_ms);
+        let effective_ms = mono_ms.saturating_sub(since).saturating_sub(grace_ms);
+        let elapsed_s = effective_ms / 1000;
         let rem_s = self.critical_shutdown_secs.saturating_sub(elapsed_s);
         self.snapshot.critical_shutdown_in_s = Some(rem_s);
-        if elapsed_s < self.critical_shutdown_secs {
+        if in_grace || elapsed_s < self.critical_shutdown_secs {
             return None;
         }
         self.shutdown_triggered = true;
+        self.snapshot.critical_shutdown_in_s = Some(0);
         self.save_state();
         let mut emitted = Vec::new();
         self.push_event(
@@ -519,12 +646,26 @@ impl PowerTracker {
         emitted.into_iter().next()
     }
 
+    fn active_critical_grace_ms(&self, mono_ms: u64) -> u64 {
+        let current = self
+            .critical_grace_started_ms
+            .map_or(0, |t0| mono_ms.saturating_sub(t0));
+        self.critical_grace_used_ms
+            .saturating_add(current)
+            .min(CRITICAL_INFERRED_CHARGE_GRACE_MS)
+    }
+
+    fn is_in_critical_grace(&self, mono_ms: u64) -> bool {
+        self.critical_grace_started_ms.is_some()
+            && self.active_critical_grace_ms(mono_ms) < CRITICAL_INFERRED_CHARGE_GRACE_MS
+    }
+
     pub fn latest_event(&self) -> Option<&PowerEvent> {
         self.events.back()
     }
 
     /// Explicitly update physical tether status (e.g., operator confirmation via `POST /tether`
-    /// or a future barrel-jack detection switch).
+    /// or a barrel-jack detection switch).
     pub fn set_tether_state(
         &mut self,
         state: TetherState,
@@ -536,6 +677,56 @@ impl PowerTracker {
         let prev_src = self.snapshot.tether_source.clone();
         self.snapshot.tether_state = state;
         self.snapshot.tether_source = source.to_owned();
+
+        // Maintain strict separation between external-power/uncertain periods and eligible
+        // battery-discharge calibration windows.
+        match state {
+            TetherState::Connected => {
+                self.invalidate_calibration();
+            }
+            TetherState::Unknown => {
+                if prev == TetherState::Connected {
+                    self.invalidate_calibration();
+                } else if self.calib_eligible
+                    && self.snapshot.state == PowerState::Unknown
+                    && self.calib_uncertain_since_ms.is_none()
+                {
+                    self.calib_uncertain_since_ms = Some(mono_ms);
+                }
+            }
+            TetherState::Disconnected => {
+                // If a physical switch proves the cord is unplugged, cancel any inferred-charging
+                // false positive below CHARGER_HIGH_V so critical shutdown and discharge tracking stay accurate.
+                if source == "gpio_switch"
+                    && self.snapshot.state.is_on_charger()
+                    && self.snapshot.ema_v < CHARGER_HIGH_V
+                {
+                    self.snapshot.state = PowerState::Discharging;
+                    self.full_since_ms = None;
+                }
+                if prev != TetherState::Disconnected {
+                    if prev == TetherState::Connected && self.snapshot.samples > 0 {
+                        // Reset cycle counters when leaving external power so wall-powered load
+                        // never contaminates the unplugged cycle or calibration.
+                        self.reset_cycle(mono_ms, self.snapshot.ema_v);
+                    }
+                    if self.snapshot.samples > 0
+                        && !self.snapshot.state.is_on_charger()
+                        && self.snapshot.ema_v >= CALIBRATION_START_MIN_V
+                    {
+                        if prev == TetherState::Unknown
+                            && self.snapshot.state == PowerState::Unknown
+                        {
+                            self.reset_cycle(mono_ms, self.snapshot.ema_v);
+                        }
+                        self.start_calibration_window(self.snapshot.ema_v);
+                    } else if self.calib_eligible {
+                        self.calib_uncertain_since_ms = None;
+                    }
+                }
+            }
+        }
+
         if prev == state && prev_src == source {
             return None;
         }
@@ -593,20 +784,27 @@ impl PowerTracker {
                 self.soc_calibrated = ps.soc_calibrated;
             }
             let high_v_boot = v_volts >= CHARGER_HIGH_V;
-            let (tether_state, tether_source) = if high_v_boot {
-                (TetherState::Connected, "inferred_charging".to_owned())
-            } else {
-                (
-                    self.snapshot.tether_state,
-                    self.snapshot.tether_source.clone(),
-                )
-            };
+            let (tether_state, tether_source) =
+                if high_v_boot && self.snapshot.tether_source != "gpio_switch" {
+                    (TetherState::Connected, "inferred_charging".to_owned())
+                } else {
+                    (
+                        self.snapshot.tether_state,
+                        self.snapshot.tether_source.clone(),
+                    )
+                };
             let mut cycle_ah = 0.0;
             let mut cycle_wh = 0.0;
             let mut cycle_start_v = v_volts;
             let mut cycle_duration_s = 0u64;
             let mut restored_soc: Option<f64> = None;
-            self.full_start_anchor = v_volts >= CALIBRATION_START_MIN_V;
+            self.invalidate_calibration();
+            if !high_v_boot
+                && tether_state == TetherState::Disconnected
+                && v_volts >= CALIBRATION_START_MIN_V
+            {
+                self.start_calibration_window(v_volts);
+            }
             self.cycle_duration_offset_s = 0;
             if let Some(ref ps) = persisted {
                 let age_s = unix_s.saturating_sub(ps.saved_unix_s);
@@ -627,7 +825,28 @@ impl PowerTracker {
                     };
                     cycle_duration_s = ps.cycle_duration_s;
                     self.cycle_duration_offset_s = ps.cycle_duration_s;
-                    self.full_start_anchor = ps.full_start_anchor;
+                    let persisted_calib_ok =
+                        ps.calib_eligible || (ps.version == 1 && ps.full_start_anchor);
+                    if !high_v_boot
+                        && !ps.last_state.is_on_charger()
+                        && tether_state != TetherState::Connected
+                        && persisted_calib_ok
+                    {
+                        self.calib_eligible = true;
+                        self.calib_discharge_wh = if ps.version >= 2 {
+                            ps.calib_discharge_wh.max(0.0)
+                        } else {
+                            cycle_wh
+                        };
+                        self.calib_start_v = if ps.calib_start_v > 5.0 {
+                            ps.calib_start_v
+                        } else {
+                            cycle_start_v
+                        };
+                        if tether_state == TetherState::Unknown {
+                            self.calib_uncertain_since_ms = Some(mono_ms);
+                        }
+                    }
                 }
             }
             let level = initial_level(v_volts);
@@ -638,6 +857,7 @@ impl PowerTracker {
             };
             if level == BatteryLevel::Critical && !boot_state.is_on_charger() {
                 self.critical_since_ms = Some(mono_ms);
+                self.critical_samples = 1;
             }
             self.snapshot = PowerSnapshot {
                 state: boot_state,
@@ -662,14 +882,8 @@ impl PowerTracker {
                 ema_load_w: None,
                 soc_calibrated: self.soc_calibrated,
                 usable_wh: self.usable_wh,
-                critical_shutdown_in_s: if level == BatteryLevel::Critical
-                    && !boot_state.is_on_charger()
-                    && self.critical_shutdown_secs > 0
-                {
-                    Some(self.critical_shutdown_secs)
-                } else {
-                    None
-                },
+                // Wait for fresh confirmation samples before arming the shutdown countdown.
+                critical_shutdown_in_s: None,
             };
             self.idle_ema_v = v_volts;
             self.cycle_peak_v = v_volts;
@@ -721,8 +935,16 @@ impl PowerTracker {
 
         // Integrate DC bus Ah / Wh over clean sample intervals (<= 5 s gap).
         let mut delta_wh = 0.0;
-        if let Some(prev_ms) = self.prev_sample_ms {
-            let dt_ms = mono_ms.saturating_sub(prev_ms);
+        let prev_gap_ms = self.prev_sample_ms.map(|p| mono_ms.saturating_sub(p));
+        if let Some(dt_ms) = prev_gap_ms {
+            if dt_ms > CRITICAL_TELEMETRY_STALE_MS && self.snapshot.level == BatteryLevel::Critical
+            {
+                // A telemetry outage must not retroactively advance the critical shutdown timer.
+                self.critical_since_ms = Some(mono_ms);
+                self.critical_samples = 0;
+                self.critical_grace_started_ms = None;
+                self.critical_grace_used_ms = 0;
+            }
             if dt_ms > 0 && dt_ms <= 5_000 {
                 let dt_h = dt_ms as f64 / 3_600_000.0;
                 if let Some(a) = current_a
@@ -741,6 +963,28 @@ impl PowerTracker {
             }
         }
         self.prev_sample_ms = Some(mono_ms);
+
+        // Accumulate eligible battery-discharge calibration energy separately from bus load so
+        // wall-powered/docked or uncertain intervals never inflate learned pack capacity.
+        if self.snapshot.state.is_on_charger()
+            || self.snapshot.tether_state == TetherState::Connected
+        {
+            self.invalidate_calibration();
+        } else if self.calib_eligible {
+            if self.snapshot.tether_state == TetherState::Disconnected
+                || self.snapshot.state == PowerState::Discharging
+            {
+                self.calib_uncertain_since_ms = None;
+                if delta_wh > 0.0 {
+                    self.calib_discharge_wh += delta_wh;
+                }
+            } else {
+                let u0 = *self.calib_uncertain_since_ms.get_or_insert(mono_ms);
+                if mono_ms.saturating_sub(u0) > CALIBRATION_MAX_UNCERTAIN_MS {
+                    self.invalidate_calibration();
+                }
+            }
+        }
 
         // Smooth instantaneous ADC noise (EMA alpha=0.18 at ~20 Hz ≈ 0.25 s time constant).
         self.snapshot.samples += 1;
@@ -801,6 +1045,11 @@ impl PowerTracker {
         }
 
         self.update_battery_level(mono_ms, unix_s, &mut emitted);
+        if self.snapshot.level == BatteryLevel::Critical {
+            self.critical_samples = self.critical_samples.saturating_add(1);
+        } else {
+            self.critical_samples = 0;
+        }
         self.update_critical_countdown(mono_ms);
         self.update_soc_estimate(motors_idle, current_a, power_w, delta_wh, false, None);
         if !emitted.is_empty()
@@ -814,19 +1063,52 @@ impl PowerTracker {
     }
 
     fn update_critical_countdown(&mut self, mono_ms: u64) {
-        if self.snapshot.level == BatteryLevel::Critical && !self.snapshot.state.is_on_charger() {
-            let since = *self.critical_since_ms.get_or_insert(mono_ms);
-            if self.critical_shutdown_secs > 0 {
-                let elapsed_s = mono_ms.saturating_sub(since) / 1000;
-                self.snapshot.critical_shutdown_in_s =
-                    Some(self.critical_shutdown_secs.saturating_sub(elapsed_s));
-            } else {
-                self.snapshot.critical_shutdown_in_s = None;
-            }
-        } else {
+        let credibly_recovered = self.snapshot.level != BatteryLevel::Critical
+            || self.snapshot.state == PowerState::Full
+            || self.snapshot.ema_v >= CHARGER_HIGH_V;
+
+        if credibly_recovered {
             self.critical_since_ms = None;
+            self.critical_grace_started_ms = None;
+            self.critical_grace_used_ms = 0;
             self.shutdown_triggered = false;
+            self.shutdown_retry_after_ms = None;
             self.snapshot.critical_shutdown_in_s = None;
+            return;
+        }
+
+        let since = *self.critical_since_ms.get_or_insert(mono_ms);
+        // Allow at most one bounded grace window for an inferred voltage rise while still
+        // below `CRIT_EXIT_V`, and zero grace when a physical GPIO switch confirms unplugged.
+        let inferred_rise_grace_eligible =
+            !self.has_gpio_disconnected() && self.snapshot.state.is_on_charger();
+        if inferred_rise_grace_eligible {
+            if self.critical_grace_used_ms < CRITICAL_INFERRED_CHARGE_GRACE_MS {
+                self.critical_grace_started_ms.get_or_insert(mono_ms);
+                if self.active_critical_grace_ms(mono_ms) >= CRITICAL_INFERRED_CHARGE_GRACE_MS {
+                    self.critical_grace_used_ms = CRITICAL_INFERRED_CHARGE_GRACE_MS;
+                    self.critical_grace_started_ms = None;
+                }
+            }
+        } else if let Some(g0) = self.critical_grace_started_ms.take() {
+            self.critical_grace_used_ms = self
+                .critical_grace_used_ms
+                .saturating_add(mono_ms.saturating_sub(g0))
+                .min(CRITICAL_INFERRED_CHARGE_GRACE_MS);
+        }
+
+        if self.critical_shutdown_secs == 0 || self.critical_samples < CRITICAL_CONFIRM_SAMPLES {
+            self.snapshot.critical_shutdown_in_s = None;
+        } else if let Some(retry_at) = self.shutdown_retry_after_ms {
+            self.snapshot.critical_shutdown_in_s =
+                Some(retry_at.saturating_sub(mono_ms).div_ceil(1000));
+        } else {
+            let effective_ms = mono_ms
+                .saturating_sub(since)
+                .saturating_sub(self.active_critical_grace_ms(mono_ms));
+            let elapsed_s = effective_ms / 1000;
+            self.snapshot.critical_shutdown_in_s =
+                Some(self.critical_shutdown_secs.saturating_sub(elapsed_s));
         }
     }
 
@@ -986,9 +1268,18 @@ impl PowerTracker {
 
         match self.snapshot.state {
             PowerState::Unknown | PowerState::Discharging => {
-                let jump_trigger = short_jump_v
-                    .filter(|&(dv, _)| dv >= CHARGER_JUMP_V)
-                    .map(|(dv, vp)| (PendingStateKind::AttachFast, vp, format!("+{dv:.2} V jump")));
+                // When a physical barrel-jack GPIO switch confirms the cord is unplugged, do not
+                // let voltage rebound or slope alone infer charger attachment.
+                let allow_inferred_attach = !self.has_gpio_disconnected();
+                let jump_trigger = allow_inferred_attach
+                    .then(|| {
+                        short_jump_v
+                            .filter(|&(dv, _)| dv >= CHARGER_JUMP_V)
+                            .map(|(dv, vp)| {
+                                (PendingStateKind::AttachFast, vp, format!("+{dv:.2} V jump"))
+                            })
+                    })
+                    .flatten();
                 let high_trigger = (ema >= CHARGER_HIGH_V && slope_v_per_min >= -0.02).then(|| {
                     (
                         PendingStateKind::AttachFast,
@@ -996,13 +1287,15 @@ impl PowerTracker {
                         format!("bus {:.2} V >= {:.2} V", ema, CHARGER_HIGH_V),
                     )
                 });
-                let slope_trigger = (slope_v_per_min >= CHARGER_RISE_V_PER_MIN).then(|| {
-                    (
-                        PendingStateKind::AttachSlope,
-                        ema,
-                        format!("rising {:+.2} V/min", slope_v_per_min),
-                    )
-                });
+                let slope_trigger = (allow_inferred_attach
+                    && slope_v_per_min >= CHARGER_RISE_V_PER_MIN)
+                    .then(|| {
+                        (
+                            PendingStateKind::AttachSlope,
+                            ema,
+                            format!("rising {:+.2} V/min", slope_v_per_min),
+                        )
+                    });
 
                 if let Some((kind, prev_v, reason)) =
                     jump_trigger.or(high_trigger).or(slope_trigger)
@@ -1021,8 +1314,10 @@ impl PowerTracker {
                         };
                         let summary = self.format_cycle_summary(verb, prev_v);
                         self.snapshot.state = PowerState::Charging;
-                        self.snapshot.tether_state = TetherState::Connected;
-                        self.snapshot.tether_source = "inferred_charging".to_owned();
+                        if self.snapshot.tether_source != "gpio_switch" {
+                            self.snapshot.tether_state = TetherState::Connected;
+                            self.snapshot.tether_source = "inferred_charging".to_owned();
+                        }
                         self.reset_cycle(mono_ms, ema);
                         self.full_since_ms = None;
                         self.idle_history.clear();
@@ -1043,8 +1338,9 @@ impl PowerTracker {
                 } else if self.snapshot.state == PowerState::Unknown {
                     let drop_below_peak = self.cycle_peak_v - ema;
                     let fast_drop = short_jump_v.is_some_and(|(dv, _)| dv <= DETACH_DROP_V);
-                    let sustained_fall = slope_v_per_min <= -CHARGER_RISE_V_PER_MIN
-                        && drop_below_peak >= DETACH_MIN_DROP_FROM_PEAK_V;
+                    let sustained_fall = (slope_v_per_min <= -CHARGER_RISE_V_PER_MIN
+                        && drop_below_peak >= DETACH_MIN_DROP_FROM_PEAK_V)
+                        || (slope_v_per_min <= -0.005 && drop_below_peak >= 0.25);
                     if fast_drop || sustained_fall {
                         let hold_ms = if fast_drop {
                             FAST_TRANSITION_HOLD_MS
@@ -1104,7 +1400,11 @@ impl PowerTracker {
                             self.snapshot.tether_source = "detach_unverified".to_owned();
                         }
                         self.reset_cycle(mono_ms, ema);
-                        self.full_start_anchor = was_full || ema >= CALIBRATION_START_MIN_V;
+                        if (was_full || ema >= CALIBRATION_START_MIN_V)
+                            && self.snapshot.tether_state != TetherState::Connected
+                        {
+                            self.start_calibration_window(ema);
+                        }
                         self.full_since_ms = None;
                         self.idle_history.clear();
                         self.idle_history.push_back((mono_ms, ema));
@@ -1154,7 +1454,7 @@ impl PowerTracker {
         self.cycle_started_ms = mono_ms;
         self.cycle_duration_offset_s = 0;
         self.cycle_peak_v = start_v;
-        self.full_start_anchor = false;
+        self.invalidate_calibration();
         self.snapshot.cycle_duration_s = 0;
         self.snapshot.cycle_start_v = start_v;
         self.snapshot.cycle_ah = 0.0;
@@ -1245,12 +1545,16 @@ impl PowerTracker {
                 )
             }
             BatteryLevel::Low if prev == BatteryLevel::Ok => {
-                // Auto-calibrate usable pack capacity when completing a clean full-to-low run.
-                if self.full_start_anchor
+                // Auto-calibrate usable pack capacity when completing a clean, uncontaminated
+                // full-to-low battery discharge run.
+                if self.calib_eligible
                     && !self.snapshot.state.is_on_charger()
-                    && self.snapshot.cycle_wh >= CALIBRATION_MIN_DISCHARGE_WH
+                    && self.snapshot.tether_state != TetherState::Connected
+                    && self.calib_discharge_wh >= CALIBRATION_MIN_DISCHARGE_WH
                 {
-                    let measured = (self.snapshot.cycle_wh / CALIBRATION_LOW_DOD_FRAC)
+                    let discharge_wh = self.calib_discharge_wh;
+                    let start_v = self.calib_start_v;
+                    let measured = (discharge_wh / CALIBRATION_LOW_DOD_FRAC)
                         .clamp(MIN_USABLE_PACK_WH, MAX_USABLE_PACK_WH);
                     let prev_wh = self.usable_wh;
                     self.usable_wh = if self.soc_calibrated {
@@ -1259,7 +1563,7 @@ impl PowerTracker {
                         measured
                     };
                     self.soc_calibrated = true;
-                    self.full_start_anchor = false;
+                    self.invalidate_calibration();
                     self.snapshot.soc_calibrated = true;
                     self.snapshot.usable_wh = (self.usable_wh * 100.0).round() / 100.0;
                     self.push_event(
@@ -1269,13 +1573,13 @@ impl PowerTracker {
                             mono_ms,
                             kind: PowerEventKind::PackCalibrated,
                             v_volts: ema,
-                            prev_v_volts: Some(self.snapshot.cycle_start_v),
+                            prev_v_volts: Some(start_v),
                             detail: format!(
                                 "usable_wh {:.2} -> {:.2} Wh from {:.2} Wh discharge ({:.2}V -> {:.2}V)",
                                 prev_wh,
                                 self.usable_wh,
-                                self.snapshot.cycle_wh,
-                                self.snapshot.cycle_start_v,
+                                discharge_wh,
+                                start_v,
                                 ema
                             ),
                         },
@@ -1863,18 +2167,28 @@ mod tests {
     }
 
     #[test]
-    fn sustained_critical_battery_counts_down_cancels_on_charger_and_triggers_safe_shutdown() {
+    fn sustained_critical_battery_counts_down_cancels_on_recovery_and_triggers_safe_shutdown() {
         let mut tracker = PowerTracker::with_config(None, None, 60);
         let unix0 = 1_700_200_000u64;
-        // Boot into Critical at 9.95 V off-charger.
+        // Boot into Critical at 9.95 V off-charger: one sample alone must NOT arm shutdown.
         tracker.observe(0, unix0, 9.95, true);
         assert_eq!(tracker.snapshot().level, BatteryLevel::Critical);
-        assert_eq!(tracker.snapshot().critical_shutdown_in_s, Some(60));
-        assert!(tracker.poll_safe_shutdown(10_000, unix0 + 10).is_none());
+        assert_eq!(tracker.snapshot().critical_shutdown_in_s, None);
+        assert!(
+            tracker.poll_safe_shutdown(60_000, unix0 + 60).is_none(),
+            "telemetry silence after a single boot sample must never trigger safe shutdown"
+        );
+
+        // Fresh periodic critical telemetry confirms Critical and counts down cleanly.
+        let mut t = 65_000u64;
+        for _ in 0..20 {
+            tracker.observe(t, unix0 + t / 1000, 9.95, true);
+            t += 500;
+        }
+        assert!(tracker.poll_safe_shutdown(t, unix0 + t / 1000).is_none());
         assert_eq!(tracker.snapshot().critical_shutdown_in_s, Some(50));
 
-        // Plugging charger in cancels countdown immediately once voltage recovers.
-        let mut t = 10_000u64;
+        // Sustained voltage recovery cancels the countdown completely.
         for _ in 0..24 {
             t += 500;
             tracker.observe(t, unix0 + t / 1000, 11.40, true);
@@ -1882,23 +2196,161 @@ mod tests {
         assert_eq!(tracker.snapshot().level, BatteryLevel::Ok);
         assert_eq!(tracker.snapshot().critical_shutdown_in_s, None);
 
-        // Drop back into Critical for > 1 s hold, then sustain for 60 s -> fires SafeShutdown exactly once.
-        for _ in 0..24 {
+        // Drop back into Critical and feed continuous fresh telemetry for 60 s -> fires once.
+        let mut fired = 0usize;
+        for _ in 0..140 {
             t += 500;
             tracker.observe(t, unix0 + t / 1000, 9.90, true);
+            if tracker.poll_safe_shutdown(t, unix0 + t / 1000).is_some() {
+                fired += 1;
+            }
         }
-        assert_eq!(tracker.snapshot().level, BatteryLevel::Critical);
-        let trigger_t = t + 60_000;
-        let ev = tracker
-            .poll_safe_shutdown(trigger_t, unix0 + trigger_t / 1000)
-            .expect("sustained critical battery must emit SafeShutdown");
-        assert_eq!(ev.kind, PowerEventKind::SafeShutdown);
-        assert!(
-            tracker
-                .poll_safe_shutdown(trigger_t + 5_000, unix0 + (trigger_t + 5_000) / 1000)
-                .is_none(),
-            "SafeShutdown must fire at most once per critical episode"
+        assert_eq!(
+            fired, 1,
+            "sustained fresh critical telemetry must emit SafeShutdown once"
         );
+    }
+
+    #[test]
+    fn small_voltage_rebound_at_critical_cannot_cancel_safe_shutdown_indefinitely() {
+        let unix0 = 1_700_200_000u64;
+
+        // Case A: Physical GPIO switch reports Disconnected -> 9.99 V -> 10.05 V rebound must
+        // NOT infer charging and must still fire right at 60 s.
+        let mut with_gpio = PowerTracker::with_config(None, None, 60);
+        with_gpio.set_tether_state(TetherState::Disconnected, "gpio_switch", 0, unix0);
+        let mut fired_at_s = None;
+        for m in (0u64..=120_000).step_by(50) {
+            let v = if m < 16_000 { 9.99 } else { 10.05 };
+            with_gpio.observe_with_bus(m, unix0 + m / 1000, v, true, Some(0.6), Some(6.0));
+            if m % 250 == 0 {
+                with_gpio.set_tether_state(
+                    TetherState::Disconnected,
+                    "gpio_switch",
+                    m,
+                    unix0 + m / 1000,
+                );
+            }
+            if with_gpio.poll_safe_shutdown(m, unix0 + m / 1000).is_some() {
+                fired_at_s = Some(m / 1000);
+                break;
+            }
+        }
+        assert_eq!(fired_at_s, Some(60));
+        assert_ne!(with_gpio.snapshot().state, PowerState::Charging);
+
+        // Case B: Even without a GPIO switch, a 9.99 V -> 10.05 V rebound below CRIT_EXIT_V
+        // only gets a bounded grace window (<= 30 s) and STILL triggers safe shutdown.
+        let mut no_gpio = PowerTracker::with_config(None, None, 60);
+        let mut no_gpio_fired_at_s = None;
+        for m in (0u64..=180_000).step_by(50) {
+            let v = if m < 16_000 { 9.99 } else { 10.05 };
+            no_gpio.observe_with_bus(m, unix0 + m / 1000, v, true, Some(0.6), Some(6.0));
+            if no_gpio.poll_safe_shutdown(m, unix0 + m / 1000).is_some() {
+                no_gpio_fired_at_s = Some(m / 1000);
+                break;
+            }
+        }
+        assert!(
+            no_gpio_fired_at_s.is_some_and(|s| s <= 95),
+            "expected bounded grace and shutdown <= 95 s without GPIO, got {no_gpio_fired_at_s:?}"
+        );
+    }
+
+    #[test]
+    fn docked_external_power_time_never_pollutes_pack_calibration() {
+        let mut learned = Vec::new();
+        for dock_s in [0u64, 7_200u64] {
+            let mut p = PowerTracker::with_config(None, None, 0);
+            let unix = 1_700_200_000u64;
+            let mut cur_tether = TetherState::Unknown;
+            let mut cal_wh = None;
+            for tick in 0..(dock_s + 9_400) * 20 {
+                let elapsed = tick * 50;
+                let discharge = (tick.saturating_sub(dock_s * 20) as f64 / 20.0).min(9_000.0);
+                let tether = if tick < dock_s * 20 {
+                    TetherState::Connected
+                } else {
+                    TetherState::Disconnected
+                };
+                if cur_tether != tether {
+                    p.set_tether_state(tether, "gpio_switch", elapsed, unix + elapsed / 1000);
+                    cur_tether = tether;
+                }
+                let v = 12.20 - 1.70 * discharge / 9_000.0;
+                for ev in p.observe_with_bus(
+                    elapsed,
+                    unix + elapsed / 1000,
+                    v,
+                    true,
+                    Some(6.0 / v),
+                    Some(6.0),
+                ) {
+                    if ev.kind == PowerEventKind::PackCalibrated {
+                        cal_wh = Some(p.snapshot().usable_wh);
+                    }
+                }
+            }
+            learned.push(cal_wh.expect("full discharge must calibrate pack capacity"));
+        }
+        assert!(
+            (learned[0] - learned[1]).abs() < 0.05,
+            "docked time must not inflate calibrated usable_wh: 0s={} vs 7200s={}",
+            learned[0],
+            learned[1]
+        );
+        assert!(
+            (14.5..=15.3).contains(&learned[1]),
+            "expected ~14.87 Wh calibrated pack, got {}",
+            learned[1]
+        );
+    }
+
+    #[test]
+    fn safe_shutdown_failure_retries_after_backoff_and_cancels_on_recovery() {
+        let mut tracker = PowerTracker::with_config(None, None, 10);
+        let unix0 = 1_700_300_000u64;
+        let mut t = 0u64;
+        let mut first_fired = false;
+        while t <= 12_000 {
+            tracker.observe(t, unix0 + t / 1000, 9.90, true);
+            if tracker.poll_safe_shutdown(t, unix0 + t / 1000).is_some() {
+                first_fired = true;
+                break;
+            }
+            t += 500;
+        }
+        assert!(first_fired);
+
+        // Report host poweroff failure -> must clear latch and retry after SAFE_SHUTDOWN_RETRY_SECS.
+        let fail_ev = tracker.report_safe_shutdown_failed(t, unix0 + t / 1000, "sudo exit 1");
+        assert!(fail_ev.detail.contains("retrying"));
+        assert_eq!(
+            tracker.snapshot().critical_shutdown_in_s,
+            Some(SAFE_SHUTDOWN_RETRY_SECS)
+        );
+
+        let fail_t = t;
+        let mut retried_at = None;
+        for _ in 0..40 {
+            t += 500;
+            tracker.observe(t, unix0 + t / 1000, 9.90, true);
+            if tracker.poll_safe_shutdown(t, unix0 + t / 1000).is_some() {
+                retried_at = Some(t - fail_t);
+                break;
+            }
+        }
+        assert_eq!(retried_at, Some(SAFE_SHUTDOWN_RETRY_SECS * 1000));
+
+        // Fail again, then recover voltage before retry expires -> retry must cancel.
+        tracker.report_safe_shutdown_failed(t, unix0 + t / 1000, "sudo exit 1");
+        for _ in 0..24 {
+            t += 500;
+            tracker.observe(t, unix0 + t / 1000, 11.40, true);
+            assert!(tracker.poll_safe_shutdown(t, unix0 + t / 1000).is_none());
+        }
+        assert_eq!(tracker.snapshot().level, BatteryLevel::Ok);
+        assert_eq!(tracker.snapshot().critical_shutdown_in_s, None);
     }
 
     #[test]

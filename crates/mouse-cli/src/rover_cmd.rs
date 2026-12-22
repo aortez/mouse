@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use mouse_vlm::client::{fetch_rover_snapshot, rover_get_json, rover_post_json};
 use serde_json::{Value, json};
 
-use crate::ops::{format_unix_utc, resolve_rover};
+use crate::ops::{
+    format_unix_utc, record_verified_rover_host, resolve_rover_mutating, resolve_rover_readonly,
+};
 
 pub(crate) fn url_encode_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -328,8 +330,9 @@ pub fn format_landmarks_report(v: &Value) -> String {
 /// `mouse sectors [HOST[:7421]] [--rover HOST[:7421]] [--json]`
 pub fn run_sectors(args: &[String]) -> Result<(), String> {
     let (rover_opt, as_json) = parse_simple_rover_args(args, "sectors")?;
-    let rover = resolve_rover(rover_opt)?;
-    let val = rover_get_json(&rover, "/lidar/sectors", Duration::from_secs(3))?;
+    let resolved = resolve_rover_readonly(rover_opt)?;
+    let val = rover_get_json(&resolved.base_url, "/lidar/sectors", Duration::from_secs(3))?;
+    record_verified_rover_host(&resolved);
     if as_json {
         println!(
             "{}",
@@ -371,8 +374,8 @@ pub fn run_map(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let rover_http = resolve_rover(rover)?;
     let val = if reset {
+        let rover_http = resolve_rover_mutating(rover)?;
         let path = if wipe_landmarks {
             "/map/reset?keep_landmarks=0"
         } else {
@@ -384,8 +387,13 @@ pub fn run_map(args: &[String]) -> Result<(), String> {
         }
         body
     } else {
+        let resolved = resolve_rover_readonly(rover)?;
         let path = if ascii { "/map?cells=1" } else { "/map" };
-        rover_get_json(&rover_http, path, Duration::from_secs(4))?
+        let body = rover_get_json(&resolved.base_url, path, Duration::from_secs(4))?;
+        if body.get("ok").is_some() {
+            record_verified_rover_host(&resolved);
+        }
+        body
     };
 
     if as_json {
@@ -442,9 +450,10 @@ pub fn run_viewpoints(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let rover_http = resolve_rover(rover)?;
+    let resolved = resolve_rover_readonly(rover)?;
     let path = format!("/viewpoints?policy={policy}");
-    let val = rover_get_json(&rover_http, &path, Duration::from_secs(4))?;
+    let val = rover_get_json(&resolved.base_url, &path, Duration::from_secs(4))?;
+    record_verified_rover_host(&resolved);
     if as_json {
         println!(
             "{}",
@@ -544,15 +553,23 @@ pub fn run_landmarks(args: &[String]) -> Result<(), String> {
     {
         rover = pos_iter.next();
     }
-    let rover_http = resolve_rover(rover)?;
     let action = pos_iter
         .next()
         .unwrap_or_else(|| "list".to_owned())
         .to_ascii_lowercase();
+    let (rover_http, verified_ro) = if action == "list" {
+        let r = resolve_rover_readonly(rover)?;
+        (r.base_url.clone(), Some(r))
+    } else {
+        (resolve_rover_mutating(rover)?, None)
+    };
 
     match action.as_str() {
         "list" => {
             let val = rover_get_json(&rover_http, "/landmarks", Duration::from_secs(3))?;
+            if let Some(ref r) = verified_ro {
+                record_verified_rover_host(r);
+            }
             if as_json {
                 println!(
                     "{}",
@@ -763,7 +780,7 @@ pub fn run_go(args: &[String]) -> Result<(), String> {
     let spec = move_spec.ok_or(
         "missing move spec (e.g. forward:0.15, pivot:45, waypoint:0.25,0.10, or path:0.22,0.09;0.42,0.00)",
     )?;
-    let rover_http = resolve_rover(rover)?;
+    let rover_http = resolve_rover_mutating(rover)?;
     let result = execute_go(&rover_http, &spec, wait)?;
     if as_json {
         println!(
@@ -779,7 +796,7 @@ pub fn run_go(args: &[String]) -> Result<(), String> {
 /// `mouse stop [HOST[:7421]] [--rover HOST[:7421]] [--json]`
 pub fn run_stop(args: &[String]) -> Result<(), String> {
     let (rover_opt, as_json) = parse_simple_rover_args(args, "stop")?;
-    let rover_http = resolve_rover(rover_opt)?;
+    let rover_http = resolve_rover_mutating(rover_opt)?;
     let (code, val) = rover_post_json(&rover_http, "/stop", &json!({}), Duration::from_secs(2))?;
     if code != 200 {
         return Err(format!("stop failed (HTTP {code}): {val}"));
@@ -823,8 +840,8 @@ pub fn run_tether(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let rover_http = resolve_rover(rover)?;
     if let Some(st) = state {
+        let rover_http = resolve_rover_mutating(rover)?;
         let (code, val) = rover_post_json(
             &rover_http,
             "/tether",
@@ -849,7 +866,11 @@ pub fn run_tether(args: &[String]) -> Result<(), String> {
             );
         }
     } else {
-        let status = rover_get_json(&rover_http, "/status", Duration::from_secs(3))?;
+        let resolved = resolve_rover_readonly(rover)?;
+        let status = rover_get_json(&resolved.base_url, "/status", Duration::from_secs(3))?;
+        if status.get("version").is_some() {
+            record_verified_rover_host(&resolved);
+        }
         let p = &status["power"];
         if as_json {
             println!(
@@ -940,9 +961,15 @@ pub fn run_look(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let rover_http = resolve_rover(rover)?;
+    let mutates_gimbal = center || !nums.is_empty();
+    let (rover_http, verified_ro) = if mutates_gimbal {
+        (resolve_rover_mutating(rover)?, None)
+    } else {
+        let r = resolve_rover_readonly(rover)?;
+        (r.base_url.clone(), Some(r))
+    };
     let mut gimbal_resp: Option<Value> = None;
-    if center || !nums.is_empty() {
+    if mutates_gimbal {
         let mut payload = if center {
             json!({ "center": true })
         } else if nums.len() == 2 {
@@ -972,6 +999,9 @@ pub fn run_look(args: &[String]) -> Result<(), String> {
     let mut saved_bytes: Option<usize> = None;
     if let Some(ref path) = save_path {
         let (_seq, jpeg) = fetch_rover_snapshot(&rover_http)?;
+        if let Some(ref r) = verified_ro {
+            record_verified_rover_host(r);
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
