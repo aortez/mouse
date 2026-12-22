@@ -2,6 +2,8 @@
 //! A positive heading turns clockwise. Keep-outs are independent of LiDAR evidence.
 use serde::{Deserialize, Serialize};
 
+pub mod camera;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Point {
     pub x_m: f64,
