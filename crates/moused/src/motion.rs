@@ -47,7 +47,7 @@ pub const MAX_PATH_TOTAL_M: f64 = 2.40;
 pub const MAX_PATH_RADIUS_M: f64 = 1.20;
 pub const MAX_STEP_DURATION_MS: u64 = 3_500;
 pub const MAX_WAYPOINT_DURATION_MS: u64 = 6_500;
-pub const MAX_PATH_DURATION_MS: u64 = 18_000;
+pub const MAX_PATH_DURATION_MS: u64 = 26_000;
 const STEP_DURATION_MARGIN_MS: u64 = 950;
 
 /// Smooth step speeds and S-curve ramp limits.
@@ -123,6 +123,10 @@ const SWEPT_FORWARD_MARGIN_M: f64 = 0.045;
 const CURVED_ARC_LOOKAHEAD_S: f64 = 0.50;
 /// Minimum outer body clearance along a curved swept arc (covers rectangular corners + braking).
 const CURVED_ARC_MIN_MARGIN_M: f64 = 0.035;
+/// Angular-rate threshold above which curved-arc OBB clearance supersedes the straight corridor box.
+const CURVED_ARC_OMEGA_THRESHOLD_RPS: f64 = 0.25;
+/// Emergency front-bumper LiDAR floor enforced even while actively curving away from an outer wall.
+const CURVED_EMERGENCY_FRONT_M: f64 = 0.165;
 const MIN_FORWARD_CLEARANCE_M: f64 = 0.26;
 const STOP_CLEARANCE_M: f64 = 0.21;
 const BRAKING_MARGIN_M: f64 = 0.035;
@@ -1388,37 +1392,19 @@ impl MotionSupervisor {
                         self.last_stop_reason = Some(StopReason::StaleLidar);
                         return Err((503, "LiDAR scan is stale".to_owned()));
                     }
-                    if scan.clearance.reflex_veto
-                        || scan
-                            .clearance
-                            .forward_clearance_m
-                            .is_none_or(|c| c < MIN_FORWARD_CLEARANCE_M)
-                    {
-                        self.last_stop_reason = Some(StopReason::ObstacleVeto);
-                        return Err((
-                            409,
-                            format!(
-                                "forward obstacle veto (clearance={:?} m)",
-                                scan.clearance.forward_clearance_m
-                            ),
-                        ));
-                    }
-                    if let Some((init_v, init_omega)) = mv.initial_arc_command()
-                        && let Some(margin) = self.combined_arc_margin_m(
-                            &scan.near_points,
-                            init_v,
-                            init_omega,
-                            age_ms as f64 / 1000.0,
-                        )
-                        && margin < CURVED_ARC_MIN_MARGIN_M
-                    {
-                        self.last_stop_reason = Some(StopReason::ObstacleVeto);
-                        return Err((
-                            409,
-                            format!(
-                                "curved arc obstacle veto (swept margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m)"
-                            ),
-                        ));
+                    let age_s = age_ms as f64 / 1000.0;
+                    let (init_v, init_omega) = mv
+                        .initial_arc_command()
+                        .unwrap_or((STEP_LINEAR_CRUISE_MPS, 0.0));
+                    if let Err((reason, msg)) = self.check_arc_clearance(
+                        scan,
+                        age_s,
+                        init_v,
+                        init_omega,
+                        MIN_FORWARD_CLEARANCE_M,
+                    ) {
+                        self.last_stop_reason = Some(reason);
+                        return Err((409, msg));
                     }
                 }
                 Some(hex_encode(&scan.raw))
@@ -1576,33 +1562,15 @@ impl MotionSupervisor {
                 return Err((503, "LiDAR scan is stale".to_owned()));
             }
             let age_s = age_ms as f64 / 1000.0;
-            let traveled = v_clamped * age_s;
-            if scan.clearance.reflex_veto
-                || scan
-                    .clearance
-                    .forward_clearance_m
-                    .is_none_or(|c| c - traveled < STOP_CLEARANCE_M + BRAKING_MARGIN_M)
-            {
-                self.last_stop_reason = Some(StopReason::ObstacleVeto);
-                return Err((
-                    409,
-                    format!(
-                        "forward obstacle veto (clearance={:?} m)",
-                        scan.clearance.forward_clearance_m
-                    ),
-                ));
-            }
-            if let Some(margin) =
-                self.combined_arc_margin_m(&scan.near_points, v_clamped, omega_clamped, age_s)
-                && margin < CURVED_ARC_MIN_MARGIN_M
-            {
-                self.last_stop_reason = Some(StopReason::ObstacleVeto);
-                return Err((
-                    409,
-                    format!(
-                        "curved arc obstacle veto (swept margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m)"
-                    ),
-                ));
+            if let Err((reason, msg)) = self.check_arc_clearance(
+                scan,
+                age_s,
+                v_clamped,
+                omega_clamped,
+                STOP_CLEARANCE_M + BRAKING_MARGIN_M,
+            ) {
+                self.last_stop_reason = Some(reason);
+                return Err((409, msg));
             }
         }
 
@@ -1929,6 +1897,63 @@ impl MotionSupervisor {
         out
     }
 
+    fn check_arc_clearance(
+        &self,
+        scan: &LastLidarScan,
+        age_s: f64,
+        speed_mps: f64,
+        omega_rps: f64,
+        min_fwd_m: f64,
+    ) -> Result<(), (StopReason, String)> {
+        if !scan.clearance.forward_coverage_ok {
+            return Err((
+                StopReason::ObstacleVeto,
+                "forward LiDAR coverage incomplete".to_owned(),
+            ));
+        }
+        let traveled = speed_mps.max(0.0) * age_s;
+        if omega_rps.abs() < CURVED_ARC_OMEGA_THRESHOLD_RPS {
+            if scan.clearance.reflex_veto
+                || scan
+                    .clearance
+                    .forward_clearance_m
+                    .is_none_or(|c| c - traveled < min_fwd_m)
+            {
+                return Err((
+                    StopReason::ObstacleVeto,
+                    format!(
+                        "forward obstacle veto (clearance={:?} m)",
+                        scan.clearance.forward_clearance_m
+                    ),
+                ));
+            }
+        } else if scan
+            .clearance
+            .forward_clearance_m
+            .is_none_or(|c| c - traveled < CURVED_EMERGENCY_FRONT_M)
+        {
+            return Err((
+                StopReason::ObstacleVeto,
+                format!(
+                    "emergency front obstacle veto while curving (clearance={:?} m)",
+                    scan.clearance.forward_clearance_m
+                ),
+            ));
+        }
+        if let Some(margin) =
+            self.combined_arc_margin_m(&scan.near_points, speed_mps, omega_rps, age_s)
+            && margin < CURVED_ARC_MIN_MARGIN_M
+        {
+            return Err((
+                StopReason::ObstacleVeto,
+                format!(
+                    "curved arc obstacle veto (swept margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m)"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn check_lidar_for_arc(
         &self,
         now_ms: u64,
@@ -1942,25 +1967,16 @@ impl MotionSupervisor {
         if age_ms > MAX_LIDAR_AGE_MS {
             return Some(StopReason::StaleLidar);
         }
-        if scan.clearance.reflex_veto {
-            return Some(StopReason::ObstacleVeto);
-        }
         let age_s = age_ms as f64 / 1000.0;
-        let traveled = speed_mps.max(0.0) * age_s;
-        if scan
-            .clearance
-            .forward_clearance_m
-            .is_none_or(|c| c - traveled < STOP_CLEARANCE_M + BRAKING_MARGIN_M)
-        {
-            return Some(StopReason::ObstacleVeto);
-        }
-        if let Some(margin) =
-            self.combined_arc_margin_m(&scan.near_points, speed_mps, omega_rps, age_s)
-            && margin < CURVED_ARC_MIN_MARGIN_M
-        {
-            return Some(StopReason::ObstacleVeto);
-        }
-        None
+        self.check_arc_clearance(
+            scan,
+            age_s,
+            speed_mps,
+            omega_rps,
+            STOP_CLEARANCE_M + BRAKING_MARGIN_M,
+        )
+        .err()
+        .map(|(reason, _)| reason)
     }
 
     fn halt_drive(&mut self, reason: StopReason, out: &mut SupervisorOutputs) {
@@ -2216,7 +2232,7 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
                 let lookahead = look_dist.max(0.18);
                 let curvature = 2.0 * err_deg.to_radians().sin() / lookahead;
                 let align = err_deg.to_radians().cos().clamp(0.35, 1.0);
-                let curve_scale = 1.0 / (1.0 + 0.55 * curvature.abs());
+                let curve_scale = 1.0 / (1.0 + 0.18 * curvature.abs());
                 // Blend smoothly through intermediate waypoints without decelerating to zero;
                 // taper speed only when approaching the final goal.
                 let target_v = if final_leg {
@@ -2896,6 +2912,131 @@ mod tests {
             done.travel_cm >= 50.0,
             "expected ~60 cm total S-curve arc travel, got {} cm",
             done.travel_cm
+        );
+    }
+
+    #[test]
+    fn closed_360_orbit_path_completes_continuously_and_outer_wall_escape_passes() {
+        let mut sup = MotionSupervisor::new(true);
+        // Outer wall at (+0.11 m right, +0.23 m fwd): straight clearance is 0.23 m (< 0.245 m),
+        // so driving straight vetoes, yet curving LEFT away from it is allowed!
+        let outer_wall = synth_ld19_with_corner(1500, 0.11, 0.23);
+        let _ = sup.observe_lidar(100, &outer_wall);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        assert!(
+            sup.set_drive(
+                110,
+                DriveRequest {
+                    v_mps: 0.12,
+                    omega_rps: 0.0,
+                    lease_ms: 200,
+                    allow_reverse: false,
+                }
+            )
+            .is_err(),
+            "straight drive into 0.23 m front-right wall must still veto"
+        );
+        assert!(
+            sup.set_drive(
+                115,
+                DriveRequest {
+                    v_mps: 0.12,
+                    omega_rps: -0.60,
+                    lease_ms: 200,
+                    allow_reverse: false,
+                }
+            )
+            .is_ok(),
+            "curving LEFT cleanly away from outer front-right wall should be allowed"
+        );
+        let _ = sup.stop(120, StopReason::OperatorStop);
+
+        // Emergency front bumper floor (< 0.165 m) still vetoes even while curving sharply.
+        let very_close = synth_ld19_with_corner(1500, 0.0, 0.15);
+        let _ = sup.observe_lidar(130, &very_close);
+        assert!(
+            sup.set_drive(
+                135,
+                DriveRequest {
+                    v_mps: 0.12,
+                    omega_rps: -0.80,
+                    lease_ms: 200,
+                    allow_reverse: false,
+                }
+            )
+            .is_err(),
+            "emergency 0.15 m front bumper obstacle must veto even while curving"
+        );
+
+        // Full 8-waypoint closed 360° CCW circular loop (center at dx=0, dy=-0.27 m, R=0.27 m).
+        let clear = synth_ld19_rev(1500);
+        let _ = sup.observe_lidar(200, &clear);
+        let _ = sup.observe_telemetry(tel(200, 11.80, 0.0, 0.0, 0, 0, 0));
+        let r = 0.27_f64;
+        let wps: Vec<(f64, f64)> = (1..=8)
+            .map(|k| {
+                let ang = (k as f64 / 8.0) * std::f64::consts::TAU;
+                // Center is at (0, -r) in local (+fwd, +right): starts at (0,0) heading +fwd, curves left.
+                (r * ang.sin(), -r + r * ang.cos())
+            })
+            .collect();
+        let mv = StepMove::path(wps).expect("8-point 360° orbit fits Path limits");
+        let _ = sup.start_step(210, mv).expect("360° orbit starts");
+
+        let mut el = 0.0_f64;
+        let mut er = 0.0_f64;
+        let mut min_mid_linear = f64::INFINITY;
+        let mut finished = None;
+        for step_i in 1..=500_u64 {
+            let t = 210 + step_i * 50;
+            if step_i.is_multiple_of(2) {
+                let _ = sup.observe_lidar(t, &clear);
+            }
+            let l_mps = sup.cmd_left_mps;
+            let r_mps = sup.cmd_right_mps;
+            if let Mode::Step(st) = &sup.mode
+                && matches!(st.phase, StepPhase::Driving)
+                && st.progress_cm > 15.0
+                && st.progress_cm < 140.0
+            {
+                min_mid_linear = min_mid_linear.min(0.5 * (l_mps + r_mps));
+            }
+            el += (l_mps * 0.05 * 100.0) / CM_PER_TICK;
+            er += (r_mps * 0.05 * 100.0) / CM_PER_TICK;
+            let omega_dps = ((l_mps - r_mps) / EFFECTIVE_ARC_TRACK_WIDTH_M).to_degrees();
+            let gz = (omega_dps * GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+            if let Some(done) = sup
+                .observe_telemetry(tel(
+                    t,
+                    11.80,
+                    l_mps,
+                    r_mps,
+                    el.round() as i64,
+                    er.round() as i64,
+                    gz,
+                ))
+                .completed_step
+            {
+                finished = Some(done);
+                break;
+            }
+            if let Some(done) = sup.tick(t).completed_step {
+                finished = Some(done);
+                break;
+            }
+        }
+        let done = finished.expect("full 360° closed orbit should complete and settle");
+        assert_eq!(done.stop_reason, StopReason::TargetReached);
+        assert!(done.settled_at_rest);
+        assert!(
+            min_mid_linear >= 0.07,
+            "360° loop should roll continuously without stopping (min_mid_v={min_mid_linear:.3})"
+        );
+        assert!(
+            done.gyro_deg < -310.0,
+            "expected ~-360° full CCW orbit, got {:.1}°",
+            done.gyro_deg
         );
     }
 }

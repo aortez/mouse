@@ -678,7 +678,7 @@ pub fn execute_go(rover_http: &str, move_spec: &str, wait: bool) -> Result<Value
         return Ok(started);
     }
 
-    let deadline = Instant::now() + Duration::from_secs(24);
+    let deadline = Instant::now() + Duration::from_secs(32);
     while Instant::now() < deadline {
         thread::sleep(Duration::from_millis(120));
         let st = rover_get_json(rover_http, "/status", Duration::from_secs(3))?;
