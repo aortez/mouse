@@ -274,9 +274,10 @@ impl LiveWorldState {
         self.last_scan_mono_ms = Some(mono_ms);
         self.latest_sectors = compute_lidar_sectors(rev_bytes, &self.mount);
 
-        // Throttle 2D scan-matching to keep Pi CPU negligible: seed the first 4 scans,
-        // run at ~5 Hz while moving and ~1 Hz while stationary.
-        let need_seed = self.map_revision < 4;
+        // Throttle 2D scan-matching to keep Pi CPU & mutex hold tiny: directly seed on the
+        // very first scan (map_revision == 0), then run at ~5 Hz while moving and ~1 Hz while
+        // stationary.
+        let need_seed = self.map_revision == 0;
         let moving = !self.tracker.is_stationary();
         let should_localize = need_seed
             || (moving && self.scans_seen.is_multiple_of(2))

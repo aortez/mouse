@@ -7,6 +7,7 @@ mod map;
 mod motion;
 mod ops;
 mod report;
+mod rover_cmd;
 mod step;
 mod stress;
 mod supervisor;
@@ -21,6 +22,14 @@ use mouse_sim::one_more_scan::{ScreenSide, Station, scan};
 const HELP: &str = "Usage: mouse status [HOST[:7421]] [--rover HOST[:7421]] [--json]
        mouse logs [HOST[:7421]] [--rover HOST[:7421]] [--daemon|--power|--chat] [--lines N] [--follow] [--json]
        mouse attach [HOST[:7421]] [--rover HOST[:7421]] [--vlm-url URL] [--vlm-model ID]
+       mouse sectors [HOST[:7421]] [--rover HOST[:7421]] [--json]
+       mouse map [HOST[:7421]] [--rover HOST[:7421]] [--ascii] [--reset [--wipe-landmarks]] [--json]
+       mouse viewpoints [HOST[:7421]] [--rover HOST[:7421]] [--policy geometry|nearest] [--json]
+       mouse landmarks [HOST[:7421]] [list | add NAME ... | rm NAME | clear] [--json]
+       mouse go [HOST[:7421]] <forward:M|pivot:DEG|waypoint:DX,DY|path:DX,DY;...> [--no-wait] [--json]
+       mouse stop [HOST[:7421]] [--rover HOST[:7421]] [--json]
+       mouse tether [HOST[:7421]] [connected|disconnected|unknown] [--json]
+       mouse look [HOST[:7421]] [PAN [TILT] | center] [--speed N] [--acc N] [--save FILE.jpg] [--no-wait] [--json]
        mouse gym one-more-scan
        mouse gym two-boxes [--recording FILE] [--scans FIRST-LAST] [--forward-deg N] [--html]
        mouse gym wall --recording FILE [--before FILE [--turn-deg N]] [--scans FIRST-LAST] [--forward-deg N] [--html]
@@ -67,7 +76,7 @@ Supervisor tests local stop rules under a virtual clock with no hardware access.
 Step executes bounded supervised single-step moves (forward <= 0.25 m, pivot <= 90°) with 2D scan-to-map alignment.
 Trace analyzes timestamped step_guard recordings (breakaway asymmetry, coast, rest settling, gyro vs. LiDAR truth).
 Vision captures a live frame or 3-view gimbal panorama from Stage 2 moused and asks an OpenAI-compatible VLM advisor.
-Status/Logs/Attach connect directly to moused HTTP (:7421) for live vitals, daemon/power/chat logs, gimbal/tether control, and VLM chat.
+Status/Logs/Attach/Sectors/Map/Viewpoints/Landmarks/Go/Stop/Tether/Look talk directly to moused HTTP (:7421) without manual curl or API boilerplate.
 Scan numbers start at 1. Use --html to write a standalone viewer to stdout.";
 
 fn main() -> ExitCode {
@@ -87,6 +96,54 @@ fn main() -> ExitCode {
         }
         [cmd, rest @ ..] if cmd == "attach" => {
             if let Err(message) = ops::run_attach(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "sectors" => {
+            if let Err(message) = rover_cmd::run_sectors(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "map" => {
+            if let Err(message) = rover_cmd::run_map(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "viewpoints" => {
+            if let Err(message) = rover_cmd::run_viewpoints(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "landmarks" => {
+            if let Err(message) = rover_cmd::run_landmarks(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "go" => {
+            if let Err(message) = rover_cmd::run_go(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "stop" => {
+            if let Err(message) = rover_cmd::run_stop(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "tether" => {
+            if let Err(message) = rover_cmd::run_tether(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "look" => {
+            if let Err(message) = rover_cmd::run_look(rest) {
                 eprintln!("{message}");
                 return ExitCode::from(2);
             }

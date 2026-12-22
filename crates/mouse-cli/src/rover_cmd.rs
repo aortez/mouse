@@ -1,0 +1,1120 @@
+//! High-level operational CLI commands for Mouse's Pi-side spatial, landmark, gimbal,
+//! tether, and motion HTTP API (`moused` on `:7421`):
+//! `sectors`, `map`, `viewpoints`, `landmarks`, `go`, `stop`, `tether`, and `look`.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use mouse_vlm::client::{fetch_rover_snapshot, rover_get_json, rover_post_json};
+use serde_json::{Value, json};
+
+use crate::ops::{format_unix_utc, normalize_rover_http};
+
+fn resolve_rover(explicit: Option<String>) -> Result<String, String> {
+    let raw = explicit
+        .or_else(|| std::env::var("MOUSE_ROVER").ok())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            "missing rover address: pass HOST[:7421] or --rover HOST[:7421] (or set MOUSE_ROVER)"
+                .to_owned()
+        })?;
+    normalize_rover_http(&raw)
+}
+
+pub(crate) fn url_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Minimal HTTP `DELETE` helper returning `(status_code, json_body)` over plain TCP.
+pub fn rover_delete_json(
+    base_url: &str,
+    path_and_query: &str,
+    timeout: Duration,
+) -> Result<(u16, Value), String> {
+    let stripped = base_url
+        .trim()
+        .trim_end_matches('/')
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("only plain http:// rover endpoints are supported: {base_url}"))?;
+    let host_port = stripped.split('/').next().unwrap_or(stripped);
+    let mut stream =
+        TcpStream::connect(host_port).map_err(|e| format!("cannot connect to {host_port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let req = format!(
+        "DELETE {path_and_query} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("HTTP write failed: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("HTTP read failed: {e}"))?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response from rover".to_owned())?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let code = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("missing HTTP status code in: {head}"))?;
+    let body = &raw[split + 4..];
+    let val = serde_json::from_slice(body)
+        .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(body)}));
+    Ok((code, val))
+}
+
+pub fn format_sectors_report(v: &Value) -> String {
+    let mut out = String::new();
+    let age = v["scan_age_ms"]
+        .as_u64()
+        .map_or("n/a".to_owned(), |ms| format!("{ms} ms"));
+    let fwd = v["forward_clearance_m"]
+        .as_f64()
+        .map_or("n/a".to_owned(), |c| format!("{c:.2} m"));
+    out.push_str(&format!(
+        "360° LiDAR Sectors (0°=fwd, +90°=right, -90°=left · fwd_clr={fwd} · age={age}):\n"
+    ));
+    if let Some(sectors) = v["sectors"].as_array() {
+        for s in sectors {
+            let deg = s["bearing_deg"].as_i64().unwrap_or(0);
+            let masked = s["masked"].as_bool().unwrap_or(false);
+            let hits = s["hits"].as_u64().unwrap_or(0);
+            if masked {
+                out.push_str(&format!("  {deg:+4}°  [rear gimbal mask]\n"));
+            } else if let Some(min_m) = s["min_m"].as_f64() {
+                let med_m = s["median_m"].as_f64().unwrap_or(min_m);
+                let bars = ((min_m * 18.0).round() as usize).clamp(1, 36);
+                let bar = "#".repeat(bars);
+                out.push_str(&format!(
+                    "  {deg:+4}°  min={min_m:4.2}m  med={med_m:4.2}m (n={hits:2})  {bar}\n"
+                ));
+            } else {
+                out.push_str(&format!("  {deg:+4}°  (no returns)\n"));
+            }
+        }
+    }
+    out
+}
+
+pub fn format_map_report(v: &Value, include_ascii: bool) -> String {
+    let mut out = String::new();
+    let rev = v["revision"].as_u64().unwrap_or(0);
+    let x = v["pose"]["x_m"].as_f64().unwrap_or(0.0);
+    let y = v["pose"]["y_m"].as_f64().unwrap_or(0.0);
+    let hdg = v["pose"]["heading_deg"].as_f64().unwrap_or(0.0);
+    let free = v["known_free_m2"].as_f64().unwrap_or(0.0);
+    let occ = v["known_occupied_m2"].as_f64().unwrap_or(0.0);
+    let front = v["frontier_cells"].as_u64().unwrap_or(0);
+    let trail_len = v["trail"].as_array().map_or(0, Vec::len);
+    let stat = v["stationary"].as_bool().unwrap_or(false);
+    out.push_str(&format!(
+        "Pi Live Map (rev={rev}, stationary={stat}):\n  Pose:      x={x:+.3}m  y={y:+.3}m  heading={hdg:.1}°\n  Coverage:  free={free:.3}m²  occupied={occ:.3}m²  frontiers={front} cells  trail={trail_len} pts\n"
+    ));
+
+    if let Some(lms) = v["landmarks"].as_array() {
+        if lms.is_empty() {
+            out.push_str("  Landmarks: none\n");
+        } else {
+            out.push_str(&format!("  Landmarks ({}):\n", lms.len()));
+            for lm in lms {
+                out.push_str(&format!("    {}\n", format_landmark_line(lm)));
+            }
+        }
+    }
+
+    if include_ascii && let Some(ascii) = render_ascii_map(v) {
+        out.push('\n');
+        out.push_str(&ascii);
+    }
+    out
+}
+
+fn render_ascii_map(v: &Value) -> Option<String> {
+    let g = &v["grid"];
+    let cols = g["cols"].as_u64()? as usize;
+    let rows = g["rows"].as_u64()? as usize;
+    let cell_m = g["cell_m"].as_f64()?;
+    let min_x = g["min_x_m"].as_f64()?;
+    let min_y = g["min_y_m"].as_f64()?;
+    let cells = g["cells"].as_str()?;
+    let bytes = cells.as_bytes();
+    if bytes.len() != cols * rows {
+        return None;
+    }
+
+    // Crop to bounding box of known cells (plus Mouse & landmarks) with a 2-cell border.
+    let mut c_min = cols;
+    let mut c_max = 0usize;
+    let mut r_min = rows;
+    let mut r_max = 0usize;
+    for r in 0..rows {
+        for c in 0..cols {
+            if bytes[r * cols + c] != b'?' {
+                c_min = c_min.min(c);
+                c_max = c_max.max(c);
+                r_min = r_min.min(r);
+                r_max = r_max.max(r);
+            }
+        }
+    }
+    if c_min > c_max || r_min > r_max {
+        return Some("(map is empty — no fused cells yet)\n".to_owned());
+    }
+    c_min = c_min.saturating_sub(2);
+    r_min = r_min.saturating_sub(2);
+    c_max = (c_max + 2).min(cols - 1);
+    r_max = (r_max + 2).min(rows - 1);
+
+    let mut canvas: Vec<Vec<char>> = (r_min..=r_max)
+        .map(|r| {
+            (c_min..=c_max)
+                .map(|c| match bytes[r * cols + c] {
+                    b'.' => '.',
+                    b'#' => '#',
+                    _ => ' ',
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut plot_world = |wx: f64, wy: f64, ch: char| {
+        let c = ((wx - min_x) / cell_m).floor() as isize;
+        let r = ((wy - min_y) / cell_m).floor() as isize;
+        if c >= c_min as isize && c <= c_max as isize && r >= r_min as isize && r <= r_max as isize
+        {
+            canvas[(r as usize) - r_min][(c as usize) - c_min] = ch;
+        }
+    };
+
+    if let Some(lms) = v["landmarks"].as_array() {
+        for lm in lms {
+            if let (Some(lx), Some(ly)) = (lm["x_m"].as_f64(), lm["y_m"].as_f64()) {
+                let ch = if lm["low_obstacle"].as_bool().unwrap_or(false) {
+                    '!'
+                } else {
+                    'L'
+                };
+                plot_world(lx, ly, ch);
+            }
+        }
+    }
+    let px = v["pose"]["x_m"].as_f64().unwrap_or(0.0);
+    let py = v["pose"]["y_m"].as_f64().unwrap_or(0.0);
+    let hdg = v["pose"]["heading_deg"].as_f64().unwrap_or(0.0);
+    let rad = hdg.to_radians();
+    plot_world(px + 0.12 * rad.sin(), py + 0.12 * rad.cos(), '*');
+    plot_world(px, py, 'M');
+
+    let mut out = format!(
+        "ASCII Map ({:.0} cm/cell · M=Mouse *=heading .=free #=wall L=landmark !=low_obstacle):\n",
+        cell_m * 100.0
+    );
+    // Print top-to-bottom (+y north at top).
+    for row in canvas.iter().rev() {
+        out.push('|');
+        for &ch in row {
+            out.push(ch);
+        }
+        out.push_str("|\n");
+    }
+    Some(out)
+}
+
+pub fn format_viewpoints_report(v: &Value) -> String {
+    let mut out = String::new();
+    let rev = v["revision"].as_u64().unwrap_or(0);
+    let policy = v["policy"].as_str().unwrap_or("geometry");
+    let x = v["pose"]["x_m"].as_f64().unwrap_or(0.0);
+    let y = v["pose"]["y_m"].as_f64().unwrap_or(0.0);
+    let hdg = v["pose"]["heading_deg"].as_f64().unwrap_or(0.0);
+    out.push_str(&format!(
+        "Frontier Viewpoints (policy={policy}, rev={rev}, pose=({x:+.2},{y:+.2},{hdg:.0}°)):\n"
+    ));
+    let Some(vps) = v["viewpoints"].as_array() else {
+        out.push_str("  (none)\n");
+        return out;
+    };
+    if vps.is_empty() {
+        out.push_str("  (no reachable frontier viewpoints)\n");
+        return out;
+    }
+    for vp in vps {
+        let id = vp["id"].as_str().unwrap_or("?");
+        let kind = vp["kind"].as_str().unwrap_or("");
+        let brg = vp["bearing_deg"].as_f64().unwrap_or(0.0);
+        let travel = vp["travel_m"].as_f64().unwrap_or(0.0);
+        let turn = vp["turn_deg"].as_f64().unwrap_or(0.0);
+        let gain = vp["predicted_unknown_m2"].as_f64().unwrap_or(0.0);
+        let score = vp["score"].as_f64().unwrap_or(0.0);
+        let hint = if let Some(local) = vp["path_local"].as_array()
+            && !local.is_empty()
+        {
+            let segs: Vec<String> = local
+                .iter()
+                .filter_map(|p| {
+                    Some(format!(
+                        "{:+.2},{:+.2}",
+                        p["dx_m"].as_f64()?,
+                        p["dy_m"].as_f64()?
+                    ))
+                })
+                .collect();
+            if segs.len() == 1 {
+                format!("waypoint:{}", segs[0])
+            } else {
+                format!("path:{}", segs.join(";"))
+            }
+        } else {
+            format!("pivot:{turn:+.0}")
+        };
+        out.push_str(&format!(
+            "  [{id}] {kind:14} brg={brg:+5.1}°  travel={travel:.2}m  turn={turn:+5.1}°  new={gain:.2}m²  score={score:.2}  -> {hint}\n"
+        ));
+    }
+    out
+}
+
+pub fn format_landmark_line(lm: &Value) -> String {
+    let id = lm["id"].as_u64().unwrap_or(0);
+    let name = lm["name"].as_str().unwrap_or("?");
+    let kind = lm["kind"].as_str().unwrap_or("landmark");
+    let x = lm["x_m"].as_f64().unwrap_or(0.0);
+    let y = lm["y_m"].as_f64().unwrap_or(0.0);
+    let r = lm["radius_m"].as_f64().unwrap_or(0.08);
+    let low = lm["low_obstacle"].as_bool().unwrap_or(false);
+    let note = lm["note"].as_str().unwrap_or("");
+    let ts = lm["updated_unix_s"]
+        .as_u64()
+        .map_or(String::new(), |u| format!(" ({})", format_unix_utc(u)));
+    let badge = if low { " [LOW-OBSTACLE KEEP-OUT]" } else { "" };
+    let note_s = if note.is_empty() {
+        String::new()
+    } else {
+        format!(" — {note}")
+    };
+    format!("#{id} {name} [{kind}] @ ({x:+.2}, {y:+.2}) r={r:.2}m{badge}{note_s}{ts}")
+}
+
+pub fn format_landmarks_report(v: &Value) -> String {
+    let Some(lms) = v["landmarks"].as_array() else {
+        return "Landmarks: none\n".to_owned();
+    };
+    if lms.is_empty() {
+        return "Landmarks: none\n".to_owned();
+    }
+    let mut out = format!("Pinned Landmarks ({}):\n", lms.len());
+    for lm in lms {
+        out.push_str(&format!("  {}\n", format_landmark_line(lm)));
+    }
+    out
+}
+
+/// `mouse sectors [HOST[:7421]] [--rover HOST[:7421]] [--json]`
+pub fn run_sectors(args: &[String]) -> Result<(), String> {
+    let (rover_opt, as_json) = parse_simple_rover_args(args, "sectors")?;
+    let rover = resolve_rover(rover_opt)?;
+    let val = rover_get_json(&rover, "/lidar/sectors", Duration::from_secs(3))?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", format_sectors_report(&val));
+    }
+    Ok(())
+}
+
+/// `mouse map [HOST[:7421]] [--rover HOST] [--ascii] [--reset [--wipe-landmarks]] [--json]`
+pub fn run_map(args: &[String]) -> Result<(), String> {
+    let mut rover: Option<String> = None;
+    let mut ascii = false;
+    let mut reset = false;
+    let mut wipe_landmarks = false;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(args.get(i).cloned().ok_or("--rover requires HOST[:7421]")?);
+            }
+            "--ascii" | "-a" => ascii = true,
+            "--reset" => reset = true,
+            "--wipe-landmarks" => wipe_landmarks = true,
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: mouse map [HOST[:7421]] [--rover HOST] [--ascii] [--reset [--wipe-landmarks]] [--json]"
+                );
+                return Ok(());
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown map option: {flag}")),
+            pos if rover.is_none() => rover = Some(pos.to_owned()),
+            other => return Err(format!("unexpected map argument: {other}")),
+        }
+        i += 1;
+    }
+    let rover_http = resolve_rover(rover)?;
+    let val = if reset {
+        let path = if wipe_landmarks {
+            "/map/reset?keep_landmarks=0"
+        } else {
+            "/map/reset"
+        };
+        let (code, body) = rover_post_json(&rover_http, path, &json!({}), Duration::from_secs(3))?;
+        if code != 200 {
+            return Err(format!("map reset failed (HTTP {code}): {body}"));
+        }
+        body
+    } else {
+        let path = if ascii { "/map?cells=1" } else { "/map" };
+        rover_get_json(&rover_http, path, Duration::from_secs(4))?
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+        );
+    } else {
+        if reset {
+            println!("Map reset complete.");
+        }
+        print!("{}", format_map_report(&val, ascii));
+    }
+    Ok(())
+}
+
+/// `mouse viewpoints [HOST[:7421]] [--rover HOST] [--policy geometry|nearest] [--json]`
+pub fn run_viewpoints(args: &[String]) -> Result<(), String> {
+    let mut rover: Option<String> = None;
+    let mut policy = "geometry".to_owned();
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(args.get(i).cloned().ok_or("--rover requires HOST[:7421]")?);
+            }
+            "--policy" => {
+                i += 1;
+                let p = args
+                    .get(i)
+                    .ok_or("--policy requires geometry|nearest")?
+                    .to_ascii_lowercase();
+                if p != "geometry" && p != "nearest" {
+                    return Err(format!(
+                        "invalid policy '{p}': expected geometry or nearest"
+                    ));
+                }
+                policy = p;
+            }
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: mouse viewpoints [HOST[:7421]] [--rover HOST] [--policy geometry|nearest] [--json]"
+                );
+                return Ok(());
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!("unknown viewpoints option: {flag}"));
+            }
+            pos if rover.is_none() => rover = Some(pos.to_owned()),
+            other => return Err(format!("unexpected viewpoints argument: {other}")),
+        }
+        i += 1;
+    }
+    let rover_http = resolve_rover(rover)?;
+    let path = format!("/viewpoints?policy={policy}");
+    let val = rover_get_json(&rover_http, &path, Duration::from_secs(4))?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", format_viewpoints_report(&val));
+    }
+    Ok(())
+}
+
+/// `mouse landmarks [HOST[:7421]] [list | add NAME ... | rm NAME | clear] [--json]`
+pub fn run_landmarks(args: &[String]) -> Result<(), String> {
+    let mut rover: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut x_m: Option<f64> = None;
+    let mut y_m: Option<f64> = None;
+    let mut dx_m: Option<f64> = None;
+    let mut dy_m: Option<f64> = None;
+    let mut bearing_deg: Option<f64> = None;
+    let mut range_m: Option<f64> = None;
+    let mut kind = String::new();
+    let mut note = String::new();
+    let mut radius_m = 0.08_f64;
+    let mut low_obstacle = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(args.get(i).cloned().ok_or("--rover requires HOST[:7421]")?);
+            }
+            "--x" => {
+                i += 1;
+                x_m = Some(parse_f64_arg(args.get(i), "--x")?);
+            }
+            "--y" => {
+                i += 1;
+                y_m = Some(parse_f64_arg(args.get(i), "--y")?);
+            }
+            "--dx" => {
+                i += 1;
+                dx_m = Some(parse_f64_arg(args.get(i), "--dx")?);
+            }
+            "--dy" => {
+                i += 1;
+                dy_m = Some(parse_f64_arg(args.get(i), "--dy")?);
+            }
+            "--bearing" => {
+                i += 1;
+                bearing_deg = Some(parse_f64_arg(args.get(i), "--bearing")?);
+            }
+            "--range" => {
+                i += 1;
+                range_m = Some(parse_f64_arg(args.get(i), "--range")?);
+            }
+            "--kind" => {
+                i += 1;
+                kind = args.get(i).cloned().ok_or("--kind requires a value")?;
+            }
+            "--note" => {
+                i += 1;
+                note = args.get(i).cloned().ok_or("--note requires text")?;
+            }
+            "--radius" => {
+                i += 1;
+                radius_m = parse_f64_arg(args.get(i), "--radius")?;
+            }
+            "--low-obstacle" | "--low" => low_obstacle = true,
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: mouse landmarks [HOST[:7421]] [list | add NAME (--dx M --dy M | --bearing DEG --range M | --x M --y M) [--kind K] [--note TEXT] [--radius M] [--low-obstacle] | rm NAME | clear] [--json]"
+                );
+                return Ok(());
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!("unknown landmarks option: {flag}"));
+            }
+            pos => positionals.push(pos.to_owned()),
+        }
+        i += 1;
+    }
+
+    let is_action = |s: &str| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "list" | "add" | "pin" | "rm" | "remove" | "delete" | "clear"
+        )
+    };
+    let mut pos_iter = positionals.into_iter().peekable();
+    if rover.is_none()
+        && let Some(first) = pos_iter.peek()
+        && !is_action(first)
+    {
+        rover = pos_iter.next();
+    }
+    let rover_http = resolve_rover(rover)?;
+    let action = pos_iter
+        .next()
+        .unwrap_or_else(|| "list".to_owned())
+        .to_ascii_lowercase();
+
+    match action.as_str() {
+        "list" => {
+            let val = rover_get_json(&rover_http, "/landmarks", Duration::from_secs(3))?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+                );
+            } else {
+                print!("{}", format_landmarks_report(&val));
+            }
+        }
+        "add" | "pin" => {
+            let name = pos_iter.next().ok_or("landmarks add requires NAME")?;
+            let mut payload = json!({
+                "name": name,
+                "radius_m": radius_m,
+                "low_obstacle": low_obstacle,
+            });
+            if !kind.is_empty() {
+                payload["kind"] = json!(kind);
+            } else if low_obstacle {
+                payload["kind"] = json!("low_obstacle");
+            }
+            if !note.is_empty() {
+                payload["note"] = json!(note);
+            }
+            if let (Some(x), Some(y)) = (x_m, y_m) {
+                payload["x_m"] = json!(x);
+                payload["y_m"] = json!(y);
+            } else if let (Some(dx), Some(dy)) = (dx_m, dy_m) {
+                payload["dx_m"] = json!(dx);
+                payload["dy_m"] = json!(dy);
+            } else if let (Some(b), Some(r)) = (bearing_deg, range_m) {
+                payload["bearing_deg"] = json!(b);
+                payload["range_m"] = json!(r);
+            } else {
+                return Err(
+                    "landmarks add requires (--dx M --dy M), (--bearing DEG --range M), or (--x M --y M)"
+                        .to_owned(),
+                );
+            }
+            let (code, val) =
+                rover_post_json(&rover_http, "/landmarks", &payload, Duration::from_secs(3))?;
+            if code != 200 {
+                return Err(format!("landmarks add failed (HTTP {code}): {val}"));
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("Pinned: {}", format_landmark_line(&val["landmark"]));
+            }
+        }
+        "rm" | "remove" | "delete" => {
+            let name = pos_iter.next().ok_or("landmarks rm requires NAME")?;
+            let path = format!("/landmarks?name={}", url_encode_component(&name));
+            let (code, val) = rover_delete_json(&rover_http, &path, Duration::from_secs(3))?;
+            if code != 200 {
+                return Err(format!("landmarks rm failed (HTTP {code}): {val}"));
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+                );
+            } else {
+                let removed = val["removed"].as_u64().unwrap_or(0);
+                println!("Removed {removed} landmark(s) matching '{name}'.");
+            }
+        }
+        "clear" => {
+            let (code, val) =
+                rover_delete_json(&rover_http, "/landmarks?all=1", Duration::from_secs(3))?;
+            if code != 200 {
+                return Err(format!("landmarks clear failed (HTTP {code}): {val}"));
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+                );
+            } else {
+                let removed = val["removed"].as_u64().unwrap_or(0);
+                println!("Cleared {removed} landmark(s).");
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown landmarks action '{other}': expected list, add, rm, or clear"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Dispatch `forward:M`, `pivot:DEG`, `waypoint:DX,DY`, or `path:DX,DY;...` and optionally wait.
+pub fn execute_go(rover_http: &str, move_spec: &str, wait: bool) -> Result<Value, String> {
+    let (code, started) = rover_post_json(
+        rover_http,
+        "/step",
+        &json!({ "move": move_spec }),
+        Duration::from_secs(4),
+    )?;
+    if code != 202 && code != 200 {
+        let msg = started["error"]
+            .as_str()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| started.to_string());
+        return Err(format!("motion refused (HTTP {code}): {msg}"));
+    }
+    if !wait {
+        return Ok(started);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(24);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(120));
+        let st = rover_get_json(rover_http, "/status", Duration::from_secs(3))?;
+        if st["motion"]["mode"].as_str() == Some("idle") {
+            let map = rover_get_json(rover_http, "/map", Duration::from_secs(2)).ok();
+            return Ok(json!({
+                "ok": true,
+                "started": started,
+                "last_step": st["motion"]["last_step"],
+                "forward_clearance_m": st["motion"]["lidar"]["forward_clearance_m"],
+                "pose": map.as_ref().map(|m| &m["pose"]),
+            }));
+        }
+    }
+    Err("timed out waiting for move to settle (send `mouse stop` if needed)".to_owned())
+}
+
+pub fn format_go_result(v: &Value) -> String {
+    if let Some(ls) = v.get("last_step").filter(|x| x.is_object()) {
+        let mv = ls["move_spec"].as_str().unwrap_or("?");
+        let reason = ls["stop_reason"].as_str().unwrap_or("?");
+        let settled = ls["settled_at_rest"].as_bool().unwrap_or(false);
+        let dur = ls["duration_ms"].as_u64().unwrap_or(0);
+        let travel = ls["travel_cm"].as_f64().unwrap_or(0.0);
+        let gyro = ls["gyro_deg"].as_f64().unwrap_or(0.0);
+        let clr = v["forward_clearance_m"]
+            .as_f64()
+            .map_or("n/a".to_owned(), |c| format!("{c:.2}m"));
+        let pose_s = if let Some(p) = v.get("pose").filter(|p| p.is_object()) {
+            format!(
+                "  pose=({:+.2},{:+.2},{:.1}°)",
+                p["x_m"].as_f64().unwrap_or(0.0),
+                p["y_m"].as_f64().unwrap_or(0.0),
+                p["heading_deg"].as_f64().unwrap_or(0.0)
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "Done {mv}: reason={reason}  settled={settled}  dur={dur}ms  travel={travel:.1}cm  gyro={gyro:+.1}°  fwd_clr={clr}{pose_s}\n"
+        )
+    } else {
+        let mv = v["move"].as_str().unwrap_or("?");
+        let id = v["step_id"].as_u64().unwrap_or(0);
+        format!("Started step #{id}: {mv}\n")
+    }
+}
+
+/// `mouse go [HOST[:7421]] <forward:M|pivot:DEG|waypoint:DX,DY|path:DX,DY;...> [--no-wait] [--json]`
+pub fn run_go(args: &[String]) -> Result<(), String> {
+    let mut rover: Option<String> = None;
+    let mut move_spec: Option<String> = None;
+    let mut wait = true;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(args.get(i).cloned().ok_or("--rover requires HOST[:7421]")?);
+            }
+            "--no-wait" => wait = false,
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: mouse go [HOST[:7421]] <forward:M|pivot:DEG|waypoint:DX,DY|path:DX,DY;...> [--rover HOST] [--no-wait] [--json]"
+                );
+                return Ok(());
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown go option: {flag}")),
+            pos => {
+                let lower = pos.to_ascii_lowercase();
+                let looks_like_move = lower.starts_with("forward:")
+                    || lower.starts_with("fwd:")
+                    || lower.starts_with("pivot:")
+                    || lower.starts_with("turn:")
+                    || lower.starts_with("waypoint:")
+                    || lower.starts_with("wp:")
+                    || lower.starts_with("path:");
+                if looks_like_move && move_spec.is_none() {
+                    move_spec = Some(pos.to_owned());
+                } else if rover.is_none() {
+                    rover = Some(pos.to_owned());
+                } else if move_spec.is_none() {
+                    move_spec = Some(pos.to_owned());
+                } else {
+                    return Err(format!("unexpected go argument: {pos}"));
+                }
+            }
+        }
+        i += 1;
+    }
+    let spec = move_spec.ok_or(
+        "missing move spec (e.g. forward:0.15, pivot:45, waypoint:0.25,0.10, or path:0.22,0.09;0.42,0.00)",
+    )?;
+    let rover_http = resolve_rover(rover)?;
+    let result = execute_go(&rover_http, &spec, wait)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", format_go_result(&result));
+    }
+    Ok(())
+}
+
+/// `mouse stop [HOST[:7421]] [--rover HOST[:7421]] [--json]`
+pub fn run_stop(args: &[String]) -> Result<(), String> {
+    let (rover_opt, as_json) = parse_simple_rover_args(args, "stop")?;
+    let rover_http = resolve_rover(rover_opt)?;
+    let (code, val) = rover_post_json(&rover_http, "/stop", &json!({}), Duration::from_secs(2))?;
+    if code != 200 {
+        return Err(format!("stop failed (HTTP {code}): {val}"));
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("STOP acknowledged.");
+    }
+    Ok(())
+}
+
+/// `mouse tether [HOST[:7421]] [connected|disconnected|unknown] [--rover HOST] [--json]`
+pub fn run_tether(args: &[String]) -> Result<(), String> {
+    let mut rover: Option<String> = None;
+    let mut state: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(args.get(i).cloned().ok_or("--rover requires HOST[:7421]")?);
+            }
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: mouse tether [HOST[:7421]] [connected|disconnected|unknown] [--rover HOST] [--json]"
+                );
+                return Ok(());
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown tether option: {flag}")),
+            pos if matches!(pos, "connected" | "disconnected" | "unknown") && state.is_none() => {
+                state = Some(pos.to_owned());
+            }
+            pos if rover.is_none() => rover = Some(pos.to_owned()),
+            other => return Err(format!("unexpected tether argument: {other}")),
+        }
+        i += 1;
+    }
+    let rover_http = resolve_rover(rover)?;
+    if let Some(st) = state {
+        let (code, val) = rover_post_json(
+            &rover_http,
+            "/tether",
+            &json!({ "state": st }),
+            Duration::from_secs(3),
+        )?;
+        if code != 200 {
+            return Err(format!("tether update failed (HTTP {code}): {val}"));
+        }
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+            );
+        } else {
+            let p = &val["power"];
+            println!(
+                "Tether set to {} ({}) · charging_est={}",
+                p["tether_state"].as_str().unwrap_or(&st),
+                p["tether_source"].as_str().unwrap_or("operator"),
+                p["state"].as_str().unwrap_or("?"),
+            );
+        }
+    } else {
+        let status = rover_get_json(&rover_http, "/status", Duration::from_secs(3))?;
+        let p = &status["power"];
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "tether_state": p["tether_state"],
+                    "tether_source": p["tether_source"],
+                    "charging_estimate": p["state"],
+                    "v_volts": p["v_volts"],
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "Tether: {} ({}) · charging_est={} · {:.2}V",
+                p["tether_state"].as_str().unwrap_or("?"),
+                p["tether_source"].as_str().unwrap_or("?"),
+                p["state"].as_str().unwrap_or("?"),
+                p["v_volts"].as_f64().unwrap_or(0.0),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `mouse look [HOST[:7421]] [PAN TILT | center] [--speed N] [--acc N] [--save FILE.jpg] [--no-wait] [--json]`
+pub fn run_look(args: &[String]) -> Result<(), String> {
+    let mut rover: Option<String> = None;
+    let mut center = false;
+    let mut nums: Vec<f64> = Vec::new();
+    let mut speed: Option<u16> = None;
+    let mut acc: Option<u16> = None;
+    let mut save_path: Option<PathBuf> = None;
+    let mut wait = true;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(args.get(i).cloned().ok_or("--rover requires HOST[:7421]")?);
+            }
+            "--speed" => {
+                i += 1;
+                speed = Some(
+                    args.get(i)
+                        .ok_or("--speed requires integer")?
+                        .parse::<u16>()
+                        .map_err(|_| "invalid --speed")?,
+                );
+            }
+            "--acc" => {
+                i += 1;
+                acc = Some(
+                    args.get(i)
+                        .ok_or("--acc requires integer")?
+                        .parse::<u16>()
+                        .map_err(|_| "invalid --acc")?,
+                );
+            }
+            "--save" => {
+                i += 1;
+                save_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--save requires FILE.jpg")?,
+                ));
+            }
+            "--no-wait" => wait = false,
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: mouse look [HOST[:7421]] [PAN TILT | center] [--rover HOST] [--speed N] [--acc N] [--save FILE.jpg] [--no-wait] [--json]"
+                );
+                return Ok(());
+            }
+            "center" => center = true,
+            flag if flag.starts_with("--") => return Err(format!("unknown look option: {flag}")),
+            pos => {
+                if let Ok(v) = pos.parse::<f64>() {
+                    nums.push(v);
+                } else if rover.is_none() {
+                    rover = Some(pos.to_owned());
+                } else {
+                    return Err(format!("unexpected look argument: {pos}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let rover_http = resolve_rover(rover)?;
+    let mut gimbal_resp: Option<Value> = None;
+    if center || !nums.is_empty() {
+        let mut payload = if center {
+            json!({ "center": true })
+        } else if nums.len() == 2 {
+            json!({ "pan_deg": nums[0], "tilt_deg": nums[1] })
+        } else if nums.len() == 1 {
+            json!({ "pan_deg": nums[0], "tilt_deg": 0.0 })
+        } else {
+            return Err("look accepts `center`, `PAN`, or `PAN TILT`".to_owned());
+        };
+        if let Some(s) = speed {
+            payload["speed"] = json!(s);
+        }
+        if let Some(a) = acc {
+            payload["acc"] = json!(a);
+        }
+        let (code, val) =
+            rover_post_json(&rover_http, "/gimbal", &payload, Duration::from_secs(3))?;
+        if code != 200 {
+            return Err(format!("gimbal command failed (HTTP {code}): {val}"));
+        }
+        if wait && let Some(ms) = val["estimated_settle_ms"].as_u64() {
+            thread::sleep(Duration::from_millis(ms));
+        }
+        gimbal_resp = Some(val);
+    }
+
+    let mut saved_bytes: Option<usize> = None;
+    if let Some(ref path) = save_path {
+        let (_seq, jpeg) = fetch_rover_snapshot(&rover_http)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create directory {}: {e}", parent.display()))?;
+        }
+        fs::write(path, &jpeg).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        saved_bytes = Some(jpeg.len());
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "gimbal": gimbal_resp,
+                "saved_path": save_path.as_ref().map(|p| p.display().to_string()),
+                "saved_bytes": saved_bytes,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        if let Some(ref g) = gimbal_resp {
+            let pan = g["gimbal"]["pan_deg"].as_f64().unwrap_or(0.0);
+            let tilt = g["gimbal"]["tilt_deg"].as_f64().unwrap_or(0.0);
+            let settle = g["estimated_settle_ms"].as_u64().unwrap_or(0);
+            let wait_s = if wait {
+                format!(" (settled {settle}ms)")
+            } else {
+                format!(" (est settle {settle}ms)")
+            };
+            println!("Gimbal -> pan={pan:+.1}° tilt={tilt:+.1}°{wait_s}");
+        }
+        if let (Some(path), Some(nb)) = (&save_path, saved_bytes) {
+            println!("Saved snapshot ({nb} bytes) -> {}", path.display());
+        } else if gimbal_resp.is_none() {
+            let status = rover_get_json(&rover_http, "/status", Duration::from_secs(3))?;
+            let g = &status["motion"]["gimbal"];
+            println!(
+                "Gimbal: pan={:+.1}° tilt={:+.1}° (pass PAN [TILT], center, or --save FILE.jpg)",
+                g["pan_deg"].as_f64().unwrap_or(0.0),
+                g["tilt_deg"].as_f64().unwrap_or(0.0),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse_simple_rover_args(args: &[String], cmd: &str) -> Result<(Option<String>, bool), String> {
+    let mut rover: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(args.get(i).cloned().ok_or("--rover requires HOST[:7421]")?);
+            }
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!("Usage: mouse {cmd} [HOST[:7421]] [--rover HOST[:7421]] [--json]");
+                std::process::exit(0);
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown {cmd} option: {flag}")),
+            pos if rover.is_none() => rover = Some(pos.to_owned()),
+            other => return Err(format!("unexpected {cmd} argument: {other}")),
+        }
+        i += 1;
+    }
+    Ok((rover, as_json))
+}
+
+fn parse_f64_arg(arg: Option<&String>, flag: &str) -> Result<f64, String> {
+    let raw = arg.ok_or_else(|| format!("{flag} requires a number"))?;
+    let val: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid number for {flag}: {raw}"))?;
+    if !val.is_finite() {
+        return Err(format!("{flag} must be finite"));
+    }
+    Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_sectors_map_viewpoints_and_landmarks() {
+        let sec = json!({
+            "scan_age_ms": 42,
+            "forward_clearance_m": 0.61,
+            "sectors": [
+                {"bearing_deg": 0, "min_m": 0.61, "median_m": 0.65, "hits": 14, "masked": false},
+                {"bearing_deg": 180, "hits": 0, "masked": true}
+            ]
+        });
+        let s = format_sectors_report(&sec);
+        assert!(s.contains("fwd_clr=0.61 m"));
+        assert!(s.contains("[rear gimbal mask]"));
+
+        let map = json!({
+            "revision": 12,
+            "stationary": true,
+            "pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0},
+            "known_free_m2": 1.25,
+            "known_occupied_m2": 0.15,
+            "frontier_cells": 24,
+            "trail": [{"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0}],
+            "landmarks": [{
+                "id": 1, "name": "ldrobot_box", "kind": "low_obstacle",
+                "x_m": 0.0, "y_m": 0.25, "radius_m": 0.08, "low_obstacle": true,
+                "note": "below lidar", "updated_unix_s": 1_700_000_000
+            }],
+            "grid": {
+                "cols": 5, "rows": 5, "cell_m": 0.10, "min_x_m": -0.25, "min_y_m": -0.25,
+                "cells": "#####....##...##...######"
+            }
+        });
+        let m = format_map_report(&map, true);
+        assert!(m.contains("[LOW-OBSTACLE KEEP-OUT]"));
+        assert!(m.contains("ASCII Map"));
+        assert!(m.contains('M'));
+
+        let vps = json!({
+            "revision": 12,
+            "policy": "geometry",
+            "pose": {"x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0},
+            "viewpoints": [{
+                "id": "A", "kind": "Frontier", "bearing_deg": 25.0,
+                "travel_m": 0.45, "turn_deg": 20.0, "predicted_unknown_m2": 1.8, "score": 3.4,
+                "path_local": [{"dx_m": 0.22, "dy_m": 0.09}, {"dx_m": 0.42, "dy_m": 0.0}]
+            }]
+        });
+        let vp_str = format_viewpoints_report(&vps);
+        assert!(vp_str.contains("path:+0.22,+0.09;+0.42,+0.00"));
+    }
+
+    #[test]
+    fn url_encodes_landmark_names() {
+        assert_eq!(url_encode_component("ldrobot box"), "ldrobot%20box");
+        assert_eq!(url_encode_component("nuka_cola-1.0"), "nuka_cola-1.0");
+    }
+}

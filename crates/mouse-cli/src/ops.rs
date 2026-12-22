@@ -8,6 +8,10 @@ use std::io::{self, BufRead, Write};
 use std::thread;
 use std::time::Duration;
 
+use crate::rover_cmd::{
+    execute_go, format_go_result, format_landmark_line, format_landmarks_report, format_map_report,
+    format_sectors_report, format_viewpoints_report, rover_delete_json, url_encode_component,
+};
 use mouse_sim::occupancy::Pose;
 use mouse_vlm::{
     VlmAdvisorRequest, VlmFrame,
@@ -274,6 +278,19 @@ pub fn run_status(args: &[String]) -> Result<(), String> {
         );
     } else {
         print!("{}", format_status_report(&rover_http, &val));
+        if let Ok(m) = rover_get_json(&rover_http, "/map", Duration::from_secs(2))
+            && m["ok"].as_bool() == Some(true)
+        {
+            let x = m["pose"]["x_m"].as_f64().unwrap_or(0.0);
+            let y = m["pose"]["y_m"].as_f64().unwrap_or(0.0);
+            let hdg = m["pose"]["heading_deg"].as_f64().unwrap_or(0.0);
+            let free = m["known_free_m2"].as_f64().unwrap_or(0.0);
+            let rev = m["revision"].as_u64().unwrap_or(0);
+            let lms = m["landmarks"].as_array().map_or(0, Vec::len);
+            println!(
+                "  Map:     pose=({x:+.2}m, {y:+.2}m, {hdg:.1}°)  free={free:.2}m²  rev={rev}  landmarks={lms}"
+            );
+        }
     }
     Ok(())
 }
@@ -566,10 +583,18 @@ pub fn run_attach(args: &[String]) -> Result<(), String> {
             println!(
                 "Commands:
   /status                              Refresh live rover vitals & telemetry
+  /sectors                             Show 360° 15°-bin LiDAR clearances
+  /map [--ascii]                       Show Pi live SLAM pose, coverage & landmarks
+  /viewpoints [geometry|nearest]       Show ranked frontier viewpoints & paths
+  /landmarks                           List pinned semantic & low-obstacle landmarks
+  /pin NAME DX DY [--low]              Pin rover-local landmark (+DX fwd, +DY right)
+  /unpin NAME                          Remove a pinned landmark
+  /go <forward:M|pivot:DEG|waypoint:DX,DY|path:DX,DY;...>
+                                       Execute bounded move/path and wait for rest
   /logs [N]                            Show last N daemon log lines (default 20)
   /power [N]                           Show last N power events (default 15)
   /chat [N]                            Show last N saved VLM chat turns (default 10)
-  /look PAN TILT                       Move gimbal to (pan_deg, tilt_deg)
+  /look PAN TILT                       Move gimbal (waits calibrated settle time)
   /center                              Center gimbal to (0°, 0°)
   /tether connected|disconnected|unknown
                                        Set physical charger tether state
@@ -578,6 +603,106 @@ pub fn run_attach(args: &[String]) -> Result<(), String> {
   /quit                                Detach
   <any text>                           Capture current view + vitals and ask VLM"
             );
+            continue;
+        }
+        if line == "/sectors" {
+            match rover_get_json(&rover_http, "/lidar/sectors", Duration::from_secs(3)) {
+                Ok(v) => print!("{}", format_sectors_report(&v)),
+                Err(e) => eprintln!("error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/map") {
+            let ascii = rest.trim() == "--ascii" || rest.trim() == "ascii";
+            let path = if ascii { "/map?cells=1" } else { "/map" };
+            match rover_get_json(&rover_http, path, Duration::from_secs(4)) {
+                Ok(v) => print!("{}", format_map_report(&v, ascii)),
+                Err(e) => eprintln!("error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/viewpoints") {
+            let policy = if rest.trim().eq_ignore_ascii_case("nearest") {
+                "nearest"
+            } else {
+                "geometry"
+            };
+            match rover_get_json(
+                &rover_http,
+                &format!("/viewpoints?policy={policy}"),
+                Duration::from_secs(4),
+            ) {
+                Ok(v) => print!("{}", format_viewpoints_report(&v)),
+                Err(e) => eprintln!("error: {e}"),
+            }
+            continue;
+        }
+        if line == "/landmarks" {
+            match rover_get_json(&rover_http, "/landmarks", Duration::from_secs(3)) {
+                Ok(v) => print!("{}", format_landmarks_report(&v)),
+                Err(e) => eprintln!("error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/pin") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() < 3 {
+                eprintln!("usage: /pin NAME DX_M DY_M [--low]");
+                continue;
+            }
+            let (Ok(dx), Ok(dy)) = (parts[1].parse::<f64>(), parts[2].parse::<f64>()) else {
+                eprintln!("usage: /pin NAME DX_M DY_M [--low]");
+                continue;
+            };
+            let low = parts[3..]
+                .iter()
+                .any(|&p| p == "--low" || p == "--low-obstacle");
+            let payload = json!({
+                "name": parts[0],
+                "dx_m": dx,
+                "dy_m": dy,
+                "kind": if low { "low_obstacle" } else { "landmark" },
+                "low_obstacle": low,
+            });
+            match rover_post_json(&rover_http, "/landmarks", &payload, Duration::from_secs(3)) {
+                Ok((200, v)) => println!("Pinned: {}", format_landmark_line(&v["landmark"])),
+                Ok((code, v)) => eprintln!("pin error (HTTP {code}): {v}"),
+                Err(e) => eprintln!("error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/unpin") {
+            let name = rest.trim();
+            if name.is_empty() {
+                eprintln!("usage: /unpin NAME");
+                continue;
+            }
+            match rover_delete_json(
+                &rover_http,
+                &format!("/landmarks?name={}", url_encode_component(name)),
+                Duration::from_secs(3),
+            ) {
+                Ok((200, v)) => {
+                    println!(
+                        "Removed {} landmark(s).",
+                        v["removed"].as_u64().unwrap_or(0)
+                    );
+                }
+                Ok((code, v)) => eprintln!("unpin error (HTTP {code}): {v}"),
+                Err(e) => eprintln!("error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/go") {
+            let spec = rest.trim();
+            if spec.is_empty() {
+                eprintln!("usage: /go <forward:M|pivot:DEG|waypoint:DX,DY|path:DX,DY;...>");
+                continue;
+            }
+            match execute_go(&rover_http, spec, true) {
+                Ok(v) => print!("{}", format_go_result(&v)),
+                Err(e) => eprintln!("error: {e}"),
+            }
             continue;
         }
         if line == "/status" {
@@ -615,7 +740,14 @@ pub fn run_attach(args: &[String]) -> Result<(), String> {
                 &json!({"center": true}),
                 Duration::from_secs(3),
             ) {
-                Ok((200, _)) => println!("Gimbal centered."),
+                Ok((200, v)) => {
+                    if let Some(ms) = v["estimated_settle_ms"].as_u64() {
+                        thread::sleep(Duration::from_millis(ms));
+                        println!("Gimbal centered (settled {ms}ms).");
+                    } else {
+                        println!("Gimbal centered.");
+                    }
+                }
                 Ok((code, v)) => eprintln!("gimbal error (HTTP {code}): {v}"),
                 Err(e) => eprintln!("error: {e}"),
             }
@@ -636,7 +768,17 @@ pub fn run_attach(args: &[String]) -> Result<(), String> {
                 &json!({"pan_deg": nums[0], "tilt_deg": nums[1]}),
                 Duration::from_secs(3),
             ) {
-                Ok((200, _)) => println!("Gimbal -> pan={:+.1}° tilt={:+.1}°", nums[0], nums[1]),
+                Ok((200, v)) => {
+                    if let Some(ms) = v["estimated_settle_ms"].as_u64() {
+                        thread::sleep(Duration::from_millis(ms));
+                        println!(
+                            "Gimbal -> pan={:+.1}° tilt={:+.1}° (settled {ms}ms)",
+                            nums[0], nums[1]
+                        );
+                    } else {
+                        println!("Gimbal -> pan={:+.1}° tilt={:+.1}°", nums[0], nums[1]);
+                    }
+                }
                 Ok((code, v)) => eprintln!("gimbal error (HTTP {code}): {v}"),
                 Err(e) => eprintln!("error: {e}"),
             }
