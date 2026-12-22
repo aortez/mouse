@@ -406,6 +406,110 @@ pub fn fetch_rover_clearance(rover_http: &str) -> Option<f64> {
     v["lidar"]["forward_clearance_m"].as_f64()
 }
 
+/// Perform a lightweight `GET` against a `moused` HTTP endpoint and decode JSON.
+pub fn rover_get_json(rover_http: &str, path: &str, timeout: Duration) -> Result<Value, String> {
+    let url = parse_http_url(rover_http)?;
+    let resp = http_exchange(
+        &url.host_port,
+        &url.host_header,
+        "GET",
+        path,
+        None,
+        None,
+        None,
+        timeout,
+    )?;
+    if resp.status != 200 {
+        let preview = String::from_utf8_lossy(&resp.body);
+        return Err(format!(
+            "rover GET {path} returned HTTP {}: {}",
+            resp.status,
+            preview.trim()
+        ));
+    }
+    serde_json::from_slice(&resp.body)
+        .map_err(|e| format!("invalid JSON from rover GET {path}: {e}"))
+}
+
+/// Perform a lightweight `POST` with a JSON body against a `moused` HTTP endpoint.
+pub fn rover_post_json(
+    rover_http: &str,
+    path: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<(u16, Value), String> {
+    let url = parse_http_url(rover_http)?;
+    let bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    let resp = http_exchange(
+        &url.host_port,
+        &url.host_header,
+        "POST",
+        path,
+        None,
+        None,
+        Some(&bytes),
+        timeout,
+    )?;
+    let val = serde_json::from_slice(&resp.body).unwrap_or_else(|_| {
+        serde_json::json!({
+            "raw": String::from_utf8_lossy(&resp.body).trim().to_owned()
+        })
+    });
+    Ok((resp.status, val))
+}
+
+/// Record a completed VLM Q&A turn on the rover via `POST /chat` (best-effort audit log).
+pub fn post_rover_chat(
+    rover_http: &str,
+    source: &str,
+    mission: &str,
+    vitals: Option<&VlmVitals>,
+    decision: &VlmDecision,
+) -> Result<(), String> {
+    let url = parse_http_url(rover_http)?;
+    let vitals_json = vitals.map(|v| {
+        serde_json::json!({
+            "battery_v": v.battery_v,
+            "charging_estimate": v.power_state,
+            "tether_state": v.tether_state,
+            "tether_source": v.tether_source,
+            "battery_level": v.battery_level,
+            "bus_load_w": v.power_w,
+            "gimbal_pan_deg": v.gimbal_pan_deg,
+            "gimbal_tilt_deg": v.gimbal_tilt_deg,
+            "cpu_temp_c": v.cpu_temp_c,
+        })
+    });
+    let payload = serde_json::json!({
+        "source": source,
+        "model": decision.model,
+        "mission": mission,
+        "answer": decision.answer,
+        "scene_summary": decision.scene_summary,
+        "landmarks": decision.landmarks,
+        "suggested_bearing_deg": decision.suggested_bearing_deg,
+        "reason": decision.reason,
+        "confidence": decision.confidence,
+        "latency_ms": decision.latency_ms,
+        "vitals": vitals_json,
+    });
+    let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let resp = http_exchange(
+        &url.host_port,
+        &url.host_header,
+        "POST",
+        "/chat",
+        None,
+        None,
+        Some(&body),
+        Duration::from_secs(2),
+    )?;
+    if resp.status != 200 {
+        return Err(format!("rover /chat returned HTTP {}", resp.status));
+    }
+    Ok(())
+}
+
 fn post_rover_gimbal(rover_http: &str, body: Value) -> Result<(), String> {
     let url = parse_http_url(rover_http)?;
     let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;

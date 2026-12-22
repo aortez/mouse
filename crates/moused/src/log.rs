@@ -5,9 +5,75 @@
 //! be logged here; this channel is reserved for startup/shutdown, discrete state
 //! transitions, rate-limited faults, and the periodic status heartbeat.
 
+use serde::Serialize;
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_RETAINED_LOGS: usize = 500;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LogEntry {
+    pub seq: u64,
+    pub unix_s: u64,
+    pub level: String,
+    pub subsystem: String,
+    pub message: String,
+}
+
+#[derive(Default)]
+struct LogRing {
+    next_seq: u64,
+    entries: VecDeque<LogEntry>,
+}
+
+static LOG_RING: OnceLock<Mutex<LogRing>> = OnceLock::new();
+
+fn log_ring() -> &'static Mutex<LogRing> {
+    LOG_RING.get_or_init(|| Mutex::new(LogRing::default()))
+}
+
+fn push_ring(level: LogLevel, subsystem: &str, msg: &str) {
+    let unix_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Ok(mut ring) = log_ring().lock() {
+        ring.next_seq += 1;
+        let seq = ring.next_seq;
+        if ring.entries.len() >= MAX_RETAINED_LOGS {
+            ring.entries.pop_front();
+        }
+        ring.entries.push_back(LogEntry {
+            seq,
+            unix_s,
+            level: level.as_str().to_owned(),
+            subsystem: subsystem.to_owned(),
+            message: msg.to_owned(),
+        });
+    }
+}
+
+/// Return recent in-memory daemon log entries, optionally filtered to `seq > since_seq`
+/// and capped to the newest `limit` entries.
+pub fn recent_entries(since_seq: Option<u64>, limit: usize) -> Vec<LogEntry> {
+    let cap = limit.clamp(1, MAX_RETAINED_LOGS);
+    let Ok(ring) = log_ring().lock() else {
+        return Vec::new();
+    };
+    let filtered: Vec<LogEntry> = ring
+        .entries
+        .iter()
+        .filter(|e| since_seq.is_none_or(|s| e.seq > s))
+        .cloned()
+        .collect();
+    if filtered.len() > cap {
+        filtered[filtered.len() - cap..].to_vec()
+    } else {
+        filtered
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -100,6 +166,7 @@ pub fn log(level: LogLevel, subsystem: &str, msg: &str) {
     if !enabled(level) {
         return;
     }
+    push_ring(level, subsystem, msg);
     let sd = USE_SD_PREFIX.load(Ordering::Relaxed) != 0;
     let line = format_line(level, subsystem, msg, sd);
     let mut stderr = io::stderr().lock();

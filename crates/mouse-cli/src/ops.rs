@@ -1,0 +1,717 @@
+//! Operational robot CLI commands: `mouse status`, `mouse logs`, and `mouse attach`.
+//!
+//! Communicates directly with a running `moused` HTTP endpoint (`HOST:7421`) so operators
+//! can inspect live telemetry, tail daemon/power/chat logs, control gimbal/tether state,
+//! and chat with Mouse via an OpenAI-compatible VLM without manual SSH boilerplate.
+
+use std::io::{self, BufRead, Write};
+use std::thread;
+use std::time::Duration;
+
+use mouse_sim::occupancy::Pose;
+use mouse_vlm::{
+    VlmAdvisorRequest, VlmFrame,
+    client::{
+        DEFAULT_PANORAMA_VIEWS, VlmEndpoint, capture_gimbal_panorama, fetch_rover_clearance,
+        fetch_rover_snapshot, fetch_rover_vitals, post_rover_chat, request_advice, rover_get_json,
+        rover_post_json,
+    },
+};
+use serde_json::{Value, json};
+
+const DEFAULT_ROVER_PORT: u16 = 7421;
+
+/// Normalize a user-supplied rover address (`host`, `host:7421`, or `http://host:7421`)
+/// into a clean `http://host:port` base URL.
+pub fn normalize_rover_http(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("rover address is empty".to_owned());
+    }
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let scheme = if trimmed.starts_with("https://") {
+        "https://"
+    } else {
+        "http://"
+    };
+    let host_part = without_scheme.split('/').next().unwrap_or(without_scheme);
+    if host_part.is_empty() {
+        return Err(format!("invalid rover address: {raw}"));
+    }
+    // Append default moused HTTP port if none was given (handling bracketed IPv6).
+    let has_port = if let Some(rest) = host_part.strip_prefix('[') {
+        rest.contains("]:")
+    } else {
+        host_part.contains(':')
+    };
+    if has_port {
+        Ok(format!("{scheme}{host_part}"))
+    } else {
+        Ok(format!("{scheme}{host_part}:{DEFAULT_ROVER_PORT}"))
+    }
+}
+
+fn resolve_rover(explicit: Option<String>) -> Result<String, String> {
+    let raw = explicit
+        .or_else(|| std::env::var("MOUSE_ROVER").ok())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            "missing rover address: pass --rover HOST[:7421] (or set MOUSE_ROVER)".to_owned()
+        })?;
+    normalize_rover_http(&raw)
+}
+
+/// Format a Unix epoch second as `YYYY-MM-DD HH:MM:SSZ` (pure std, no external deps).
+pub fn format_unix_utc(unix_s: u64) -> String {
+    let secs = unix_s % 86_400;
+    let days = (unix_s / 86_400) as i64;
+    let h = secs / 3_600;
+    let m = (secs % 3_600) / 60;
+    let s = secs % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    format!("{yr:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}Z")
+}
+
+fn format_uptime(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let d = total / 86_400;
+    let h = (total % 86_400) / 3_600;
+    let m = (total % 3_600) / 60;
+    let s = total % 60;
+    if d > 0 {
+        format!("{d}d{h:02}h{m:02}m")
+    } else if h > 0 {
+        format!("{h}h{m:02}m")
+    } else if m > 0 {
+        format!("{m}m{s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+pub fn format_status_report(rover: &str, v: &Value) -> String {
+    let mut out = String::new();
+    let up = v["uptime_s"].as_f64().map_or("?".into(), format_uptime);
+    let src = v["source"].as_str().unwrap_or("?");
+    let clients = v["clients"].as_u64().unwrap_or(0);
+    let ver = v["version"].as_u64().unwrap_or(0);
+    out.push_str(&format!(
+        "Mouse @ {rover}  (v{ver}, source={src}, up={up}, clients={clients})\n"
+    ));
+
+    let p = &v["power"];
+    let samples = p["samples"].as_u64().unwrap_or(0);
+    if samples > 0 {
+        let volts = p["v_volts"].as_f64().unwrap_or(0.0);
+        let ema = p["ema_v"].as_f64().unwrap_or(volts);
+        let dv_dt = p["dv_dt_v_per_min"].as_f64().unwrap_or(0.0);
+        let level = p["level"].as_str().unwrap_or("?");
+        let chg = p["state"].as_str().unwrap_or("?");
+        let tether = p["tether_state"].as_str().unwrap_or("?");
+        let tsrc = p["tether_source"].as_str().unwrap_or("?");
+        out.push_str(&format!(
+            "  Power:   {volts:.2}V (ema {ema:.2}V, {dv_dt:+.3} V/min)  level={level}  charging_est={chg}  tether={tether} ({tsrc})\n"
+        ));
+        let cur = v["esp32"]["current_a"].as_f64();
+        let w = v["esp32"]["power_w"].as_f64();
+        let dur = p["cycle_duration_s"].as_u64().unwrap_or(0);
+        let start_v = p["cycle_start_v"].as_f64().unwrap_or(volts);
+        let wh = p["cycle_wh"].as_f64().unwrap_or(0.0);
+        let load_str = match (cur, w) {
+            (Some(a), Some(pw)) => format!("{a:.2}A / {pw:.2}W"),
+            _ => "n/a".to_owned(),
+        };
+        out.push_str(&format!(
+            "  Load:    {load_str}  cycle={} ({start_v:.2}V -> {volts:.2}V, {wh:.2}Wh)\n",
+            format_uptime(dur as f64)
+        ));
+    } else {
+        out.push_str("  Power:   waiting for telemetry\n");
+    }
+
+    let scans = v["scans_total"].as_u64().unwrap_or(0);
+    let crc = v["crc_errors_total"].as_u64().unwrap_or(0);
+    let tel = v["telemetry_total"].as_u64().unwrap_or(0);
+    let esp = &v["esp32"];
+    let fw = esp["fw"]
+        .as_u64()
+        .map_or("stock".to_owned(), |n| format!("v{n}"));
+    let dt = esp["ctrl_max_dt_us"]
+        .as_u64()
+        .map_or(String::new(), |d| format!("  dt={d}us"));
+    let miss = esp["ctrl_missed_deadlines"]
+        .as_u64()
+        .map_or(String::new(), |m| format!("(miss={m})"));
+    let esp_ms = esp["esp32_ms"]
+        .as_u64()
+        .map_or(String::new(), |ms| format!("  esp_ms={ms}"));
+    let esp_seq = esp["esp32_seq"]
+        .as_u64()
+        .map_or(String::new(), |sq| format!(" seq={sq}"));
+    out.push_str(&format!(
+        "  Sensors: scans={scans} (crc={crc})  tel={tel}  esp32={fw}{dt}{miss}{esp_ms}{esp_seq}\n"
+    ));
+
+    let mot = &v["motion"];
+    let mode = mot["mode"].as_str().unwrap_or("?");
+    let enabled = mot["motion_enabled"].as_bool().unwrap_or(false);
+    let pan = mot["gimbal"]["pan_deg"].as_f64().unwrap_or(0.0);
+    let tilt = mot["gimbal"]["tilt_deg"].as_f64().unwrap_or(0.0);
+    let clr = mot["lidar"]["forward_clearance_m"]
+        .as_f64()
+        .map_or("n/a".to_owned(), |c| format!("{c:.2}m"));
+    out.push_str(&format!(
+        "  Motion:  mode={mode}  enabled={enabled}  gimbal=(pan={pan:+.1}°, tilt={tilt:+.1}°)  fwd_clr={clr}\n"
+    ));
+
+    let host = &v["host"];
+    if host.is_object() {
+        let cpu = host["cpu_usage_pct"].as_f64().unwrap_or(0.0);
+        let mem_used = host["mem_used_mib"].as_f64().unwrap_or(0.0);
+        let mem_tot = host["mem_total_mib"].as_f64().unwrap_or(0.0);
+        let temp = host["cpu_temp_c"]
+            .as_f64()
+            .map_or("n/a".to_owned(), |t| format!("{t:.1}C"));
+        let wifi = host["wifi"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .map(|w| {
+                format!(
+                    "{} {:.0}dBm",
+                    w["iface"].as_str().unwrap_or("wifi"),
+                    w["signal_dbm"].as_f64().unwrap_or(0.0)
+                )
+            })
+            .unwrap_or_else(|| "n/a".to_owned());
+        out.push_str(&format!(
+            "  Host:    cpu={cpu:.1}%  ram={mem_used:.0}/{mem_tot:.0}MiB  temp={temp}  wifi={wifi}\n"
+        ));
+    }
+
+    if let Some(events) = v["recent_power_events"].as_array()
+        && !events.is_empty()
+    {
+        out.push_str("  Recent power events:\n");
+        for ev in events.iter().rev().take(5) {
+            let ts = ev["unix_s"].as_u64().map_or("?".into(), format_unix_utc);
+            let kind = ev["kind"].as_str().unwrap_or("?");
+            let detail = ev["detail"].as_str().unwrap_or("");
+            out.push_str(&format!("    {ts}  {kind}: {detail}\n"));
+        }
+    }
+    out
+}
+
+pub fn run_status(args: &[String]) -> Result<(), String> {
+    let mut rover: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(
+                    args.get(i)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .ok_or("--rover requires HOST[:7421]")?,
+                );
+            }
+            "--json" => as_json = true,
+            other if !other.starts_with('-') && rover.is_none() => rover = Some(other.to_owned()),
+            other => return Err(format!("unknown status option: {other}")),
+        }
+        i += 1;
+    }
+
+    let rover_http = resolve_rover(rover)?;
+    let val = rover_get_json(&rover_http, "/status", Duration::from_secs(3))?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", format_status_report(&rover_http, &val));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogKind {
+    Daemon,
+    Power,
+    Chat,
+}
+
+impl LogKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Daemon => "daemon",
+            Self::Power => "power",
+            Self::Chat => "chat",
+        }
+    }
+}
+
+fn format_log_entry(kind: LogKind, entry: &Value) -> String {
+    let seq = entry["seq"].as_u64().unwrap_or(0);
+    let ts = entry["unix_s"].as_u64().map_or("?".into(), format_unix_utc);
+    match kind {
+        LogKind::Daemon => {
+            let lvl = entry["level"].as_str().unwrap_or("info").to_uppercase();
+            let sub = entry["subsystem"].as_str().unwrap_or("?");
+            let msg = entry["message"].as_str().unwrap_or("");
+            format!("{ts} #{seq} [{lvl}][{sub}] {msg}")
+        }
+        LogKind::Power => {
+            let k = entry["kind"].as_str().unwrap_or("?");
+            let v = entry["v_volts"].as_f64().unwrap_or(0.0);
+            let detail = entry["detail"].as_str().unwrap_or("");
+            format!("{ts} #{seq} {k:<17} {v:.2}V  {detail}")
+        }
+        LogKind::Chat => {
+            let src = entry["source"].as_str().unwrap_or("?");
+            let model = entry["model"].as_str().unwrap_or("?");
+            let ms = entry["latency_ms"]
+                .as_u64()
+                .map_or(String::new(), |m| format!(", {m} ms"));
+            let q = entry["mission"].as_str().unwrap_or("");
+            let ans = entry["answer"].as_str();
+            let scene = entry["scene_summary"].as_str();
+            let mut s = format!("{ts} #{seq} [{src}] ({model}{ms})\n  Q: {q}");
+            if let Some(a) = ans {
+                s.push_str(&format!("\n  A: {a}"));
+            }
+            if let Some(sc) = scene
+                && !sc.is_empty()
+                && ans != Some(sc)
+            {
+                s.push_str(&format!("\n  Scene: {sc}"));
+            }
+            if let Some(b) = entry["suggested_bearing_deg"].as_f64() {
+                s.push_str(&format!("\n  Bearing: {b:+.0}°"));
+            }
+            s
+        }
+    }
+}
+
+fn fetch_and_print_logs(
+    rover_http: &str,
+    kind: LogKind,
+    limit: usize,
+    since: Option<u64>,
+    as_json: bool,
+) -> Result<Option<u64>, String> {
+    let mut path = format!("/logs?kind={}&limit={limit}", kind.as_str());
+    if let Some(seq) = since {
+        path.push_str(&format!("&since={seq}"));
+    }
+    let val = rover_get_json(rover_http, &path, Duration::from_secs(3))?;
+    let entries = val["entries"].as_array().cloned().unwrap_or_default();
+    let mut max_seq = since;
+    for entry in &entries {
+        if let Some(s) = entry["seq"].as_u64() {
+            max_seq = Some(max_seq.map_or(s, |prev| prev.max(s)));
+        }
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string(entry).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("{}", format_log_entry(kind, entry));
+        }
+    }
+    if entries.is_empty() && since.is_none() && !as_json {
+        println!("(no {} entries recorded yet)", kind.as_str());
+    }
+    Ok(max_seq)
+}
+
+pub fn run_logs(args: &[String]) -> Result<(), String> {
+    let mut rover: Option<String> = None;
+    let mut kind = LogKind::Daemon;
+    let mut limit = 30usize;
+    let mut follow = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(
+                    args.get(i)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .ok_or("--rover requires HOST[:7421]")?,
+                );
+            }
+            "--daemon" => kind = LogKind::Daemon,
+            "--power" => kind = LogKind::Power,
+            "--chat" => kind = LogKind::Chat,
+            "--follow" | "-f" => follow = true,
+            "--json" => as_json = true,
+            "--lines" | "-n" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--lines requires a positive integer")?;
+                limit = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or("--lines requires a positive integer")?;
+            }
+            other if !other.starts_with('-') && rover.is_none() => rover = Some(other.to_owned()),
+            other => return Err(format!("unknown logs option: {other}")),
+        }
+        i += 1;
+    }
+
+    let rover_http = resolve_rover(rover)?;
+    let mut cursor = fetch_and_print_logs(&rover_http, kind, limit, None, as_json)?;
+    if follow {
+        loop {
+            thread::sleep(Duration::from_millis(500));
+            match fetch_and_print_logs(&rover_http, kind, 100, cursor, as_json) {
+                Ok(next) => cursor = next,
+                Err(err) => {
+                    eprintln!("[logs] poll warning: {err}");
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ask_attach_vlm(
+    rover_http: &str,
+    endpoint: &VlmEndpoint,
+    mission: &str,
+    panorama: bool,
+) -> Result<(), String> {
+    let clr = fetch_rover_clearance(rover_http);
+    let vitals = fetch_rover_vitals(rover_http);
+    let frames = if panorama {
+        println!("Sweeping gimbal (-60° / 0° / +60°) & querying VLM...");
+        capture_gimbal_panorama(rover_http, &DEFAULT_PANORAMA_VIEWS)?
+    } else {
+        let (_, bytes) = fetch_rover_snapshot(rover_http)?;
+        vec![VlmFrame {
+            label: "current".to_owned(),
+            pan_deg: vitals
+                .as_ref()
+                .and_then(|v| v.gimbal_pan_deg)
+                .unwrap_or(0.0),
+            tilt_deg: vitals
+                .as_ref()
+                .and_then(|v| v.gimbal_tilt_deg)
+                .unwrap_or(0.0),
+            jpeg_bytes: bytes,
+        }]
+    };
+    let req = VlmAdvisorRequest {
+        map_revision: 0,
+        mission: mission.to_owned(),
+        pose: Pose::default(),
+        forward_clearance_m: clr,
+        vitals: vitals.clone(),
+        candidates: Vec::new(),
+        frames,
+    };
+    let dec = request_advice(endpoint, &req)?;
+    let _ = post_rover_chat(rover_http, "attach", mission, vitals.as_ref(), &dec);
+
+    println!(
+        "\n[{} · {} ms · {:.0}%]",
+        dec.model,
+        dec.latency_ms,
+        dec.confidence * 100.0
+    );
+    if let Some(ans) = &dec.answer {
+        println!("  Answer:    {ans}");
+    }
+    println!("  Scene:     {}", dec.scene_summary);
+    if !dec.landmarks.is_empty() {
+        println!("  Landmarks: {}", dec.landmarks.join(", "));
+    }
+    if let Some(b) = dec.suggested_bearing_deg {
+        println!("  Bearing:   {b:+.0}°");
+    }
+    if !dec.reason.is_empty() {
+        println!("  Reason:    {}", dec.reason);
+    }
+    println!();
+    Ok(())
+}
+
+pub fn run_attach(args: &[String]) -> Result<(), String> {
+    let mut rover: Option<String> = None;
+    let mut vlm_url = std::env::var("MOUSE_VLM_URL").ok();
+    let mut vlm_model = std::env::var("MOUSE_VLM_MODEL").ok();
+    let mut api_key = std::env::var("MOUSE_VLM_API_KEY").ok();
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next_val = |idx: &mut usize| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        match flag {
+            "--rover" => rover = Some(next_val(&mut i)?),
+            "--vlm-url" => vlm_url = Some(next_val(&mut i)?),
+            "--vlm-model" => vlm_model = Some(next_val(&mut i)?),
+            "--api-key" => api_key = Some(next_val(&mut i)?),
+            other if !other.starts_with('-') && rover.is_none() => rover = Some(other.to_owned()),
+            other => return Err(format!("unknown attach option: {other}")),
+        }
+        i += 1;
+    }
+
+    let rover_http = resolve_rover(rover)?;
+    let endpoint = vlm_url
+        .filter(|s| !s.trim().is_empty())
+        .map(|base_url| VlmEndpoint {
+            base_url,
+            model: vlm_model.filter(|s| !s.trim().is_empty()),
+            api_key: api_key.filter(|s| !s.trim().is_empty()),
+            session_id: std::env::var("MOUSE_VLM_SESSION_ID").ok(),
+        });
+
+    let status = rover_get_json(&rover_http, "/status", Duration::from_secs(3))?;
+    print!("{}", format_status_report(&rover_http, &status));
+    if let Ok(chat) = rover_get_json(&rover_http, "/chat?limit=3", Duration::from_secs(2))
+        && let Some(entries) = chat["entries"].as_array()
+        && !entries.is_empty()
+    {
+        println!("\nRecent chat history:");
+        for e in entries {
+            println!("{}", format_log_entry(LogKind::Chat, e));
+        }
+    }
+    println!(
+        "\nAttached. Type a question to ask Mouse (needs --vlm-url or MOUSE_VLM_URL), or /help for commands."
+    );
+
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut stdout = io::stdout();
+    let mut raw = String::new();
+    loop {
+        print!("mouse> ");
+        let _ = stdout.flush();
+        raw.clear();
+        let Ok(n) = reader.read_line(&mut raw) else {
+            break;
+        };
+        if n == 0 {
+            println!();
+            break;
+        }
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "/quit" || line == "/exit" {
+            break;
+        }
+        if line == "/help" {
+            println!(
+                "Commands:
+  /status                              Refresh live rover vitals & telemetry
+  /logs [N]                            Show last N daemon log lines (default 20)
+  /power [N]                           Show last N power events (default 15)
+  /chat [N]                            Show last N saved VLM chat turns (default 10)
+  /look PAN TILT                       Move gimbal to (pan_deg, tilt_deg)
+  /center                              Center gimbal to (0°, 0°)
+  /tether connected|disconnected|unknown
+                                       Set physical charger tether state
+  /stop                                Send immediate POST /stop
+  /pano <question>                     3-view gimbal panorama + VLM question
+  /quit                                Detach
+  <any text>                           Capture current view + vitals and ask VLM"
+            );
+            continue;
+        }
+        if line == "/status" {
+            match rover_get_json(&rover_http, "/status", Duration::from_secs(3)) {
+                Ok(v) => print!("{}", format_status_report(&rover_http, &v)),
+                Err(e) => eprintln!("error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/logs") {
+            let n = rest.trim().parse::<usize>().unwrap_or(20).max(1);
+            if let Err(e) = fetch_and_print_logs(&rover_http, LogKind::Daemon, n, None, false) {
+                eprintln!("error: {e}");
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/power") {
+            let n = rest.trim().parse::<usize>().unwrap_or(15).max(1);
+            if let Err(e) = fetch_and_print_logs(&rover_http, LogKind::Power, n, None, false) {
+                eprintln!("error: {e}");
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/chat") {
+            let n = rest.trim().parse::<usize>().unwrap_or(10).max(1);
+            if let Err(e) = fetch_and_print_logs(&rover_http, LogKind::Chat, n, None, false) {
+                eprintln!("error: {e}");
+            }
+            continue;
+        }
+        if line == "/center" {
+            match rover_post_json(
+                &rover_http,
+                "/gimbal",
+                &json!({"center": true}),
+                Duration::from_secs(3),
+            ) {
+                Ok((200, _)) => println!("Gimbal centered."),
+                Ok((code, v)) => eprintln!("gimbal error (HTTP {code}): {v}"),
+                Err(e) => eprintln!("error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/look") {
+            let nums: Vec<f64> = rest
+                .split_whitespace()
+                .filter_map(|s| s.parse::<f64>().ok())
+                .collect();
+            if nums.len() != 2 {
+                eprintln!("usage: /look PAN_DEG TILT_DEG");
+                continue;
+            }
+            match rover_post_json(
+                &rover_http,
+                "/gimbal",
+                &json!({"pan_deg": nums[0], "tilt_deg": nums[1]}),
+                Duration::from_secs(3),
+            ) {
+                Ok((200, _)) => println!("Gimbal -> pan={:+.1}° tilt={:+.1}°", nums[0], nums[1]),
+                Ok((code, v)) => eprintln!("gimbal error (HTTP {code}): {v}"),
+                Err(e) => eprintln!("error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/tether") {
+            let state = rest.trim();
+            if !matches!(state, "connected" | "disconnected" | "unknown") {
+                eprintln!("usage: /tether connected|disconnected|unknown");
+                continue;
+            }
+            match rover_post_json(
+                &rover_http,
+                "/tether",
+                &json!({"state": state}),
+                Duration::from_secs(3),
+            ) {
+                Ok((200, _)) => println!("Tether state set to {state} (operator)."),
+                Ok((code, v)) => eprintln!("tether error (HTTP {code}): {v}"),
+                Err(e) => eprintln!("error: {e}"),
+            }
+            continue;
+        }
+        if line == "/stop" {
+            match rover_post_json(&rover_http, "/stop", &json!({}), Duration::from_secs(2)) {
+                Ok((200, _)) => println!("STOP acknowledged."),
+                Ok((code, v)) => eprintln!("stop error (HTTP {code}): {v}"),
+                Err(e) => eprintln!("error: {e}"),
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/pano") {
+            let q = rest.trim();
+            let question = if q.is_empty() {
+                "Survey the room across all three views and describe doorways, obstacles, and vitals."
+            } else {
+                q
+            };
+            let Some(ep) = &endpoint else {
+                eprintln!(
+                    "no VLM configured: restart attach with --vlm-url URL (or MOUSE_VLM_URL)"
+                );
+                continue;
+            };
+            if let Err(e) = ask_attach_vlm(&rover_http, ep, question, true) {
+                eprintln!("VLM error: {e}");
+            }
+            continue;
+        }
+        if line.starts_with('/') {
+            eprintln!("unknown command: {line} (try /help)");
+            continue;
+        }
+        let Some(ep) = &endpoint else {
+            eprintln!("no VLM configured: restart attach with --vlm-url URL (or MOUSE_VLM_URL)");
+            continue;
+        };
+        if let Err(e) = ask_attach_vlm(&rover_http, ep, line, false) {
+            eprintln!("VLM error: {e}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_rover_http_addresses() {
+        assert_eq!(
+            normalize_rover_http("rover-host").unwrap(),
+            "http://rover-host:7421"
+        );
+        assert_eq!(
+            normalize_rover_http("rover-host:8080").unwrap(),
+            "http://rover-host:8080"
+        );
+        assert_eq!(
+            normalize_rover_http("http://127.0.0.1:7421/").unwrap(),
+            "http://127.0.0.1:7421"
+        );
+        assert!(normalize_rover_http("   ").is_err());
+    }
+
+    #[test]
+    fn formats_utc_timestamps_and_chat_entries() {
+        assert_eq!(format_unix_utc(0), "1970-01-01 00:00:00Z");
+        assert_eq!(format_unix_utc(1_700_000_000), "2023-11-14 22:13:20Z");
+        let chat = json!({
+            "seq": 3,
+            "unix_s": 1_700_000_000,
+            "source": "desktop",
+            "model": "vlm-test",
+            "mission": "Are you charging?",
+            "answer": "Cannot directly tell.",
+            "scene_summary": "hallway",
+            "latency_ms": 512,
+        });
+        let rendered = format_log_entry(LogKind::Chat, &chat);
+        assert!(rendered.contains("2023-11-14 22:13:20Z #3 [desktop]"));
+        assert!(rendered.contains("Q: Are you charging?"));
+        assert!(rendered.contains("A: Cannot directly tell."));
+    }
+}

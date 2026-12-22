@@ -1,12 +1,14 @@
 //! Persistent multi-client `moused` daemon hub with continuous power monitoring,
 //! opt-in Stage 2 supervised motion/gimbal control (`--enable-motion`), and
-//! lightweight built-in HTTP endpoints (`/health`, `/status`, `/events`,
-//! `/metrics`, `/snapshot.jpg`, `/motion`, `/step`, `/drive`, `/stop`, `/gimbal`).
+//! lightweight built-in HTTP endpoints (`/health`, `/status`, `/events`, `/logs`, `/chat`,
+//! `/metrics`, `/snapshot.jpg`, `/motion`, `/step`, `/drive`, `/stop`, `/gimbal`, `/tether`).
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -26,7 +28,9 @@ use crate::motion::{
 };
 #[cfg(unix)]
 use crate::motion::{ESP32_INIT_COMMANDS, ESP32_RESTORE_WATCHDOG_CMD, ESP32_ZERO_CMD};
-use crate::power::{PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker, TetherState};
+use crate::power::{
+    PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker, TetherState, append_jsonl_rotating,
+};
 use crate::{PROTOCOL_VERSION, RevolutionFramer, StreamEvent, hex_decode, hex_encode};
 #[cfg(unix)]
 use crate::{ReadOnlySerial, ReadWriteSerial, parse_esp32_telemetry};
@@ -38,7 +42,11 @@ const POWER_HEARTBEAT_MS: u64 = 5_000;
 const OLED_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const FAULT_LOG_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_HTTP_HEADER_BYTES: usize = 4096;
-const MAX_HTTP_BODY_BYTES: usize = 4096;
+const MAX_HTTP_BODY_BYTES: usize = 32 * 1024;
+const MAX_RETAINED_CHAT: usize = 200;
+const MAX_RETAINED_POWER_HISTORY: usize = 200;
+const CHAT_LOG_MAX_BYTES: u64 = 512 * 1024;
+const CHAT_LOG_BACKUPS: usize = 4;
 pub const DEFAULT_STATUS_INTERVAL_SECS: u64 = 900;
 
 pub struct DaemonConfig {
@@ -48,9 +56,91 @@ pub struct DaemonConfig {
     pub uart_dev: Option<String>,
     pub camera_dev: Option<String>,
     pub power_log: Option<PathBuf>,
+    pub chat_log: Option<PathBuf>,
     pub replay_bytes: Option<Vec<u8>>,
     pub status_interval_secs: u64,
     pub enable_motion: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatLogEntry {
+    pub seq: u64,
+    pub unix_s: u64,
+    pub source: String,
+    pub model: String,
+    pub mission: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landmarks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_bearing_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vitals: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ChatLogPost {
+    #[serde(default = "default_chat_source")]
+    source: String,
+    #[serde(default)]
+    model: String,
+    mission: String,
+    #[serde(default)]
+    answer: Option<String>,
+    #[serde(default)]
+    scene_summary: Option<String>,
+    #[serde(default)]
+    landmarks: Vec<String>,
+    #[serde(default)]
+    suggested_bearing_deg: Option<f32>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    confidence: Option<f32>,
+    #[serde(default)]
+    latency_ms: Option<u64>,
+    #[serde(default)]
+    vitals: Option<Value>,
+}
+
+fn default_chat_source() -> String {
+    "client".to_owned()
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PowerHistoryEntry {
+    seq: u64,
+    #[serde(flatten)]
+    event: PowerEvent,
+}
+
+fn load_jsonl_tail<T: serde::de::DeserializeOwned>(path: &Path, max_items: usize) -> VecDeque<T> {
+    let mut out = VecDeque::new();
+    let Ok(file) = File::open(path) else {
+        return out;
+    };
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(item) = serde_json::from_str::<T>(trimmed) {
+            if out.len() >= max_items {
+                out.pop_front();
+            }
+            out.push_back(item);
+        }
+    }
+    out
 }
 
 struct ClientSink {
@@ -62,6 +152,10 @@ struct ClientSink {
 struct Esp32Diag {
     #[serde(skip_serializing_if = "Option::is_none")]
     fw: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    esp32_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    esp32_seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_a: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -80,6 +174,8 @@ fn parse_esp32_diag(raw: &str) -> Option<Esp32Diag> {
     let v: Value = serde_json::from_str(raw.trim()).ok()?;
     let diag = Esp32Diag {
         fw: v.get("fw").and_then(Value::as_u64),
+        esp32_ms: v.get("ms").and_then(Value::as_u64),
+        esp32_seq: v.get("seq").and_then(Value::as_u64),
         current_a: v.get("ma").and_then(Value::as_f64).map(|ma| ma / 1000.0),
         power_w: v.get("mw").and_then(Value::as_f64).map(|mw| mw / 1000.0),
         ctrl_max_dt_us: v.get("dt").and_then(Value::as_u64),
@@ -88,6 +184,7 @@ fn parse_esp32_diag(raw: &str) -> Option<Esp32Diag> {
         ticks_r: v.get("er").and_then(Value::as_i64),
     };
     if diag.fw.is_some()
+        || diag.esp32_ms.is_some()
         || diag.current_a.is_some()
         || diag.power_w.is_some()
         || diag.ctrl_max_dt_us.is_some()
@@ -103,6 +200,11 @@ struct HubState {
     started_at: Instant,
     started_unix_s: u64,
     power: PowerTracker,
+    power_history: VecDeque<PowerHistoryEntry>,
+    next_power_seq: u64,
+    chat_log_path: Option<PathBuf>,
+    chat_history: VecDeque<ChatLogEntry>,
+    next_chat_seq: u64,
     host: HostMetricsTracker,
     motion: MotionSupervisor,
     uart_tx: Option<SyncSender<String>>,
@@ -130,14 +232,42 @@ impl HubState {
         source: String,
         started_at: Instant,
         power_log: Option<PathBuf>,
+        chat_log: Option<PathBuf>,
         enable_motion: bool,
         uart_tx: Option<SyncSender<String>>,
     ) -> Self {
+        let mut power_history = VecDeque::new();
+        let mut next_power_seq = 1u64;
+        if let Some(ref p) = power_log {
+            for ev in load_jsonl_tail::<PowerEvent>(p, MAX_RETAINED_POWER_HISTORY) {
+                power_history.push_back(PowerHistoryEntry {
+                    seq: next_power_seq,
+                    event: ev,
+                });
+                next_power_seq += 1;
+            }
+        }
+        let mut chat_history = VecDeque::new();
+        let mut next_chat_seq = 1u64;
+        if let Some(ref p) = chat_log {
+            for mut entry in load_jsonl_tail::<ChatLogEntry>(p, MAX_RETAINED_CHAT) {
+                if entry.seq == 0 {
+                    entry.seq = next_chat_seq;
+                }
+                next_chat_seq = next_chat_seq.max(entry.seq + 1);
+                chat_history.push_back(entry);
+            }
+        }
         Self {
             source,
             started_at,
             started_unix_s: now_unix_s(),
             power: PowerTracker::new(power_log),
+            power_history,
+            next_power_seq,
+            chat_log_path: chat_log,
+            chat_history,
+            next_chat_seq,
             host: HostMetricsTracker::new(),
             motion: MotionSupervisor::new(enable_motion),
             uart_tx,
@@ -158,6 +288,90 @@ impl HubState {
             prev_status_scans: 0,
             prev_status_tel: 0,
             prev_status_crc: 0,
+        }
+    }
+
+    fn record_power_history(&mut self, ev: PowerEvent) {
+        let seq = self.next_power_seq;
+        self.next_power_seq += 1;
+        if self.power_history.len() >= MAX_RETAINED_POWER_HISTORY {
+            self.power_history.pop_front();
+        }
+        self.power_history
+            .push_back(PowerHistoryEntry { seq, event: ev });
+    }
+
+    fn power_history_entries(&self, since: Option<u64>, limit: usize) -> Vec<PowerHistoryEntry> {
+        let cap = limit.clamp(1, MAX_RETAINED_POWER_HISTORY);
+        let filtered: Vec<PowerHistoryEntry> = self
+            .power_history
+            .iter()
+            .filter(|e| since.is_none_or(|s| e.seq > s))
+            .cloned()
+            .collect();
+        if filtered.len() > cap {
+            filtered[filtered.len() - cap..].to_vec()
+        } else {
+            filtered
+        }
+    }
+
+    fn record_chat(&mut self, req: ChatLogPost) -> ChatLogEntry {
+        let seq = self.next_chat_seq;
+        self.next_chat_seq += 1;
+        let entry = ChatLogEntry {
+            seq,
+            unix_s: now_unix_s(),
+            source: req.source,
+            model: req.model,
+            mission: req.mission,
+            answer: req.answer,
+            scene_summary: req.scene_summary,
+            landmarks: req.landmarks,
+            suggested_bearing_deg: req.suggested_bearing_deg,
+            reason: req.reason,
+            confidence: req.confidence,
+            latency_ms: req.latency_ms,
+            vitals: req.vitals,
+        };
+        if self.chat_history.len() >= MAX_RETAINED_CHAT {
+            self.chat_history.pop_front();
+        }
+        self.chat_history.push_back(entry.clone());
+        if let Some(ref path) = self.chat_log_path {
+            let _ = append_jsonl_rotating(path, &entry, CHAT_LOG_MAX_BYTES, CHAT_LOG_BACKUPS);
+        }
+        let q_preview: String = entry.mission.chars().take(60).collect();
+        let a_preview: String = entry
+            .answer
+            .as_deref()
+            .or(entry.scene_summary.as_deref())
+            .unwrap_or("")
+            .chars()
+            .take(80)
+            .collect();
+        log::info(
+            "chat",
+            &format!(
+                "#{} [{}] {} Q=\"{}\" A=\"{}\"",
+                entry.seq, entry.source, entry.model, q_preview, a_preview
+            ),
+        );
+        entry
+    }
+
+    fn chat_entries(&self, since: Option<u64>, limit: usize) -> Vec<ChatLogEntry> {
+        let cap = limit.clamp(1, MAX_RETAINED_CHAT);
+        let filtered: Vec<ChatLogEntry> = self
+            .chat_history
+            .iter()
+            .filter(|e| since.is_none_or(|s| e.seq > s))
+            .cloned()
+            .collect();
+        if filtered.len() > cap {
+            filtered[filtered.len() - cap..].to_vec()
+        } else {
+            filtered
         }
     }
 
@@ -369,6 +583,7 @@ impl HubState {
                     );
                 }
                 for ev in &emitted {
+                    self.record_power_history(ev.clone());
                     if ev.kind == PowerEventKind::Boot {
                         continue;
                     }
@@ -1129,6 +1344,7 @@ pub fn run_daemon_with_listeners(
         source,
         started_at,
         config.power_log,
+        config.chat_log,
         config.enable_motion,
         uart_tx,
     )));
@@ -1685,7 +1901,7 @@ fn http_status_text(code: u16) -> &'static str {
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String, Vec<u8>)> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let header_end = loop {
@@ -1707,7 +1923,9 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
     let mut parts = req_line.split_whitespace();
     let method = parts.next()?.to_owned();
     let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or(raw_path).to_owned();
+    let (path_s, query_s) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+    let path = path_s.to_owned();
+    let query = query_s.to_owned();
 
     let mut content_len = 0usize;
     for line in lines {
@@ -1732,7 +1950,18 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
         }
     }
     body.truncate(content_len);
-    Some((method, path, body))
+    Some((method, path, query, body))
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(v);
+        }
+    }
+    None
 }
 
 fn handle_http_conn(
@@ -1743,7 +1972,7 @@ fn handle_http_conn(
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
-    let Some((method, path, req_body)) = read_http_request(&mut stream) else {
+    let Some((method, path, query, req_body)) = read_http_request(&mut stream) else {
         return;
     };
 
@@ -1793,6 +2022,7 @@ fn handle_http_conn(
                             );
                             let snap = g.power.snapshot();
                             if let Some(ev) = &ev {
+                                g.record_power_history(ev.clone());
                                 log::info("power", &format!("tether_changed: {}", ev.detail));
                                 let power_ev = build_power_stream_event(now_ms, &snap, Some(ev));
                                 g.broadcast_event(&power_ev);
@@ -2012,6 +2242,35 @@ fn handle_http_conn(
                     false,
                 );
             }
+            "/chat" => {
+                let parsed: Result<ChatLogPost, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) => match hub.lock() {
+                        Ok(mut g) => {
+                            let entry = g.record_chat(req);
+                            (
+                                200u16,
+                                serde_json::to_vec(&json!({ "ok": true, "entry": entry }))
+                                    .unwrap_or_default(),
+                            )
+                        }
+                        Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                    },
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
             _ => {
                 let _ = write_http(
                     &mut stream,
@@ -2092,6 +2351,58 @@ fn handle_http_conn(
                 .lock()
                 .map(|g| serde_json::to_vec_pretty(&g.power.events()).unwrap_or_default())
                 .unwrap_or_else(|_| b"[]".to_vec());
+            let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
+        }
+        "/chat" => {
+            let limit = query_param(&query, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(50);
+            let since = query_param(&query, "since").and_then(|v| v.parse::<u64>().ok());
+            let body = hub
+                .lock()
+                .map(|g| {
+                    serde_json::to_vec_pretty(&json!({
+                        "kind": "chat",
+                        "entries": g.chat_entries(since, limit),
+                    }))
+                    .unwrap_or_default()
+                })
+                .unwrap_or_else(|_| br#"{"kind":"chat","entries":[]}"#.to_vec());
+            let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
+        }
+        "/logs" => {
+            let kind = query_param(&query, "kind").unwrap_or("daemon");
+            let limit = query_param(&query, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(50);
+            let since = query_param(&query, "since").and_then(|v| v.parse::<u64>().ok());
+            let body = match kind {
+                "power" => hub
+                    .lock()
+                    .map(|g| {
+                        serde_json::to_vec_pretty(&json!({
+                            "kind": "power",
+                            "entries": g.power_history_entries(since, limit),
+                        }))
+                        .unwrap_or_default()
+                    })
+                    .unwrap_or_else(|_| br#"{"kind":"power","entries":[]}"#.to_vec()),
+                "chat" => hub
+                    .lock()
+                    .map(|g| {
+                        serde_json::to_vec_pretty(&json!({
+                            "kind": "chat",
+                            "entries": g.chat_entries(since, limit),
+                        }))
+                        .unwrap_or_default()
+                    })
+                    .unwrap_or_else(|_| br#"{"kind":"chat","entries":[]}"#.to_vec()),
+                _ => serde_json::to_vec_pretty(&json!({
+                    "kind": "daemon",
+                    "entries": log::recent_entries(since, limit),
+                }))
+                .unwrap_or_else(|_| br#"{"kind":"daemon","entries":[]}"#.to_vec()),
+            };
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
         }
         "/metrics" => {
@@ -2483,6 +2794,7 @@ mod tests {
             uart_dev: None,
             camera_dev: None,
             power_log: None,
+            chat_log: None,
             replay_bytes: Some(synthetic_ld19()),
             status_interval_secs: 0,
             enable_motion: false,
@@ -2530,6 +2842,7 @@ mod tests {
             uart_dev: None,
             camera_dev: None,
             power_log: None,
+            chat_log: None,
             replay_bytes: Some(synthetic_ld19()),
             status_interval_secs: 0,
             enable_motion: true,
@@ -2685,6 +2998,7 @@ mod tests {
             uart_dev: None,
             camera_dev: None,
             power_log: None,
+            chat_log: None,
             replay_bytes: Some(synthetic_ld19()),
             status_interval_secs: 0,
             enable_motion: false,
@@ -2748,6 +3062,34 @@ mod tests {
 
         let snap = http_get(http_addr, "/snapshot.jpg");
         assert!(snap.starts_with("HTTP/1.1 503"), "{snap}");
+
+        // Verify /chat POST + GET, /logs?kind=daemon|power|chat, and ?since= filtering.
+        let chat_post = http_post(
+            http_addr,
+            "/chat",
+            r#"{"source":"desktop","model":"test-vlm","mission":"Are you charging?","answer":"I cannot directly tell.","scene_summary":"hallway","latency_ms":420}"#,
+        );
+        assert!(chat_post.starts_with("HTTP/1.1 200 OK"), "{chat_post}");
+        assert!(chat_post.contains("\"seq\":1"), "{chat_post}");
+
+        let chat_get = http_get(http_addr, "/chat?limit=10");
+        assert!(chat_get.starts_with("HTTP/1.1 200 OK"), "{chat_get}");
+        assert!(chat_get.contains("Are you charging?"), "{chat_get}");
+        assert!(chat_get.contains("I cannot directly tell."), "{chat_get}");
+
+        let chat_since = http_get(http_addr, "/chat?since=1");
+        assert!(chat_since.contains("\"entries\": []"), "{chat_since}");
+
+        let logs_daemon = http_get(http_addr, "/logs?kind=daemon&limit=20");
+        assert!(logs_daemon.starts_with("HTTP/1.1 200 OK"), "{logs_daemon}");
+        assert!(
+            logs_daemon.contains("\"subsystem\": \"chat\""),
+            "{logs_daemon}"
+        );
+
+        let logs_power = http_get(http_addr, "/logs?kind=power&limit=20");
+        assert!(logs_power.starts_with("HTTP/1.1 200 OK"), "{logs_power}");
+        assert!(logs_power.contains("\"kind\": \"boot\""), "{logs_power}");
 
         stop.store(true, Ordering::Relaxed);
         drop(c1);

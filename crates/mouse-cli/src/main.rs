@@ -5,6 +5,7 @@ mod gimbal;
 mod lidar;
 mod map;
 mod motion;
+mod ops;
 mod report;
 mod step;
 mod stress;
@@ -17,7 +18,10 @@ use std::{env, process::ExitCode};
 
 use mouse_sim::one_more_scan::{ScreenSide, Station, scan};
 
-const HELP: &str = "Usage: mouse gym one-more-scan
+const HELP: &str = "Usage: mouse status [HOST[:7421]] [--rover HOST[:7421]] [--json]
+       mouse logs [HOST[:7421]] [--rover HOST[:7421]] [--daemon|--power|--chat] [--lines N] [--follow] [--json]
+       mouse attach [HOST[:7421]] [--rover HOST[:7421]] [--vlm-url URL] [--vlm-model ID]
+       mouse gym one-more-scan
        mouse gym two-boxes [--recording FILE] [--scans FIRST-LAST] [--forward-deg N] [--html]
        mouse gym wall --recording FILE [--before FILE [--turn-deg N]] [--scans FIRST-LAST] [--forward-deg N] [--html]
        mouse gym map [--station FILE[@X,Y,DEG]]... [--scans FIRST-LAST] [--cell-cm N] [--extent-m N]
@@ -63,11 +67,30 @@ Supervisor tests local stop rules under a virtual clock with no hardware access.
 Step executes bounded supervised single-step moves (forward <= 0.25 m, pivot <= 90°) with 2D scan-to-map alignment.
 Trace analyzes timestamped step_guard recordings (breakaway asymmetry, coast, rest settling, gyro vs. LiDAR truth).
 Vision captures a live frame or 3-view gimbal panorama from Stage 2 moused and asks an OpenAI-compatible VLM advisor.
+Status/Logs/Attach connect directly to moused HTTP (:7421) for live vitals, daemon/power/chat logs, gimbal/tether control, and VLM chat.
 Scan numbers start at 1. Use --html to write a standalone viewer to stdout.";
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, rest @ ..] if cmd == "status" => {
+            if let Err(message) = ops::run_status(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "logs" => {
+            if let Err(message) = ops::run_logs(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "attach" => {
+            if let Err(message) = ops::run_attach(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
         [cmd, gym] if cmd == "gym" && gym == "one-more-scan" => run_one_more_scan(),
         [cmd, gym, rest @ ..] if cmd == "gym" && matches!(gym.as_str(), "two-boxes" | "wall") => {
             if let Err(message) = lidar::run(gym, rest) {

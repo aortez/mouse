@@ -420,6 +420,22 @@ impl MouseApp {
             for (label, report_json) in self.live.captured_step_reports.drain(..) {
                 self.motion_lab.ingest_live_report(label, &report_json);
             }
+            for (mission, dec) in self.live.vlm_pending_logs.drain(..) {
+                self.logger.record(
+                    "vlm_chat",
+                    json!({
+                        "mission": mission,
+                        "model": dec.model,
+                        "answer": dec.answer,
+                        "scene_summary": dec.scene_summary,
+                        "landmarks": dec.landmarks,
+                        "suggested_bearing_deg": dec.suggested_bearing_deg,
+                        "reason": dec.reason,
+                        "confidence": dec.confidence,
+                        "latency_ms": dec.latency_ms,
+                    }),
+                );
+            }
             if self.mode == WorkbenchMode::Live {
                 self.refresh_candidates();
             }
@@ -1828,6 +1844,30 @@ impl MouseApp {
                                         .size(11.0_f32)
                                         .color(Color32::from_rgb(156, 176, 194)),
                                 );
+                            }
+                            if self.live.vlm_history.len() > 1 {
+                                ui.add_space(4.0_f32);
+                                egui::CollapsingHeader::new(format!(
+                                    "Recent VLM turns ({})",
+                                    self.live.vlm_history.len()
+                                ))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    for (q, d) in self.live.vlm_history.iter().rev().skip(1).take(6) {
+                                        ui.label(
+                                            RichText::new(format!("Q: {q}"))
+                                                .font(FontId::monospace(10.0))
+                                                .color(Color32::from_rgb(162, 182, 199)),
+                                        );
+                                        let a = d.answer.as_deref().unwrap_or(&d.scene_summary);
+                                        ui.label(
+                                            RichText::new(format!("A: {a}"))
+                                                .size(10.5_f32)
+                                                .color(Color32::from_rgb(198, 218, 232)),
+                                        );
+                                        ui.separator();
+                                    }
+                                });
                             }
                             if let Some(ref pick_id) = dec.chosen_candidate
                                 && let Some((idx, cand)) = self

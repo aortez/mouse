@@ -18,7 +18,8 @@ ExecStart=__MOUSE_HOME__/.local/bin/moused \
   --uart /dev/ttyAMA0 \
   --camera /dev/video0 \
   --status-interval-secs 900 \
-  --power-log __MOUSE_HOME__/.local/state/mouse/power.jsonl
+  --power-log __MOUSE_HOME__/.local/state/mouse/power.jsonl \
+  --chat-log __MOUSE_HOME__/.local/state/mouse/chat.jsonl
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=5

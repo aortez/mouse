@@ -370,6 +370,7 @@ fn stage2_daemon_writes_init_gimbal_drive_and_shutdown_stop_to_pty() {
         uart_dev: Some(uart_path),
         camera_dev: None,
         power_log: None,
+        chat_log: None,
         replay_bytes: None,
         status_interval_secs: 0,
         enable_motion: true,

@@ -9,7 +9,7 @@ use mouse_vlm::{
     VlmAdvisorRequest, VlmFrame,
     client::{
         DEFAULT_PANORAMA_VIEWS, VlmEndpoint, capture_gimbal_panorama, fetch_rover_clearance,
-        fetch_rover_snapshot, fetch_rover_vitals, list_models, request_advice,
+        fetch_rover_snapshot, fetch_rover_vitals, list_models, post_rover_chat, request_advice,
     },
 };
 
@@ -75,6 +75,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    let rover_for_log = rover_http.clone();
     let (frames, clearance_m, vitals) = if let Some(path) = image_path {
         let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         (
@@ -110,6 +111,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err("provide --rover HOST:7421 or --image FILE.jpg (or --list-models)".to_owned());
     };
 
+    let mission_for_log = mission.clone();
+    let vitals_for_log = vitals.clone();
     let req = VlmAdvisorRequest {
         map_revision: 0,
         mission,
@@ -120,6 +123,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
         frames,
     };
     let decision = request_advice(&endpoint, &req)?;
+    if let Some(rover) = rover_for_log.as_deref() {
+        let _ = post_rover_chat(
+            rover,
+            "vision-cli",
+            &mission_for_log,
+            vitals_for_log.as_ref(),
+            &decision,
+        );
+    }
 
     if as_json {
         println!(

@@ -34,6 +34,7 @@ Options:
   --uart DEV                   ESP32 UART device or 'none' (default: /dev/ttyAMA0)
   --camera DEV                 V4L2 camera device or 'none' (default: /dev/video0)
   --power-log FILE.jsonl       Append power/charger events to JSONL log (daemon mode)
+  --chat-log FILE.jsonl        Append VLM chat turns to rotating JSONL log (daemon mode)
   --log-level LEVEL            Log level: error, warn, info, debug (env: MOUSE_LOG, default: info)
   --status-interval-secs N     Periodic status heartbeat interval in seconds (default: 900, 0=off)
   --attach-or-run ADDR:PORT    In --stdio mode, relay from an already-running local moused
@@ -87,6 +88,7 @@ fn main() -> ExitCode {
     let mut uart = String::from("/dev/ttyAMA0");
     let mut camera = String::from("/dev/video0");
     let mut power_log: Option<PathBuf> = None;
+    let mut chat_log: Option<PathBuf> = None;
     let mut log_level: Option<LogLevel> = None;
     let mut status_interval_secs: u64 = std::env::var("MOUSE_STATUS_INTERVAL_SECS")
         .ok()
@@ -121,6 +123,7 @@ fn main() -> ExitCode {
                 "--uart" => uart = val()?.to_owned(),
                 "--camera" => camera = val()?.to_owned(),
                 "--power-log" => power_log = Some(PathBuf::from(val()?)),
+                "--chat-log" => chat_log = Some(PathBuf::from(val()?)),
                 "--log-level" => {
                     let raw = val()?;
                     log_level = Some(
@@ -190,6 +193,7 @@ fn main() -> ExitCode {
             uart_dev: (uart != "none").then_some(uart),
             camera_dev: (camera != "none").then_some(camera),
             power_log,
+            chat_log,
             replay_bytes,
             status_interval_secs,
             enable_motion,

@@ -23,7 +23,7 @@ use mouse_vlm::{
     VlmAdvisorRequest, VlmCandidateSummary, VlmDecision, VlmFrame,
     client::{
         DEFAULT_PANORAMA_VIEWS, VlmEndpoint, capture_gimbal_panorama, fetch_rover_snapshot,
-        fetch_rover_vitals, list_models, request_advice,
+        fetch_rover_vitals, list_models, post_rover_chat, request_advice,
     },
 };
 use moused::{
@@ -520,7 +520,7 @@ struct ActiveGlide {
 
 enum VlmBgMsg {
     Models(Result<Vec<String>, String>),
-    Decision(Result<VlmDecision, String>),
+    Decision(Result<(String, VlmDecision), String>),
 }
 
 struct StepOutcomeMsg {
@@ -702,6 +702,8 @@ pub struct LiveRoverState {
     pub vlm_status: Option<String>,
     pub vlm_models: Vec<String>,
     pub vlm_decision: Option<VlmDecision>,
+    pub vlm_history: Vec<(String, VlmDecision)>,
+    pub vlm_pending_logs: Vec<(String, VlmDecision)>,
     /// Full step JSON reports captured during live supervised steps (for Motion Lab).
     pub captured_step_reports: Vec<(String, String)>,
     odometry: OdometryTracker,
@@ -770,6 +772,8 @@ impl LiveRoverState {
             vlm_status: None,
             vlm_models: Vec::new(),
             vlm_decision: None,
+            vlm_history: Vec::new(),
+            vlm_pending_logs: Vec::new(),
             captured_step_reports: Vec::new(),
             odometry: OdometryTracker::new(Pose::default()),
             active_glide: None,
@@ -889,7 +893,7 @@ impl LiveRoverState {
         });
 
         thread::spawn(move || {
-            let res = (|| -> Result<VlmDecision, String> {
+            let res = (|| -> Result<(String, VlmDecision), String> {
                 let vitals = fetch_rover_vitals(&rover_http);
                 let frames = if panorama {
                     capture_gimbal_panorama(&rover_http, &DEFAULT_PANORAMA_VIEWS)?
@@ -902,6 +906,8 @@ impl LiveRoverState {
                         jpeg_bytes: bytes,
                     }]
                 };
+                let mission_for_log = mission.clone();
+                let vitals_for_log = vitals.clone();
                 let req = VlmAdvisorRequest {
                     map_revision,
                     mission,
@@ -911,7 +917,15 @@ impl LiveRoverState {
                     candidates: cand_summaries,
                     frames,
                 };
-                request_advice(&endpoint, &req)
+                let dec = request_advice(&endpoint, &req)?;
+                let _ = post_rover_chat(
+                    &rover_http,
+                    "desktop",
+                    &mission_for_log,
+                    vitals_for_log.as_ref(),
+                    &dec,
+                );
+                Ok((mission_for_log, dec))
             })();
             let _ = tx.send(VlmBgMsg::Decision(res));
         });
@@ -1605,7 +1619,7 @@ impl LiveRoverState {
                 VlmBgMsg::Models(Err(err)) => {
                     self.vlm_status = Some(format!("VLM detect error: {err}"));
                 }
-                VlmBgMsg::Decision(Ok(dec)) => {
+                VlmBgMsg::Decision(Ok((mission, dec))) => {
                     if self.vlm_model.trim().is_empty() {
                         self.vlm_model = dec.model.clone();
                     }
@@ -1619,6 +1633,11 @@ impl LiveRoverState {
                         dec.latency_ms,
                         dec.confidence * 100.0
                     ));
+                    self.vlm_history.push((mission.clone(), dec.clone()));
+                    if self.vlm_history.len() > 20 {
+                        self.vlm_history.remove(0);
+                    }
+                    self.vlm_pending_logs.push((mission, dec.clone()));
                     self.vlm_decision = Some(dec);
                 }
                 VlmBgMsg::Decision(Err(err)) => {
@@ -2674,6 +2693,7 @@ mod tests {
             uart_dev: None,
             camera_dev: None,
             power_log: None,
+            chat_log: None,
             replay_bytes: Some(raw),
             status_interval_secs: 0,
             enable_motion: true,

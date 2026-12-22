@@ -934,9 +934,9 @@ fn rotate_if_needed(path: &Path, max_bytes: u64, max_backups: usize) -> std::io:
     Ok(())
 }
 
-fn append_jsonl_rotating(
+pub(crate) fn append_jsonl_rotating<T: Serialize>(
     path: &Path,
-    ev: &PowerEvent,
+    ev: &T,
     max_bytes: u64,
     max_backups: usize,
 ) -> std::io::Result<()> {
