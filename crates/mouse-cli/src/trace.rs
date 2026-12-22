@@ -63,7 +63,9 @@ fn measure_scan_truth(trace: &StepTrace) -> Option<ScanTruth> {
     let mount = Mount::mouse();
     let mut grid = OccupancyGrid::centered(4.0, DEFAULT_CELL_M);
     grid.integrate_scan(Pose::default(), &mount, &pre_samples);
-    let window = if trace.metrics.move_spec.starts_with("pivot:") {
+    let window = if trace.metrics.move_spec.starts_with("pivot:")
+        || trace.metrics.move_spec.starts_with("waypoint:")
+    {
         SearchWindow::wide_turn()
     } else {
         SearchWindow::local_step()

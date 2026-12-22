@@ -79,9 +79,15 @@ const WAYPOINT_OMEGA_ACCEL_RPS2: f64 = 2.0;
 /// Effective track width during rolling curved arcs (feedforward prior for yaw-rate PI loop).
 const EFFECTIVE_ARC_TRACK_WIDTH_M: f64 = 0.28;
 /// Pi-local closed-loop yaw-rate PI controller gains (corrects carpet scrub & inner-wheel drag).
-const YAW_RATE_KP_MPS_PER_RPS: f64 = 0.09;
-const YAW_RATE_KI_MPS_PER_RAD: f64 = 0.28;
-const YAW_RATE_INT_CLAMP_MPS: f64 = 0.14;
+/// Calmed for 20 Hz command cadence + ~100 ms motor/chassis lag with differential slew limiting.
+const YAW_RATE_KP_MPS_PER_RPS: f64 = 0.055;
+const YAW_RATE_KI_MPS_PER_RAD: f64 = 0.22;
+const YAW_RATE_INT_CLAMP_MPS: f64 = 0.12;
+/// Maximum slew rate of the differential steering component `(L - R)/2` (`0.035 m/s` per 50 ms tick).
+const YAW_RATE_DIFF_SLEW_MPS2: f64 = 0.70;
+/// Minimum inner-wheel velocity during forward rolling arcs so the ESP32 TB6612 driver stays
+/// out of active short-brake (`target == 0.0`) and never anchors one side on carpet.
+const INNER_WHEEL_ROLL_MIN_MPS: f64 = 0.025;
 
 /// RaspRover kinematics & calibrated sensor scales.
 pub const TRACK_WIDTH_M: f64 = 0.125;
@@ -252,7 +258,7 @@ impl StepMove {
             Self::Pivot { angle_deg } => {
                 let arc_m = angle_deg.abs().to_radians() * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5);
                 (((arc_m / STEP_PIVOT_CRUISE_MPS) * 1000.0).ceil() as u64)
-                    .saturating_add(STEP_DURATION_MARGIN_MS)
+                    .saturating_add(STEP_DURATION_MARGIN_MS + 450)
                     .min(MAX_STEP_DURATION_MS)
             }
             Self::Waypoint { dx_m, dy_m } => {
@@ -540,17 +546,20 @@ fn parse_imu_meta(raw: Option<&str>) -> ParsedImuMeta {
 
 /// Pi-local closed-loop yaw-rate PI controller that maps `(v_mps, omega_target_rps)` plus
 /// live gyro `omega_meas_rps` into differential wheel targets `(left, right)`.
-/// Automatically compensates for carpet vs. hardwood scrub and inner-wheel freewheeling drag.
+/// Automatically compensates for carpet vs. hardwood scrub and inner-wheel freewheeling drag,
+/// while preventing inner-wheel reverse-PWM lockups during forward rolling arcs.
 #[derive(Clone, Copy, Debug, Default)]
 struct YawRateController {
     integral_mps: f64,
     prev_omega_sign: f64,
+    prev_diff_mps: f64,
 }
 
 impl YawRateController {
     fn reset(&mut self) {
         self.integral_mps = 0.0;
         self.prev_omega_sign = 0.0;
+        self.prev_diff_mps = 0.0;
     }
 
     fn compute(
@@ -576,24 +585,52 @@ impl YawRateController {
         }
 
         let ff_diff = omega_target_rps * (EFFECTIVE_ARC_TRACK_WIDTH_M * 0.5);
+        // During forward rolling arcs, keep the inner wheel >= INNER_WHEEL_ROLL_MIN_MPS so the
+        // ESP32 motor driver neither flips direction pins into reverse PWM nor engages TB6612
+        // active short-brake (`0.000 m/s`), which otherwise anchors one side on carpet.
+        // True in-place pivots or extreme spins retain full counter-rotating differential range.
+        let forward_rolling_arc = v_mps > 0.04 && ff_diff.abs() <= v_mps * 1.15;
+        let inner_floor = if forward_rolling_arc {
+            INNER_WHEEL_ROLL_MIN_MPS.min(v_mps * 0.5)
+        } else {
+            0.0
+        };
+        let max_diff = if forward_rolling_arc {
+            (v_mps - inner_floor)
+                .max(0.0)
+                .min((MAX_WHEEL_MPS - inner_floor) * 0.5)
+        } else {
+            MAX_WHEEL_MPS
+        };
+
         let err_rps = omega_target_rps - omega_meas_rps;
-        // Clamp integral against windup when differential is already saturated.
+        // Clamp integral against windup when differential is already saturated against `max_diff`.
         let proposed_int = (self.integral_mps + YAW_RATE_KI_MPS_PER_RAD * err_rps * dt_s)
             .clamp(-YAW_RATE_INT_CLAMP_MPS, YAW_RATE_INT_CLAMP_MPS);
         let raw_diff = ff_diff + YAW_RATE_KP_MPS_PER_RPS * err_rps + proposed_int;
-        if raw_diff.abs() < MAX_WHEEL_MPS || err_rps * self.integral_mps < 0.0 {
+        if raw_diff.abs() < max_diff || err_rps * self.integral_mps < 0.0 {
             self.integral_mps = proposed_int;
         }
-        let diff = (ff_diff + YAW_RATE_KP_MPS_PER_RPS * err_rps + self.integral_mps)
-            .clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
+        let target_diff = (ff_diff + YAW_RATE_KP_MPS_PER_RPS * err_rps + self.integral_mps)
+            .clamp(-max_diff, max_diff);
+        let diff = ramp_toward(
+            self.prev_diff_mps,
+            target_diff,
+            YAW_RATE_DIFF_SLEW_MPS2 * dt_s.max(0.01),
+        )
+        .clamp(-max_diff, max_diff);
+        self.prev_diff_mps = diff;
 
         // Preserve requested steering curvature if `|v| + |diff|` would saturate a wheel.
         let max_v_for_diff = (MAX_WHEEL_MPS - diff.abs()).max(0.0);
         let v_eff = v_mps.clamp(-max_v_for_diff, max_v_for_diff);
-        (
-            (v_eff + diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS),
-            (v_eff - diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS),
-        )
+        let left = (v_eff + diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
+        let right = (v_eff - diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
+        if forward_rolling_arc {
+            (left.max(inner_floor), right.max(inner_floor))
+        } else {
+            (left, right)
+        }
     }
 }
 
@@ -1200,10 +1237,17 @@ impl MotionSupervisor {
                 drv.lease_expires_ms = expires;
             }
             _ => {
+                // Launch forward arcs above static friction on both wheels together so the inner
+                // wheel doesn't stay short-braked at 0.0 while the outer side spins on carpet.
+                let launch_v = if v_clamped > 0.0 {
+                    v_clamped.min(STEP_LINEAR_LAUNCH_MPS)
+                } else {
+                    0.0
+                };
                 self.mode = Mode::Drive(ActiveDrive {
                     target_v_mps: v_clamped,
                     target_omega_rps: omega_clamped,
-                    cur_v_mps: 0.0,
+                    cur_v_mps: launch_v,
                     cur_omega_rps: 0.0,
                     yaw_ctrl: YawRateController::default(),
                     lease_expires_ms: expires,
@@ -1435,9 +1479,15 @@ impl MotionSupervisor {
                     });
                 drv.cur_v_mps =
                     ramp_toward(drv.cur_v_mps, drv.target_v_mps, MAX_DRIVE_ACCEL_MPS2 * dt_s);
+                let omega_goal = if drv.target_v_mps > 0.05 {
+                    let frac = (drv.cur_v_mps / drv.target_v_mps).clamp(0.0, 1.0);
+                    drv.target_omega_rps * frac
+                } else {
+                    drv.target_omega_rps
+                };
                 drv.cur_omega_rps = ramp_toward(
                     drv.cur_omega_rps,
-                    drv.target_omega_rps,
+                    omega_goal,
                     MAX_DRIVE_OMEGA_ACCEL_RPS2 * dt_s,
                 );
                 drv.last_cmd_ms = Some(now_ms);
@@ -2041,9 +2091,40 @@ mod tests {
         assert!(last.0.abs() <= MAX_WHEEL_MPS + 1e-6);
         assert!(last.1.abs() <= MAX_WHEEL_MPS + 1e-6);
 
-        // Reversing turn direction resets stale integral cleanly.
-        let (l_rev, r_rev) = ctrl.compute(0.14, -0.60, 0.0, 0.05);
-        assert!(l_rev < r_rev, "reversed omega must turn left immediately");
+        // Reversing turn direction resets stale integral cleanly and slews smoothly to left turn.
+        let mut rev = (0.0, 0.0);
+        for _ in 0..4 {
+            rev = ctrl.compute(0.14, -0.60, 0.0, 0.05);
+            // Forward rolling arc never commands reverse PWM on the inner wheel (no stick-slip lockup).
+            assert!(
+                rev.0 >= 0.0 && rev.1 >= 0.0,
+                "forward rolling arc must not command reverse inner wheel: {:?}",
+                rev
+            );
+        }
+        assert!(rev.0 < rev.1, "reversed omega must turn left smoothly");
+
+        // Even under sustained stall/drag on a left rolling curve, inner wheel stays >= roll floor
+        // (out of TB6612 active short-brake 0.0 and reverse PWM).
+        let mut left_ctrl = YawRateController::default();
+        for _ in 0..20 {
+            let (l, r) = left_ctrl.compute(0.16, -0.80, -0.05, 0.05);
+            assert!(
+                l >= INNER_WHEEL_ROLL_MIN_MPS - 1e-6 && r > l && r <= MAX_WHEEL_MPS + 1e-6,
+                "left rolling arc should keep inner wheel above short-brake floor: L={l:.3} R={r:.3}"
+            );
+        }
+
+        // True in-place pivot (v=0) still gets full counter-rotating wheel commands.
+        let mut piv_ctrl = YawRateController::default();
+        let mut piv = (0.0, 0.0);
+        for _ in 0..10 {
+            piv = piv_ctrl.compute(0.0, -1.0, 0.0, 0.05);
+        }
+        assert!(
+            piv.0 < -0.05 && piv.1 > 0.05,
+            "in-place pivot must counter-rotate: {piv:?}"
+        );
     }
 
     #[test]

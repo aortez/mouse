@@ -109,6 +109,9 @@ struct RawRx {
     odl_cm: f64,
     odr_cm: f64,
     gz_raw: i64,
+    esp32_ms: Option<u64>,
+    gyro_samples: Option<u64>,
+    gz_sum: Option<i64>,
     v_volts: f64,
 }
 
@@ -221,6 +224,9 @@ impl StepTrace {
                             odl_cm,
                             odr_cm,
                             gz_raw: gz,
+                            esp32_ms: v.get("ms").and_then(Value::as_u64),
+                            gyro_samples: v.get("gn").and_then(Value::as_u64),
+                            gz_sum: v.get("gzs").and_then(Value::as_i64),
                             v_volts: if raw_v > 40.0 { raw_v / 100.0 } else { raw_v },
                         });
                     }
@@ -293,20 +299,46 @@ impl StepTrace {
             .map(|r| (r.odl_cm, r.odr_cm))
             .unwrap_or((0.0, 0.0));
 
+        struct PrevGyro {
+            t_ms: f64,
+            rate_dps: f64,
+            esp32_ms: Option<u64>,
+            gyro_samples: Option<u64>,
+            gz_sum: Option<i64>,
+        }
         let mut telemetry = Vec::with_capacity(raw_rx.len());
         let mut integrated_yaw_deg = 0.0;
-        let mut prev_active: Option<(f64, f64)> = None;
+        let mut prev_active: Option<PrevGyro> = None;
         for r in &raw_rx {
             let t_ms = rel_ms(r.us);
-            let yaw_rate_dps = (r.gz_raw as f64 - gyro_bias_lsb) / GYRO_Z_LSB_PER_CW_DPS;
+            let mut yaw_rate_dps = (r.gz_raw as f64 - gyro_bias_lsb) / GYRO_Z_LSB_PER_CW_DPS;
             if t_ms >= 0.0 {
-                if let Some((prev_ms, prev_rate)) = prev_active {
-                    let dt_s = (t_ms - prev_ms) / 1000.0;
+                if let Some(prev) = &prev_active {
+                    let dt_s = match (prev.esp32_ms, r.esp32_ms) {
+                        (Some(e0), Some(e1)) if e1 > e0 => (e1 - e0) as f64 / 1000.0,
+                        _ => (t_ms - prev.t_ms) / 1000.0,
+                    };
                     if dt_s > 0.0 && dt_s < 0.35 {
-                        integrated_yaw_deg += 0.5 * (prev_rate + yaw_rate_dps) * dt_s;
+                        // Prefer ESP32 v4 exact boxcar mean across all ~55 Hz DMP samples.
+                        if let (Some(g0), Some(g1), Some(s0), Some(s1)) =
+                            (prev.gyro_samples, r.gyro_samples, prev.gz_sum, r.gz_sum)
+                            && g1 > g0
+                        {
+                            let mean_gz = (s1.wrapping_sub(s0)) as f64 / (g1 - g0) as f64;
+                            yaw_rate_dps = (mean_gz - gyro_bias_lsb) / GYRO_Z_LSB_PER_CW_DPS;
+                            integrated_yaw_deg += yaw_rate_dps * dt_s;
+                        } else {
+                            integrated_yaw_deg += 0.5 * (prev.rate_dps + yaw_rate_dps) * dt_s;
+                        }
                     }
                 }
-                prev_active = Some((t_ms, yaw_rate_dps));
+                prev_active = Some(PrevGyro {
+                    t_ms,
+                    rate_dps: yaw_rate_dps,
+                    esp32_ms: r.esp32_ms,
+                    gyro_samples: r.gyro_samples,
+                    gz_sum: r.gz_sum,
+                });
             }
             telemetry.push(TelemetrySample {
                 t_ms,
@@ -579,5 +611,37 @@ mod tests {
         let trace = StepTrace::parse_json("chatter", &payload).unwrap();
         assert!(!trace.metrics.settled_at_rest);
         assert_eq!(trace.metrics.settle_to_rest_ms, None);
+    }
+
+    #[test]
+    fn uses_v4_boxcar_gn_gzs_when_present() {
+        let base = 30_000_000u64;
+        let rx_v4 = |us: u64, esp_ms: u64, gz: i64, gn: u64, gzs: i64| {
+            let raw = format!(
+                "{{\"T\":1001,\"L\":0.0,\"R\":0.0,\"odl\":0,\"odr\":0,\"gz\":{gz},\"v\":1180,\"fw\":4,\"ms\":{esp_ms},\"gn\":{gn},\"gzs\":{gzs}}}\r\n"
+            );
+            json!({"us": us, "kind": "rx", "raw": raw})
+        };
+        let events = vec![
+            rx_v4(base, 1000, 0, 100, 0),
+            tx_event(base + 10_000, 0.15, -0.15),
+            rx_v4(base + 10_000, 1010, 0, 100, 0),
+            // 3 fresh DMP samples summing to -1475 over 50 ms even though instantaneous gz=0!
+            // Exact boxcar yaw = (-1475 / 3) / -16.384 * 0.050 = +1.50 deg.
+            rx_v4(base + 60_000, 1060, 0, 103, -1475),
+        ];
+        let payload = json!({
+            "move": "pivot:45",
+            "enabled": true,
+            "stop_reason": "target_reached",
+            "events": events,
+        })
+        .to_string();
+        let trace = StepTrace::parse_json("v4-boxcar", &payload).unwrap();
+        assert!(
+            (trace.metrics.final_gyro_yaw_deg - 1.50).abs() < 0.02,
+            "expected +1.50 deg from gn/gzs boxcar, got {}",
+            trace.metrics.final_gyro_yaw_deg
+        );
     }
 }
