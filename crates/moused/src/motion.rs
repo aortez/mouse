@@ -76,8 +76,12 @@ const WAYPOINT_PIVOT_ENTER_DEG: f64 = 65.0;
 const WAYPOINT_PIVOT_EXIT_DEG: f64 = 48.0;
 const WAYPOINT_MAX_OMEGA_RPS: f64 = 1.35;
 const WAYPOINT_OMEGA_ACCEL_RPS2: f64 = 2.0;
-/// Effective track width during rolling curved arcs (less lateral scrub than stationary pivots).
-const EFFECTIVE_ARC_TRACK_WIDTH_M: f64 = 0.24;
+/// Effective track width during rolling curved arcs (feedforward prior for yaw-rate PI loop).
+const EFFECTIVE_ARC_TRACK_WIDTH_M: f64 = 0.28;
+/// Pi-local closed-loop yaw-rate PI controller gains (corrects carpet scrub & inner-wheel drag).
+const YAW_RATE_KP_MPS_PER_RPS: f64 = 0.09;
+const YAW_RATE_KI_MPS_PER_RAD: f64 = 0.28;
+const YAW_RATE_INT_CLAMP_MPS: f64 = 0.14;
 
 /// RaspRover kinematics & calibrated sensor scales.
 pub const TRACK_WIDTH_M: f64 = 0.125;
@@ -512,6 +516,87 @@ pub struct SupervisorOutputs {
     pub completed_step: Option<CompletedStep>,
 }
 
+/// Parsed optional high-rate IMU fields from `fw >= 3` / `fw >= 4` `T=1001` JSON packets.
+#[derive(Clone, Copy, Debug, Default)]
+struct ParsedImuMeta {
+    esp32_ms: Option<u64>,
+    gyro_samples: Option<u64>,
+    gz_sum: Option<i64>,
+}
+
+fn parse_imu_meta(raw: Option<&str>) -> ParsedImuMeta {
+    let Some(s) = raw else {
+        return ParsedImuMeta::default();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(s.trim()) else {
+        return ParsedImuMeta::default();
+    };
+    ParsedImuMeta {
+        esp32_ms: v.get("ms").and_then(Value::as_u64),
+        gyro_samples: v.get("gn").and_then(Value::as_u64),
+        gz_sum: v.get("gzs").and_then(Value::as_i64),
+    }
+}
+
+/// Pi-local closed-loop yaw-rate PI controller that maps `(v_mps, omega_target_rps)` plus
+/// live gyro `omega_meas_rps` into differential wheel targets `(left, right)`.
+/// Automatically compensates for carpet vs. hardwood scrub and inner-wheel freewheeling drag.
+#[derive(Clone, Copy, Debug, Default)]
+struct YawRateController {
+    integral_mps: f64,
+    prev_omega_sign: f64,
+}
+
+impl YawRateController {
+    fn reset(&mut self) {
+        self.integral_mps = 0.0;
+        self.prev_omega_sign = 0.0;
+    }
+
+    fn compute(
+        &mut self,
+        v_mps: f64,
+        omega_target_rps: f64,
+        omega_meas_rps: f64,
+        dt_s: f64,
+    ) -> (f64, f64) {
+        let sign = if omega_target_rps.abs() < 0.02 {
+            0.0
+        } else {
+            omega_target_rps.signum()
+        };
+        // Clear stale integral immediately when turning direction reverses or straightens out.
+        if (sign != 0.0 && self.prev_omega_sign != 0.0 && sign != self.prev_omega_sign)
+            || (omega_target_rps.abs() < 0.02 && v_mps.abs() < 0.02)
+        {
+            self.integral_mps = 0.0;
+        }
+        if sign != 0.0 {
+            self.prev_omega_sign = sign;
+        }
+
+        let ff_diff = omega_target_rps * (EFFECTIVE_ARC_TRACK_WIDTH_M * 0.5);
+        let err_rps = omega_target_rps - omega_meas_rps;
+        // Clamp integral against windup when differential is already saturated.
+        let proposed_int = (self.integral_mps + YAW_RATE_KI_MPS_PER_RAD * err_rps * dt_s)
+            .clamp(-YAW_RATE_INT_CLAMP_MPS, YAW_RATE_INT_CLAMP_MPS);
+        let raw_diff = ff_diff + YAW_RATE_KP_MPS_PER_RPS * err_rps + proposed_int;
+        if raw_diff.abs() < MAX_WHEEL_MPS || err_rps * self.integral_mps < 0.0 {
+            self.integral_mps = proposed_int;
+        }
+        let diff = (ff_diff + YAW_RATE_KP_MPS_PER_RPS * err_rps + self.integral_mps)
+            .clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
+
+        // Preserve requested steering curvature if `|v| + |diff|` would saturate a wheel.
+        let max_v_for_diff = (MAX_WHEEL_MPS - diff.abs()).max(0.0);
+        let v_eff = v_mps.clamp(-max_v_for_diff, max_v_for_diff);
+        (
+            (v_eff + diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS),
+            (v_eff - diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS),
+        )
+    }
+}
+
 struct ActiveStep {
     step_id: u64,
     mv: StepMove,
@@ -520,6 +605,9 @@ struct ActiveStep {
     start_pos_cm: (f64, f64),
     prev_pos_cm: (f64, f64),
     last_tel_ms: Option<u64>,
+    last_esp32_ms: Option<u64>,
+    last_gyro_samples: Option<u64>,
+    last_gz_sum: Option<i64>,
     last_gz_raw: Option<i64>,
     gz_bias: f64,
     integrated_yaw_deg: f64,
@@ -531,6 +619,7 @@ struct ActiveStep {
     cur_pivot_mps: f64,
     cur_trim_mps: f64,
     cur_omega_rps: f64,
+    yaw_ctrl: YawRateController,
     waypoint_aligning: bool,
     drive_writes: usize,
     pre_scan_hex: Option<String>,
@@ -554,6 +643,7 @@ struct ActiveDrive {
     target_omega_rps: f64,
     cur_v_mps: f64,
     cur_omega_rps: f64,
+    yaw_ctrl: YawRateController,
     lease_expires_ms: u64,
     last_cmd_ms: Option<u64>,
 }
@@ -574,6 +664,8 @@ pub struct MotionSupervisor {
     last_telemetry: Option<TelemetryInput>,
     idle_gz_ema: f64,
     idle_gz_initialized: bool,
+    last_imu_meta: ParsedImuMeta,
+    last_yaw_rate_rps: f64,
     gimbal: GimbalState,
     last_stop_reason: Option<StopReason>,
     last_step: Option<CompletedStep>,
@@ -592,6 +684,8 @@ impl MotionSupervisor {
             last_telemetry: None,
             idle_gz_ema: 0.0,
             idle_gz_initialized: false,
+            last_imu_meta: ParsedImuMeta::default(),
+            last_yaw_rate_rps: 0.0,
             gimbal: GimbalState::default(),
             last_stop_reason: None,
             last_step: None,
@@ -682,8 +776,22 @@ impl MotionSupervisor {
 
     pub fn observe_telemetry(&mut self, tel: TelemetryInput) -> SupervisorOutputs {
         let now_ms = tel.mono_ms;
+        let imu_meta = parse_imu_meta(tel.raw_line.as_deref());
+        // Compute exact boxcar-averaged gz across all fresh ~55 Hz DMP samples when `gn`/`gzs`
+        // are available (`fw >= 4`), falling back cleanly to instantaneous `gz_raw`.
+        let boxcar_gz = match (
+            imu_meta.gyro_samples,
+            imu_meta.gz_sum,
+            self.last_imu_meta.gyro_samples,
+            self.last_imu_meta.gz_sum,
+        ) {
+            (Some(gn), Some(gzs), Some(prev_gn), Some(prev_gzs)) if gn > prev_gn => {
+                Some((gzs - prev_gzs) as f64 / (gn - prev_gn) as f64)
+            }
+            _ => None,
+        };
         if matches!(self.mode, Mode::Idle) && tel.l_mps == 0.0 && tel.r_mps == 0.0 {
-            let gz = tel.gz_raw as f64;
+            let gz = boxcar_gz.unwrap_or(tel.gz_raw as f64);
             if !self.idle_gz_initialized {
                 self.idle_gz_ema = gz;
                 self.idle_gz_initialized = true;
@@ -691,6 +799,14 @@ impl MotionSupervisor {
                 self.idle_gz_ema = 0.92 * self.idle_gz_ema + 0.08 * gz;
             }
         }
+        let gz_bias_now = if self.idle_gz_initialized {
+            self.idle_gz_ema
+        } else {
+            tel.gz_raw as f64
+        };
+        let gz_for_rate = boxcar_gz.unwrap_or(tel.gz_raw as f64);
+        self.last_yaw_rate_rps = ((gz_for_rate - gz_bias_now) / GYRO_Z_LSB_PER_CW_DPS).to_radians();
+        self.last_imu_meta = imu_meta;
         self.last_telemetry = Some(tel.clone());
 
         enum TelAction {
@@ -731,18 +847,45 @@ impl MotionSupervisor {
                     "raw": raw_line,
                 }));
 
-                // Integrate calibrated gyro Z using clean non-buffered arrival timestamps.
+                // Integrate calibrated gyro Z using ESP32 `ms` + exact 55 Hz `gn`/`gzs` boxcar
+                // averaging when available (`fw >= 4`), falling back to arrival-time trapezoid.
                 let prev_yaw_deg = st.integrated_yaw_deg;
-                if let (Some(prev_ms), Some(prev_gz)) = (st.last_tel_ms, st.last_gz_raw) {
-                    let dt_s = now_ms.saturating_sub(prev_ms) as f64 / 1000.0;
-                    if dt_s > 0.0 && dt_s < 0.25 {
-                        let r0 = (prev_gz as f64 - st.gz_bias) / GYRO_Z_LSB_PER_CW_DPS;
-                        let r1 = (tel.gz_raw as f64 - st.gz_bias) / GYRO_Z_LSB_PER_CW_DPS;
-                        st.integrated_yaw_deg += 0.5 * (r0 + r1) * dt_s;
-                        st.last_yaw_rate_dps = r1;
+                let dt_s = match (imu_meta.esp32_ms, st.last_esp32_ms) {
+                    (Some(cur), Some(prev)) if cur > prev && cur - prev < 250 => {
+                        Some((cur - prev) as f64 / 1000.0)
+                    }
+                    _ => st.last_tel_ms.and_then(|prev_ms| {
+                        let dt = now_ms.saturating_sub(prev_ms) as f64 / 1000.0;
+                        (dt > 0.0 && dt < 0.25).then_some(dt)
+                    }),
+                };
+                if let Some(dt_s) = dt_s {
+                    match (
+                        imu_meta.gyro_samples,
+                        imu_meta.gz_sum,
+                        st.last_gyro_samples,
+                        st.last_gz_sum,
+                    ) {
+                        (Some(gn), Some(gzs), Some(prev_gn), Some(prev_gzs)) if gn > prev_gn => {
+                            let mean_gz = (gzs - prev_gzs) as f64 / (gn - prev_gn) as f64;
+                            let rate_dps = (mean_gz - st.gz_bias) / GYRO_Z_LSB_PER_CW_DPS;
+                            st.integrated_yaw_deg += rate_dps * dt_s;
+                            st.last_yaw_rate_dps = rate_dps;
+                        }
+                        _ if st.last_gz_raw.is_some() => {
+                            let prev_gz = st.last_gz_raw.unwrap();
+                            let r0 = (prev_gz as f64 - st.gz_bias) / GYRO_Z_LSB_PER_CW_DPS;
+                            let r1 = (tel.gz_raw as f64 - st.gz_bias) / GYRO_Z_LSB_PER_CW_DPS;
+                            st.integrated_yaw_deg += 0.5 * (r0 + r1) * dt_s;
+                            st.last_yaw_rate_dps = r1;
+                        }
+                        _ => {}
                     }
                 }
                 st.last_tel_ms = Some(now_ms);
+                st.last_esp32_ms = imu_meta.esp32_ms;
+                st.last_gyro_samples = imu_meta.gyro_samples;
+                st.last_gz_sum = imu_meta.gz_sum;
                 st.last_gz_raw = Some(tel.gz_raw);
 
                 let (pos_l, pos_r) = tel.wheel_pos_cm();
@@ -935,6 +1078,7 @@ impl MotionSupervisor {
             }
             _ => false,
         };
+        let init_imu = parse_imu_meta(tel.raw_line.as_deref());
         let active = ActiveStep {
             step_id,
             mv,
@@ -943,6 +1087,9 @@ impl MotionSupervisor {
             start_pos_cm: start_pos,
             prev_pos_cm: start_pos,
             last_tel_ms: Some(tel.mono_ms),
+            last_esp32_ms: init_imu.esp32_ms,
+            last_gyro_samples: init_imu.gyro_samples,
+            last_gz_sum: init_imu.gz_sum,
             last_gz_raw: Some(tel.gz_raw),
             gz_bias,
             integrated_yaw_deg: 0.0,
@@ -958,6 +1105,7 @@ impl MotionSupervisor {
             cur_pivot_mps: STEP_PIVOT_LAUNCH_MPS,
             cur_trim_mps: 0.0,
             cur_omega_rps: 0.0,
+            yaw_ctrl: YawRateController::default(),
             waypoint_aligning,
             drive_writes: 0,
             pre_scan_hex,
@@ -1057,6 +1205,7 @@ impl MotionSupervisor {
                     target_omega_rps: omega_clamped,
                     cur_v_mps: 0.0,
                     cur_omega_rps: 0.0,
+                    yaw_ctrl: YawRateController::default(),
                     lease_expires_ms: expires,
                     last_cmd_ms: None,
                 });
@@ -1292,10 +1441,14 @@ impl MotionSupervisor {
                     MAX_DRIVE_OMEGA_ACCEL_RPS2 * dt_s,
                 );
                 drv.last_cmd_ms = Some(now_ms);
-                // Positive omega_rps = clockwise right turn (left faster, right slower).
-                let diff = drv.cur_omega_rps * (TRACK_WIDTH_M * 0.5);
-                let left = (drv.cur_v_mps + diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
-                let right = (drv.cur_v_mps - diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
+                // Pi-local closed-loop yaw-rate PI controller: tracks requested omega_rps even
+                // under heavy carpet scrub or inner-wheel drag.
+                let (left, right) = drv.yaw_ctrl.compute(
+                    drv.cur_v_mps,
+                    drv.cur_omega_rps,
+                    self.last_yaw_rate_rps,
+                    dt_s,
+                );
                 self.cmd_left_mps = round_5mmps(left);
                 self.cmd_right_mps = round_5mmps(right);
                 out.uart_lines
@@ -1488,6 +1641,7 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
             }
 
             if st.waypoint_aligning {
+                st.yaw_ctrl.reset();
                 st.cur_linear_mps =
                     ramp_toward(st.cur_linear_mps, 0.0, MAX_LINEAR_ACCEL_MPS2 * 1.5 * dt_s);
                 let sign = if err_deg >= 0.0 { 1.0 } else { -1.0 };
@@ -1498,7 +1652,7 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
                     ramp_toward(st.cur_pivot_mps, target_mag, MAX_PIVOT_ACCEL_MPS2 * dt_s);
                 (sign * st.cur_pivot_mps, -sign * st.cur_pivot_mps)
             } else {
-                // Smooth pure-pursuit rolling arc: decelerate near goal and curve gently by sin(err)/L.
+                // Smooth pure-pursuit rolling arc closed on live gyro yaw rate via YawRateController.
                 let decel = (rem_m / WAYPOINT_DECEL_DIST_M).clamp(0.0, 1.0);
                 let align = err_deg.to_radians().cos().clamp(0.30, 1.0);
                 let target_v =
@@ -1518,10 +1672,9 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
                     target_omega,
                     WAYPOINT_OMEGA_ACCEL_RPS2 * dt_s,
                 );
-                let diff = st.cur_omega_rps * (EFFECTIVE_ARC_TRACK_WIDTH_M * 0.5);
-                let left = (st.cur_linear_mps + diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
-                let right = (st.cur_linear_mps - diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
-                (left, right)
+                let meas_omega_rps = st.last_yaw_rate_dps.to_radians();
+                st.yaw_ctrl
+                    .compute(st.cur_linear_mps, st.cur_omega_rps, meas_omega_rps, dt_s)
             }
         }
     };
@@ -1866,6 +2019,70 @@ mod tests {
             done.gyro_deg > 10.0,
             "expected positive clockwise arc yaw, got {} deg",
             done.gyro_deg
+        );
+    }
+
+    #[test]
+    fn yaw_rate_controller_compensates_for_carpet_scrub_and_inner_wheel_drag() {
+        let mut ctrl = YawRateController::default();
+        // Simulate heavy rug scrub where actual yaw rate is only 25% of target (+0.60 rad/s).
+        let (l0, r0) = ctrl.compute(0.14, 0.60, 0.15, 0.05);
+        let diff0 = l0 - r0;
+        let mut last = (l0, r0);
+        for _ in 0..10 {
+            last = ctrl.compute(0.14, 0.60, 0.15, 0.05);
+        }
+        let diff_later = last.0 - last.1;
+        assert!(
+            diff_later > diff0 + 0.08,
+            "PI yaw-rate loop should ramp differential effort under rug scrub: {diff0:.3} -> {diff_later:.3}"
+        );
+        // Steering curvature is prioritized cleanly without exceeding MAX_WHEEL_MPS.
+        assert!(last.0.abs() <= MAX_WHEEL_MPS + 1e-6);
+        assert!(last.1.abs() <= MAX_WHEEL_MPS + 1e-6);
+
+        // Reversing turn direction resets stale integral cleanly.
+        let (l_rev, r_rev) = ctrl.compute(0.14, -0.60, 0.0, 0.05);
+        assert!(l_rev < r_rev, "reversed omega must turn left immediately");
+    }
+
+    #[test]
+    fn boxcar_55hz_gn_gzs_integrates_inter_packet_gyro_without_aliasing() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1500);
+        let _ = sup.observe_lidar(100, &clear);
+
+        let tel_v4 = |mono_ms: u64, esp_ms: u64, gz: i64, gn: u64, gzs: i64| TelemetryInput {
+            mono_ms,
+            v_volts: 11.80,
+            l_mps: 0.0,
+            r_mps: 0.0,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            gz_raw: gz,
+            raw_line: Some(format!(
+                "{{\"T\":1001,\"L\":0,\"R\":0,\"odl\":0,\"odr\":0,\"el\":0,\"er\":0,\"gz\":{gz},\"v\":1180,\"fw\":4,\"ms\":{esp_ms},\"seq\":1,\"gn\":{gn},\"gzs\":{gzs}}}\r\n"
+            )),
+        };
+
+        // Idle bias = 0. Start pivot:45.
+        let _ = sup.observe_telemetry(tel_v4(100, 1000, 0, 100, 0));
+        let _ = sup
+            .start_step(110, StepMove::Pivot { angle_deg: 45.0 })
+            .unwrap();
+        // Next 50 ms packet carries 3 fresh ~55 Hz gyro samples summing to -1475 (~30 deg/s avg),
+        // even though the last instantaneous sample gz dropped back to 0!
+        // Exact integral over 0.050 s = (-1475 / 3) / -16.384 * 0.050 = +1.50 deg.
+        let _ = sup.observe_telemetry(tel_v4(160, 1050, 0, 103, -1475));
+        let Mode::Step(st) = &sup.mode else {
+            panic!("expected active step");
+        };
+        assert!(
+            (st.integrated_yaw_deg - 1.50).abs() < 0.02,
+            "expected exact boxcar yaw +1.50 deg, got {}",
+            st.integrated_yaw_deg
         );
     }
 }

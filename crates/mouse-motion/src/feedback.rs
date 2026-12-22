@@ -52,6 +52,10 @@ pub(super) struct Sample {
     _ms: Option<u32>,
     #[serde(default, rename = "seq")]
     _seq: Option<u32>,
+    #[serde(default, rename = "gn")]
+    _gn: Option<u32>,
+    #[serde(default, rename = "gzs")]
+    _gzs: Option<i64>,
 }
 
 impl TryFrom<Sample> for Feedback {
@@ -79,8 +83,8 @@ mod tests {
 
     #[test]
     fn accepts_v2_and_v3_fields_and_still_rejects_unknown_or_gimbal_keys() {
-        let v3 = r#"{"T":1001,"L":0.15,"R":-0.15,"ax":1,"ay":2,"az":8700,"gx":0,"gy":0,"gz":-10,"mx":0,"my":0,"mz":0,"odl":1,"odr":-1,"el":84,"er":-84,"pl":48,"pr":-48,"il":3,"ir":-3,"dt":10015,"miss":0,"v":1170,"ma":550,"mw":6435,"fw":3}"#;
-        let parsed: Feedback = serde_json::from_str(v3).expect("v3 module-0 telemetry parses");
+        let v4 = r#"{"T":1001,"L":0.15,"R":-0.15,"ax":1,"ay":2,"az":8700,"gx":0,"gy":0,"gz":-10,"mx":0,"my":0,"mz":0,"odl":1,"odr":-1,"el":84,"er":-84,"pl":48,"pr":-48,"il":3,"ir":-3,"dt":10015,"miss":0,"v":1170,"ma":550,"mw":6435,"fw":4,"ms":12345,"seq":99,"gn":410,"gzs":-4200}"#;
+        let parsed: Feedback = serde_json::from_str(v4).expect("v4 module-0 telemetry parses");
         assert_eq!(parsed.speeds_mps, [0.15, -0.15]);
         assert_eq!(parsed.centivolts, 1170);
 

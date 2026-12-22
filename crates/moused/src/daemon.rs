@@ -157,6 +157,8 @@ struct Esp32Diag {
     #[serde(skip_serializing_if = "Option::is_none")]
     esp32_seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    esp32_gyro_samples: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     current_a: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     power_w: Option<f64>,
@@ -176,6 +178,7 @@ fn parse_esp32_diag(raw: &str) -> Option<Esp32Diag> {
         fw: v.get("fw").and_then(Value::as_u64),
         esp32_ms: v.get("ms").and_then(Value::as_u64),
         esp32_seq: v.get("seq").and_then(Value::as_u64),
+        esp32_gyro_samples: v.get("gn").and_then(Value::as_u64),
         current_a: v.get("ma").and_then(Value::as_f64).map(|ma| ma / 1000.0),
         power_w: v.get("mw").and_then(Value::as_f64).map(|mw| mw / 1000.0),
         ctrl_max_dt_us: v.get("dt").and_then(Value::as_u64),

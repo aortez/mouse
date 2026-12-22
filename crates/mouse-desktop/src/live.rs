@@ -114,6 +114,7 @@ enum Stage2Cmd {
         omega_rps: f64,
         lease_ms: u64,
         allow_reverse: bool,
+        issued_at: Instant,
     },
     Stop,
     Gimbal {
@@ -213,11 +214,43 @@ impl Stage2Client {
                         }
                     }
                     Stage2Cmd::Drive {
-                        v_mps,
-                        omega_rps,
-                        lease_ms,
-                        allow_reverse,
+                        mut v_mps,
+                        mut omega_rps,
+                        mut lease_ms,
+                        mut allow_reverse,
+                        mut issued_at,
                     } => {
+                        // Coalesce queued Drive renewals and preempt immediately if Stop arrived.
+                        let mut preempted_stop = false;
+                        while let Ok(next_cmd) = cmd_rx.try_recv() {
+                            match next_cmd {
+                                Stage2Cmd::Drive {
+                                    v_mps: nv,
+                                    omega_rps: nw,
+                                    lease_ms: nl,
+                                    allow_reverse: nr,
+                                    issued_at: nt,
+                                } => {
+                                    v_mps = nv;
+                                    omega_rps = nw;
+                                    lease_ms = nl;
+                                    allow_reverse = nr;
+                                    issued_at = nt;
+                                }
+                                Stage2Cmd::Stop => {
+                                    preempted_stop = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if preempted_stop {
+                            let _ = stage2_http_request(&addr_bg, "POST", "/stop", Some("{}"));
+                            continue;
+                        }
+                        // Drop obsolete queued Drive renewals rather than driving on stale intent.
+                        if issued_at.elapsed() > Duration::from_millis(120) {
+                            continue;
+                        }
                         let body = serde_json::json!({
                             "v_mps": v_mps,
                             "omega_rps": omega_rps,
@@ -514,11 +547,17 @@ fn stage2_http_get_bytes(addr: &str, path: &str) -> Result<(u16, Option<u64>, Ve
     Ok((status_code, frame_seq, raw[hdr_end + 4..].to_vec()))
 }
 
+/// Maximum wall-clock age of incoming telemetry/LiDAR frames before Desktop refuses to renew
+/// a host-side smooth glide `/drive` lease (prevents driving on a frozen incoming stream).
+const GLIDE_MAX_TELEMETRY_STALE: Duration = Duration::from_millis(250);
+const GLIDE_MAX_SCAN_STALE: Duration = Duration::from_millis(450);
+
 struct ActiveGlide {
     follower: ArcFollower,
     label: String,
     explore_remaining: usize,
     policy: ExplorePolicy,
+    started_at: Instant,
     last_drive_sent: Option<Instant>,
     cooldown_until: Option<Instant>,
 }
@@ -727,6 +766,8 @@ pub struct LiveRoverState {
     stream_source: String,
     session_events: Vec<SessionEvent>,
     last_stream_mono_ms: u64,
+    last_tel_received_at: Option<Instant>,
+    last_scan_received_at: Option<Instant>,
     last_recorded_pose: Pose,
     last_recorded_integrate: bool,
     last_recorded_mount: Option<Mount>,
@@ -798,6 +839,8 @@ impl LiveRoverState {
             stream_source: "live".to_owned(),
             session_events: Vec::new(),
             last_stream_mono_ms: 0,
+            last_tel_received_at: None,
+            last_scan_received_at: None,
             last_recorded_pose: Pose::default(),
             last_recorded_integrate: true,
             last_recorded_mount: None,
@@ -1039,6 +1082,7 @@ impl LiveRoverState {
             label,
             explore_remaining: 1,
             policy: ExplorePolicy::Geometry,
+            started_at: Instant::now(),
             last_drive_sent: None,
             cooldown_until: None,
         });
@@ -1080,6 +1124,7 @@ impl LiveRoverState {
             label: label.clone(),
             explore_remaining: count,
             policy,
+            started_at: Instant::now(),
             last_drive_sent: None,
             cooldown_until: None,
         });
@@ -1131,6 +1176,7 @@ impl LiveRoverState {
                     omega_rps,
                     lease_ms: 200,
                     allow_reverse,
+                    issued_at: Instant::now(),
                 });
             }
             self.live_drive_active = true;
@@ -1767,6 +1813,7 @@ impl LiveRoverState {
                     self.ensure_session_meta(mount);
                     self.sync_session_controls(mount);
                     self.last_stream_mono_ms = self.last_stream_mono_ms.max(tel.mono_ms);
+                    self.last_tel_received_at = Some(Instant::now());
                     self.telemetry = Some(tel);
                     let predicted = self.odometry.observe_telemetry(
                         tel.mono_ms,
@@ -1803,6 +1850,7 @@ impl LiveRoverState {
                     samples,
                 } => {
                     self.ensure_session_meta(mount);
+                    self.last_scan_received_at = Some(Instant::now());
                     self.last_stream_mono_ms = self.last_stream_mono_ms.max(mono_ms);
                     self.scans_received = seq;
                     self.crc_errors = crc_errors;
@@ -1971,6 +2019,7 @@ impl LiveRoverState {
                     label,
                     explore_remaining: remaining,
                     policy,
+                    started_at: now,
                     last_drive_sent: None,
                     cooldown_until: None,
                 });
@@ -1979,6 +2028,33 @@ impl LiveRoverState {
                 self.saved_notice =
                     Some("Smooth Explore complete: no reachable frontier viewpoints left".into());
             }
+            return true;
+        }
+
+        // Enforce wall-clock freshness of incoming telemetry and LiDAR before renewing any
+        // host-side /drive lease so a frozen incoming stream can never keep commanding motion.
+        let tel_stale = self
+            .last_tel_received_at
+            .is_none_or(|t| now.saturating_duration_since(t) > GLIDE_MAX_TELEMETRY_STALE);
+        let scan_stale = self
+            .last_scan_received_at
+            .is_none_or(|s| now.saturating_duration_since(s) > GLIDE_MAX_SCAN_STALE);
+        if tel_stale || scan_stale {
+            if let Some(client) = &self.stage2_client {
+                let _ = client.tx.send(Stage2Cmd::Stop);
+            }
+            let label = self
+                .active_glide
+                .take()
+                .map_or_else(|| "Glide".to_owned(), |g| g.label);
+            let why = if tel_stale && scan_stale {
+                "telemetry and LiDAR stream stale"
+            } else if tel_stale {
+                "telemetry stream stale"
+            } else {
+                "LiDAR stream stale"
+            };
+            self.saved_notice = Some(format!("{label} halted: incoming {why}"));
             return true;
         }
 
@@ -1996,13 +2072,17 @@ impl LiveRoverState {
             .and_then(|c| c.forward_clearance_m);
         let veto = self.last_lidar_clearance.is_some_and(|c| c.reflex_veto);
         let pose = self.pose;
-        let mono_ms = self.last_stream_mono_ms;
+        // Drive ArcFollower's stall timer on host monotonic wall-clock instead of stream mono_ms
+        // so a stalled remote timestamp cannot disable stall detection.
+        let wall_ms = self.active_glide.as_ref().map_or(0, |g| {
+            now.saturating_duration_since(g.started_at).as_millis() as u64
+        });
         let cmd = self
             .active_glide
             .as_mut()
             .unwrap()
             .follower
-            .step(mono_ms, pose, clr, veto);
+            .step(wall_ms, pose, clr, veto);
 
         match cmd {
             ArcCommand::Drive { v_mps, omega_rps } => {
@@ -2015,6 +2095,7 @@ impl LiveRoverState {
                         omega_rps,
                         lease_ms: 200,
                         allow_reverse: false,
+                        issued_at: now,
                     });
                 }
                 true
@@ -2861,5 +2942,47 @@ mod tests {
             }
             CameraMsg::Error(e) => panic!("expected camera frame, got error: {e}"),
         }
+    }
+
+    #[test]
+    fn glide_halts_immediately_when_incoming_telemetry_freezes() {
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(3.5, DEFAULT_CELL_M, None);
+        live.stage2_motion_enabled = true;
+        live.step_armed = true;
+        live.last_lidar_clearance = Some(LidarClearance {
+            forward_clearance_m: Some(1.5),
+            forward_coverage_ok: true,
+            reflex_veto: false,
+        });
+        let now = Instant::now();
+        live.last_tel_received_at = Some(now);
+        live.last_scan_received_at = Some(now);
+        live.active_glide = Some(ActiveGlide {
+            follower: ArcFollower::new(vec![(0.0, 0.0), (0.0, 0.8)], None),
+            label: "Glide -> A".to_owned(),
+            explore_remaining: 1,
+            policy: ExplorePolicy::Geometry,
+            started_at: now,
+            last_drive_sent: None,
+            cooldown_until: None,
+        });
+
+        // Fresh incoming telemetry + scan allows the glide to keep running.
+        assert!(live.tick_active_glide(&mount));
+        assert!(live.is_gliding());
+
+        // Simulate frozen incoming telemetry (> 250 ms old) while outgoing path stays open:
+        // glide must halt immediately rather than renewing /drive on a stale pose.
+        live.last_tel_received_at = Some(now - Duration::from_millis(400));
+        assert!(live.tick_active_glide(&mount));
+        assert!(!live.is_gliding());
+        assert!(
+            live.saved_notice
+                .as_deref()
+                .is_some_and(|s| s.contains("telemetry stream stale")),
+            "unexpected notice: {:?}",
+            live.saved_notice
+        );
     }
 }
