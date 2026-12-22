@@ -3,6 +3,7 @@ use std::io;
 use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,22 +12,31 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use moused::{BoundedFdWriter, DEFAULT_WRITE_TIMEOUT};
-use moused::{serve_replay_tcp, stream_replay_session};
+use moused::{
+    daemon::{DaemonConfig, run_daemon},
+    serve_replay_tcp, stream_replay_session,
+};
 
 const HELP: &str = "Usage: moused [OPTIONS]
 
-Read-only LiDAR and ESP32 telemetry streaming daemon for Mouse.
+Read-only LiDAR, ESP32 telemetry, power-monitoring, and camera-snapshot daemon for Mouse.
 Opens serial ports strictly O_RDONLY (never sends motor or servo commands).
 
 Options:
+  --daemon                     Run persistent multi-client sensor hub (recommended for systemd)
   --stdio                      Stream NDJSON over stdout (for on-demand SSH sessions)
-  --listen ADDR:PORT           Listen for TCP clients (default: 127.0.0.1:7420)
+  --listen ADDR:PORT           Listen for NDJSON TCP clients (default: 127.0.0.1:7420)
+  --http ADDR:PORT             Enable HTTP status/metrics/snapshot server (implies --daemon)
   --lidar DEV                  LD19 serial device (default: /dev/ttyUSB0)
   --uart DEV                   ESP32 UART device or 'none' (default: /dev/ttyAMA0)
+  --camera DEV                 V4L2 camera device or 'none' (default: /dev/video0)
+  --power-log FILE.jsonl       Append power/charger events to JSONL log (daemon mode)
+  --attach-or-run ADDR:PORT    In --stdio mode, relay from an already-running local moused
+                               daemon if reachable, else open serial directly
   --pause-service UNIT         Pause systemd service (SIGSTOP) only during active stream
                                and resume (SIGCONT) immediately on disconnect or exit
   --replay FILE.bin            Mock mode: loop revolutions from a local LD19 capture at 10 Hz
-  --max-clients N              Exit after serving N TCP clients
+  --max-clients N              Exit after serving N TCP clients (non-daemon mode)
   -h, --help                   Print this help message";
 
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
@@ -63,10 +73,15 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let mut daemon_mode = false;
     let mut stdio = false;
     let mut listen = String::from("127.0.0.1:7420");
+    let mut http: Option<String> = None;
     let mut lidar = String::from("/dev/ttyUSB0");
     let mut uart = String::from("/dev/ttyAMA0");
+    let mut camera = String::from("/dev/video0");
+    let mut power_log: Option<PathBuf> = None;
+    let mut attach_or_run: Option<String> = None;
     let mut pause_service: Option<String> = None;
     let mut replay: Option<String> = None;
     let mut max_clients: Option<usize> = None;
@@ -80,10 +95,18 @@ fn main() -> ExitCode {
                     .ok_or_else(|| format!("{flag} requires a value"))
             };
             match flag {
+                "--daemon" => daemon_mode = true,
                 "--stdio" => stdio = true,
                 "--listen" => listen = val()?.to_owned(),
+                "--http" => {
+                    http = Some(val()?.to_owned());
+                    daemon_mode = true;
+                }
                 "--lidar" => lidar = val()?.to_owned(),
                 "--uart" => uart = val()?.to_owned(),
+                "--camera" => camera = val()?.to_owned(),
+                "--power-log" => power_log = Some(PathBuf::from(val()?)),
+                "--attach-or-run" => attach_or_run = Some(val()?.to_owned()),
                 "--pause-service" => pause_service = Some(val()?.to_owned()),
                 "--replay" => replay = Some(val()?.to_owned()),
                 "--max-clients" => {
@@ -119,6 +142,33 @@ fn main() -> ExitCode {
         e.kind() == io::ErrorKind::BrokenPipe
             || (e.kind() == io::ErrorKind::ConnectionAborted && STOP_FLAG.load(Ordering::Relaxed))
     };
+
+    if daemon_mode {
+        let replay_bytes = match replay {
+            Some(path) => match fs::read(&path) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    eprintln!("cannot read {path}: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => None,
+        };
+        let cfg = DaemonConfig {
+            listen_addr: listen,
+            http_addr: http,
+            lidar_dev: lidar,
+            uart_dev: (uart != "none").then_some(uart),
+            camera_dev: (camera != "none").then_some(camera),
+            power_log,
+            replay_bytes,
+        };
+        if let Err(e) = run_daemon(cfg, stop) {
+            eprintln!("moused daemon error: {e}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
 
     if let Some(replay_path) = replay {
         let bytes = match fs::read(&replay_path) {
@@ -159,6 +209,12 @@ fn main() -> ExitCode {
         let uart_opt = (uart != "none").then_some(uart.as_str());
         let pause_opt = pause_service.as_deref();
         if stdio {
+            if let Some(addr) = attach_or_run.as_deref()
+                && let Ok(relayed) = moused::daemon::try_relay_tcp_to_stdio(addr, &STOP_FLAG)
+                && relayed
+            {
+                return ExitCode::SUCCESS;
+            }
             let res =
                 BoundedFdWriter::new(libc::STDOUT_FILENO, &STOP_FLAG, true, DEFAULT_WRITE_TIMEOUT)
                     .and_then(|mut out| {

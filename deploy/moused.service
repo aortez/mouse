@@ -1,0 +1,25 @@
+[Unit]
+Description=Mouse persistent read-only sensor, power monitor, and snapshot daemon
+After=network-online.target local-fs.target
+Wants=network-online.target
+Conflicts=rasprover.service
+
+[Service]
+Type=simple
+User=__MOUSE_USER__
+WorkingDirectory=__MOUSE_HOME__
+ExecStart=__MOUSE_HOME__/.local/bin/moused \
+  --daemon \
+  --listen 0.0.0.0:7420 \
+  --http 0.0.0.0:7421 \
+  --lidar /dev/ttyUSB0 \
+  --uart /dev/ttyAMA0 \
+  --camera /dev/video0 \
+  --power-log __MOUSE_HOME__/.local/state/mouse/power.jsonl
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

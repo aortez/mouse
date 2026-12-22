@@ -20,10 +20,22 @@ use mouse_sim::{
 };
 use moused::{
     StreamEvent, hex_decode,
+    power::{BatteryLevel, PowerState},
     session::{SESSION_VERSION, SessionEvent, SessionRecord, SessionTelemetry},
 };
 
 use crate::timeline::StepMetrics;
+
+#[derive(Clone, Debug)]
+pub struct LivePowerStatus {
+    pub mono_ms: u64,
+    pub state: PowerState,
+    pub level: BatteryLevel,
+    pub v_volts: f64,
+    pub ema_v: f64,
+    pub dv_dt_v_per_min: f64,
+    pub recent_event: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LiveTelemetry {
@@ -59,6 +71,7 @@ enum WorkerMsg {
         tel: LiveTelemetry,
         raw_esp32: Option<String>,
     },
+    Power(LivePowerStatus),
 }
 
 struct StepOutcomeMsg {
@@ -216,6 +229,7 @@ pub struct LiveRoverState {
     pub scans_received: u64,
     pub crc_errors: u64,
     pub telemetry: Option<LiveTelemetry>,
+    pub power: Option<LivePowerStatus>,
     pub saved_notice: Option<String>,
     pub step_armed: bool,
     pub auto_step_budget: usize,
@@ -254,6 +268,7 @@ impl LiveRoverState {
             scans_received: 0,
             crc_errors: 0,
             telemetry: None,
+            power: None,
             saved_notice: None,
             step_armed: false,
             auto_step_budget: 5,
@@ -670,6 +685,9 @@ impl LiveRoverState {
                     }
                     self.status = st;
                 }
+                WorkerMsg::Power(p) => {
+                    self.power = Some(p);
+                }
                 WorkerMsg::Telemetry { tel, raw_esp32 } => {
                     self.ensure_session_meta(mount);
                     self.sync_session_controls(mount);
@@ -978,6 +996,25 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
                 }
             }
         }
+        StreamEvent::Power {
+            mono_ms,
+            state,
+            level,
+            v_volts,
+            ema_v,
+            dv_dt_v_per_min,
+            recent_event,
+        } => {
+            let _ = tx.send(WorkerMsg::Power(LivePowerStatus {
+                mono_ms,
+                state,
+                level,
+                v_volts,
+                ema_v,
+                dv_dt_v_per_min,
+                recent_event,
+            }));
+        }
         StreamEvent::Telemetry {
             mono_ms,
             v_volts,
@@ -1074,7 +1111,7 @@ fn run_ssh_worker(
                 "ConnectTimeout=5",
                 "-T",
                 host,
-                ".local/bin/moused --stdio --pause-service rasprover.service",
+                ".local/bin/moused --stdio --attach-or-run 127.0.0.1:7420 --pause-service rasprover.service",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

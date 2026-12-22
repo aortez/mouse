@@ -563,20 +563,35 @@ def check_settled_at_rest(samples, min_consecutive=5):
     return True
 
 
+def _resolve_pause_service_pid(service_spec):
+    candidates = ("moused.service", "rasprover.service") if service_spec == "auto" else (service_spec,)
+    for unit in candidates:
+        if not unit or unit == "none":
+            continue
+        pid_out = subprocess.check_output(
+            ["systemctl", "show", "-p", "MainPID", "--value", unit],
+            text=True,
+        ).strip()
+        pid = int(pid_out) if pid_out.isdigit() else 0
+        if pid > 1:
+            return unit, pid
+    return None, 0
+
+
 def _run_live(args):
-    # Refuse to run if another moused or mouse-motion process owns the buses.
+    paused_unit, svc_pid = _resolve_pause_service_pid(args.pause_service)
+
+    # Refuse to run if another unmanaged moused or mouse-motion process owns the buses.
     for proc_name in ("moused", "mouse-motion"):
         chk = subprocess.run(["pgrep", "-x", proc_name], capture_output=True, text=True)
         if chk.returncode == 0 and chk.stdout.strip():
-            raise RuntimeError(
-                f"refusing to run while `{proc_name}` is active (pids: {chk.stdout.strip()})"
-            )
-
-    pid_out = subprocess.check_output(
-        ["systemctl", "show", "-p", "MainPID", "--value", args.pause_service],
-        text=True,
-    ).strip()
-    svc_pid = int(pid_out) if pid_out.isdigit() else 0
+            other_pids = [
+                p for p in chk.stdout.split() if p.isdigit() and int(p) != svc_pid
+            ]
+            if other_pids:
+                raise RuntimeError(
+                    f"refusing to run while `{proc_name}` is active (pids: {' '.join(other_pids)})"
+                )
 
     watchdog = None
     uart_fd = None
@@ -789,8 +804,14 @@ def _run_live(args):
         "enabled": args.enable_motors,
         "stop_reason": reason,
         "settled_at_rest": settled_at_rest,
+        "paused_service": paused_unit,
         "drive_writes": sum(
-            1 for e in events if e["kind"] == "tx" and '"T":1' in e["raw"] and '"L":0.0,"R":0.0' not in e["raw"]
+            1
+            for e in events
+            if e["kind"] == "tx"
+            and '"T":1,' in e["raw"]
+            and '"L":0.0,"R":0.0' not in e["raw"]
+            and '"L":0.000,"R":0.000' not in e["raw"]
         ),
         "pre_scan_hex": pre_scan.hex() if pre_scan else None,
         "post_scan_hex": post_scan.hex() if post_scan else None,
@@ -811,7 +832,7 @@ def main():
     parser.add_argument("--enable-motors", action="store_true")
     parser.add_argument("--uart", default="/dev/ttyAMA0")
     parser.add_argument("--lidar", default="/dev/ttyUSB0")
-    parser.add_argument("--pause-service", default="rasprover.service")
+    parser.add_argument("--pause-service", default="auto")
     parser.add_argument("--watch-wlan0", action="store_true")
     parser.add_argument("--out", default="")
     args = parser.parse_args()

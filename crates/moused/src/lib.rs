@@ -1,5 +1,7 @@
 //! Core streaming session logic for `moused` (live read-only serial and mock replay).
 
+pub mod daemon;
+pub mod power;
 pub mod session;
 
 use std::fmt::Write as _;
@@ -60,6 +62,16 @@ pub enum StreamEvent {
         /// Original T=1001 line, absent in replay and older v1 streams.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raw_esp32: Option<String>,
+    },
+    Power {
+        mono_ms: u64,
+        state: power::PowerState,
+        level: power::BatteryLevel,
+        v_volts: f64,
+        ema_v: f64,
+        dv_dt_v_per_min: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recent_event: Option<String>,
     },
 }
 
@@ -583,13 +595,13 @@ impl Drop for ServicePauseGuard {
 }
 
 #[cfg(unix)]
-struct ReadOnlySerial {
-    fd: i32,
+pub(crate) struct ReadOnlySerial {
+    pub(crate) fd: i32,
 }
 
 #[cfg(unix)]
 impl ReadOnlySerial {
-    fn open(path: &str, expected_baud: libc::speed_t) -> io::Result<Self> {
+    pub(crate) fn open(path: &str, expected_baud: libc::speed_t) -> io::Result<Self> {
         let c_path = std::ffi::CString::new(path)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid device path"))?;
         // SAFETY: opening serial device strictly read-only (`O_RDONLY`), non-controlling, non-blocking.
@@ -603,10 +615,12 @@ impl ReadOnlySerial {
             return Err(io::Error::last_os_error());
         }
 
-        // Configure baud rate only if not already set (preserving paused owner's termios state).
+        // Configure raw 8N1 baud rate when not already initialized in raw mode.
         unsafe {
             let mut tio: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(fd, &mut tio) == 0 && libc::cfgetispeed(&tio) != expected_baud {
+            if libc::tcgetattr(fd, &mut tio) == 0
+                && (libc::cfgetispeed(&tio) != expected_baud || (tio.c_lflag & libc::ICANON) != 0)
+            {
                 libc::cfmakeraw(&mut tio);
                 tio.c_cflag |= libc::CREAD | libc::CLOCAL | libc::CS8;
                 let _ = libc::cfsetispeed(&mut tio, expected_baud);
@@ -620,7 +634,7 @@ impl ReadOnlySerial {
         Ok(dev)
     }
 
-    fn drain(&self) {
+    pub(crate) fn drain(&self) {
         let mut scratch = [0u8; 4096];
         loop {
             // SAFETY: non-blocking read into stack buffer.
@@ -631,7 +645,7 @@ impl ReadOnlySerial {
         }
     }
 
-    fn read_chunk(&self, buf: &mut [u8]) -> io::Result<usize> {
+    pub(crate) fn read_chunk(&self, buf: &mut [u8]) -> io::Result<usize> {
         // SAFETY: non-blocking read into caller slice.
         let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
         if n >= 0 {

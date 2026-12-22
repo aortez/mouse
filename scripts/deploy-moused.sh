@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Cross-compile static ARM64 moused + mouse-motion and deploy moused.service to a Pi rover.
+# Usage: scripts/deploy-moused.sh USER@HOST [--no-enable]
+set -euo pipefail
+
+if [ "$#" -lt 1 ]; then
+  echo "Usage: $0 USER@HOST [--no-enable]" >&2
+  exit 2
+fi
+
+TARGET="$1"
+ENABLE_SERVICE=1
+if [ "${2:-}" = "--no-enable" ]; then
+  ENABLE_SERVICE=0
+fi
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT"
+
+echo "Building static ARM64 (aarch64-unknown-linux-musl) moused + mouse-motion..."
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc \
+  cargo build --locked --release --target aarch64-unknown-linux-musl -p moused -p mouse-motion
+
+MOUSED_BIN="target/aarch64-unknown-linux-musl/release/moused"
+MOTION_BIN="target/aarch64-unknown-linux-musl/release/mouse-motion"
+
+echo "Discovering remote user and home on ${TARGET}..."
+read -r REMOTE_USER REMOTE_HOME < <(ssh -o BatchMode=yes "$TARGET" 'printf "%s %s\n" "$(id -un)" "$HOME"')
+
+echo "Staging binaries and scripts to ${TARGET}:~/.local/bin/..."
+ssh -o BatchMode=yes "$TARGET" 'mkdir -p ~/.local/bin ~/.local/state/mouse'
+scp -q "$MOUSED_BIN" "${TARGET}:~/.local/bin/moused.new"
+scp -q "$MOTION_BIN" "${TARGET}:~/.local/bin/mouse-motion.new"
+scp -q "scripts/step_guard.py" "${TARGET}:~/.local/bin/step_guard.py.new"
+
+UNIT_CONTENT="$(sed -e "s|__MOUSE_USER__|${REMOTE_USER}|g" -e "s|__MOUSE_HOME__|${REMOTE_HOME}|g" deploy/moused.service)"
+
+ssh -o BatchMode=yes "$TARGET" "ENABLE_SERVICE=${ENABLE_SERVICE} bash -s" <<EOF
+set -euo pipefail
+chmod 755 ~/.local/bin/moused.new ~/.local/bin/mouse-motion.new ~/.local/bin/step_guard.py.new
+mv ~/.local/bin/moused.new ~/.local/bin/moused
+mv ~/.local/bin/mouse-motion.new ~/.local/bin/mouse-motion
+mv ~/.local/bin/step_guard.py.new ~/.local/bin/step_guard.py
+
+sudo tee /etc/systemd/system/moused.service >/dev/null <<'UNIT'
+${UNIT_CONTENT}
+UNIT
+sudo systemctl daemon-reload
+
+if [ "\${ENABLE_SERVICE}" = "1" ]; then
+  if systemctl is-enabled --quiet rasprover.service 2>/dev/null; then
+    sudo systemctl disable rasprover.service
+  fi
+  if systemctl is-active --quiet rasprover.service 2>/dev/null; then
+    sudo systemctl stop rasprover.service
+  fi
+  sudo systemctl enable moused.service
+  sudo systemctl restart moused.service
+  sleep 1.2
+  systemctl is-active moused.service
+  curl -fsS http://127.0.0.1:7421/health
+  echo ""
+else
+  echo "Installed binaries and unit without changing active service (--no-enable)."
+fi
+EOF

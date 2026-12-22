@@ -92,7 +92,17 @@ cargo run --locked -- gym explore --layout two-rooms --mode drive --controller b
 cargo run --release --locked -- gym stress --layout all --controller both
 # Retrain the pure-Rust 111->32->16->2 polar navigation MLP via multi-layout DAgger
 cargo run --release --locked -- gym train-nav
+# Analyze recorded step_guard traces in Motion Lab
+cargo run --release --locked -- gym trace work/floor-test/step*.json
+cargo run --release --locked -p mouse-desktop -- --mode motion-lab
 ```
+
+## Persistent rover daemon (`moused.service`)
+
+[moused](docs/moused.md) runs continuously on the Pi 5 as a read-only sensor
+hub, 3S battery/charger event monitor, Prometheus `/metrics` exporter, and
+on-demand `/snapshot.jpg` server (`deploy/moused.service`,
+`scripts/deploy-moused.sh`).
 
 ## Measure a parked rover
 

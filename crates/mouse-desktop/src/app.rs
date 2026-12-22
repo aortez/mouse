@@ -1311,16 +1311,37 @@ impl MouseApp {
         }
         if self.mode == WorkbenchMode::Live {
             if let Some(tel) = self.live.telemetry {
-                let v_col = if tel.v_volts >= 10.5 {
-                    Color32::from_rgb(71, 240, 166)
-                } else if tel.v_volts >= 9.6 {
-                    Color32::from_rgb(255, 187, 105)
+                let (state_txt, v_col) = if let Some(p) = &self.live.power {
+                    let col = match (p.state, p.level) {
+                        (
+                            moused::power::PowerState::Charging | moused::power::PowerState::Full,
+                            _,
+                        ) => Color32::from_rgb(71, 240, 166),
+                        (_, moused::power::BatteryLevel::Critical) => {
+                            Color32::from_rgb(255, 110, 110)
+                        }
+                        (_, moused::power::BatteryLevel::Low) => Color32::from_rgb(255, 187, 105),
+                        _ => Color32::from_rgb(105, 227, 206),
+                    };
+                    let slope = if p.dv_dt_v_per_min.abs() >= 0.02 {
+                        format!(" ({:+.2} V/m)", p.dv_dt_v_per_min)
+                    } else {
+                        String::new()
+                    };
+                    (format!(" · {}{slope}", p.state.as_str()), col)
                 } else {
-                    Color32::from_rgb(255, 120, 120)
+                    let col = if tel.v_volts >= 10.6 {
+                        Color32::from_rgb(71, 240, 166)
+                    } else if tel.v_volts >= 10.1 {
+                        Color32::from_rgb(255, 187, 105)
+                    } else {
+                        Color32::from_rgb(255, 110, 110)
+                    };
+                    (String::new(), col)
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(format!("Battery {:.2} V", tel.v_volts))
+                        RichText::new(format!("Battery {:.2} V{state_txt}", tel.v_volts))
                             .font(FontId::monospace(11.5))
                             .color(v_col),
                     );
@@ -1336,6 +1357,18 @@ impl MouseApp {
                             .color(Color32::from_rgb(162, 182, 199)),
                     );
                 });
+                if let Some(ev) = self
+                    .live
+                    .power
+                    .as_ref()
+                    .and_then(|p| p.recent_event.as_deref())
+                {
+                    ui.label(
+                        RichText::new(format!("Power event: {ev}"))
+                            .font(FontId::monospace(10.5))
+                            .color(Color32::from_rgb(142, 162, 180)),
+                    );
+                }
                 ui.label(
                     RichText::new(format!(
                         "Odom L {:.0} cm R {:.0} cm · gyro gz {} · CRC err {}",
