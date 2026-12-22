@@ -2222,6 +2222,19 @@ impl LiveRoverState {
             self.worker = None;
         }
         for s2_step in completed_stage2_steps {
+            if let Some(next_id) = s2_step.replaced_by_step_id {
+                let next_move = s2_step
+                    .replaced_by_move
+                    .clone()
+                    .unwrap_or_else(|| format!("replan #{next_id}"));
+                self.stage2_active_step = Some((next_id, next_move.clone()));
+                self.saved_notice = Some(format!(
+                    "Step #{} {} -> replanned as #{next_id} (`{next_move}`)",
+                    s2_step.step_id,
+                    s2_step.stop_reason.as_str()
+                ));
+                continue;
+            }
             self.stage2_active_step = None;
             self.click_waypoint_world = None;
             let post_raw = s2_step.post_scan_hex.as_deref().and_then(hex_decode);
@@ -3528,5 +3541,74 @@ mod tests {
             saw_reconnected,
             "expected automatic reconnect to second server instance"
         );
+    }
+
+    #[test]
+    fn replanned_motion_event_keeps_desktop_stepping_until_replacement_completes() {
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(3.5, DEFAULT_CELL_M, None);
+        live.stage2_motion_enabled = true;
+        live.stage2_active_step = Some((1, "path:+0.30,+0.00;+0.60,+0.00".to_owned()));
+        live.click_waypoint_world = Some((0.0, 0.75));
+        let tx = attach_mock_worker(&mut live);
+
+        // Step #1 vetoes and hands off directly to replanned step #2.
+        tx.send(WorkerMsg::Motion(moused::motion::CompletedStep {
+            step_id: 1,
+            move_spec: "path:+0.30,+0.00;+0.60,+0.00".to_owned(),
+            stop_reason: moused::motion::StopReason::ObstacleVeto,
+            settled_at_rest: true,
+            drive_writes: 6,
+            duration_ms: 400,
+            travel_cm: 12.0,
+            gyro_deg: 0.0,
+            slam_corrections: 0,
+            nudge_ticks: 0,
+            veto_detail: Some("forward obstacle veto".to_owned()),
+            replaced_by_step_id: Some(2),
+            replaced_by_move: Some("path:+0.12,+0.28;+0.55,+0.00".to_owned()),
+            pre_scan_hex: None,
+            post_scan_hex: None,
+        }))
+        .unwrap();
+
+        assert!(live.poll(&mount));
+        assert!(
+            live.is_stepping(),
+            "desktop must remain stepping when step #1 handed off to replan step #2"
+        );
+        assert_eq!(
+            live.stage2_active_step,
+            Some((2, "path:+0.12,+0.28;+0.55,+0.00".to_owned()))
+        );
+        assert_eq!(
+            live.click_waypoint_world,
+            Some((0.0, 0.75)),
+            "click waypoint marker must stay active during replan execution"
+        );
+
+        // Once replacement step #2 finishes with no successor, desktop clears active state.
+        tx.send(WorkerMsg::Motion(moused::motion::CompletedStep {
+            step_id: 2,
+            move_spec: "path:+0.12,+0.28;+0.55,+0.00".to_owned(),
+            stop_reason: moused::motion::StopReason::TargetReached,
+            settled_at_rest: true,
+            drive_writes: 18,
+            duration_ms: 1200,
+            travel_cm: 68.0,
+            gyro_deg: 0.0,
+            slam_corrections: 2,
+            nudge_ticks: 0,
+            veto_detail: None,
+            replaced_by_step_id: None,
+            replaced_by_move: None,
+            pre_scan_hex: None,
+            post_scan_hex: None,
+        }))
+        .unwrap();
+
+        assert!(live.poll(&mount));
+        assert!(!live.is_stepping());
+        assert!(live.click_waypoint_world.is_none());
     }
 }

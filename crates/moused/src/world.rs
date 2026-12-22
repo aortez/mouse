@@ -1193,15 +1193,33 @@ mod tests {
             .plan_orbit(Some("nuka_cola"), None, Some(0.32), true)
             .expect("360 deg orbit around nuka_cola");
         assert!(
+            !orbit.truncated,
+            "completed 360 deg orbit must never be truncated"
+        );
+        assert!(
             orbit.local_waypoints.len() >= 6,
             "orbit should contain a smooth closed ring of waypoints: {:?}",
             orbit.local_waypoints
         );
         assert!(orbit.total_length_m >= 1.5);
+        // Confirm full 360-deg coverage across all 4 quadrants around (0.45, 0.0).
+        assert!(orbit.world_waypoints.iter().any(|p| p[0] < 0.25));
+        assert!(orbit.world_waypoints.iter().any(|p| p[0] > 0.65));
+        assert!(orbit.world_waypoints.iter().any(|p| p[1] > 0.20));
+        assert!(orbit.world_waypoints.iter().any(|p| p[1] < -0.20));
         assert!(
             crate::motion::StepMove::parse_spec(&orbit.move_spec).is_ok(),
             "orbit move_spec must parse cleanly: {}",
             orbit.move_spec
+        );
+
+        // 4. Oversized 45 cm radius orbit exceeds single-step 2.40 m limit -> must be rejected
+        // explicitly rather than silently returning a truncated ~270 deg partial orbit.
+        let oversized = world.plan_orbit(Some("nuka_cola"), None, Some(0.45), true);
+        assert!(
+            oversized.is_err(),
+            "45 cm radius orbit exceeding single-step path length must be rejected, got: {:?}",
+            oversized
         );
     }
 }

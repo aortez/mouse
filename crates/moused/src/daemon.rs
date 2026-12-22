@@ -496,7 +496,7 @@ impl HubState {
         for line in out.uart_lines {
             self.queue_uart_line(line);
         }
-        if let Some(step) = out.completed_step {
+        if let Some(mut step) = out.completed_step {
             let slam_suffix = if step.slam_corrections > 0 {
                 format!(" slam_fixes={}", step.slam_corrections)
             } else {
@@ -531,11 +531,11 @@ impl HubState {
             let completed_id = step.step_id;
             let completed_reason = step.stop_reason;
             let completed_settled = step.settled_at_rest;
-            let ev = StreamEvent::Motion { mono_ms, step };
-            self.broadcast_event(&ev);
 
-            // Bounded 1-shot automatic replanning for `POST /goto` if a newly observed obstacle
-            // caused `ObstacleVeto` and the rover settled cleanly at rest.
+            // Resolve bounded 1-shot automatic replanning BEFORE broadcasting completion so
+            // `self.motion` is already active on the replacement step and subscribers (such as
+            // desktop) receive `replaced_by_step_id` instead of seeing a spurious stop.
+            let mut started_replan: Option<SupervisorOutputs> = None;
             if let Some(pending) = self.pending_replan.take()
                 && pending.step_id == completed_id
             {
@@ -563,13 +563,16 @@ impl HubState {
                             let spec = route.move_spec.clone();
                             match self.motion.start_step(mono_ms, route.step_move) {
                                 Ok((next_id, next_out)) => {
+                                    step.replaced_by_step_id = Some(next_id);
+                                    step.replaced_by_move = Some(spec.clone());
+                                    self.motion.mark_last_step_replaced(next_id, &spec);
                                     log::info(
                                         "planner",
                                         &format!(
                                             "1-shot replan around newly mapped obstacle -> step #{next_id}: {spec}"
                                         ),
                                     );
-                                    self.apply_motion_outputs(mono_ms, next_out);
+                                    started_replan = Some(next_out);
                                 }
                                 Err((_, err)) => {
                                     log::warn(
@@ -587,6 +590,13 @@ impl HubState {
                         }
                     }
                 }
+            }
+
+            let ev = StreamEvent::Motion { mono_ms, step };
+            self.broadcast_event(&ev);
+
+            if let Some(next_out) = started_replan {
+                self.apply_motion_outputs(mono_ms, next_out);
             }
         }
     }
@@ -4731,5 +4741,153 @@ mod tests {
         );
         assert!(dir.join("power_state.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_shot_replan_starts_replacement_step_before_broadcasting_completion() {
+        let (uart_tx, _uart_rx) = mpsc::sync_channel::<String>(64);
+        let started_at = Instant::now() - Duration::from_secs(30);
+        let mut hub = HubState::new(
+            "replay".to_owned(),
+            started_at,
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            Some(uart_tx),
+        );
+        let base_ms = hub.mono_ms();
+        let _ = hub.power.set_tether_state(
+            TetherState::Disconnected,
+            "operator",
+            base_ms,
+            now_unix_s(),
+        );
+
+        // Seed open 1.1 m room in LiveWorldState + healthy stationary telemetry.
+        let clear_scan = synthetic_ld19();
+        for i in 0..3u64 {
+            let t = base_ms + i * 20;
+            hub.observe_event(StreamEvent::Telemetry {
+                mono_ms: t,
+                v_volts: 11.80,
+                pan_deg: Some(0.0),
+                tilt_deg: Some(0.0),
+                odl_cm: 0.0,
+                odr_cm: 0.0,
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                l_mps: 0.0,
+                r_mps: 0.0,
+                gz_raw: 0,
+                raw_esp32: None,
+            });
+            hub.observe_scan_raw(i + 1, t, 0, &clear_scan);
+        }
+
+        // Subscribe a stream client to inspect the exact broadcast event ordering.
+        let (_cid, client_rx, _initial) = hub.add_client();
+
+        // Start a forward step toward (0.0, 0.75) with 1-shot replan armed.
+        let t_start = base_ms + 80;
+        let (step1_id, start_out) = hub
+            .motion
+            .start_step(t_start, StepMove::parse_spec("forward:0.20").unwrap())
+            .unwrap();
+        assert_eq!(step1_id, 1);
+        hub.pending_replan = Some(PendingReplan {
+            step_id: step1_id,
+            target: ReplanTarget::World {
+                goal_world: [0.0, 0.75],
+                standoff_m: 0.0,
+            },
+            remaining_attempts: 1,
+        });
+        hub.apply_motion_outputs(t_start, start_out);
+
+        // Suddenly pin a low_obstacle directly ahead at (0.0, 0.28) so step #1 vetoes and settles,
+        // while plenty of open room remains to route around it!
+        hub.world
+            .upsert_landmark(
+                crate::world::LandmarkUpsert {
+                    name: "box".to_owned(),
+                    x_m: Some(0.0),
+                    y_m: Some(0.28),
+                    dx_m: None,
+                    dy_m: None,
+                    bearing_deg: None,
+                    range_m: None,
+                    kind: "low_obstacle".to_owned(),
+                    note: String::new(),
+                    radius_m: 0.08,
+                    low_obstacle: true,
+                },
+                now_unix_s(),
+            )
+            .unwrap();
+        hub.motion
+            .set_virtual_obstacles(hub.world.low_obstacle_body_points());
+
+        // Advance ticks + fresh clear LiDAR + 6 quiet telemetry samples to trigger veto & settle.
+        for i in 1..=8u64 {
+            let t = t_start + i * 50;
+            hub.observe_scan_raw(10 + i, t, 0, &clear_scan);
+            hub.observe_event(StreamEvent::Telemetry {
+                mono_ms: t,
+                v_volts: 11.80,
+                pan_deg: Some(0.0),
+                tilt_deg: Some(0.0),
+                odl_cm: 0.0,
+                odr_cm: 0.0,
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                l_mps: 0.0,
+                r_mps: 0.0,
+                gz_raw: 0,
+                raw_esp32: None,
+            });
+            let tick_out = hub.motion.tick(t);
+            hub.apply_motion_outputs(t, tick_out);
+        }
+
+        // Replacement step #2 must ALREADY be active, and the broadcast StreamEvent::Motion for
+        // step #1 must explicitly carry `replaced_by_step_id == Some(2)` (never a spurious idle stop).
+        let status = hub.motion.status(t_start + 450);
+        assert_eq!(
+            status.mode, "step",
+            "replan step #2 must be actively running"
+        );
+        assert_eq!(status.active_step_id, Some(2));
+        assert_eq!(
+            status
+                .last_step
+                .as_ref()
+                .and_then(|s| s.replaced_by_step_id),
+            Some(2),
+            "status.last_step must record replacement handoff"
+        );
+
+        let mut saw_handoff = false;
+        while let Ok(line) = client_rx.try_recv() {
+            if let Ok(StreamEvent::Motion { step, .. }) = serde_json::from_str(line.trim())
+                && step.step_id == 1
+            {
+                assert_eq!(step.stop_reason, StopReason::ObstacleVeto);
+                assert_eq!(
+                    step.replaced_by_step_id,
+                    Some(2),
+                    "broadcast completion must identify replacement step #2"
+                );
+                assert!(step.replaced_by_move.is_some());
+                saw_handoff = true;
+            }
+        }
+        assert!(
+            saw_handoff,
+            "expected StreamEvent::Motion handoff for step #1 -> step #2"
+        );
     }
 }

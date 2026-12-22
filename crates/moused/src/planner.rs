@@ -659,10 +659,20 @@ pub fn plan_landmark_orbit(
     let cols = grid.cols();
 
     let min_safe_r = (object_radius_m + 0.22).clamp(0.24, 0.70);
-    let pref_r = requested_radius_m
-        .filter(|r| r.is_finite() && *r > 0.0)
-        .unwrap_or(object_radius_m + 0.30)
-        .clamp(min_safe_r, 0.70);
+    let pref_r = match requested_radius_m {
+        Some(r) => {
+            if !r.is_finite() || r <= 0.0 {
+                return Err("orbit radius_m must be positive and finite".to_owned());
+            }
+            if r < min_safe_r {
+                return Err(format!(
+                    "requested orbit radius {r:.2} m is below minimum safe clearance ({min_safe_r:.2} m for object radius {object_radius_m:.2} m)"
+                ));
+            }
+            r
+        }
+        None => (object_radius_m + 0.30).clamp(min_safe_r, 0.36),
+    };
 
     // Entry angle around the center starting from the direction of Mouse.
     let entry_ang = (pose.y_m - center_y_m).atan2(pose.x_m - center_x_m);
@@ -674,9 +684,11 @@ pub fn plan_landmark_orbit(
     for step in 0..=RING_SAMPLES {
         let ang =
             entry_ang + dir_sign * (step as f64 / RING_SAMPLES as f64) * std::f64::consts::TAU;
-        // Pick the best clearance-balanced radius at this angle within `[min_safe_r, pref_r + 0.14]`.
+        // Stay on the requested `pref_r` whenever clearance is comfortable (>= 24 cm); only nudge
+        // radially by `dr` when a nearby wall or obstacle pinches that sector of the ring.
+        const ORBIT_COMFORT_TENTHS: u16 = 48;
         let mut best_pt: Option<(f64, [f64; 2])> = None;
-        for &dr in &[0.0, 0.05, -0.04, 0.10, -0.08, 0.14] {
+        for &dr in &[0.0, 0.04, -0.04, 0.08, -0.06, 0.12] {
             let r = (pref_r + dr).clamp(min_safe_r, 0.75);
             let wx = center_x_m + r * ang.cos();
             let wy = center_y_m + r * ang.sin();
@@ -690,7 +702,7 @@ pub fn plan_landmark_orbit(
             if d < HARD_CLEARANCE_TENTHS {
                 continue;
             }
-            let score = f64::from(d.min(COMFORT_CLEARANCE_TENTHS)) * 0.022 - dr.abs() * 2.5;
+            let score = f64::from(d.min(ORBIT_COMFORT_TENTHS)) * 0.025 - dr.abs() * 6.0;
             if best_pt.is_none_or(|(bs, _)| score > bs) {
                 best_pt = Some((score, [wx, wy]));
             }
@@ -724,5 +736,14 @@ pub fn plan_landmark_orbit(
         full_world.extend(ring_pts.into_iter().skip(1));
     }
 
-    package_planned_route(pose, grid, &dist, &full_world, entry)
+    let route = package_planned_route(pose, grid, &dist, &full_world, entry)?;
+    let closed_gap_m = route.world_waypoints.last().map_or(f64::INFINITY, |last| {
+        (last[0] - entry[0]).hypot(last[1] - entry[1])
+    });
+    if route.truncated || closed_gap_m > 0.14 {
+        return Err(format!(
+            "full 360-deg orbit at radius {pref_r:.2} m exceeds single-step path limits (max {MAX_PATH_TOTAL_M:.2} m length / {MAX_PATH_RADIUS_M:.2} m radius); use a smaller --radius (<= 0.35 m) or move closer to the landmark first"
+        ));
+    }
+    Ok(route)
 }
