@@ -48,6 +48,10 @@ pub(super) struct Sample {
     _mw: Option<i32>,
     #[serde(default, rename = "fw")]
     _fw: Option<u16>,
+    #[serde(default, rename = "ms")]
+    _ms: Option<u32>,
+    #[serde(default, rename = "seq")]
+    _seq: Option<u32>,
 }
 
 impl TryFrom<Sample> for Feedback {

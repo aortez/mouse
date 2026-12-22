@@ -1,7 +1,7 @@
 //! Background client for `moused` live LiDAR + ESP32 telemetry streams
 //! (supports both direct `HOST:PORT` TCP sockets and on-demand `ssh://HOST` sessions).
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -20,6 +20,10 @@ use mouse_sim::{
 };
 use moused::{
     StreamEvent, hex_decode,
+    motion::{
+        CompletedStep as Stage2CompletedStep, GIMBAL_PAN_MAX_DEG, GIMBAL_PAN_MIN_DEG,
+        GIMBAL_TILT_MAX_DEG, GIMBAL_TILT_MIN_DEG,
+    },
     power::{BatteryLevel, PowerState},
     session::{SESSION_VERSION, SessionEvent, SessionRecord, SessionTelemetry},
 };
@@ -72,6 +76,260 @@ enum WorkerMsg {
         raw_esp32: Option<String>,
     },
     Power(LivePowerStatus),
+    Motion(Stage2CompletedStep),
+}
+
+enum Stage2Cmd {
+    Probe,
+    Step {
+        move_spec: String,
+    },
+    Drive {
+        v_mps: f64,
+        omega_rps: f64,
+        lease_ms: u64,
+        allow_reverse: bool,
+    },
+    Stop,
+    Gimbal {
+        pan_deg: f64,
+        tilt_deg: f64,
+        center: bool,
+    },
+    FetchLastTrace {
+        label: String,
+    },
+}
+
+enum Stage2Reply {
+    Probed {
+        http_addr: String,
+        motion_enabled: bool,
+        pan_deg: f32,
+        tilt_deg: f32,
+    },
+    StepAccepted {
+        step_id: u64,
+        move_spec: String,
+    },
+    StepRejected {
+        move_spec: String,
+        error: String,
+    },
+    Notice(String),
+    LastTrace {
+        label: String,
+        json: String,
+    },
+}
+
+struct Stage2Client {
+    http_addr: String,
+    tx: Sender<Stage2Cmd>,
+    rx: Receiver<Stage2Reply>,
+    _handle: JoinHandle<()>,
+}
+
+impl Stage2Client {
+    fn spawn(http_addr: String) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Stage2Cmd>();
+        let (rep_tx, rep_rx) = mpsc::channel::<Stage2Reply>();
+        let addr_bg = http_addr.clone();
+        let handle = thread::spawn(move || {
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    Stage2Cmd::Probe => {
+                        if let Ok((200, body)) =
+                            stage2_http_request(&addr_bg, "GET", "/motion", None)
+                            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+                        {
+                            let enabled = v
+                                .get("motion_enabled")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false);
+                            let pan = v["gimbal"]["pan_deg"].as_f64().unwrap_or(0.0) as f32;
+                            let tilt = v["gimbal"]["tilt_deg"].as_f64().unwrap_or(0.0) as f32;
+                            let _ = rep_tx.send(Stage2Reply::Probed {
+                                http_addr: addr_bg.clone(),
+                                motion_enabled: enabled,
+                                pan_deg: pan,
+                                tilt_deg: tilt,
+                            });
+                        }
+                    }
+                    Stage2Cmd::Step { move_spec } => {
+                        let body = serde_json::json!({ "move": move_spec }).to_string();
+                        match stage2_http_request(&addr_bg, "POST", "/step", Some(&body)) {
+                            Ok((202, resp)) => {
+                                let step_id = serde_json::from_str::<serde_json::Value>(&resp)
+                                    .ok()
+                                    .and_then(|v| v["step_id"].as_u64())
+                                    .unwrap_or(0);
+                                let _ =
+                                    rep_tx.send(Stage2Reply::StepAccepted { step_id, move_spec });
+                            }
+                            Ok((code, resp)) => {
+                                let err = serde_json::from_str::<serde_json::Value>(&resp)
+                                    .ok()
+                                    .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
+                                    .unwrap_or_else(|| format!("HTTP {code}"));
+                                let _ = rep_tx.send(Stage2Reply::StepRejected {
+                                    move_spec,
+                                    error: err,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = rep_tx.send(Stage2Reply::StepRejected {
+                                    move_spec,
+                                    error: err,
+                                });
+                            }
+                        }
+                    }
+                    Stage2Cmd::Drive {
+                        v_mps,
+                        omega_rps,
+                        lease_ms,
+                        allow_reverse,
+                    } => {
+                        let body = serde_json::json!({
+                            "v_mps": v_mps,
+                            "omega_rps": omega_rps,
+                            "lease_ms": lease_ms,
+                            "allow_reverse": allow_reverse,
+                        })
+                        .to_string();
+                        if let Ok((code, resp)) =
+                            stage2_http_request(&addr_bg, "POST", "/drive", Some(&body))
+                            && code != 200
+                        {
+                            let err = serde_json::from_str::<serde_json::Value>(&resp)
+                                .ok()
+                                .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
+                                .unwrap_or_else(|| format!("HTTP {code}"));
+                            let _ = rep_tx.send(Stage2Reply::Notice(format!("Drive veto: {err}")));
+                        }
+                    }
+                    Stage2Cmd::Stop => {
+                        let _ = stage2_http_request(&addr_bg, "POST", "/stop", Some("{}"));
+                    }
+                    Stage2Cmd::Gimbal {
+                        pan_deg,
+                        tilt_deg,
+                        center,
+                    } => {
+                        let body = if center {
+                            serde_json::json!({ "center": true }).to_string()
+                        } else {
+                            serde_json::json!({
+                                "pan_deg": pan_deg,
+                                "tilt_deg": tilt_deg,
+                            })
+                            .to_string()
+                        };
+                        match stage2_http_request(&addr_bg, "POST", "/gimbal", Some(&body)) {
+                            Ok((200, _)) => {}
+                            Ok((code, resp)) => {
+                                let err = serde_json::from_str::<serde_json::Value>(&resp)
+                                    .ok()
+                                    .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
+                                    .unwrap_or_else(|| format!("HTTP {code}"));
+                                let _ = rep_tx
+                                    .send(Stage2Reply::Notice(format!("Gimbal error: {err}")));
+                            }
+                            Err(err) => {
+                                let _ = rep_tx
+                                    .send(Stage2Reply::Notice(format!("Gimbal error: {err}")));
+                            }
+                        }
+                    }
+                    Stage2Cmd::FetchLastTrace { label } => {
+                        if let Ok((200, body)) =
+                            stage2_http_request(&addr_bg, "GET", "/motion/last-trace", None)
+                        {
+                            let _ = rep_tx.send(Stage2Reply::LastTrace { label, json: body });
+                        }
+                    }
+                }
+            }
+        });
+        let _ = cmd_tx.send(Stage2Cmd::Probe);
+        Self {
+            http_addr,
+            tx: cmd_tx,
+            rx: rep_rx,
+            _handle: handle,
+        }
+    }
+}
+
+/// Derive the Stage 2 `moused` HTTP control address (`HOST:7421`) from a Live Rover
+/// target string (`HOST:7420`, `ssh://USER@HOST`, or `HOST`).
+pub fn derive_http_control_addr(target: &str) -> Option<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(ssh_rest) = trimmed.strip_prefix("ssh://") {
+        let host_part = ssh_rest.rsplit_once('@').map_or(ssh_rest, |(_, h)| h);
+        let host = host_part.split(':').next().unwrap_or(host_part).trim();
+        if host.is_empty() || host.starts_with('-') {
+            return None;
+        }
+        return Some(format!("{host}:7421"));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.is_empty()
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        let http_port = if port == 7420 {
+            7421
+        } else {
+            port.saturating_add(1)
+        };
+        return Some(format!("{host}:{http_port}"));
+    }
+    Some(format!("{trimmed}:7421"))
+}
+
+fn stage2_http_request(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let sock = addr
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next())
+        .ok_or_else(|| format!("cannot resolve {addr}"))?;
+    let mut stream =
+        TcpStream::connect_timeout(&sock, Duration::from_millis(450)).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(450)));
+    let payload = body.unwrap_or("");
+    let req = if body.is_some() {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+    };
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let _ = stream.flush();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+    let status_code = raw
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| "malformed HTTP response".to_owned())?;
+    let resp_body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_owned();
+    Ok((status_code, resp_body))
 }
 
 struct StepOutcomeMsg {
@@ -232,8 +490,13 @@ pub struct LiveRoverState {
     pub power: Option<LivePowerStatus>,
     pub saved_notice: Option<String>,
     pub step_armed: bool,
+    pub allow_reverse_drive: bool,
     pub auto_step_budget: usize,
-    /// Full `step_guard.py` JSON reports captured during live supervised steps (for Motion Lab).
+    /// True once connected `moused` responds to `GET /motion` with `motion_enabled: true`.
+    pub stage2_motion_enabled: bool,
+    pub gimbal_pan_deg: f32,
+    pub gimbal_tilt_deg: f32,
+    /// Full step JSON reports captured during live supervised steps (for Motion Lab).
     pub captured_step_reports: Vec<(String, String)>,
     auto_steps_remaining: usize,
     auto_step_policy: ExplorePolicy,
@@ -250,6 +513,12 @@ pub struct LiveRoverState {
     pending_pose_label: Option<String>,
     worker: Option<ActiveWorker>,
     active_step: Option<ActiveStep>,
+    stage2_client: Option<Stage2Client>,
+    stage2_http_override: Option<String>,
+    stage2_active_step: Option<(u64, String)>,
+    live_drive_active: bool,
+    last_drive_sent: Option<Instant>,
+    last_drive_cmd: (f64, f64),
 }
 
 impl LiveRoverState {
@@ -271,7 +540,11 @@ impl LiveRoverState {
             power: None,
             saved_notice: None,
             step_armed: false,
+            allow_reverse_drive: false,
             auto_step_budget: 5,
+            stage2_motion_enabled: false,
+            gimbal_pan_deg: 0.0,
+            gimbal_tilt_deg: 0.0,
             captured_step_reports: Vec::new(),
             auto_steps_remaining: 0,
             auto_step_policy: ExplorePolicy::Geometry,
@@ -288,7 +561,21 @@ impl LiveRoverState {
             pending_pose_label: None,
             worker: None,
             active_step: None,
+            stage2_client: None,
+            stage2_http_override: None,
+            stage2_active_step: None,
+            live_drive_active: false,
+            last_drive_sent: None,
+            last_drive_cmd: (0.0, 0.0),
         }
+    }
+
+    pub fn set_http_control_addr_override(&mut self, addr: Option<String>) {
+        self.stage2_http_override = addr;
+    }
+
+    pub fn stage2_http_addr(&self) -> Option<&str> {
+        self.stage2_client.as_ref().map(|c| c.http_addr.as_str())
     }
 
     pub fn is_ssh_target(&self) -> bool {
@@ -298,12 +585,20 @@ impl LiveRoverState {
             .is_some_and(|h| !h.is_empty() && !h.starts_with('-'))
     }
 
+    pub fn can_control_motion(&self) -> bool {
+        self.stage2_motion_enabled || self.is_ssh_target()
+    }
+
     pub fn is_stepping(&self) -> bool {
-        self.active_step.is_some()
+        self.active_step.is_some() || self.stage2_active_step.is_some()
     }
 
     pub fn is_auto_stepping(&self) -> bool {
         self.auto_steps_remaining > 0
+    }
+
+    pub fn is_live_driving(&self) -> bool {
+        self.live_drive_active
     }
 
     pub fn auto_steps_remaining(&self) -> usize {
@@ -311,7 +606,118 @@ impl LiveRoverState {
     }
 
     pub fn active_step_label(&self) -> Option<&str> {
-        self.active_step.as_ref().map(|s| s.move_spec.as_str())
+        self.stage2_active_step
+            .as_ref()
+            .map(|(_, s)| s.as_str())
+            .or_else(|| self.active_step.as_ref().map(|s| s.move_spec.as_str()))
+    }
+
+    /// Global immediate STOP: halts Stage 2 motion (`POST /stop`), cancels any Auto-Step tour,
+    /// clears live WASD driving, and releases any legacy SSH step.
+    pub fn emergency_stop(&mut self) {
+        self.live_drive_active = false;
+        self.last_drive_cmd = (0.0, 0.0);
+        self.last_drive_sent = None;
+        if let Some(client) = &self.stage2_client {
+            let _ = client.tx.send(Stage2Cmd::Stop);
+        }
+        let had_stage2_step = self.stage2_active_step.is_some();
+        self.release_step();
+        if had_stage2_step || self.stage2_motion_enabled {
+            self.saved_notice = Some("STOP sent to Mouse".into());
+        }
+    }
+
+    /// Update continuous WASD / Arrow smooth arc driving over Stage 2 `POST /drive`.
+    /// Sends leased renewals every ~80 ms while active and an immediate `POST /stop` on release.
+    pub fn update_manual_drive(&mut self, v_mps: f64, omega_rps: f64) {
+        if !self.stage2_motion_enabled
+            || !self.step_armed
+            || self.is_stepping()
+            || self.is_auto_stepping()
+        {
+            if self.live_drive_active {
+                self.stop_manual_drive();
+            }
+            return;
+        }
+        let moving = v_mps.abs() > 1e-4 || omega_rps.abs() > 1e-4;
+        if !moving {
+            if self.live_drive_active {
+                self.stop_manual_drive();
+            }
+            return;
+        }
+        let allow_reverse = v_mps < 0.0 && self.allow_reverse_drive;
+        let v_clamped = if v_mps < 0.0 && !self.allow_reverse_drive {
+            0.0
+        } else {
+            v_mps
+        };
+        if v_clamped.abs() <= 1e-4 && omega_rps.abs() <= 1e-4 {
+            if self.live_drive_active {
+                self.stop_manual_drive();
+            }
+            return;
+        }
+        let cmd_changed = (v_clamped - self.last_drive_cmd.0).abs() > 1e-3
+            || (omega_rps - self.last_drive_cmd.1).abs() > 1e-3;
+        let due_renew = self
+            .last_drive_sent
+            .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(80));
+        if !self.live_drive_active || cmd_changed || due_renew {
+            if let Some(client) = &self.stage2_client {
+                let _ = client.tx.send(Stage2Cmd::Drive {
+                    v_mps: v_clamped,
+                    omega_rps,
+                    lease_ms: 200,
+                    allow_reverse,
+                });
+            }
+            self.live_drive_active = true;
+            self.integrate_map = false;
+            self.last_drive_cmd = (v_clamped, omega_rps);
+            self.last_drive_sent = Some(Instant::now());
+        }
+    }
+
+    pub fn stop_manual_drive(&mut self) {
+        if self.live_drive_active {
+            self.live_drive_active = false;
+            self.last_drive_cmd = (0.0, 0.0);
+            self.last_drive_sent = None;
+            if let Some(client) = &self.stage2_client {
+                let _ = client.tx.send(Stage2Cmd::Stop);
+            }
+        }
+    }
+
+    /// Command safe pan/tilt gimbal orientation over Stage 2 `POST /gimbal`.
+    pub fn send_gimbal(&mut self, pan_deg: f32, tilt_deg: f32) {
+        let pan = f64::from(pan_deg).clamp(GIMBAL_PAN_MIN_DEG, GIMBAL_PAN_MAX_DEG);
+        let tilt = f64::from(tilt_deg).clamp(GIMBAL_TILT_MIN_DEG, GIMBAL_TILT_MAX_DEG);
+        self.gimbal_pan_deg = pan as f32;
+        self.gimbal_tilt_deg = tilt as f32;
+        if let Some(client) = &self.stage2_client {
+            let _ = client.tx.send(Stage2Cmd::Gimbal {
+                pan_deg: pan,
+                tilt_deg: tilt,
+                center: false,
+            });
+        }
+    }
+
+    /// Center the gimbal (`pan=0°, tilt=0°`) over Stage 2 `POST /gimbal`.
+    pub fn center_gimbal(&mut self) {
+        self.gimbal_pan_deg = 0.0;
+        self.gimbal_tilt_deg = 0.0;
+        if let Some(client) = &self.stage2_client {
+            let _ = client.tx.send(Stage2Cmd::Gimbal {
+                pan_deg: 0.0,
+                tilt_deg: 0.0,
+                center: true,
+            });
+        }
     }
 
     /// Request immediate deadman release (`{"op":"release"}`) on any active supervised step
@@ -351,13 +757,13 @@ impl LiveRoverState {
         mount: &Mount,
     ) -> Result<String, String> {
         if !self.step_armed {
-            return Err("arm single-step moves before starting Auto-Step".into());
+            return Err("arm motion controls before starting Auto-Step".into());
         }
-        if self.active_step.is_some() || self.auto_steps_remaining > 0 {
+        if self.is_stepping() || self.auto_steps_remaining > 0 {
             return Err("a supervised step is already running".into());
         }
-        if !self.is_ssh_target() {
-            return Err("supervised steps require an ssh://HOST target".into());
+        if !self.can_control_motion() {
+            return Err("connect to Stage 2 moused or an ssh://HOST target".into());
         }
         if count == 0 {
             return Err("auto-step budget must be at least 1".into());
@@ -365,7 +771,7 @@ impl LiveRoverState {
         let spec = self
             .plan_next_auto_step(policy, mount)
             .ok_or_else(|| "no reachable frontier viewpoint yet (scan first)".to_owned())?;
-        self.auto_step_reconnect_at_end = self.is_connected();
+        self.auto_step_reconnect_at_end = !self.stage2_motion_enabled && self.is_connected();
         self.auto_steps_remaining = count;
         self.auto_step_policy = policy;
         self.auto_step_cooldown_until = None;
@@ -384,10 +790,10 @@ impl LiveRoverState {
             .find_map(|cand| next_step_spec_for_candidate(self.pose, cand))
     }
 
-    /// Execute one bounded supervised single-step move on the SSH rover via `step_guard.py`,
-    /// auto-aligning the post-step LiDAR scan onto the occupancy grid upon completion.
+    /// Execute one bounded supervised single-step move (via Stage 2 `moused` HTTP when available,
+    /// keeping telemetry live throughout; otherwise falling back to legacy SSH `step_guard.py`).
     pub fn start_supervised_step(&mut self, move_spec: impl Into<String>) -> Result<(), String> {
-        let reconnect_after = self.is_connected();
+        let reconnect_after = !self.stage2_motion_enabled && self.is_connected();
         self.launch_supervised_step(move_spec.into(), reconnect_after)
     }
 
@@ -397,11 +803,29 @@ impl LiveRoverState {
         reconnect_after: bool,
     ) -> Result<(), String> {
         if !self.step_armed {
-            return Err("arm single-step moves before executing a step".into());
+            return Err("arm motion controls before executing a step".into());
         }
-        if self.active_step.is_some() {
+        if self.is_stepping() {
             return Err("a supervised step is already running".into());
         }
+        self.stop_manual_drive();
+
+        // Fast Stage 2 path: keep live moused stream open and fire POST /step!
+        if self.stage2_motion_enabled
+            && let Some(client) = &self.stage2_client
+        {
+            self.integrate_map = false;
+            self.stage2_active_step = Some((0, move_spec.clone()));
+            let tour_note = if self.auto_steps_remaining > 0 {
+                format!(" · Auto-Step ({} left)", self.auto_steps_remaining)
+            } else {
+                String::new()
+            };
+            self.saved_notice = Some(format!("Stage 2 step `{move_spec}`{tour_note}..."));
+            let _ = client.tx.send(Stage2Cmd::Step { move_spec });
+            return Ok(());
+        }
+
         let Some(ssh_host) = self
             .target
             .trim()
@@ -409,7 +833,7 @@ impl LiveRoverState {
             .filter(|h| !h.is_empty() && !h.starts_with('-'))
             .map(ToOwned::to_owned)
         else {
-            return Err("supervised steps require an ssh://HOST target".into());
+            return Err("supervised steps require Stage 2 moused or an ssh://HOST target".into());
         };
         // Disconnect read-only moused first so step_guard.py has exclusive serial ownership.
         self.integrate_map = false;
@@ -586,6 +1010,10 @@ impl LiveRoverState {
             Arc::new(std::sync::Mutex::new(None));
         let child_slot_bg = Arc::clone(&child_slot);
 
+        let http_target = self
+            .stage2_http_override
+            .clone()
+            .or_else(|| derive_http_control_addr(&target));
         let handle = thread::spawn(move || {
             if let Some(ssh_host) = target.strip_prefix("ssh://") {
                 run_ssh_worker(ssh_host, &stop_bg, &tx, &child_slot_bg);
@@ -600,10 +1028,20 @@ impl LiveRoverState {
             child_stdin_kill: Some(child_slot),
             _handle: handle,
         });
+
+        self.stage2_motion_enabled = false;
+        self.stage2_active_step = None;
+        if let Some(http_addr) = http_target {
+            self.stage2_client = Some(Stage2Client::spawn(http_addr));
+        }
     }
 
     pub fn disconnect(&mut self) {
+        self.stop_manual_drive();
         self.worker = None;
+        self.stage2_client = None;
+        self.stage2_motion_enabled = false;
+        self.stage2_active_step = None;
         if matches!(
             self.status,
             LiveStatus::Connecting | LiveStatus::Streaming(_)
@@ -666,6 +1104,49 @@ impl LiveRoverState {
             self.finish_supervised_step(step_done, mount, reconnect);
         }
 
+        let mut s2_replies = Vec::new();
+        if let Some(client) = &self.stage2_client {
+            while let Ok(rep) = client.rx.try_recv() {
+                s2_replies.push(rep);
+            }
+        }
+        updated |= !s2_replies.is_empty();
+        for rep in s2_replies {
+            match rep {
+                Stage2Reply::Probed {
+                    http_addr,
+                    motion_enabled,
+                    pan_deg,
+                    tilt_deg,
+                } => {
+                    self.stage2_motion_enabled = motion_enabled;
+                    self.gimbal_pan_deg = pan_deg;
+                    self.gimbal_tilt_deg = tilt_deg;
+                    if motion_enabled {
+                        self.saved_notice =
+                            Some(format!("Stage 2 motion supervisor online ({http_addr})"));
+                    }
+                }
+                Stage2Reply::StepAccepted { step_id, move_spec } => {
+                    self.stage2_active_step = Some((step_id, move_spec));
+                }
+                Stage2Reply::StepRejected { move_spec, error } => {
+                    self.stage2_active_step = None;
+                    if self.auto_steps_remaining > 0 {
+                        self.auto_steps_remaining = 0;
+                        self.auto_step_cooldown_until = None;
+                    }
+                    self.saved_notice = Some(format!("Step `{move_spec}` rejected: {error}"));
+                }
+                Stage2Reply::Notice(msg) => {
+                    self.saved_notice = Some(msg);
+                }
+                Stage2Reply::LastTrace { label, json } => {
+                    self.captured_step_reports.push((label, json));
+                }
+            }
+        }
+
         let mut pending = Vec::new();
         if let Some(worker) = &self.worker {
             while let Ok(msg) = worker.rx.try_recv() {
@@ -674,6 +1155,7 @@ impl LiveRoverState {
         }
         updated |= !pending.is_empty();
         let mut ended = false;
+        let mut completed_stage2_steps = Vec::new();
         for msg in pending {
             match msg {
                 WorkerMsg::Status(st) => {
@@ -687,6 +1169,9 @@ impl LiveRoverState {
                 }
                 WorkerMsg::Power(p) => {
                     self.power = Some(p);
+                }
+                WorkerMsg::Motion(step) => {
+                    completed_stage2_steps.push(step);
                 }
                 WorkerMsg::Telemetry { tel, raw_esp32 } => {
                     self.ensure_session_meta(mount);
@@ -752,7 +1237,43 @@ impl LiveRoverState {
         if ended {
             self.worker = None;
         }
-        if self.active_step.is_none()
+        for s2_step in completed_stage2_steps {
+            self.stage2_active_step = None;
+            let post_raw = s2_step.post_scan_hex.as_deref().and_then(hex_decode);
+            let post_samples = post_raw
+                .as_deref()
+                .map(|raw| {
+                    ld19::decode(raw)
+                        .frames
+                        .into_iter()
+                        .flat_map(|f| f.samples)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let label = format!(
+                "live #{}: {}",
+                self.captured_step_reports.len() + 1,
+                s2_step.move_spec
+            );
+            if let Some(client) = &self.stage2_client {
+                let _ = client.tx.send(Stage2Cmd::FetchLastTrace { label });
+            }
+            let summary_json = serde_json::to_string(&s2_step).unwrap_or_default();
+            let msg = StepOutcomeMsg {
+                move_spec: s2_step.move_spec,
+                result: Ok(CompletedStep {
+                    stop_reason: s2_step.stop_reason.as_str().to_owned(),
+                    settled_at_rest: s2_step.settled_at_rest,
+                    drive_writes: s2_step.drive_writes,
+                    post_raw,
+                    post_samples,
+                    tail_tel: self.telemetry,
+                    report_json: summary_json,
+                }),
+            };
+            self.finish_supervised_step(msg, mount, false);
+        }
+        if !self.is_stepping()
             && self.auto_steps_remaining > 0
             && self
                 .auto_step_cooldown_until
@@ -786,13 +1307,15 @@ impl LiveRoverState {
         let in_tour = self.auto_steps_remaining > 0;
         match msg.result {
             Ok(done) => {
-                let report_label = format!(
-                    "live #{}: {}",
-                    self.captured_step_reports.len() + 1,
-                    msg.move_spec
-                );
-                self.captured_step_reports
-                    .push((report_label, done.report_json));
+                if !self.stage2_motion_enabled {
+                    let report_label = format!(
+                        "live #{}: {}",
+                        self.captured_step_reports.len() + 1,
+                        msg.move_spec
+                    );
+                    self.captured_step_reports
+                        .push((report_label, done.report_json));
+                }
 
                 let mut notice = format!(
                     "Step `{}` -> {} ({} drives{})",
@@ -926,14 +1449,16 @@ impl LiveRoverState {
                         }
                     }
                 }
-                self.status = if self.auto_steps_remaining > 0 {
-                    LiveStatus::Streaming(format!(
-                        "Auto-Step pause ({} left)",
-                        self.auto_steps_remaining
-                    ))
-                } else {
-                    LiveStatus::Disconnected
-                };
+                if !self.stage2_motion_enabled {
+                    self.status = if self.auto_steps_remaining > 0 {
+                        LiveStatus::Streaming(format!(
+                            "Auto-Step pause ({} left)",
+                            self.auto_steps_remaining
+                        ))
+                    } else {
+                        LiveStatus::Disconnected
+                    };
+                }
                 self.saved_notice = Some(notice);
                 if should_reconnect {
                     self.connect();
@@ -1015,6 +1540,9 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
                 recent_event,
             }));
         }
+        StreamEvent::Motion { step, .. } => {
+            let _ = tx.send(WorkerMsg::Motion(step));
+        }
         StreamEvent::Telemetry {
             mono_ms,
             v_volts,
@@ -1026,6 +1554,7 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
             r_mps,
             gz_raw,
             raw_esp32,
+            ..
         } => {
             let _ = tx.send(WorkerMsg::Telemetry {
                 tel: LiveTelemetry {
@@ -1364,4 +1893,134 @@ fn run_ssh_step_worker(
         tail_tel,
         report_json: report_line,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn derives_stage2_http_addr_from_tcp_and_ssh_targets() {
+        assert_eq!(
+            derive_http_control_addr("127.0.0.1:7420").as_deref(),
+            Some("127.0.0.1:7421")
+        );
+        assert_eq!(
+            derive_http_control_addr("ssh://rover@robot.example").as_deref(),
+            Some("robot.example:7421")
+        );
+        assert_eq!(
+            derive_http_control_addr("ssh://robot.example").as_deref(),
+            Some("robot.example:7421")
+        );
+        assert_eq!(derive_http_control_addr(""), None);
+    }
+
+    #[test]
+    fn auto_step_gate_rejects_encoder_limit_and_duration_limit() {
+        assert!(can_continue_auto_step("target_reached", true, true, true, true).is_ok());
+        assert!(can_continue_auto_step("encoder_limit", true, true, true, true).is_err());
+        assert!(can_continue_auto_step("duration_limit", true, true, true, true).is_err());
+        assert!(can_continue_auto_step("target_reached", false, true, true, true).is_err());
+        assert!(can_continue_auto_step("target_reached", true, true, true, false).is_err());
+    }
+
+    #[test]
+    fn live_rover_client_connects_to_stage2_moused_and_captures_motion_trace() {
+        fn crc8(bytes: &[u8]) -> u8 {
+            let mut crc = 0u8;
+            for &b in bytes {
+                crc ^= b;
+                for _ in 0..8 {
+                    crc = if crc & 0x80 != 0 {
+                        (crc << 1) ^ 0x4d
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            crc
+        }
+        let mut raw = Vec::new();
+        for turn in 0..2 {
+            for step in 0..36 {
+                let start_deg = (step * 10) as f64;
+                let end_deg = start_deg + 9.1667;
+                let mut pkt = [0u8; 47];
+                pkt[0] = 0x54;
+                pkt[1] = 0x2c;
+                pkt[2..4].copy_from_slice(&3600u16.to_le_bytes());
+                pkt[4..6].copy_from_slice(&((start_deg * 100.0).round() as u16).to_le_bytes());
+                for i in 0..12 {
+                    let pos = 6 + i * 3;
+                    pkt[pos..pos + 2].copy_from_slice(&1400u16.to_le_bytes());
+                    pkt[pos + 2] = 200;
+                }
+                pkt[42..44].copy_from_slice(&((end_deg * 100.0).round() as u16).to_le_bytes());
+                pkt[44..46].copy_from_slice(&((turn * 100 + step) as u16).to_le_bytes());
+                pkt[46] = crc8(&pkt[..46]);
+                raw.extend_from_slice(&pkt);
+            }
+        }
+
+        let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_l.local_addr().unwrap();
+        let http_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_l.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let cfg = moused::daemon::DaemonConfig {
+            listen_addr: tcp_addr.to_string(),
+            http_addr: Some(http_addr.to_string()),
+            lidar_dev: String::new(),
+            uart_dev: None,
+            camera_dev: None,
+            power_log: None,
+            replay_bytes: Some(raw),
+            status_interval_secs: 0,
+            enable_motion: true,
+        };
+        let daemon = thread::spawn(move || {
+            moused::daemon::run_daemon_with_listeners(cfg, tcp_l, Some(http_l), stop_bg).unwrap();
+        });
+
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(3.5, DEFAULT_CELL_M, Some(tcp_addr.to_string()));
+        live.set_http_control_addr_override(Some(http_addr.to_string()));
+        live.connect();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && (!live.stage2_motion_enabled || live.scans_received == 0)
+        {
+            live.poll(&mount);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(live.stage2_motion_enabled, "Stage 2 probe should succeed");
+        assert!(live.scans_received > 0);
+
+        live.step_armed = true;
+        live.send_gimbal(20.0, -5.0);
+        live.start_supervised_step("pivot:45").unwrap();
+        thread::sleep(Duration::from_millis(80));
+        live.emergency_stop();
+
+        let trace_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < trace_deadline && live.captured_step_reports.is_empty() {
+            live.poll(&mount);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(live.captured_step_reports.len(), 1);
+        assert!(
+            live.captured_step_reports[0]
+                .1
+                .contains("\"stop_reason\":\"operator_stop\""),
+            "captured trace: {}",
+            live.captured_step_reports[0].1
+        );
+
+        live.disconnect();
+        stop.store(true, Ordering::Relaxed);
+        daemon.join().unwrap();
+    }
 }

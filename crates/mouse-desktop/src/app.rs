@@ -416,17 +416,61 @@ impl MouseApp {
             }
             ctx.request_repaint();
         }
-        if self.live.is_connected() || self.live.is_stepping() || self.live.is_auto_stepping() {
+        if self.live.is_connected()
+            || self.live.is_stepping()
+            || self.live.is_auto_stepping()
+            || self.live.is_live_driving()
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
         if self.mode == WorkbenchMode::MotionLab {
             return;
         }
         if self.mode == WorkbenchMode::Live {
-            if (self.live.is_stepping() || self.live.is_auto_stepping())
+            let wants_kb = ctx.egui_wants_keyboard_input();
+            let focused = ctx.input(|i| i.focused);
+            if !wants_kb
+                && self.live.can_control_motion()
                 && ctx.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Escape))
             {
-                self.live.stop_auto_steps();
+                self.live.emergency_stop();
+                self.logger.record("live_emergency_stop", json!({}));
+                return;
+            }
+            if !focused || wants_kb {
+                self.live.stop_manual_drive();
+                return;
+            }
+            if self.live.stage2_motion_enabled
+                && self.live.step_armed
+                && !self.live.is_stepping()
+                && !self.live.is_auto_stepping()
+            {
+                let (fwd, back, left, right) = ctx.input(|i| {
+                    (
+                        i.key_down(Key::W) || i.key_down(Key::ArrowUp),
+                        i.key_down(Key::S) || i.key_down(Key::ArrowDown),
+                        i.key_down(Key::A) || i.key_down(Key::ArrowLeft),
+                        i.key_down(Key::D) || i.key_down(Key::ArrowRight),
+                    )
+                });
+                let v = if fwd {
+                    0.15
+                } else if back {
+                    -0.07
+                } else {
+                    0.0
+                };
+                let omega = if right {
+                    if fwd || back { 0.75 } else { 0.95 }
+                } else if left {
+                    if fwd || back { -0.75 } else { -0.95 }
+                } else {
+                    0.0
+                };
+                self.live.update_manual_drive(v, omega);
+            } else {
+                self.live.stop_manual_drive();
             }
             return;
         }
@@ -1058,42 +1102,60 @@ impl MouseApp {
             }
         });
 
-        // Bounded supervised single-step & Auto-Step controls (only for ssh:// targets, explicitly armed).
-        if self.live.is_ssh_target() {
+        // Stage 2 persistent motion/gimbal controls (or legacy SSH step controls).
+        if self.live.can_control_motion() {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.live.step_armed, "Arm single-step moves")
-                    .on_hover_text(
-                        "Enable bounded gyro-stabilized Pi-supervised moves (0.16 m/s fwd, ±0.18 m/s gyro pivot, 125 ms deadman lease, 10 Hz LiDAR Reflex)",
-                    );
-                if self.live.is_stepping() || self.live.is_auto_stepping() {
+                // Always-visible global immediate STOP button.
+                let stop_label = if self.live.is_auto_stepping() {
+                    format!(
+                        "STOP ({} left · {})",
+                        self.live.auto_steps_remaining(),
+                        self.live.active_step_label().unwrap_or("pausing")
+                    )
+                } else if let Some(spec) = self.live.active_step_label() {
+                    format!("STOP ({spec})")
+                } else if self.live.is_live_driving() {
+                    "STOP (driving)".to_owned()
+                } else {
+                    "STOP (Space)".to_owned()
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(stop_label).color(Color32::WHITE).strong(),
+                        )
+                        .fill(Color32::from_rgb(175, 48, 48)),
+                    )
+                    .on_hover_text("Immediate unsmoothed wheel zero-stop (Space / Esc)")
+                    .clicked()
+                {
                     let active = self.live.active_step_label().map(ToOwned::to_owned);
                     let remaining = self.live.auto_steps_remaining();
-                    let label = if remaining > 0 {
-                        match &active {
-                            Some(spec) => format!("STOP Auto-Step ({remaining} left · {spec})"),
-                            None => format!("STOP Auto-Step ({remaining} left · pausing)"),
-                        }
-                    } else {
-                        format!(
-                            "STOP / Release ({})",
-                            active.as_deref().unwrap_or("step")
-                        )
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
-                                .fill(Color32::from_rgb(175, 48, 48)),
-                        )
-                        .clicked()
-                    {
-                        self.live.stop_auto_steps();
-                        self.logger.record(
-                            "live_step_release",
-                            json!({"move": active, "auto_remaining": remaining}),
-                        );
-                    }
+                    self.live.emergency_stop();
+                    self.logger.record(
+                        "live_step_release",
+                        json!({"move": active, "auto_remaining": remaining}),
+                    );
+                }
+
+                let arm_label = if self.live.stage2_motion_enabled {
+                    "Arm motion (WASD + steps)"
                 } else {
+                    "Arm single-step moves"
+                };
+                ui.checkbox(&mut self.live.step_armed, arm_label)
+                    .on_hover_text(
+                        "Enable Pi-supervised moves (0.16 m/s fwd, gyro pivot, 10 Hz LiDAR Reflex, 300 ms ESP32 watchdog; Stage 2 also unlocks smooth WASD/Arrow arc driving)",
+                    );
+                if self.live.stage2_motion_enabled {
+                    ui.checkbox(&mut self.live.allow_reverse_drive, "Allow reverse")
+                        .on_hover_text(
+                            "Explicitly enable slow S/Down reverse driving (rear gimbal blind sector)",
+                        );
+                }
+
+                if !self.live.is_stepping() && !self.live.is_auto_stepping() {
                     let can_step = self.live.step_armed && !self.live.is_stepping();
                     let mut requested: Option<String> = None;
                     for (label, spec) in [
@@ -1177,6 +1239,47 @@ impl MouseApp {
                     }
                 }
             });
+
+            if self.live.stage2_motion_enabled {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Gimbal:")
+                            .size(12.0_f32)
+                            .color(Color32::from_rgb(162, 182, 199)),
+                    );
+                    let pan_resp = ui.add(
+                        egui::Slider::new(&mut self.live.gimbal_pan_deg, -160.0_f32..=160.0_f32)
+                            .text("Pan°")
+                            .step_by(1.0),
+                    );
+                    let tilt_resp = ui.add(
+                        egui::Slider::new(&mut self.live.gimbal_tilt_deg, -25.0_f32..=80.0_f32)
+                            .text("Tilt°")
+                            .step_by(1.0),
+                    );
+                    if pan_resp.drag_stopped()
+                        || tilt_resp.drag_stopped()
+                        || pan_resp.lost_focus()
+                        || tilt_resp.lost_focus()
+                    {
+                        let p = self.live.gimbal_pan_deg;
+                        let t = self.live.gimbal_tilt_deg;
+                        self.live.send_gimbal(p, t);
+                    }
+                    if ui.button("Center").clicked() {
+                        self.live.center_gimbal();
+                    }
+                    if self.live.step_armed {
+                        ui.separator();
+                        ui.label(
+                            RichText::new("WASD / Arrows: smooth arc drive (200 ms lease)")
+                                .size(11.5_f32)
+                                .color(Color32::from_rgb(105, 227, 206)),
+                        );
+                    }
+                });
+            }
         }
     }
 
@@ -1186,6 +1289,9 @@ impl MouseApp {
                 let m = self.live.series.last().copied().unwrap_or_default();
                 let g = &self.live.grid;
                 let title = match &self.live.status {
+                    LiveStatus::Streaming(src) if self.live.stage2_motion_enabled => {
+                        format!("Live stream ({src}) · Stage 2 motion")
+                    }
                     LiveStatus::Streaming(src) => format!("Live stream ({src}) · read-only"),
                     LiveStatus::Connecting => "Live stream · connecting".to_owned(),
                     LiveStatus::Disconnected => "Live stream · disconnected".to_owned(),

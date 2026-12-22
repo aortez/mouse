@@ -1,5 +1,5 @@
 [Unit]
-Description=Mouse persistent read-only sensor, power monitor, and snapshot daemon
+Description=Mouse persistent sensor, power monitor, snapshot, and supervised motion daemon
 After=network-online.target local-fs.target
 Wants=network-online.target
 Conflicts=rasprover.service
@@ -11,6 +11,7 @@ WorkingDirectory=__MOUSE_HOME__
 Environment=MOUSE_LOG=info
 ExecStart=__MOUSE_HOME__/.local/bin/moused \
   --daemon \
+  --enable-motion \
   --listen 0.0.0.0:7420 \
   --http 0.0.0.0:7421 \
   --lidar /dev/ttyUSB0 \

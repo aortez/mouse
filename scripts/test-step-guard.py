@@ -162,7 +162,10 @@ def exercise(worker, case, move_spec):
                             ctrl.close()
                             active = False
                             continue
-                    ctrl.send(reply)
+                    try:
+                        ctrl.send(reply)
+                    except (BrokenPipeError, ConnectionResetError):
+                        active = False
 
             try:
                 output = pending.result()

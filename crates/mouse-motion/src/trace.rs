@@ -202,13 +202,24 @@ impl StepTrace {
                             v.get("v").and_then(Value::as_f64),
                         )
                     {
+                        // Prefer 0.12 mm/tick raw encoder counts (`el`/`er`) when present.
+                        const CM_PER_TICK: f64 = std::f64::consts::PI * 8.0 / 2100.0;
+                        let (odl_cm, odr_cm) = match (
+                            v.get("el").and_then(Value::as_i64),
+                            v.get("er").and_then(Value::as_i64),
+                        ) {
+                            (Some(el), Some(er)) => {
+                                (el as f64 * CM_PER_TICK, er as f64 * CM_PER_TICK)
+                            }
+                            _ => (odl, odr),
+                        };
                         raw_rx.push(RawRx {
                             us,
                             post_stop: kind == "post_rx",
                             left_mps: l,
                             right_mps: r,
-                            odl_cm: odl,
-                            odr_cm: odr,
+                            odl_cm,
+                            odr_cm,
                             gz_raw: gz,
                             v_volts: if raw_v > 40.0 { raw_v / 100.0 } else { raw_v },
                         });

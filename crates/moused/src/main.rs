@@ -20,11 +20,13 @@ use moused::{
 
 const HELP: &str = "Usage: moused [OPTIONS]
 
-Read-only LiDAR, ESP32 telemetry, power-monitoring, and camera-snapshot daemon for Mouse.
-Opens serial ports strictly O_RDONLY (never sends motor or servo commands).
+Persistent LiDAR, ESP32 telemetry, power-monitoring, camera-snapshot, and
+(opt-in) supervised motion/gimbal daemon for Mouse.
+Opens serial ports strictly O_RDONLY unless --enable-motion is explicitly passed.
 
 Options:
   --daemon                     Run persistent multi-client sensor hub (recommended for systemd)
+  --enable-motion              Opt-in Stage 2 supervised motion, gimbal & OLED control over UART
   --stdio                      Stream NDJSON over stdout (for on-demand SSH sessions)
   --listen ADDR:PORT           Listen for NDJSON TCP clients (default: 127.0.0.1:7420)
   --http ADDR:PORT             Enable HTTP status/metrics/snapshot server (implies --daemon)
@@ -77,6 +79,7 @@ fn main() -> ExitCode {
     }
 
     let mut daemon_mode = false;
+    let mut enable_motion = false;
     let mut stdio = false;
     let mut listen = String::from("127.0.0.1:7420");
     let mut http: Option<String> = None;
@@ -104,6 +107,10 @@ fn main() -> ExitCode {
             };
             match flag {
                 "--daemon" => daemon_mode = true,
+                "--enable-motion" => {
+                    enable_motion = true;
+                    daemon_mode = true;
+                }
                 "--stdio" => stdio = true,
                 "--listen" => listen = val()?.to_owned(),
                 "--http" => {
@@ -185,6 +192,7 @@ fn main() -> ExitCode {
             power_log,
             replay_bytes,
             status_interval_secs,
+            enable_motion,
         };
         if let Err(e) = run_daemon(cfg, stop) {
             eprintln!("moused daemon error: {e}");

@@ -3,6 +3,7 @@
 pub mod daemon;
 pub mod host;
 pub mod log;
+pub mod motion;
 pub mod power;
 pub mod session;
 
@@ -58,6 +59,11 @@ pub enum StreamEvent {
         tilt_deg: Option<f64>,
         odl_cm: f64,
         odr_cm: f64,
+        /// Optional raw signed cumulative encoder ticks (`0.12 mm/tick` on Mouse v2/v3 firmware).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        el_ticks: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        er_ticks: Option<i64>,
         l_mps: f64,
         r_mps: f64,
         gz_raw: i64,
@@ -74,6 +80,10 @@ pub enum StreamEvent {
         dv_dt_v_per_min: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recent_event: Option<String>,
+    },
+    Motion {
+        mono_ms: u64,
+        step: motion::CompletedStep,
     },
 }
 
@@ -131,6 +141,8 @@ pub fn parse_esp32_telemetry(line: &str, mono_ms: u64) -> Option<StreamEvent> {
         tilt_deg,
         odl_cm: num("odl")?,
         odr_cm: num("odr")?,
+        el_ticks: v.get("el").and_then(Value::as_i64),
+        er_ticks: v.get("er").and_then(Value::as_i64),
         l_mps: num("L")?,
         r_mps: num("R")?,
         gz_raw: v.get("gz")?.as_i64()?,
@@ -404,6 +416,8 @@ pub fn stream_replay_session(
                 tilt_deg: Some(0.0),
                 odl_cm: 0.0,
                 odr_cm: 0.0,
+                el_ticks: None,
+                er_ticks: None,
                 l_mps: 0.0,
                 r_mps: 0.0,
                 gz_raw: 0,
@@ -673,6 +687,130 @@ impl Drop for ReadOnlySerial {
     }
 }
 
+/// Explicitly opt-in read-write serial descriptor (`O_RDWR`) used ONLY when `moused`
+/// is launched with `--enable-motion` to supervise ESP32 wheel, gimbal, and OLED commands.
+#[cfg(unix)]
+pub(crate) struct ReadWriteSerial {
+    pub(crate) fd: i32,
+}
+
+#[cfg(unix)]
+impl ReadWriteSerial {
+    pub(crate) fn open(path: &str, expected_baud: libc::speed_t) -> io::Result<Self> {
+        let c_path = std::ffi::CString::new(path)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid device path"))?;
+        // SAFETY: opening serial device read-write (`O_RDWR`), non-controlling, non-blocking.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        unsafe {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut tio) == 0 {
+                libc::cfmakeraw(&mut tio);
+                tio.c_cflag |= libc::CREAD | libc::CLOCAL | libc::CS8;
+                let _ = libc::cfsetispeed(&mut tio, expected_baud);
+                let _ = libc::cfsetospeed(&mut tio, expected_baud);
+                let _ = libc::tcsetattr(fd, libc::TCSANOW, &tio);
+            }
+        }
+
+        let dev = Self { fd };
+        dev.drain();
+        Ok(dev)
+    }
+
+    pub(crate) fn drain(&self) {
+        let mut scratch = [0u8; 4096];
+        loop {
+            // SAFETY: non-blocking read into stack buffer.
+            let n = unsafe { libc::read(self.fd, scratch.as_mut_ptr().cast(), scratch.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn read_chunk(&self, buf: &mut [u8]) -> io::Result<usize> {
+        // SAFETY: non-blocking read into caller slice.
+        let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            Ok(n as usize)
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                Ok(0)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn write_all_bounded(&self, data: &[u8], timeout: Duration) -> io::Result<()> {
+        let mut written = 0usize;
+        let deadline = Instant::now() + timeout;
+        while written < data.len() {
+            // SAFETY: non-blocking write from valid slice into owned serial fd.
+            let n = unsafe {
+                libc::write(
+                    self.fd,
+                    data[written..].as_ptr().cast(),
+                    data.len() - written,
+                )
+            };
+            if n > 0 {
+                written += n as usize;
+                continue;
+            }
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "serial zero write",
+                ));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() != io::ErrorKind::WouldBlock {
+                return Err(err);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "serial write timed out",
+                ));
+            }
+            let rem_ms = (deadline - now).as_millis().clamp(1, 15) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: polling owned serial descriptor for write readiness.
+            let _ = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadWriteSerial {
+    fn drop(&mut self) {
+        // SAFETY: closing owned descriptor once.
+        unsafe {
+            let _ = libc::close(self.fd);
+        }
+    }
+}
+
 #[cfg(unix)]
 pub fn stream_live_session(
     writer: &mut impl Write,
@@ -796,6 +934,8 @@ mod tests {
                 tilt_deg: Some(14.5),
                 odl_cm: 100.0,
                 odr_cm: -87.0,
+                el_ticks: None,
+                er_ticks: None,
                 l_mps: 0.0,
                 r_mps: 0.0,
                 gz_raw: -231,

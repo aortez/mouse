@@ -1,0 +1,1604 @@
+//! Stage 2 persistent Pi-local Motion & Gimbal Supervisor for `moused`.
+//!
+//! Pure, hardware-independent state machine (zero sockets, devices, or sleeps) that owns:
+//! - 10 Hz LD19 swept-shoulder forward obstacle Reflex (`mouse_sim::ld19`).
+//! - Bounded single-step moves (`forward:M`, `pivot:DEG`) closed on `0.12 mm` raw encoder
+//!   ticks (`el`/`er`) and calibrated ICM-20948 gyro Z, with S-curve starts, 5-sample
+//!   verified-rest settling, and Motion Lab-compatible trace recording.
+//! - Leased continuous velocity/arc driving (`v_mps`, `omega_rps`) with acceleration &
+//!   steering rate limits and instant unsmoothed safety stops on lease expiry, `POST /stop`,
+//!   obstacle veto, stale sensors, or low battery.
+//! - Safe pan/tilt gimbal command bounds (`T=133`).
+
+use std::fmt::Write as _;
+
+use mouse_sim::ld19;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::hex_encode;
+
+/// Hard per-wheel speed ceiling emitted by `moused` (matches `step_guard.py`).
+pub const MAX_WHEEL_MPS: f64 = 0.215;
+/// Battery voltage floor below which all motion is refused or immediately halted.
+pub const MIN_BATTERY_V: f64 = 10.50;
+/// Maximum allowed LiDAR scan age before vetoing forward motion (milliseconds).
+pub const MAX_LIDAR_AGE_MS: u64 = 300;
+/// Maximum allowed ESP32 telemetry gap before halting all motion (milliseconds).
+pub const MAX_TELEMETRY_AGE_MS: u64 = 200;
+/// Maximum allowed continuous-drive lease duration (milliseconds).
+pub const MAX_DRIVE_LEASE_MS: u64 = 250;
+pub const MIN_DRIVE_LEASE_MS: u64 = 50;
+pub const DEFAULT_DRIVE_LEASE_MS: u64 = 200;
+/// Minimum interval between consecutive `T=1` drive writes during active motion (`20 Hz`).
+pub const CMD_PERIOD_MS: u64 = 50;
+
+/// Bounded step limits (matching `mouse_motion::step`).
+pub const MIN_FORWARD_M: f64 = 0.02;
+pub const MAX_FORWARD_M: f64 = 0.25;
+pub const MIN_PIVOT_DEG: f64 = 3.0;
+pub const MAX_PIVOT_DEG: f64 = 90.0;
+pub const MAX_STEP_DURATION_MS: u64 = 3_500;
+const STEP_DURATION_MARGIN_MS: u64 = 950;
+
+/// Smooth step speeds and S-curve ramp limits.
+const STEP_LINEAR_CRUISE_MPS: f64 = 0.16;
+const STEP_LINEAR_MIN_MPS: f64 = 0.08;
+const STEP_LINEAR_LAUNCH_MPS: f64 = 0.07;
+const STEP_PIVOT_CRUISE_MPS: f64 = 0.15;
+const STEP_PIVOT_MIN_MPS: f64 = 0.08;
+const MAX_LINEAR_ACCEL_MPS2: f64 = 0.55;
+const MAX_DRIVE_ACCEL_MPS2: f64 = 0.45;
+const MAX_DRIVE_OMEGA_ACCEL_RPS2: f64 = 2.6;
+const MAX_DRIVE_LINEAR_MPS: f64 = 0.20;
+const MAX_DRIVE_REVERSE_MPS: f64 = 0.08;
+const MAX_DRIVE_OMEGA_RPS: f64 = 2.0;
+
+/// Heading-hold PD gains during forward steps.
+const FORWARD_YAW_KP: f64 = 0.025;
+const FORWARD_YAW_KD: f64 = 0.003;
+const FORWARD_YAW_TRIM_MAX_MPS: f64 = 0.12;
+
+/// RaspRover kinematics & calibrated sensor scales.
+pub const TRACK_WIDTH_M: f64 = 0.125;
+const EFFECTIVE_PIVOT_TRACK_WIDTH_M: f64 = 0.31;
+/// `pi * 8.0 cm / 2100 ticks` = `0.011968 cm/tick` (`0.12 mm/tick`).
+pub const CM_PER_TICK: f64 = std::f64::consts::PI * 8.0 / 2100.0;
+/// ICM-20948 `±2000 °/s` full scale (`-16.384 LSB` per clockwise `°/s`).
+pub const GYRO_Z_LSB_PER_CW_DPS: f64 = -16.384;
+
+/// Stop leads tuned for v3 ESP32 active TB6612 short-brake (`~0.5–1.0 cm` coast).
+const FORWARD_STOP_LEAD_CM: f64 = 1.0;
+const PIVOT_STOP_LEAD_BASE_DEG: f64 = 1.0;
+const PIVOT_COAST_TIME_S: f64 = 0.045;
+const PIVOT_ENCODER_LIMIT_FACTOR: f64 = 1.35;
+
+/// Swept-shoulder forward LiDAR Reflex geometry (matching `step_guard.py` & `mouse_sim::reflex`).
+const SCANNER_FORWARD_OFFSET_M: f64 = 0.058;
+const SWEPT_SHOULDER_RADIUS_M: f64 = 0.145 + 0.022;
+const SWEPT_FORWARD_MARGIN_M: f64 = 0.045;
+const MIN_FORWARD_CLEARANCE_M: f64 = 0.26;
+const STOP_CLEARANCE_M: f64 = 0.21;
+const BRAKING_MARGIN_M: f64 = 0.035;
+const MASK_START_DEG: f64 = 66.0;
+const MASK_END_DEG: f64 = 148.0;
+const FORWARD_DEG: f64 = 270.0;
+
+/// Verified rest settle parameters after zero-stop.
+const SETTLE_QUIET_SAMPLES: usize = 5;
+const SETTLE_MAX_MS: u64 = 1_400;
+
+/// Safe pan/tilt gimbal angle & speed bounds (degrees / servo units).
+pub const GIMBAL_PAN_MIN_DEG: f64 = -160.0;
+pub const GIMBAL_PAN_MAX_DEG: f64 = 160.0;
+pub const GIMBAL_TILT_MIN_DEG: f64 = -25.0;
+pub const GIMBAL_TILT_MAX_DEG: f64 = 80.0;
+pub const GIMBAL_MAX_SPEED: u16 = 1200;
+pub const GIMBAL_MAX_ACC: u16 = 100;
+
+/// Startup ESP32 configuration commands sent once when `--enable-motion` opens UART.
+pub const ESP32_INIT_COMMANDS: [&str; 4] = [
+    "{\"T\":1,\"L\":0.000,\"R\":0.000}\n",
+    "{\"T\":4,\"cmd\":0}\n",
+    "{\"T\":136,\"cmd\":300}\n",
+    "{\"T\":2,\"P\":360,\"I\":1600,\"D\":0,\"L\":255}\n",
+];
+
+pub const ESP32_ZERO_CMD: &str = "{\"T\":1,\"L\":0.000,\"R\":0.000}\n";
+pub const ESP32_RESTORE_WATCHDOG_CMD: &str = "{\"T\":136,\"cmd\":3000}\n";
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StepMove {
+    Forward { distance_m: f64 },
+    Pivot { angle_deg: f64 },
+}
+
+impl StepMove {
+    pub fn parse_spec(spec: &str) -> Result<Self, String> {
+        let (kind, val_str) = spec
+            .trim()
+            .split_once(':')
+            .ok_or_else(|| format!("expected 'forward:M' or 'pivot:DEG', got '{spec}'"))?;
+        let val: f64 = val_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid numeric value in '{spec}'"))?;
+        if !val.is_finite() {
+            return Err(format!("non-finite value in '{spec}'"));
+        }
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "forward" | "fwd" => {
+                if !(MIN_FORWARD_M..=MAX_FORWARD_M).contains(&val) {
+                    return Err(format!(
+                        "forward distance {val} m outside [{MIN_FORWARD_M}, {MAX_FORWARD_M}]"
+                    ));
+                }
+                Ok(Self::Forward { distance_m: val })
+            }
+            "pivot" | "turn" => {
+                if !(MIN_PIVOT_DEG..=MAX_PIVOT_DEG).contains(&val.abs()) {
+                    return Err(format!(
+                        "pivot angle {val}° outside ±[{MIN_PIVOT_DEG}, {MAX_PIVOT_DEG}]"
+                    ));
+                }
+                Ok(Self::Pivot { angle_deg: val })
+            }
+            _ => Err(format!("unknown move kind '{kind}'")),
+        }
+    }
+
+    pub fn spec_string(self) -> String {
+        match self {
+            Self::Forward { distance_m } => format!("forward:{distance_m:.2}"),
+            Self::Pivot { angle_deg } => format!("pivot:{angle_deg:.0}"),
+        }
+    }
+
+    pub fn requires_forward_clearance(self) -> bool {
+        matches!(self, Self::Forward { .. })
+    }
+
+    fn target_arc_cm(self) -> f64 {
+        match self {
+            Self::Forward { distance_m } => distance_m * 100.0,
+            Self::Pivot { angle_deg } => {
+                angle_deg.abs().to_radians() * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5) * 100.0
+            }
+        }
+    }
+
+    fn duration_cap_ms(self) -> u64 {
+        let nominal_ms = match self {
+            Self::Forward { distance_m } => {
+                ((distance_m / STEP_LINEAR_CRUISE_MPS) * 1000.0).ceil() as u64
+            }
+            Self::Pivot { angle_deg } => {
+                let arc_m = angle_deg.abs().to_radians() * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5);
+                ((arc_m / STEP_PIVOT_CRUISE_MPS) * 1000.0).ceil() as u64
+            }
+        };
+        nominal_ms
+            .saturating_add(STEP_DURATION_MARGIN_MS)
+            .min(MAX_STEP_DURATION_MS)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    TargetReached,
+    EncoderLimit,
+    DurationLimit,
+    ObstacleVeto,
+    StaleLidar,
+    StaleTelemetry,
+    LowBattery,
+    LeaseExpired,
+    OperatorStop,
+    InvalidCommand,
+}
+
+impl StopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TargetReached => "target_reached",
+            Self::EncoderLimit => "encoder_limit",
+            Self::DurationLimit => "duration_limit",
+            Self::ObstacleVeto => "obstacle_veto",
+            Self::StaleLidar => "stale_lidar",
+            Self::StaleTelemetry => "stale_telemetry",
+            Self::LowBattery => "low_battery",
+            Self::LeaseExpired => "lease_expired",
+            Self::OperatorStop => "operator_stop",
+            Self::InvalidCommand => "invalid_command",
+        }
+    }
+
+    pub fn is_clean_step_completion(self) -> bool {
+        matches!(self, Self::TargetReached)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LidarClearance {
+    pub forward_clearance_m: Option<f64>,
+    pub forward_coverage_ok: bool,
+    pub reflex_veto: bool,
+}
+
+/// Evaluate raw LD19 revolution bytes with the exact swept-shoulder clearance corridor
+/// used by `step_guard.py` and `mouse_sim::reflex`.
+pub fn evaluate_ld19_clearance(rev_bytes: &[u8]) -> LidarClearance {
+    let decoded = ld19::decode(rev_bytes);
+    let mut bin_min: [Option<f64>; 36] = [None; 36];
+    let mut bin_masked = [false; 36];
+    let mut bin_seen = [false; 36];
+
+    for frame in &decoded.frames {
+        for sample in &frame.samples {
+            let ang = sample.angle_deg.rem_euclid(360.0);
+            let bearing = (ang - FORWARD_DEG + 180.0).rem_euclid(360.0) - 180.0;
+            let idx = (bearing / 10.0).round().rem_euclid(36.0) as usize % 36;
+            bin_seen[idx] = true;
+            if (MASK_START_DEG..MASK_END_DEG).contains(&ang) {
+                bin_masked[idx] = true;
+                continue;
+            }
+            if sample.range_mm < 80 || sample.range_mm > 12_000 {
+                continue;
+            }
+            let r_m = f64::from(sample.range_mm) / 1000.0;
+            bin_min[idx] = Some(match bin_min[idx] {
+                Some(cur) => cur.min(r_m),
+                None => r_m,
+            });
+        }
+    }
+
+    let mut forward_coverage_ok = true;
+    let mut forward_clearance_m: Option<f64> = None;
+    let mut reflex_veto = false;
+
+    for idx in 0..36 {
+        let b_deg = if idx <= 18 {
+            idx as f64 * 10.0
+        } else {
+            (idx as f64 - 36.0) * 10.0
+        };
+        let r = bin_min[idx];
+        if (-25.0..=25.0).contains(&b_deg) && (bin_masked[idx] || !bin_seen[idx] || r.is_none()) {
+            forward_coverage_ok = false;
+        }
+        let Some(r_m) = r else { continue };
+        if (-35.0..=35.0).contains(&b_deg) {
+            forward_clearance_m = Some(match forward_clearance_m {
+                Some(cur) => cur.min(r_m),
+                None => r_m,
+            });
+            if r_m < STOP_CLEARANCE_M {
+                reflex_veto = true;
+            }
+        }
+        if b_deg.abs() <= 95.0 {
+            let rad = b_deg.to_radians();
+            let ox = r_m * rad.sin();
+            let oy = r_m * rad.cos() + SCANNER_FORWARD_OFFSET_M;
+            if oy > -0.02 && ox.abs() < SWEPT_SHOULDER_RADIUS_M {
+                let chord = (SWEPT_SHOULDER_RADIUS_M * SWEPT_SHOULDER_RADIUS_M - ox * ox)
+                    .max(0.0)
+                    .sqrt();
+                if oy < chord + SWEPT_FORWARD_MARGIN_M {
+                    reflex_veto = true;
+                }
+            }
+        }
+    }
+
+    if !forward_coverage_ok {
+        reflex_veto = true;
+    }
+
+    LidarClearance {
+        forward_clearance_m,
+        forward_coverage_ok,
+        reflex_veto,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TelemetryInput {
+    pub mono_ms: u64,
+    pub v_volts: f64,
+    pub l_mps: f64,
+    pub r_mps: f64,
+    pub odl_cm: f64,
+    pub odr_cm: f64,
+    pub el_ticks: Option<i64>,
+    pub er_ticks: Option<i64>,
+    pub gz_raw: i64,
+    pub raw_line: Option<String>,
+}
+
+impl TelemetryInput {
+    /// Wheel displacement in cm, preferring `0.12 mm` raw encoder ticks when available.
+    pub fn wheel_pos_cm(&self) -> (f64, f64) {
+        match (self.el_ticks, self.er_ticks) {
+            (Some(el), Some(er)) => (el as f64 * CM_PER_TICK, er as f64 * CM_PER_TICK),
+            _ => (self.odl_cm, self.odr_cm),
+        }
+    }
+
+    /// Exact rest signature: unchanged raw ticks (if present) else unchanged cm odometers.
+    fn rest_pos_key(&self) -> (i64, i64) {
+        match (self.el_ticks, self.er_ticks) {
+            (Some(el), Some(er)) => (el, er),
+            _ => (
+                (self.odl_cm * 10.0).round() as i64,
+                (self.odr_cm * 10.0).round() as i64,
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DriveRequest {
+    pub v_mps: f64,
+    pub omega_rps: f64,
+    pub lease_ms: u64,
+    #[serde(default)]
+    pub allow_reverse: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GimbalRequest {
+    pub pan_deg: f64,
+    pub tilt_deg: f64,
+    #[serde(default = "default_gimbal_speed")]
+    pub speed: u16,
+    #[serde(default = "default_gimbal_acc")]
+    pub acc: u16,
+}
+
+fn default_gimbal_speed() -> u16 {
+    300
+}
+
+fn default_gimbal_acc() -> u16 {
+    20
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GimbalState {
+    pub pan_deg: f64,
+    pub tilt_deg: f64,
+}
+
+impl Default for GimbalState {
+    fn default() -> Self {
+        Self {
+            pan_deg: 0.0,
+            tilt_deg: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompletedStep {
+    pub step_id: u64,
+    pub move_spec: String,
+    pub stop_reason: StopReason,
+    pub settled_at_rest: bool,
+    pub drive_writes: usize,
+    pub duration_ms: u64,
+    pub travel_cm: f64,
+    pub gyro_deg: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_scan_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_scan_hex: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MotionStatus {
+    pub motion_enabled: bool,
+    pub mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_step_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_move: Option<String>,
+    pub cmd_left_mps: f64,
+    pub cmd_right_mps: f64,
+    pub lidar_age_ms: Option<u64>,
+    pub telemetry_age_ms: Option<u64>,
+    pub lidar: Option<LidarClearance>,
+    pub gimbal: GimbalState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_stop_reason: Option<StopReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_step: Option<CompletedStep>,
+}
+
+/// Output actions emitted by `MotionSupervisor` for the single UART writer thread.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SupervisorOutputs {
+    /// Raw JSON command lines to write to `/dev/ttyAMA0` in order.
+    pub uart_lines: Vec<String>,
+    /// Set when a bounded step finishes settling and is ready to broadcast to clients.
+    pub completed_step: Option<CompletedStep>,
+}
+
+struct ActiveStep {
+    step_id: u64,
+    mv: StepMove,
+    started_ms: u64,
+    last_cmd_ms: Option<u64>,
+    start_pos_cm: (f64, f64),
+    last_tel_ms: Option<u64>,
+    last_gz_raw: Option<i64>,
+    gz_bias: f64,
+    integrated_yaw_deg: f64,
+    last_yaw_rate_dps: f64,
+    progress_cm: f64,
+    cur_linear_mps: f64,
+    drive_writes: usize,
+    pre_scan_hex: Option<String>,
+    trace_events: Vec<Value>,
+    phase: StepPhase,
+}
+
+enum StepPhase {
+    Driving,
+    Settling {
+        reason: StopReason,
+        stopped_ms: u64,
+        quiet_run: usize,
+        quiet_ref_pos: Option<(i64, i64)>,
+        last_zero_ms: u64,
+    },
+}
+
+struct ActiveDrive {
+    target_v_mps: f64,
+    target_omega_rps: f64,
+    cur_v_mps: f64,
+    cur_omega_rps: f64,
+    lease_expires_ms: u64,
+    last_cmd_ms: Option<u64>,
+}
+
+enum Mode {
+    Idle,
+    Step(ActiveStep),
+    Drive(ActiveDrive),
+}
+
+pub struct MotionSupervisor {
+    enabled: bool,
+    mode: Mode,
+    next_step_id: u64,
+    cmd_left_mps: f64,
+    cmd_right_mps: f64,
+    last_lidar: Option<(u64, LidarClearance, Vec<u8>)>,
+    last_telemetry: Option<TelemetryInput>,
+    idle_gz_ema: f64,
+    idle_gz_initialized: bool,
+    gimbal: GimbalState,
+    last_stop_reason: Option<StopReason>,
+    last_step: Option<CompletedStep>,
+    last_trace: Option<Value>,
+}
+
+impl MotionSupervisor {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            mode: Mode::Idle,
+            next_step_id: 1,
+            cmd_left_mps: 0.0,
+            cmd_right_mps: 0.0,
+            last_lidar: None,
+            last_telemetry: None,
+            idle_gz_ema: 0.0,
+            idle_gz_initialized: false,
+            gimbal: GimbalState::default(),
+            last_stop_reason: None,
+            last_step: None,
+            last_trace: None,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn is_idle(&self) -> bool {
+        matches!(self.mode, Mode::Idle)
+    }
+
+    pub fn last_trace(&self) -> Option<&Value> {
+        self.last_trace.as_ref()
+    }
+
+    pub fn status(&self, now_ms: u64) -> MotionStatus {
+        let (mode_str, active_step_id, active_move) = match &self.mode {
+            Mode::Idle => ("idle", None, None),
+            Mode::Step(st) => (
+                match st.phase {
+                    StepPhase::Driving => "step",
+                    StepPhase::Settling { .. } => "settling",
+                },
+                Some(st.step_id),
+                Some(st.mv.spec_string()),
+            ),
+            Mode::Drive(_) => ("drive", None, None),
+        };
+        MotionStatus {
+            motion_enabled: self.enabled,
+            mode: mode_str,
+            active_step_id,
+            active_move,
+            cmd_left_mps: self.cmd_left_mps,
+            cmd_right_mps: self.cmd_right_mps,
+            lidar_age_ms: self
+                .last_lidar
+                .as_ref()
+                .map(|(ms, _, _)| now_ms.saturating_sub(*ms)),
+            telemetry_age_ms: self
+                .last_telemetry
+                .as_ref()
+                .map(|t| now_ms.saturating_sub(t.mono_ms)),
+            lidar: self.last_lidar.as_ref().map(|(_, c, _)| *c),
+            gimbal: self.gimbal,
+            last_stop_reason: self.last_stop_reason,
+            last_step: self.last_step.clone(),
+        }
+    }
+
+    pub fn observe_lidar(&mut self, now_ms: u64, rev_bytes: &[u8]) -> SupervisorOutputs {
+        let clearance = evaluate_ld19_clearance(rev_bytes);
+        self.last_lidar = Some((now_ms, clearance, rev_bytes.to_vec()));
+
+        let mut out = SupervisorOutputs::default();
+        let mut veto_step = false;
+        let mut veto_drive = false;
+        match &mut self.mode {
+            Mode::Step(st) => {
+                st.trace_events.push(json!({
+                    "us": now_ms * 1000,
+                    "kind": "lidar",
+                    "raw": clearance,
+                }));
+                if matches!(st.phase, StepPhase::Driving)
+                    && st.mv.requires_forward_clearance()
+                    && clearance.reflex_veto
+                {
+                    veto_step = true;
+                }
+            }
+            Mode::Drive(drv) if drv.target_v_mps > 0.0 && clearance.reflex_veto => {
+                veto_drive = true;
+            }
+            _ => {}
+        }
+        if veto_step {
+            self.begin_step_settle(now_ms, StopReason::ObstacleVeto, &mut out);
+        } else if veto_drive {
+            self.halt_drive(StopReason::ObstacleVeto, &mut out);
+        }
+        out
+    }
+
+    pub fn observe_telemetry(&mut self, tel: TelemetryInput) -> SupervisorOutputs {
+        let now_ms = tel.mono_ms;
+        if matches!(self.mode, Mode::Idle) && tel.l_mps == 0.0 && tel.r_mps == 0.0 {
+            let gz = tel.gz_raw as f64;
+            if !self.idle_gz_initialized {
+                self.idle_gz_ema = gz;
+                self.idle_gz_initialized = true;
+            } else {
+                self.idle_gz_ema = 0.92 * self.idle_gz_ema + 0.08 * gz;
+            }
+        }
+        self.last_telemetry = Some(tel.clone());
+
+        enum TelAction {
+            None,
+            HaltDrive(StopReason),
+            BeginSettle(StopReason),
+            FinishStep(bool),
+        }
+
+        let mut action = TelAction::None;
+        match &mut self.mode {
+            Mode::Idle => {}
+            Mode::Drive(_) => {
+                if tel.v_volts < MIN_BATTERY_V {
+                    action = TelAction::HaltDrive(StopReason::LowBattery);
+                }
+            }
+            Mode::Step(st) => {
+                // Record exact arriving telemetry frame into Motion Lab trace.
+                let kind = match st.phase {
+                    StepPhase::Driving => "rx",
+                    StepPhase::Settling { .. } => "post_rx",
+                };
+                let raw_line = tel.raw_line.clone().unwrap_or_else(|| {
+                    format!(
+                        "{{\"T\":1001,\"L\":{:.3},\"R\":{:.3},\"odl\":{:.0},\"odr\":{:.0},\"gz\":{},\"v\":{}}}\r\n",
+                        tel.l_mps,
+                        tel.r_mps,
+                        tel.odl_cm,
+                        tel.odr_cm,
+                        tel.gz_raw,
+                        (tel.v_volts * 100.0).round() as i64
+                    )
+                });
+                st.trace_events.push(json!({
+                    "us": now_ms * 1000,
+                    "kind": kind,
+                    "raw": raw_line,
+                }));
+
+                // Integrate calibrated gyro Z using clean non-buffered arrival timestamps.
+                if let (Some(prev_ms), Some(prev_gz)) = (st.last_tel_ms, st.last_gz_raw) {
+                    let dt_s = now_ms.saturating_sub(prev_ms) as f64 / 1000.0;
+                    if dt_s > 0.0 && dt_s < 0.25 {
+                        let r0 = (prev_gz as f64 - st.gz_bias) / GYRO_Z_LSB_PER_CW_DPS;
+                        let r1 = (tel.gz_raw as f64 - st.gz_bias) / GYRO_Z_LSB_PER_CW_DPS;
+                        st.integrated_yaw_deg += 0.5 * (r0 + r1) * dt_s;
+                        st.last_yaw_rate_dps = r1;
+                    }
+                }
+                st.last_tel_ms = Some(now_ms);
+                st.last_gz_raw = Some(tel.gz_raw);
+
+                let (pos_l, pos_r) = tel.wheel_pos_cm();
+                let dl = pos_l - st.start_pos_cm.0;
+                let dr = pos_r - st.start_pos_cm.1;
+
+                match &mut st.phase {
+                    StepPhase::Driving => {
+                        if tel.v_volts < MIN_BATTERY_V {
+                            action = TelAction::BeginSettle(StopReason::LowBattery);
+                        } else {
+                            match st.mv {
+                                StepMove::Forward { .. } => {
+                                    st.progress_cm = 0.5 * (dl + dr);
+                                    let stop_cm =
+                                        (st.mv.target_arc_cm() - FORWARD_STOP_LEAD_CM).max(0.8);
+                                    if st.progress_cm >= stop_cm {
+                                        action = TelAction::BeginSettle(StopReason::TargetReached);
+                                    }
+                                }
+                                StepMove::Pivot { angle_deg } => {
+                                    let sign = if angle_deg >= 0.0 { 1.0 } else { -1.0 };
+                                    st.progress_cm = 0.5 * (sign * dl - sign * dr);
+                                    let turned_deg = sign * st.integrated_yaw_deg;
+                                    let active_rate = (sign * st.last_yaw_rate_dps).max(0.0);
+                                    let lead_deg = (PIVOT_STOP_LEAD_BASE_DEG
+                                        + PIVOT_COAST_TIME_S * active_rate)
+                                        .clamp(PIVOT_STOP_LEAD_BASE_DEG, 6.0);
+                                    let stop_deg = (angle_deg.abs() - lead_deg).max(1.5);
+                                    if turned_deg >= stop_deg {
+                                        action = TelAction::BeginSettle(StopReason::TargetReached);
+                                    } else if st.progress_cm
+                                        >= st.mv.target_arc_cm() * PIVOT_ENCODER_LIMIT_FACTOR
+                                    {
+                                        action = TelAction::BeginSettle(StopReason::EncoderLimit);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    StepPhase::Settling {
+                        quiet_run,
+                        quiet_ref_pos,
+                        ..
+                    } => {
+                        let key = tel.rest_pos_key();
+                        if tel.l_mps == 0.0 && tel.r_mps == 0.0 {
+                            if *quiet_ref_pos == Some(key) {
+                                *quiet_run += 1;
+                            } else {
+                                *quiet_ref_pos = Some(key);
+                                *quiet_run = 1;
+                            }
+                        } else {
+                            *quiet_ref_pos = None;
+                            *quiet_run = 0;
+                        }
+                        if *quiet_run >= SETTLE_QUIET_SAMPLES {
+                            action = TelAction::FinishStep(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = SupervisorOutputs::default();
+        match action {
+            TelAction::None => {}
+            TelAction::HaltDrive(reason) => self.halt_drive(reason, &mut out),
+            TelAction::BeginSettle(reason) => self.begin_step_settle(now_ms, reason, &mut out),
+            TelAction::FinishStep(settled) => self.finish_step(now_ms, settled, &mut out),
+        }
+        out
+    }
+
+    /// Start one bounded step (`forward:M` or `pivot:DEG`).
+    pub fn start_step(
+        &mut self,
+        now_ms: u64,
+        mv: StepMove,
+    ) -> Result<(u64, SupervisorOutputs), (u16, String)> {
+        if !self.enabled {
+            return Err((
+                403,
+                "motion disabled (start moused with --enable-motion)".to_owned(),
+            ));
+        }
+        if !matches!(self.mode, Mode::Idle) {
+            return Err((409, "motion already active".to_owned()));
+        }
+        let tel = self
+            .last_telemetry
+            .as_ref()
+            .ok_or_else(|| (503, "ESP32 telemetry not yet received".to_owned()))?;
+        if now_ms.saturating_sub(tel.mono_ms) > MAX_TELEMETRY_AGE_MS {
+            return Err((503, "ESP32 telemetry is stale".to_owned()));
+        }
+        if tel.v_volts < MIN_BATTERY_V {
+            return Err((
+                503,
+                format!(
+                    "battery {:.2} V below {MIN_BATTERY_V:.2} V floor",
+                    tel.v_volts
+                ),
+            ));
+        }
+        if tel.l_mps != 0.0 || tel.r_mps != 0.0 {
+            return Err((409, "rover is not stationary".to_owned()));
+        }
+
+        let pre_scan_hex = match &self.last_lidar {
+            Some((ms, clearance, raw)) => {
+                if mv.requires_forward_clearance() {
+                    if now_ms.saturating_sub(*ms) > MAX_LIDAR_AGE_MS {
+                        self.last_stop_reason = Some(StopReason::StaleLidar);
+                        return Err((503, "LiDAR scan is stale".to_owned()));
+                    }
+                    if clearance.reflex_veto
+                        || clearance
+                            .forward_clearance_m
+                            .is_none_or(|c| c < MIN_FORWARD_CLEARANCE_M)
+                    {
+                        self.last_stop_reason = Some(StopReason::ObstacleVeto);
+                        return Err((
+                            409,
+                            format!(
+                                "forward obstacle veto (clearance={:?} m)",
+                                clearance.forward_clearance_m
+                            ),
+                        ));
+                    }
+                }
+                Some(hex_encode(raw))
+            }
+            None if mv.requires_forward_clearance() => {
+                self.last_stop_reason = Some(StopReason::StaleLidar);
+                return Err((503, "LiDAR scan not yet received".to_owned()));
+            }
+            None => None,
+        };
+
+        let step_id = self.next_step_id;
+        self.next_step_id += 1;
+
+        let mut trace_events = Vec::with_capacity(128);
+        let init_raw = tel.raw_line.clone().unwrap_or_else(|| {
+            format!(
+                "{{\"T\":1001,\"L\":{:.3},\"R\":{:.3},\"odl\":{:.0},\"odr\":{:.0},\"gz\":{},\"v\":{}}}\r\n",
+                tel.l_mps,
+                tel.r_mps,
+                tel.odl_cm,
+                tel.odr_cm,
+                tel.gz_raw,
+                (tel.v_volts * 100.0).round() as i64
+            )
+        });
+        trace_events.push(json!({
+            "us": tel.mono_ms * 1000,
+            "kind": "rx",
+            "raw": init_raw,
+        }));
+        let gz_bias = if self.idle_gz_initialized {
+            self.idle_gz_ema
+        } else {
+            tel.gz_raw as f64
+        };
+        let active = ActiveStep {
+            step_id,
+            mv,
+            started_ms: now_ms,
+            last_cmd_ms: None,
+            start_pos_cm: tel.wheel_pos_cm(),
+            last_tel_ms: Some(tel.mono_ms),
+            last_gz_raw: Some(tel.gz_raw),
+            gz_bias,
+            integrated_yaw_deg: 0.0,
+            last_yaw_rate_dps: 0.0,
+            progress_cm: 0.0,
+            cur_linear_mps: STEP_LINEAR_LAUNCH_MPS,
+            drive_writes: 0,
+            pre_scan_hex,
+            trace_events,
+            phase: StepPhase::Driving,
+        };
+        self.mode = Mode::Step(active);
+        let out = self.tick(now_ms);
+        Ok((step_id, out))
+    }
+
+    /// Start or renew a leased continuous smooth velocity/arc drive.
+    pub fn set_drive(
+        &mut self,
+        now_ms: u64,
+        req: DriveRequest,
+    ) -> Result<SupervisorOutputs, (u16, String)> {
+        if !self.enabled {
+            return Err((
+                403,
+                "motion disabled (start moused with --enable-motion)".to_owned(),
+            ));
+        }
+        if !req.v_mps.is_finite() || !req.omega_rps.is_finite() {
+            return Err((400, "v_mps and omega_rps must be finite".to_owned()));
+        }
+        if matches!(self.mode, Mode::Step(_)) {
+            return Err((
+                409,
+                "bounded step is active; call POST /stop first".to_owned(),
+            ));
+        }
+
+        // Zero drive request acts as an immediate stop.
+        if req.v_mps.abs() < 1e-4 && req.omega_rps.abs() < 1e-4 {
+            return Ok(self.stop(now_ms, StopReason::OperatorStop));
+        }
+
+        if req.v_mps < 0.0 && !req.allow_reverse {
+            return Err((
+                400,
+                "reverse driving requires explicit allow_reverse=true (rear blind sector)"
+                    .to_owned(),
+            ));
+        }
+
+        let tel = self
+            .last_telemetry
+            .as_ref()
+            .ok_or_else(|| (503, "ESP32 telemetry not yet received".to_owned()))?;
+        if now_ms.saturating_sub(tel.mono_ms) > MAX_TELEMETRY_AGE_MS {
+            return Err((503, "ESP32 telemetry is stale".to_owned()));
+        }
+        if tel.v_volts < MIN_BATTERY_V {
+            return Err((
+                503,
+                format!(
+                    "battery {:.2} V below {MIN_BATTERY_V:.2} V floor",
+                    tel.v_volts
+                ),
+            ));
+        }
+
+        let v_clamped = req
+            .v_mps
+            .clamp(-MAX_DRIVE_REVERSE_MPS, MAX_DRIVE_LINEAR_MPS);
+        let omega_clamped = req
+            .omega_rps
+            .clamp(-MAX_DRIVE_OMEGA_RPS, MAX_DRIVE_OMEGA_RPS);
+        let lease_ms = req.lease_ms.clamp(MIN_DRIVE_LEASE_MS, MAX_DRIVE_LEASE_MS);
+
+        if v_clamped > 0.0 {
+            let Some((ms, clearance, _)) = &self.last_lidar else {
+                self.last_stop_reason = Some(StopReason::StaleLidar);
+                return Err((503, "LiDAR scan not yet received".to_owned()));
+            };
+            if now_ms.saturating_sub(*ms) > MAX_LIDAR_AGE_MS {
+                self.last_stop_reason = Some(StopReason::StaleLidar);
+                return Err((503, "LiDAR scan is stale".to_owned()));
+            }
+            if clearance.reflex_veto {
+                self.last_stop_reason = Some(StopReason::ObstacleVeto);
+                return Err((409, "forward obstacle veto".to_owned()));
+            }
+        }
+
+        let expires = now_ms.saturating_add(lease_ms);
+        match &mut self.mode {
+            Mode::Drive(drv) => {
+                drv.target_v_mps = v_clamped;
+                drv.target_omega_rps = omega_clamped;
+                drv.lease_expires_ms = expires;
+            }
+            _ => {
+                self.mode = Mode::Drive(ActiveDrive {
+                    target_v_mps: v_clamped,
+                    target_omega_rps: omega_clamped,
+                    cur_v_mps: 0.0,
+                    cur_omega_rps: 0.0,
+                    lease_expires_ms: expires,
+                    last_cmd_ms: None,
+                });
+            }
+        }
+        Ok(self.tick(now_ms))
+    }
+
+    /// Global immediate STOP (cancels any active step or drive lease without smoothing).
+    pub fn stop(&mut self, now_ms: u64, reason: StopReason) -> SupervisorOutputs {
+        let mut out = SupervisorOutputs::default();
+        enum StopAction {
+            Idle,
+            HaltDrive,
+            BeginStepSettle,
+            RepeatZero,
+        }
+        let action = match &self.mode {
+            Mode::Idle => StopAction::Idle,
+            Mode::Drive(_) => StopAction::HaltDrive,
+            Mode::Step(st) => match st.phase {
+                StepPhase::Driving => StopAction::BeginStepSettle,
+                StepPhase::Settling { .. } => StopAction::RepeatZero,
+            },
+        };
+        match action {
+            StopAction::Idle => {
+                self.cmd_left_mps = 0.0;
+                self.cmd_right_mps = 0.0;
+                if self.enabled {
+                    out.uart_lines.push(ESP32_ZERO_CMD.to_owned());
+                }
+            }
+            StopAction::HaltDrive => self.halt_drive(reason, &mut out),
+            StopAction::BeginStepSettle => self.begin_step_settle(now_ms, reason, &mut out),
+            StopAction::RepeatZero => {
+                self.cmd_left_mps = 0.0;
+                self.cmd_right_mps = 0.0;
+                out.uart_lines.push(ESP32_ZERO_CMD.to_owned());
+            }
+        }
+        out
+    }
+
+    /// Command safe pan/tilt gimbal orientation (`T=133`, works cleanly in `module 0`).
+    pub fn set_gimbal(
+        &mut self,
+        req: GimbalRequest,
+    ) -> Result<(GimbalState, String), (u16, String)> {
+        if !self.enabled {
+            return Err((
+                403,
+                "motion disabled (start moused with --enable-motion)".to_owned(),
+            ));
+        }
+        if !req.pan_deg.is_finite() || !req.tilt_deg.is_finite() {
+            return Err((400, "pan_deg and tilt_deg must be finite".to_owned()));
+        }
+        let pan = req.pan_deg.clamp(GIMBAL_PAN_MIN_DEG, GIMBAL_PAN_MAX_DEG);
+        let tilt = req.tilt_deg.clamp(GIMBAL_TILT_MIN_DEG, GIMBAL_TILT_MAX_DEG);
+        let spd = req.speed.min(GIMBAL_MAX_SPEED);
+        let acc = req.acc.min(GIMBAL_MAX_ACC);
+        self.gimbal = GimbalState {
+            pan_deg: pan,
+            tilt_deg: tilt,
+        };
+        let cmd =
+            format!("{{\"T\":133,\"X\":{pan:.1},\"Y\":{tilt:.1},\"SPD\":{spd},\"ACC\":{acc}}}\n");
+        Ok((self.gimbal, cmd))
+    }
+
+    /// Format compact 4-line OLED status (`T=3`) — only intended when `is_idle()`.
+    pub fn format_oled_lines(
+        v_volts: Option<f64>,
+        power_state: &str,
+        power_w: Option<f64>,
+        wifi_summary: Option<&str>,
+        fw_ver: Option<u64>,
+    ) -> Vec<String> {
+        let l0 = "Mouse moused v2".to_owned();
+        let l1 = match (v_volts, power_w) {
+            (Some(v), Some(w)) => format!("{v:.2}V {power_state} {w:.1}W"),
+            (Some(v), None) => format!("{v:.2}V {power_state}"),
+            _ => "Waiting ESP32...".to_owned(),
+        };
+        let l2 = wifi_summary.unwrap_or("net: offline").to_owned();
+        let l3 = match fw_ver {
+            Some(fw) => format!("fw:v{fw} READY"),
+            None => "fw:stock READY".to_owned(),
+        };
+        [l0, l1, l2, l3]
+            .into_iter()
+            .enumerate()
+            .map(|(idx, text)| {
+                let clipped: String = text.chars().take(20).collect();
+                json!({"T": 3, "lineNum": idx, "Text": clipped}).to_string() + "\n"
+            })
+            .collect()
+    }
+
+    /// Periodic 20 ms supervisor tick (enforces leases, timeouts, stale sensors, and 20 Hz drive cadence).
+    pub fn tick(&mut self, now_ms: u64) -> SupervisorOutputs {
+        let mut out = SupervisorOutputs::default();
+        if !self.enabled {
+            return out;
+        }
+
+        let tel_stale = self
+            .last_telemetry
+            .as_ref()
+            .is_none_or(|t| now_ms.saturating_sub(t.mono_ms) > MAX_TELEMETRY_AGE_MS);
+        let low_batt = self
+            .last_telemetry
+            .as_ref()
+            .is_some_and(|t| t.v_volts < MIN_BATTERY_V);
+
+        enum TickPreAction {
+            Return,
+            Continue,
+            HaltDrive(StopReason),
+            BeginSettle(StopReason),
+            FinishStep(bool),
+            BackupZero,
+        }
+
+        let pre = match &self.mode {
+            Mode::Idle => TickPreAction::Return,
+            Mode::Drive(drv) => {
+                if low_batt {
+                    TickPreAction::HaltDrive(StopReason::LowBattery)
+                } else if tel_stale {
+                    TickPreAction::HaltDrive(StopReason::StaleTelemetry)
+                } else if now_ms >= drv.lease_expires_ms {
+                    TickPreAction::HaltDrive(StopReason::LeaseExpired)
+                } else if drv.target_v_mps > 0.0
+                    && let Some(reason) = self.check_forward_lidar(now_ms, drv.cur_v_mps)
+                {
+                    TickPreAction::HaltDrive(reason)
+                } else {
+                    TickPreAction::Continue
+                }
+            }
+            Mode::Step(st) => match st.phase {
+                StepPhase::Driving => {
+                    if low_batt {
+                        TickPreAction::BeginSettle(StopReason::LowBattery)
+                    } else if tel_stale {
+                        TickPreAction::BeginSettle(StopReason::StaleTelemetry)
+                    } else if now_ms.saturating_sub(st.started_ms) >= st.mv.duration_cap_ms() {
+                        TickPreAction::BeginSettle(StopReason::DurationLimit)
+                    } else if st.mv.requires_forward_clearance()
+                        && let Some(reason) = self.check_forward_lidar(now_ms, st.cur_linear_mps)
+                    {
+                        TickPreAction::BeginSettle(reason)
+                    } else {
+                        TickPreAction::Continue
+                    }
+                }
+                StepPhase::Settling {
+                    stopped_ms,
+                    last_zero_ms,
+                    ..
+                } => {
+                    if now_ms.saturating_sub(stopped_ms) >= SETTLE_MAX_MS {
+                        TickPreAction::FinishStep(false)
+                    } else if now_ms.saturating_sub(last_zero_ms) >= 120
+                        && now_ms.saturating_sub(stopped_ms) < 260
+                    {
+                        TickPreAction::BackupZero
+                    } else {
+                        TickPreAction::Return
+                    }
+                }
+            },
+        };
+
+        match pre {
+            TickPreAction::Return => return out,
+            TickPreAction::HaltDrive(reason) => {
+                self.halt_drive(reason, &mut out);
+                return out;
+            }
+            TickPreAction::BeginSettle(reason) => {
+                self.begin_step_settle(now_ms, reason, &mut out);
+                return out;
+            }
+            TickPreAction::FinishStep(settled) => {
+                self.finish_step(now_ms, settled, &mut out);
+                return out;
+            }
+            TickPreAction::BackupZero => {
+                if let Mode::Step(st_mut) = &mut self.mode
+                    && let StepPhase::Settling {
+                        last_zero_ms: lz, ..
+                    } = &mut st_mut.phase
+                {
+                    *lz = now_ms;
+                    st_mut.trace_events.push(json!({
+                        "us": now_ms * 1000,
+                        "kind": "tx",
+                        "raw": ESP32_ZERO_CMD,
+                    }));
+                }
+                out.uart_lines.push(ESP32_ZERO_CMD.to_owned());
+                return out;
+            }
+            TickPreAction::Continue => {}
+        }
+
+        // Emit next 20 Hz wheel velocity command with smooth S-curve acceleration limiting.
+        match &mut self.mode {
+            Mode::Drive(drv) => {
+                let due = drv
+                    .last_cmd_ms
+                    .is_none_or(|prev| now_ms.saturating_sub(prev) >= CMD_PERIOD_MS);
+                if !due {
+                    return out;
+                }
+                let dt_s = drv
+                    .last_cmd_ms
+                    .map_or(CMD_PERIOD_MS as f64 / 1000.0, |prev| {
+                        (now_ms.saturating_sub(prev) as f64 / 1000.0).clamp(0.01, 0.15)
+                    });
+                drv.cur_v_mps =
+                    ramp_toward(drv.cur_v_mps, drv.target_v_mps, MAX_DRIVE_ACCEL_MPS2 * dt_s);
+                drv.cur_omega_rps = ramp_toward(
+                    drv.cur_omega_rps,
+                    drv.target_omega_rps,
+                    MAX_DRIVE_OMEGA_ACCEL_RPS2 * dt_s,
+                );
+                drv.last_cmd_ms = Some(now_ms);
+                // Positive omega_rps = clockwise right turn (left faster, right slower).
+                let diff = drv.cur_omega_rps * (TRACK_WIDTH_M * 0.5);
+                let left = (drv.cur_v_mps + diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
+                let right = (drv.cur_v_mps - diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
+                self.cmd_left_mps = round_5mmps(left);
+                self.cmd_right_mps = round_5mmps(right);
+                out.uart_lines
+                    .push(format_drive_cmd(self.cmd_left_mps, self.cmd_right_mps));
+            }
+            Mode::Step(st) => {
+                let due = st
+                    .last_cmd_ms
+                    .is_none_or(|prev| now_ms.saturating_sub(prev) >= CMD_PERIOD_MS);
+                if !due {
+                    return out;
+                }
+                let dt_s = st
+                    .last_cmd_ms
+                    .map_or(CMD_PERIOD_MS as f64 / 1000.0, |prev| {
+                        (now_ms.saturating_sub(prev) as f64 / 1000.0).clamp(0.01, 0.15)
+                    });
+                let (left, right) = compute_step_speeds(st, dt_s);
+                st.last_cmd_ms = Some(now_ms);
+                st.drive_writes += 1;
+                self.cmd_left_mps = left;
+                self.cmd_right_mps = right;
+                let cmd = format_drive_cmd(left, right);
+                st.trace_events.push(json!({
+                    "us": now_ms * 1000,
+                    "kind": "tx",
+                    "raw": cmd,
+                }));
+                out.uart_lines.push(cmd);
+            }
+            Mode::Idle => {}
+        }
+
+        out
+    }
+
+    fn check_forward_lidar(&self, now_ms: u64, speed_mps: f64) -> Option<StopReason> {
+        let Some((ms, clearance, _)) = &self.last_lidar else {
+            return Some(StopReason::StaleLidar);
+        };
+        let age_ms = now_ms.saturating_sub(*ms);
+        if age_ms > MAX_LIDAR_AGE_MS {
+            return Some(StopReason::StaleLidar);
+        }
+        if clearance.reflex_veto {
+            return Some(StopReason::ObstacleVeto);
+        }
+        let traveled = speed_mps.max(0.0) * (age_ms as f64 / 1000.0);
+        if clearance
+            .forward_clearance_m
+            .is_none_or(|c| c - traveled < STOP_CLEARANCE_M + BRAKING_MARGIN_M)
+        {
+            return Some(StopReason::ObstacleVeto);
+        }
+        None
+    }
+
+    fn halt_drive(&mut self, reason: StopReason, out: &mut SupervisorOutputs) {
+        self.mode = Mode::Idle;
+        self.cmd_left_mps = 0.0;
+        self.cmd_right_mps = 0.0;
+        self.last_stop_reason = Some(reason);
+        out.uart_lines.push(ESP32_ZERO_CMD.to_owned());
+    }
+
+    fn begin_step_settle(&mut self, now_ms: u64, reason: StopReason, out: &mut SupervisorOutputs) {
+        self.cmd_left_mps = 0.0;
+        self.cmd_right_mps = 0.0;
+        self.last_stop_reason = Some(reason);
+        if let Mode::Step(st) = &mut self.mode {
+            st.phase = StepPhase::Settling {
+                reason,
+                stopped_ms: now_ms,
+                quiet_run: 0,
+                quiet_ref_pos: None,
+                last_zero_ms: now_ms,
+            };
+            st.trace_events.push(json!({
+                "us": now_ms * 1000,
+                "kind": "tx",
+                "raw": ESP32_ZERO_CMD,
+            }));
+            st.trace_events.push(json!({
+                "us": now_ms * 1000,
+                "kind": "stop",
+                "raw": reason.as_str(),
+            }));
+        }
+        out.uart_lines.push(ESP32_ZERO_CMD.to_owned());
+    }
+
+    fn finish_step(&mut self, now_ms: u64, settled_at_rest: bool, out: &mut SupervisorOutputs) {
+        let prev = std::mem::replace(&mut self.mode, Mode::Idle);
+        let Mode::Step(st) = prev else { return };
+        let reason = match st.phase {
+            StepPhase::Settling { reason, .. } => reason,
+            StepPhase::Driving => StopReason::OperatorStop,
+        };
+        let post_scan_hex = self.last_lidar.as_ref().map(|(_, _, raw)| hex_encode(raw));
+        let completed = CompletedStep {
+            step_id: st.step_id,
+            move_spec: st.mv.spec_string(),
+            stop_reason: reason,
+            settled_at_rest,
+            drive_writes: st.drive_writes,
+            duration_ms: now_ms.saturating_sub(st.started_ms),
+            travel_cm: (st.progress_cm * 100.0).round() / 100.0,
+            gyro_deg: (st.integrated_yaw_deg * 100.0).round() / 100.0,
+            pre_scan_hex: st.pre_scan_hex.clone(),
+            post_scan_hex: post_scan_hex.clone(),
+        };
+        self.last_trace = Some(json!({
+            "move": completed.move_spec,
+            "enabled": true,
+            "stop_reason": reason.as_str(),
+            "settled_at_rest": settled_at_rest,
+            "paused_service": "none",
+            "drive_writes": st.drive_writes,
+            "pre_scan_hex": st.pre_scan_hex,
+            "post_scan_hex": post_scan_hex,
+            "events": st.trace_events,
+        }));
+        self.last_step = Some(completed.clone());
+        out.completed_step = Some(completed);
+    }
+}
+
+fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
+    let (left, right) = match st.mv {
+        StepMove::Forward { .. } => {
+            let rem_cm = (st.mv.target_arc_cm() - st.progress_cm).max(0.0);
+            let decel = (rem_cm / 5.5).clamp(0.0, 1.0);
+            let target_base =
+                STEP_LINEAR_MIN_MPS + (STEP_LINEAR_CRUISE_MPS - STEP_LINEAR_MIN_MPS) * decel;
+            // S-curve ramp up on launch, immediate deceleration taper near target.
+            st.cur_linear_mps = if target_base > st.cur_linear_mps {
+                ramp_toward(st.cur_linear_mps, target_base, MAX_LINEAR_ACCEL_MPS2 * dt_s)
+            } else {
+                target_base
+            };
+            let trim = (-FORWARD_YAW_KP * st.integrated_yaw_deg
+                - FORWARD_YAW_KD * st.last_yaw_rate_dps)
+                .clamp(-FORWARD_YAW_TRIM_MAX_MPS, FORWARD_YAW_TRIM_MAX_MPS);
+            (
+                (st.cur_linear_mps + trim).clamp(0.01, MAX_WHEEL_MPS),
+                (st.cur_linear_mps - trim).clamp(0.01, MAX_WHEEL_MPS),
+            )
+        }
+        StepMove::Pivot { angle_deg } => {
+            let sign = if angle_deg >= 0.0 { 1.0 } else { -1.0 };
+            let turned_deg = sign * st.integrated_yaw_deg;
+            let rem_deg = (angle_deg.abs() - turned_deg).max(0.0);
+            let mag = if turned_deg < 2.0 {
+                STEP_PIVOT_CRUISE_MPS
+            } else {
+                let decel = (rem_deg / 24.0).clamp(0.0, 1.0);
+                STEP_PIVOT_MIN_MPS + (STEP_PIVOT_CRUISE_MPS - STEP_PIVOT_MIN_MPS) * decel
+            };
+            (sign * mag, -sign * mag)
+        }
+    };
+    (round_5mmps(left), round_5mmps(right))
+}
+
+fn ramp_toward(cur: f64, target: f64, max_step: f64) -> f64 {
+    let diff = target - cur;
+    if diff.abs() <= max_step {
+        target
+    } else {
+        cur + diff.signum() * max_step
+    }
+}
+
+fn round_5mmps(v: f64) -> f64 {
+    (v * 200.0).round() / 200.0
+}
+
+fn format_drive_cmd(left_mps: f64, right_mps: f64) -> String {
+    let mut s = String::with_capacity(40);
+    let _ = writeln!(s, "{{\"T\":1,\"L\":{left_mps:.3},\"R\":{right_mps:.3}}}");
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crc8(data: &[u8]) -> u8 {
+        let mut crc = 0u8;
+        for &b in data {
+            crc ^= b;
+            for _ in 0..8 {
+                crc = if (crc & 0x80) != 0 {
+                    (crc << 1) ^ 0x4d
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    fn synth_ld19_rev(dist_mm: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        for step in 0..36 {
+            let start_deg = (step * 10) as f64;
+            let end_deg = start_deg + 9.1667;
+            let mut pkt = [0u8; 47];
+            pkt[0] = 0x54;
+            pkt[1] = 0x2c;
+            pkt[2..4].copy_from_slice(&3600u16.to_le_bytes());
+            pkt[4..6].copy_from_slice(&((start_deg * 100.0).round() as u16).to_le_bytes());
+            for i in 0..12 {
+                let pos = 6 + i * 3;
+                pkt[pos..pos + 2].copy_from_slice(&dist_mm.to_le_bytes());
+                pkt[pos + 2] = 200;
+            }
+            pkt[42..44].copy_from_slice(&((end_deg * 100.0).round() as u16).to_le_bytes());
+            pkt[44..46].copy_from_slice(&(step as u16).to_le_bytes());
+            pkt[46] = crc8(&pkt[..46]);
+            out.extend_from_slice(&pkt);
+        }
+        out
+    }
+
+    fn tel(ms: u64, v: f64, l: f64, r: f64, el: i64, er: i64, gz: i64) -> TelemetryInput {
+        let odl = (el as f64 * CM_PER_TICK).trunc();
+        let odr = (er as f64 * CM_PER_TICK).trunc();
+        let raw = format!(
+            "{{\"T\":1001,\"L\":{l:.3},\"R\":{r:.3},\"ax\":0,\"ay\":0,\"az\":8700,\"gx\":0,\"gy\":0,\"gz\":{gz},\"mx\":0,\"my\":0,\"mz\":0,\"odl\":{odl:.0},\"odr\":{odr:.0},\"el\":{el},\"er\":{er},\"v\":{},\"fw\":3}}\r\n",
+            (v * 100.0).round() as i64
+        );
+        TelemetryInput {
+            mono_ms: ms,
+            v_volts: v,
+            l_mps: l,
+            r_mps: r,
+            odl_cm: odl,
+            odr_cm: odr,
+            el_ticks: Some(el),
+            er_ticks: Some(er),
+            gz_raw: gz,
+            raw_line: Some(raw),
+        }
+    }
+
+    #[test]
+    fn disabled_supervisor_refuses_all_motion_and_gimbal_commands() {
+        let mut sup = MotionSupervisor::new(false);
+        assert!(
+            sup.start_step(100, StepMove::Pivot { angle_deg: 45.0 })
+                .is_err()
+        );
+        assert!(
+            sup.set_drive(
+                100,
+                DriveRequest {
+                    v_mps: 0.1,
+                    omega_rps: 0.0,
+                    lease_ms: 200,
+                    allow_reverse: false,
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            sup.set_gimbal(GimbalRequest {
+                pan_deg: 10.0,
+                tilt_deg: 5.0,
+                speed: 300,
+                acc: 20,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn forward_step_uses_sub_mm_ticks_scurve_ramp_and_verified_rest() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1500);
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, -10));
+
+        let (id, start_out) = sup
+            .start_step(110, StepMove::Forward { distance_m: 0.15 })
+            .expect("clear forward step starts");
+        assert_eq!(id, 1);
+        assert_eq!(start_out.uart_lines.len(), 1);
+        // S-curve launch starts gently below cruise speed (0.16 m/s).
+        assert!(sup.cmd_left_mps < STEP_LINEAR_CRUISE_MPS);
+        assert!(sup.cmd_left_mps >= STEP_LINEAR_LAUNCH_MPS);
+
+        // Drive smoothly across ~14.1 cm (1180 ticks -> exceeds 15.0 - 1.0 = 14.0 cm stop lead).
+        let mut ms = 110u64;
+        let mut ticks = 0i64;
+        let mut stopped = false;
+        for _ in 0..30 {
+            ms += 50;
+            if ms % 100 == 10 {
+                let _ = sup.observe_lidar(ms, &clear);
+            }
+            ticks += 65; // ~0.78 cm per 50 ms (~0.156 m/s)
+            let out = sup.observe_telemetry(tel(ms, 11.75, 0.15, 0.15, ticks, ticks, -10));
+            if out.uart_lines.iter().any(|l| l == ESP32_ZERO_CMD) {
+                stopped = true;
+                break;
+            }
+            let _ = sup.tick(ms);
+        }
+        assert!(
+            stopped,
+            "forward step should hit TargetReached via raw ticks"
+        );
+
+        // Feed 5 quiet frames with unchanged raw ticks -> completes settled_at_rest=true.
+        let mut done = None;
+        for _ in 0..5 {
+            ms += 50;
+            let out = sup.observe_telemetry(tel(ms, 11.78, 0.0, 0.0, ticks, ticks, -10));
+            if out.completed_step.is_some() {
+                done = out.completed_step;
+            }
+        }
+        let step = done.expect("step finishes cleanly after 5 quiet samples");
+        assert_eq!(step.stop_reason, StopReason::TargetReached);
+        assert!(step.settled_at_rest);
+        assert!(step.travel_cm >= 14.0);
+        assert!(sup.last_trace().is_some());
+    }
+
+    #[test]
+    fn pivot_distinguishes_gyro_target_reached_from_encoder_limit() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1500);
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        // 1. Frozen gyro (gz=0) while wheels spin far past arc limit -> EncoderLimit, NOT TargetReached!
+        let _ = sup
+            .start_step(110, StepMove::Pivot { angle_deg: 45.0 })
+            .expect("pivot starts");
+        let mut ms = 110u64;
+        let mut stopped_reason = None;
+        for i in 1..=25 {
+            ms += 50;
+            let t = i * 80;
+            let _ = sup.observe_telemetry(tel(ms, 11.75, 0.15, -0.15, t, -t, 0));
+            if let Some(r) = sup.last_stop_reason {
+                stopped_reason = Some(r);
+                break;
+            }
+            let _ = sup.tick(ms);
+        }
+        assert_eq!(stopped_reason, Some(StopReason::EncoderLimit));
+        assert!(!StopReason::EncoderLimit.is_clean_step_completion());
+    }
+
+    #[test]
+    fn continuous_drive_enforces_lease_expiry_obstacle_veto_and_reverse_guard() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1500);
+        let wall = synth_ld19_rev(180);
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        // Blind reverse is rejected without allow_reverse=true.
+        assert!(
+            sup.set_drive(
+                110,
+                DriveRequest {
+                    v_mps: -0.05,
+                    omega_rps: 0.0,
+                    lease_ms: 200,
+                    allow_reverse: false,
+                }
+            )
+            .is_err()
+        );
+
+        // Smooth curved arc drive starts cleanly.
+        let out = sup
+            .set_drive(
+                110,
+                DriveRequest {
+                    v_mps: 0.14,
+                    omega_rps: 0.6,
+                    lease_ms: 200,
+                    allow_reverse: false,
+                },
+            )
+            .expect("curved arc starts");
+        assert_eq!(out.uart_lines.len(), 1);
+        assert!(sup.cmd_left_mps > sup.cmd_right_mps);
+
+        // Obstacle appears at 18 cm -> instant unsmoothed stop!
+        let veto = sup.observe_lidar(160, &wall);
+        assert_eq!(veto.uart_lines, vec![ESP32_ZERO_CMD]);
+        assert!(sup.is_idle());
+        assert_eq!(sup.last_stop_reason, Some(StopReason::ObstacleVeto));
+
+        // Re-clear, start in-place pivot drive, then let 200 ms lease expire -> halts cleanly.
+        let _ = sup.observe_lidar(200, &clear);
+        let _ = sup.observe_telemetry(tel(200, 11.80, 0.0, 0.0, 0, 0, 0));
+        let _ = sup
+            .set_drive(
+                210,
+                DriveRequest {
+                    v_mps: 0.0,
+                    omega_rps: 1.0,
+                    lease_ms: 200,
+                    allow_reverse: false,
+                },
+            )
+            .unwrap();
+        let _ = sup.observe_telemetry(tel(350, 11.80, 0.05, -0.05, 10, -10, -500));
+        let exp = sup.tick(420);
+        assert_eq!(exp.uart_lines, vec![ESP32_ZERO_CMD]);
+        assert!(sup.is_idle());
+        assert_eq!(sup.last_stop_reason, Some(StopReason::LeaseExpired));
+    }
+
+    #[test]
+    fn gimbal_clamps_to_safe_bounds() {
+        let mut sup = MotionSupervisor::new(true);
+        let (st, cmd) = sup
+            .set_gimbal(GimbalRequest {
+                pan_deg: 250.0,
+                tilt_deg: -60.0,
+                speed: 5000,
+                acc: 999,
+            })
+            .expect("gimbal clamps cleanly");
+        assert_eq!(st.pan_deg, GIMBAL_PAN_MAX_DEG);
+        assert_eq!(st.tilt_deg, GIMBAL_TILT_MIN_DEG);
+        assert!(cmd.contains("\"T\":133"));
+        assert!(cmd.contains("\"SPD\":1200"));
+        assert!(cmd.contains("\"ACC\":100"));
+    }
+}

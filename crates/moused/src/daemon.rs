@@ -1,6 +1,7 @@
-//! Persistent multi-client `moused` daemon hub with continuous power monitoring
-//! and lightweight built-in HTTP endpoints (`/health`, `/status`, `/events`,
-//! `/metrics`, and `/snapshot.jpg`).
+//! Persistent multi-client `moused` daemon hub with continuous power monitoring,
+//! opt-in Stage 2 supervised motion/gimbal control (`--enable-motion`), and
+//! lightweight built-in HTTP endpoints (`/health`, `/status`, `/events`,
+//! `/metrics`, `/snapshot.jpg`, `/motion`, `/step`, `/drive`, `/stop`, `/gimbal`).
 
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
@@ -8,26 +9,36 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mouse_sim::{comparison, ld19};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::host::HostMetricsTracker;
 use crate::log::{self, LogLevel, RateLimitedCounter};
-use crate::power::{PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker};
-use crate::{PROTOCOL_VERSION, RevolutionFramer, StreamEvent, hex_encode};
+use crate::motion::{
+    DEFAULT_DRIVE_LEASE_MS, DriveRequest, GimbalRequest, MotionSupervisor, StepMove, StopReason,
+    SupervisorOutputs, TelemetryInput,
+};
 #[cfg(unix)]
-use crate::{ReadOnlySerial, parse_esp32_telemetry};
+use crate::motion::{ESP32_INIT_COMMANDS, ESP32_RESTORE_WATCHDOG_CMD, ESP32_ZERO_CMD};
+use crate::power::{PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker};
+use crate::{PROTOCOL_VERSION, RevolutionFramer, StreamEvent, hex_decode, hex_encode};
+#[cfg(unix)]
+use crate::{ReadOnlySerial, ReadWriteSerial, parse_esp32_telemetry};
 
 const CLIENT_QUEUE_CAP: usize = 128;
+const UART_QUEUE_CAP: usize = 64;
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const POWER_HEARTBEAT_MS: u64 = 5_000;
+const OLED_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const FAULT_LOG_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_HTTP_HEADER_BYTES: usize = 4096;
+const MAX_HTTP_BODY_BYTES: usize = 4096;
 pub const DEFAULT_STATUS_INTERVAL_SECS: u64 = 900;
 
 pub struct DaemonConfig {
@@ -39,6 +50,7 @@ pub struct DaemonConfig {
     pub power_log: Option<PathBuf>,
     pub replay_bytes: Option<Vec<u8>>,
     pub status_interval_secs: u64,
+    pub enable_motion: bool,
 }
 
 struct ClientSink {
@@ -92,6 +104,9 @@ struct HubState {
     started_unix_s: u64,
     power: PowerTracker,
     host: HostMetricsTracker,
+    motion: MotionSupervisor,
+    uart_tx: Option<SyncSender<String>>,
+    last_oled_refresh: Instant,
     last_power_broadcast_ms: Option<u64>,
     last_telemetry: Option<StreamEvent>,
     esp32_diag: Option<Esp32Diag>,
@@ -111,13 +126,22 @@ struct HubState {
 }
 
 impl HubState {
-    fn new(source: String, power_log: Option<PathBuf>) -> Self {
+    fn new(
+        source: String,
+        started_at: Instant,
+        power_log: Option<PathBuf>,
+        enable_motion: bool,
+        uart_tx: Option<SyncSender<String>>,
+    ) -> Self {
         Self {
             source,
-            started_at: Instant::now(),
+            started_at,
             started_unix_s: now_unix_s(),
             power: PowerTracker::new(power_log),
             host: HostMetricsTracker::new(),
+            motion: MotionSupervisor::new(enable_motion),
+            uart_tx,
+            last_oled_refresh: started_at - OLED_REFRESH_INTERVAL,
             last_power_broadcast_ms: None,
             last_telemetry: None,
             esp32_diag: None,
@@ -137,6 +161,97 @@ impl HubState {
         }
     }
 
+    fn mono_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    fn queue_uart_line(&self, line: String) {
+        if let Some(tx) = &self.uart_tx
+            && let Err(e) = tx.try_send(line)
+        {
+            log::warn("motion", &format!("UART write queue dropped command: {e}"));
+        }
+    }
+
+    fn apply_motion_outputs(&mut self, mono_ms: u64, out: SupervisorOutputs) {
+        for line in out.uart_lines {
+            self.queue_uart_line(line);
+        }
+        if let Some(step) = out.completed_step {
+            log::info(
+                "motion",
+                &format!(
+                    "step #{} {} done reason={} settled={} travel={:.2}cm gyro={:+.1}deg writes={} ({}ms)",
+                    step.step_id,
+                    step.move_spec,
+                    step.stop_reason.as_str(),
+                    step.settled_at_rest,
+                    step.travel_cm,
+                    step.gyro_deg,
+                    step.drive_writes,
+                    step.duration_ms
+                ),
+            );
+            let ev = StreamEvent::Motion { mono_ms, step };
+            self.broadcast_event(&ev);
+        }
+    }
+
+    fn tick_motion(&mut self) {
+        let now_ms = self.mono_ms();
+        let out = self.motion.tick(now_ms);
+        self.apply_motion_outputs(now_ms, out);
+    }
+
+    fn maybe_refresh_oled(&mut self) {
+        if !self.motion.is_enabled() || !self.motion.is_idle() {
+            return;
+        }
+        if self.last_oled_refresh.elapsed() < OLED_REFRESH_INTERVAL {
+            return;
+        }
+        self.last_oled_refresh = Instant::now();
+        let p = self.power.snapshot();
+        let v_opt = (p.samples > 0).then_some(p.v_volts);
+        let power_w = self.esp32_diag.as_ref().and_then(|d| d.power_w);
+        let fw = self.esp32_diag.as_ref().and_then(|d| d.fw);
+        let wifi = self.host.sample().and_then(|h| {
+            h.wifi
+                .first()
+                .map(|w| format!("{} {:.0}dBm", w.iface, w.signal_dbm))
+        });
+        for line in MotionSupervisor::format_oled_lines(
+            v_opt,
+            p.state.as_str(),
+            power_w,
+            wifi.as_deref(),
+            fw,
+        ) {
+            self.queue_uart_line(line);
+        }
+    }
+
+    fn observe_scan_raw(&mut self, seq: u64, mono_ms: u64, crc_errors: u64, raw: &[u8]) {
+        let out = self.motion.observe_lidar(mono_ms, raw);
+        self.apply_motion_outputs(mono_ms, out);
+        self.scans_total += 1;
+        self.crc_errors_total = crc_errors;
+        self.last_scan_mono_ms = Some(mono_ms);
+        if let Some(delta) = self.crc_warn_limiter.check(Instant::now(), crc_errors) {
+            log::warn(
+                "lidar",
+                &format!("+{delta} LD19 CRC errors (total={crc_errors})"),
+            );
+        }
+        let ev = StreamEvent::Scan {
+            seq,
+            mono_ms,
+            crc_errors,
+            raw_hex: hex_encode(raw),
+        };
+        self.broadcast_event(&ev);
+    }
+
     fn broadcast_event(&mut self, event: &StreamEvent) {
         let Ok(mut line) = serde_json::to_string(event) else {
             return;
@@ -153,12 +268,18 @@ impl HubState {
     }
 
     fn observe_event(&mut self, event: StreamEvent) {
+        let mut motion_out: Option<(u64, SupervisorOutputs)> = None;
         match &event {
             StreamEvent::Scan {
                 mono_ms,
                 crc_errors,
+                raw_hex,
                 ..
             } => {
+                if let Some(raw) = hex_decode(raw_hex) {
+                    let out = self.motion.observe_lidar(*mono_ms, &raw);
+                    motion_out = Some((*mono_ms, out));
+                }
                 self.scans_total += 1;
                 self.crc_errors_total = *crc_errors;
                 self.last_scan_mono_ms = Some(*mono_ms);
@@ -175,11 +296,29 @@ impl HubState {
             StreamEvent::Telemetry {
                 mono_ms,
                 v_volts,
+                odl_cm,
+                odr_cm,
+                el_ticks,
+                er_ticks,
                 l_mps,
                 r_mps,
+                gz_raw,
                 raw_esp32,
                 ..
             } => {
+                let out = self.motion.observe_telemetry(TelemetryInput {
+                    mono_ms: *mono_ms,
+                    v_volts: *v_volts,
+                    l_mps: *l_mps,
+                    r_mps: *r_mps,
+                    odl_cm: *odl_cm,
+                    odr_cm: *odr_cm,
+                    el_ticks: *el_ticks,
+                    er_ticks: *er_ticks,
+                    gz_raw: *gz_raw,
+                    raw_line: raw_esp32.clone(),
+                });
+                motion_out = Some((*mono_ms, out));
                 self.telemetry_total += 1;
                 if let Some(raw) = raw_esp32
                     && let Some(diag) = parse_esp32_diag(raw)
@@ -249,9 +388,12 @@ impl HubState {
                     self.broadcast_event(&power_ev);
                 }
             }
-            StreamEvent::Hello { .. } | StreamEvent::Power { .. } => {}
+            StreamEvent::Hello { .. } | StreamEvent::Power { .. } | StreamEvent::Motion { .. } => {}
         }
         self.broadcast_event(&event);
+        if let Some((ms, out)) = motion_out {
+            self.apply_motion_outputs(ms, out);
+        }
     }
 
     fn add_client(&mut self) -> (u64, mpsc::Receiver<Arc<String>>, Vec<StreamEvent>) {
@@ -346,6 +488,7 @@ impl HubState {
         let now_ms = self.started_at.elapsed().as_millis() as u64;
         let scan_age_ms = self.last_scan_mono_ms.map(|m| now_ms.saturating_sub(m));
         let tel_age_ms = (p.samples > 0).then(|| now_ms.saturating_sub(p.last_mono_ms));
+        let motion = self.motion.status(now_ms);
         json!({
             "ok": true,
             "version": PROTOCOL_VERSION,
@@ -356,6 +499,8 @@ impl HubState {
             "telemetry_total": self.telemetry_total,
             "scan_age_ms": scan_age_ms,
             "telemetry_age_ms": tel_age_ms,
+            "motion_enabled": motion.motion_enabled,
+            "motion_mode": motion.mode,
             "battery_volts": (p.samples > 0).then_some((p.v_volts * 100.0).round() / 100.0),
             "power_state": p.state,
             "battery_level": p.level,
@@ -366,6 +511,8 @@ impl HubState {
         let p = self.power.snapshot();
         let host = self.host.sample();
         let uptime_s = self.started_at.elapsed().as_secs_f64();
+        let now_ms = self.mono_ms();
+        let motion = self.motion.status(now_ms);
         let recent_events: Vec<PowerEvent> =
             self.power.events().into_iter().rev().take(20).collect();
         json!({
@@ -378,6 +525,7 @@ impl HubState {
             "crc_errors_total": self.crc_errors_total,
             "telemetry_total": self.telemetry_total,
             "servo_errors_total": self.servo_errors_total,
+            "motion": motion,
             "power": p,
             "host": host,
             "esp32": self.esp32_diag,
@@ -432,6 +580,36 @@ impl HubState {
         );
         let _ = writeln!(out, "# TYPE mouse_telemetry_frames_total counter");
         let _ = writeln!(out, "mouse_telemetry_frames_total {}", self.telemetry_total);
+        let motion = self.motion.status(self.mono_ms());
+        let _ = writeln!(
+            out,
+            "# HELP mouse_motion_enabled 1 when Stage 2 supervised motion is enabled, 0 when read-only."
+        );
+        let _ = writeln!(out, "# TYPE mouse_motion_enabled gauge");
+        let _ = writeln!(
+            out,
+            "mouse_motion_enabled {}",
+            if motion.motion_enabled { 1 } else { 0 }
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mouse_motion_mode 0=idle, 1=bounded step/settling, 2=leased continuous drive."
+        );
+        let _ = writeln!(out, "# TYPE mouse_motion_mode gauge");
+        let mode_code = match motion.mode {
+            "step" | "settling" => 1,
+            "drive" => 2,
+            _ => 0,
+        };
+        let _ = writeln!(out, "mouse_motion_mode {mode_code}");
+        if let Some(clr) = motion.lidar.and_then(|l| l.forward_clearance_m) {
+            let _ = writeln!(
+                out,
+                "# HELP mouse_forward_clearance_meters Nearest forward LiDAR corridor return in metres."
+            );
+            let _ = writeln!(out, "# TYPE mouse_forward_clearance_meters gauge");
+            let _ = writeln!(out, "mouse_forward_clearance_meters {clr:.3}");
+        }
         if let Some(StreamEvent::Telemetry { odl_cm, odr_cm, .. }) = &self.last_telemetry {
             let _ = writeln!(
                 out,
@@ -887,31 +1065,64 @@ pub fn run_daemon_with_listeners(
     log::info(
         "boot",
         &format!(
-            "moused v{PROTOCOL_VERSION} starting source={source} tcp={listen_desc} http={http_desc} lidar={} uart={} status_every={}s log={}",
+            "moused v{PROTOCOL_VERSION} starting source={source} motion={} tcp={listen_desc} http={http_desc} lidar={} uart={} status_every={}s log={}",
+            if config.enable_motion {
+                "enabled"
+            } else {
+                "read-only"
+            },
             config.lidar_dev,
             config.uart_dev.as_deref().unwrap_or("none"),
             config.status_interval_secs,
             log::max_level().as_str()
         ),
     );
-    let hub = Arc::new(Mutex::new(HubState::new(source, config.power_log)));
+    let started_at = Instant::now();
+    let (uart_tx, uart_rx) = if config.enable_motion {
+        let (tx, rx) = mpsc::sync_channel::<String>(UART_QUEUE_CAP);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let hub = Arc::new(Mutex::new(HubState::new(
+        source,
+        started_at,
+        config.power_log,
+        config.enable_motion,
+        uart_tx,
+    )));
     let camera_lock = Arc::new(Mutex::new(()));
 
-    // 1. Sensor reader thread (continuous even when 0 TCP clients are attached).
+    // 1. Sensor reader & motion writer thread (continuous even when 0 TCP clients are attached).
     let hub_sensor = Arc::clone(&hub);
     let stop_sensor = Arc::clone(&stop);
     let lidar_dev = config.lidar_dev;
     let uart_dev = config.uart_dev;
     let replay_bytes = config.replay_bytes;
+    let enable_motion = config.enable_motion;
     let sensor_handle = thread::spawn(move || {
         if let Some(bytes) = replay_bytes {
-            run_replay_feed(&hub_sensor, &bytes, &stop_sensor);
+            run_replay_feed(
+                &hub_sensor,
+                started_at,
+                &bytes,
+                uart_rx.as_ref(),
+                &stop_sensor,
+            );
         } else {
             #[cfg(unix)]
-            run_live_serial_feed(&hub_sensor, &lidar_dev, uart_dev.as_deref(), &stop_sensor);
+            run_live_serial_feed(
+                &hub_sensor,
+                started_at,
+                &lidar_dev,
+                uart_dev.as_deref(),
+                enable_motion,
+                uart_rx.as_ref(),
+                &stop_sensor,
+            );
             #[cfg(not(unix))]
             {
-                let _ = (lidar_dev, uart_dev);
+                let _ = (lidar_dev, uart_dev, enable_motion, uart_rx);
             }
         }
     });
@@ -1023,7 +1234,13 @@ fn handle_stream_client(mut stream: TcpStream, hub: Arc<Mutex<HubState>>, stop: 
     log::debug("stream", &format!("client #{id} disconnected"));
 }
 
-fn run_replay_feed(hub: &Arc<Mutex<HubState>>, raw_bytes: &[u8], stop: &AtomicBool) {
+fn run_replay_feed(
+    hub: &Arc<Mutex<HubState>>,
+    started_at: Instant,
+    raw_bytes: &[u8],
+    uart_rx: Option<&Receiver<String>>,
+    stop: &AtomicBool,
+) {
     let mut framer = RevolutionFramer::default();
     let mut doubled = Vec::with_capacity(raw_bytes.len() * 2);
     doubled.extend_from_slice(raw_bytes);
@@ -1040,20 +1257,14 @@ fn run_replay_feed(hub: &Arc<Mutex<HubState>>, raw_bytes: &[u8], stop: &AtomicBo
         return;
     }
 
-    let start = Instant::now();
     for (idx, rev) in valid_revs.iter().cycle().enumerate() {
         if stop.load(Ordering::Relaxed) {
             break;
         }
         let seq = idx as u64 + 1;
-        let mono_ms = start.elapsed().as_millis() as u64;
+        let mono_ms = started_at.elapsed().as_millis() as u64;
         if let Ok(mut guard) = hub.lock() {
-            guard.observe_event(StreamEvent::Scan {
-                seq,
-                mono_ms,
-                crc_errors: 0,
-                raw_hex: hex_encode(rev),
-            });
+            guard.observe_scan_raw(seq, mono_ms, 0, rev);
             guard.observe_event(StreamEvent::Telemetry {
                 mono_ms,
                 v_volts: 11.40,
@@ -1061,31 +1272,119 @@ fn run_replay_feed(hub: &Arc<Mutex<HubState>>, raw_bytes: &[u8], stop: &AtomicBo
                 tilt_deg: Some(0.0),
                 odl_cm: 0.0,
                 odr_cm: 0.0,
+                el_ticks: Some(0),
+                er_ticks: Some(0),
                 l_mps: 0.0,
                 r_mps: 0.0,
                 gz_raw: 0,
                 raw_esp32: None,
             });
+            guard.tick_motion();
         }
-        for _ in 0..10 {
+        for slice in 0..10 {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            if let Some(rx) = uart_rx {
+                while rx.try_recv().is_ok() {}
+            }
             thread::sleep(Duration::from_millis(10));
+            if slice == 4
+                && let Ok(mut guard) = hub.lock()
+            {
+                let mid_ms = started_at.elapsed().as_millis() as u64;
+                guard.observe_event(StreamEvent::Telemetry {
+                    mono_ms: mid_ms,
+                    v_volts: 11.40,
+                    pan_deg: Some(0.0),
+                    tilt_deg: Some(0.0),
+                    odl_cm: 0.0,
+                    odr_cm: 0.0,
+                    el_ticks: Some(0),
+                    er_ticks: Some(0),
+                    l_mps: 0.0,
+                    r_mps: 0.0,
+                    gz_raw: 0,
+                    raw_esp32: None,
+                });
+                guard.tick_motion();
+            } else if slice % 2 == 1
+                && let Ok(mut guard) = hub.lock()
+            {
+                guard.tick_motion();
+            }
         }
+    }
+}
+
+#[cfg(unix)]
+enum UartPort {
+    ReadOnly(ReadOnlySerial),
+    ReadWrite(ReadWriteSerial),
+}
+
+#[cfg(unix)]
+impl UartPort {
+    fn open(path: &str, enable_motion: bool) -> io::Result<Self> {
+        if enable_motion {
+            ReadWriteSerial::open(path, libc::B115200).map(Self::ReadWrite)
+        } else {
+            ReadOnlySerial::open(path, libc::B115200).map(Self::ReadOnly)
+        }
+    }
+
+    fn fd(&self) -> i32 {
+        match self {
+            Self::ReadOnly(d) => d.fd,
+            Self::ReadWrite(d) => d.fd,
+        }
+    }
+
+    fn read_chunk(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::ReadOnly(d) => d.read_chunk(buf),
+            Self::ReadWrite(d) => d.read_chunk(buf),
+        }
+    }
+
+    fn write_line(&self, line: &str) -> io::Result<()> {
+        match self {
+            Self::ReadOnly(_) => Ok(()),
+            Self::ReadWrite(d) => d.write_all_bounded(line.as_bytes(), Duration::from_millis(40)),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn drain_uart_queue(uart: &mut Option<UartPort>, uart_rx: Option<&Receiver<String>>) {
+    let Some(rx) = uart_rx else { return };
+    let mut dropped = false;
+    while let Ok(line) = rx.try_recv() {
+        if let Some(port) = uart.as_ref()
+            && let Err(err) = port.write_line(&line)
+        {
+            log::warn("serial", &format!("uart write error: {err}"));
+            dropped = true;
+            break;
+        }
+    }
+    if dropped {
+        *uart = None;
     }
 }
 
 #[cfg(unix)]
 fn run_live_serial_feed(
     hub: &Arc<Mutex<HubState>>,
+    started_at: Instant,
     lidar_dev: &str,
     uart_dev: Option<&str>,
+    enable_motion: bool,
+    uart_rx: Option<&Receiver<String>>,
     stop: &AtomicBool,
 ) {
-    let start = Instant::now();
     let mut lidar: Option<ReadOnlySerial> = None;
-    let mut uart: Option<ReadOnlySerial> = None;
+    let mut uart: Option<UartPort> = None;
     let mut last_lidar_retry = Instant::now() - Duration::from_secs(10);
     let mut last_uart_retry = Instant::now() - Duration::from_secs(10);
     let mut framer = RevolutionFramer::default();
@@ -1093,9 +1392,10 @@ fn run_live_serial_feed(
     let mut uart_synced = false;
     let mut scratch = [0u8; 4096];
     let mut seq = 0u64;
+    let poll_ms: libc::c_int = if enable_motion { 10 } else { 50 };
 
     while !stop.load(Ordering::Relaxed) {
-        // Lazily open / auto-reconnect serial ports strictly O_RDONLY.
+        // LiDAR is always opened strictly O_RDONLY.
         if lidar.is_none() && last_lidar_retry.elapsed() >= Duration::from_secs(2) {
             last_lidar_retry = Instant::now();
             if let Ok(dev) = ReadOnlySerial::open(lidar_dev, libc::B230400) {
@@ -1107,18 +1407,42 @@ fn run_live_serial_feed(
                 framer = RevolutionFramer::default();
             }
         }
+        // UART is O_RDONLY by default, and O_RDWR only when --enable-motion is explicitly set.
         if uart.is_none()
             && let Some(path) = uart_dev
             && last_uart_retry.elapsed() >= Duration::from_secs(2)
         {
             last_uart_retry = Instant::now();
-            if let Ok(dev) = ReadOnlySerial::open(path, libc::B115200) {
-                log::info("serial", &format!("opened uart {path} @ 115200 (O_RDONLY)"));
-                uart = Some(dev);
+            if let Ok(port) = UartPort::open(path, enable_motion) {
+                let mode_tag = if enable_motion { "O_RDWR" } else { "O_RDONLY" };
+                log::info(
+                    "serial",
+                    &format!("opened uart {path} @ 115200 ({mode_tag})"),
+                );
+                if enable_motion {
+                    let mut init_ok = true;
+                    for cmd in ESP32_INIT_COMMANDS {
+                        if let Err(err) = port.write_line(cmd) {
+                            log::warn("motion", &format!("ESP32 init write failed: {err}"));
+                            init_ok = false;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    if init_ok {
+                        log::info(
+                            "motion",
+                            "initialized ESP32 (module=0 watchdog=300ms pid=360/1600)",
+                        );
+                    }
+                }
+                uart = Some(port);
                 uart_buf.clear();
                 uart_synced = false;
             }
         }
+
+        drain_uart_queue(&mut uart, uart_rx);
 
         let mut pfds = [
             libc::pollfd {
@@ -1127,99 +1451,110 @@ fn run_live_serial_feed(
                 revents: 0,
             },
             libc::pollfd {
-                fd: uart.as_ref().map_or(-1, |d| d.fd),
+                fd: uart.as_ref().map_or(-1, UartPort::fd),
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
         if pfds[0].fd < 0 && pfds[1].fd < 0 {
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(50));
+            if enable_motion && let Ok(mut guard) = hub.lock() {
+                guard.tick_motion();
+            }
             continue;
         }
-        // SAFETY: polling valid open FDs (or -1) with bounded 50 ms timeout.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 50) };
-        if rc <= 0 {
-            continue;
-        }
+        // SAFETY: polling valid open FDs (or -1) with bounded timeout.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
+        let mono_ms = started_at.elapsed().as_millis() as u64;
 
-        let mono_ms = start.elapsed().as_millis() as u64;
-
-        if pfds[0].revents != 0 {
-            let mut drop_lidar =
-                (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0;
-            if let Some(dev) = &lidar
-                && (pfds[0].revents & libc::POLLIN) != 0
-            {
-                match dev.read_chunk(&mut scratch) {
-                    Ok(n) if n > 0 => {
-                        for rev in framer.push_bytes(&scratch[..n]) {
-                            seq += 1;
-                            let ev = StreamEvent::Scan {
-                                seq,
-                                mono_ms,
-                                crc_errors: framer.crc_errors,
-                                raw_hex: hex_encode(&rev),
-                            };
-                            if let Ok(mut guard) = hub.lock() {
-                                guard.observe_event(ev);
+        if rc > 0 {
+            if pfds[0].revents != 0 {
+                let mut drop_lidar =
+                    (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0;
+                if let Some(dev) = &lidar
+                    && (pfds[0].revents & libc::POLLIN) != 0
+                {
+                    match dev.read_chunk(&mut scratch) {
+                        Ok(n) if n > 0 => {
+                            for rev in framer.push_bytes(&scratch[..n]) {
+                                seq += 1;
+                                if let Ok(mut guard) = hub.lock() {
+                                    guard.observe_scan_raw(seq, mono_ms, framer.crc_errors, &rev);
+                                }
                             }
                         }
+                        Ok(_) => {}
+                        Err(_) => drop_lidar = true,
                     }
-                    Ok(_) => {}
-                    Err(_) => drop_lidar = true,
+                }
+                if drop_lidar {
+                    log::warn(
+                        "serial",
+                        &format!("lidar {lidar_dev} disconnected, will retry"),
+                    );
+                    lidar = None;
                 }
             }
-            if drop_lidar {
-                log::warn(
-                    "serial",
-                    &format!("lidar {lidar_dev} disconnected, will retry"),
-                );
-                lidar = None;
+
+            if pfds[1].revents != 0 {
+                let mut drop_uart =
+                    (pfds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0;
+                if let Some(dev) = &uart
+                    && (pfds[1].revents & libc::POLLIN) != 0
+                {
+                    match dev.read_chunk(&mut scratch) {
+                        Ok(n) if n > 0 => {
+                            uart_buf.extend_from_slice(&scratch[..n]);
+                            while let Some(pos) = uart_buf.iter().position(|&b| b == b'\n') {
+                                let line_bytes: Vec<u8> = uart_buf.drain(..=pos).collect();
+                                if !uart_synced {
+                                    uart_synced = true;
+                                    continue;
+                                }
+                                if let Ok(line) = std::str::from_utf8(&line_bytes)
+                                    && let Some(ev) = parse_esp32_telemetry(line, mono_ms)
+                                    && let Ok(mut guard) = hub.lock()
+                                {
+                                    guard.observe_event(ev);
+                                }
+                            }
+                            if uart_buf.len() > 4096 {
+                                uart_buf.clear();
+                                uart_synced = false;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => drop_uart = true,
+                    }
+                }
+                if drop_uart {
+                    log::warn(
+                        "serial",
+                        &format!(
+                            "uart {} disconnected, will retry",
+                            uart_dev.unwrap_or("unknown")
+                        ),
+                    );
+                    uart = None;
+                }
             }
         }
 
-        if pfds[1].revents != 0 {
-            let mut drop_uart =
-                (pfds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0;
-            if let Some(dev) = &uart
-                && (pfds[1].revents & libc::POLLIN) != 0
-            {
-                match dev.read_chunk(&mut scratch) {
-                    Ok(n) if n > 0 => {
-                        uart_buf.extend_from_slice(&scratch[..n]);
-                        while let Some(pos) = uart_buf.iter().position(|&b| b == b'\n') {
-                            let line_bytes: Vec<u8> = uart_buf.drain(..=pos).collect();
-                            if !uart_synced {
-                                uart_synced = true;
-                                continue;
-                            }
-                            if let Ok(line) = std::str::from_utf8(&line_bytes)
-                                && let Some(ev) = parse_esp32_telemetry(line, mono_ms)
-                                && let Ok(mut guard) = hub.lock()
-                            {
-                                guard.observe_event(ev);
-                            }
-                        }
-                        if uart_buf.len() > 4096 {
-                            uart_buf.clear();
-                            uart_synced = false;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => drop_uart = true,
-                }
+        if enable_motion {
+            if let Ok(mut guard) = hub.lock() {
+                guard.tick_motion();
+                guard.maybe_refresh_oled();
             }
-            if drop_uart {
-                log::warn(
-                    "serial",
-                    &format!(
-                        "uart {} disconnected, will retry",
-                        uart_dev.unwrap_or("unknown")
-                    ),
-                );
-                uart = None;
-            }
+            drain_uart_queue(&mut uart, uart_rx);
         }
+    }
+
+    // Fail-safe shutdown: stop wheels cleanly and restore stock watchdog.
+    if enable_motion && let Some(port) = &uart {
+        let _ = port.write_line(ESP32_ZERO_CMD);
+        thread::sleep(Duration::from_millis(15));
+        let _ = port.write_line(ESP32_ZERO_CMD);
+        let _ = port.write_line(ESP32_RESTORE_WATCHDOG_CMD);
     }
 }
 
@@ -1248,6 +1583,114 @@ fn serve_http(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct StepHttpBody {
+    #[serde(rename = "move")]
+    move_spec: String,
+}
+
+#[derive(Deserialize)]
+struct DriveHttpBody {
+    #[serde(default)]
+    v_mps: f64,
+    #[serde(default)]
+    omega_rps: f64,
+    #[serde(default = "default_http_lease_ms")]
+    lease_ms: u64,
+    #[serde(default)]
+    allow_reverse: bool,
+}
+
+fn default_http_lease_ms() -> u64 {
+    DEFAULT_DRIVE_LEASE_MS
+}
+
+#[derive(Deserialize)]
+struct GimbalHttpBody {
+    #[serde(default)]
+    center: bool,
+    #[serde(default)]
+    pan_deg: f64,
+    #[serde(default)]
+    tilt_deg: f64,
+    #[serde(default = "default_http_gimbal_speed")]
+    speed: u16,
+    #[serde(default = "default_http_gimbal_acc")]
+    acc: u16,
+}
+
+fn default_http_gimbal_speed() -> u16 {
+    300
+}
+
+fn default_http_gimbal_acc() -> u16 {
+    20
+}
+
+fn http_status_text(code: u16) -> &'static str {
+    match code {
+        200 => "200 OK",
+        202 => "202 Accepted",
+        400 => "400 Bad Request",
+        403 => "403 Forbidden",
+        404 => "404 Not Found",
+        409 => "409 Conflict",
+        413 => "413 Payload Too Large",
+        503 => "503 Service Unavailable",
+        _ => "500 Internal Server Error",
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return None;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return None,
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = head.lines();
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let raw_path = parts.next().unwrap_or("/");
+    let path = raw_path.split('?').next().unwrap_or(raw_path).to_owned();
+
+    let mut content_len = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+            && let Ok(parsed) = v.trim().parse::<usize>()
+        {
+            content_len = parsed;
+        }
+    }
+    if content_len > MAX_HTTP_BODY_BYTES {
+        return None;
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_len {
+        let need = (content_len - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..need]) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    body.truncate(content_len);
+    Some((method, path, body))
+}
+
 fn handle_http_conn(
     mut stream: TcpStream,
     hub: &Arc<Mutex<HubState>>,
@@ -1256,18 +1699,205 @@ fn handle_http_conn(
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
-    let mut req_buf = [0u8; 2048];
-    let Ok(n) = stream.read(&mut req_buf) else {
+    let Some((method, path, req_body)) = read_http_request(&mut stream) else {
         return;
     };
-    if n == 0 {
+
+    if method == "POST" {
+        match path.as_str() {
+            "/stop" => {
+                let (code, body) = match hub.lock() {
+                    Ok(mut g) => {
+                        let now_ms = g.mono_ms();
+                        let out = g.motion.stop(now_ms, StopReason::OperatorStop);
+                        g.apply_motion_outputs(now_ms, out);
+                        let status = g.motion.status(now_ms);
+                        log::info("motion", "POST /stop -> immediate zero-stop");
+                        (
+                            200u16,
+                            serde_json::to_vec(&json!({ "ok": true, "status": status }))
+                                .unwrap_or_default(),
+                        )
+                    }
+                    Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
+            "/step" => {
+                let parsed: Result<StepHttpBody, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) => match StepMove::parse_spec(&req.move_spec) {
+                        Err(msg) => (400u16, json!({"error": msg}).to_string().into_bytes()),
+                        Ok(mv) => match hub.lock() {
+                            Ok(mut g) => {
+                                let now_ms = g.mono_ms();
+                                match g.motion.start_step(now_ms, mv) {
+                                    Ok((step_id, out)) => {
+                                        g.apply_motion_outputs(now_ms, out);
+                                        let status = g.motion.status(now_ms);
+                                        log::info(
+                                            "motion",
+                                            &format!(
+                                                "step #{step_id} started: {}",
+                                                mv.spec_string()
+                                            ),
+                                        );
+                                        (
+                                            202u16,
+                                            serde_json::to_vec(&json!({
+                                                "ok": true,
+                                                "step_id": step_id,
+                                                "move": mv.spec_string(),
+                                                "status": status,
+                                            }))
+                                            .unwrap_or_default(),
+                                        )
+                                    }
+                                    Err((code, msg)) => {
+                                        (code, json!({"error": msg}).to_string().into_bytes())
+                                    }
+                                }
+                            }
+                            Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                        },
+                    },
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
+            "/drive" => {
+                let parsed: Result<DriveHttpBody, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) => match hub.lock() {
+                        Ok(mut g) => {
+                            let now_ms = g.mono_ms();
+                            let dreq = DriveRequest {
+                                v_mps: req.v_mps,
+                                omega_rps: req.omega_rps,
+                                lease_ms: req.lease_ms,
+                                allow_reverse: req.allow_reverse,
+                            };
+                            match g.motion.set_drive(now_ms, dreq) {
+                                Ok(out) => {
+                                    g.apply_motion_outputs(now_ms, out);
+                                    let status = g.motion.status(now_ms);
+                                    (
+                                        200u16,
+                                        serde_json::to_vec(
+                                            &json!({ "ok": true, "status": status }),
+                                        )
+                                        .unwrap_or_default(),
+                                    )
+                                }
+                                Err((code, msg)) => {
+                                    (code, json!({"error": msg}).to_string().into_bytes())
+                                }
+                            }
+                        }
+                        Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                    },
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
+            "/gimbal" => {
+                let parsed: Result<GimbalHttpBody, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) => match hub.lock() {
+                        Ok(mut g) => {
+                            let greq = if req.center {
+                                GimbalRequest {
+                                    pan_deg: 0.0,
+                                    tilt_deg: 0.0,
+                                    speed: req.speed,
+                                    acc: req.acc,
+                                }
+                            } else {
+                                GimbalRequest {
+                                    pan_deg: req.pan_deg,
+                                    tilt_deg: req.tilt_deg,
+                                    speed: req.speed,
+                                    acc: req.acc,
+                                }
+                            };
+                            match g.motion.set_gimbal(greq) {
+                                Ok((state, cmd)) => {
+                                    g.queue_uart_line(cmd);
+                                    log::info(
+                                        "gimbal",
+                                        &format!(
+                                            "pan={:+.1}deg tilt={:+.1}deg",
+                                            state.pan_deg, state.tilt_deg
+                                        ),
+                                    );
+                                    (
+                                        200u16,
+                                        serde_json::to_vec(&json!({ "ok": true, "gimbal": state }))
+                                            .unwrap_or_default(),
+                                    )
+                                }
+                                Err((code, msg)) => {
+                                    (code, json!({"error": msg}).to_string().into_bytes())
+                                }
+                            }
+                        }
+                        Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                    },
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
+            _ => {
+                let _ = write_http(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json",
+                    br#"{"error":"not found"}"#,
+                    false,
+                );
+            }
+        }
         return;
     }
-    let req_line = String::from_utf8_lossy(&req_buf[..n]);
-    let mut parts = req_line.lines().next().unwrap_or("").split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or(raw_path);
 
     if method != "GET" && method != "HEAD" {
         let _ = write_http(
@@ -1281,7 +1911,7 @@ fn handle_http_conn(
     }
     let head_only = method == "HEAD";
 
-    match path {
+    match path.as_str() {
         "/health" => {
             let body = hub
                 .lock()
@@ -1295,6 +1925,34 @@ fn handle_http_conn(
                 .map(|mut g| serde_json::to_vec_pretty(&g.status_json()).unwrap_or_default())
                 .unwrap_or_else(|_| b"{}".to_vec());
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
+        }
+        "/motion" => {
+            let body = hub
+                .lock()
+                .map(|g| {
+                    let now_ms = g.mono_ms();
+                    serde_json::to_vec_pretty(&g.motion.status(now_ms)).unwrap_or_default()
+                })
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
+        }
+        "/motion/last-trace" => {
+            let trace = hub.lock().ok().and_then(|g| g.motion.last_trace().cloned());
+            match trace {
+                Some(v) => {
+                    let body = serde_json::to_vec(&v).unwrap_or_default();
+                    let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
+                }
+                None => {
+                    let _ = write_http(
+                        &mut stream,
+                        "404 Not Found",
+                        "application/json",
+                        br#"{"error":"no completed step trace yet"}"#,
+                        head_only,
+                    );
+                }
+            }
         }
         "/events" => {
             let body = hub
@@ -1470,6 +2128,180 @@ mod tests {
         resp
     }
 
+    fn http_post(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        write!(
+            s,
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    }
+
+    #[test]
+    fn read_only_daemon_rejects_motion_posts_with_403() {
+        let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_l.local_addr().unwrap();
+        let http_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_l.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let cfg = DaemonConfig {
+            listen_addr: tcp_addr.to_string(),
+            http_addr: Some(http_addr.to_string()),
+            lidar_dev: String::new(),
+            uart_dev: None,
+            camera_dev: None,
+            power_log: None,
+            replay_bytes: Some(synthetic_ld19()),
+            status_interval_secs: 0,
+            enable_motion: false,
+        };
+        let handle = thread::spawn(move || {
+            run_daemon_with_listeners(cfg, tcp_l, Some(http_l), stop_bg).unwrap();
+        });
+
+        thread::sleep(Duration::from_millis(80));
+        let motion = http_get(http_addr, "/motion");
+        assert!(motion.starts_with("HTTP/1.1 200 OK"), "{motion}");
+        assert!(motion.contains("\"motion_enabled\": false"), "{motion}");
+
+        assert!(
+            http_post(http_addr, "/step", r#"{"move":"pivot:45"}"#)
+                .starts_with("HTTP/1.1 403 Forbidden")
+        );
+        assert!(
+            http_post(http_addr, "/drive", r#"{"v_mps":0.10,"omega_rps":0.0}"#)
+                .starts_with("HTTP/1.1 403 Forbidden")
+        );
+        assert!(
+            http_post(http_addr, "/gimbal", r#"{"pan_deg":10,"tilt_deg":0}"#)
+                .starts_with("HTTP/1.1 403 Forbidden")
+        );
+        assert!(http_post(http_addr, "/stop", "").starts_with("HTTP/1.1 200 OK"));
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn stage2_motion_http_exercises_gimbal_drive_lease_step_stop_and_trace() {
+        let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_l.local_addr().unwrap();
+        let http_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_l.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let cfg = DaemonConfig {
+            listen_addr: tcp_addr.to_string(),
+            http_addr: Some(http_addr.to_string()),
+            lidar_dev: String::new(),
+            uart_dev: None,
+            camera_dev: None,
+            power_log: None,
+            replay_bytes: Some(synthetic_ld19()),
+            status_interval_secs: 0,
+            enable_motion: true,
+        };
+        let handle = thread::spawn(move || {
+            run_daemon_with_listeners(cfg, tcp_l, Some(http_l), stop_bg).unwrap();
+        });
+
+        let mut client = io::BufReader::new(TcpStream::connect(tcp_addr).unwrap());
+        let _ = client
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(2)));
+        // Wait for at least one scan + telemetry tick in replay mode.
+        thread::sleep(Duration::from_millis(120));
+
+        let motion = http_get(http_addr, "/motion");
+        assert!(motion.starts_with("HTTP/1.1 200 OK"), "{motion}");
+        assert!(motion.contains("\"motion_enabled\": true"), "{motion}");
+        assert!(motion.contains("\"mode\": \"idle\""), "{motion}");
+        assert!(motion.contains("\"reflex_veto\": false"), "{motion}");
+
+        // Gimbal control + centering.
+        let g1 = http_post(http_addr, "/gimbal", r#"{"pan_deg":25,"tilt_deg":-10}"#);
+        assert!(g1.starts_with("HTTP/1.1 200 OK"), "{g1}");
+        assert!(g1.contains("\"pan_deg\":25.0"), "{g1}");
+        let g2 = http_post(http_addr, "/gimbal", r#"{"center":true}"#);
+        assert!(g2.starts_with("HTTP/1.1 200 OK"), "{g2}");
+        assert!(g2.contains("\"pan_deg\":0.0"), "{g2}");
+
+        // Reverse rejected without allow_reverse=true.
+        let bad_rev = http_post(http_addr, "/drive", r#"{"v_mps":-0.05,"omega_rps":0.0}"#);
+        assert!(bad_rev.starts_with("HTTP/1.1 400 Bad Request"), "{bad_rev}");
+
+        // Leased forward arc starts and expires cleanly after lease_ms.
+        let drv = http_post(
+            http_addr,
+            "/drive",
+            r#"{"v_mps":0.12,"omega_rps":0.4,"lease_ms":120}"#,
+        );
+        assert!(drv.starts_with("HTTP/1.1 200 OK"), "{drv}");
+        assert!(drv.contains("\"mode\":\"drive\""), "{drv}");
+        thread::sleep(Duration::from_millis(200));
+        let after_lease = http_get(http_addr, "/motion");
+        assert!(after_lease.contains("\"mode\": \"idle\""), "{after_lease}");
+        assert!(
+            after_lease.contains("\"last_stop_reason\": \"lease_expired\""),
+            "{after_lease}"
+        );
+
+        // Bounded step starts (202), operator /stop halts & settles, broadcasts StreamEvent::Motion,
+        // and populates GET /motion/last-trace.
+        let step_resp = http_post(http_addr, "/step", r#"{"move":"pivot:45"}"#);
+        assert!(
+            step_resp.starts_with("HTTP/1.1 202 Accepted"),
+            "{step_resp}"
+        );
+        thread::sleep(Duration::from_millis(70));
+        let stop_resp = http_post(http_addr, "/stop", "");
+        assert!(stop_resp.starts_with("HTTP/1.1 200 OK"), "{stop_resp}");
+
+        let mut saw_motion_event = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let mut line = String::new();
+            if client.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if let Ok(StreamEvent::Motion { step, .. }) = serde_json::from_str(line.trim()) {
+                assert_eq!(step.move_spec, "pivot:45");
+                assert_eq!(step.stop_reason, StopReason::OperatorStop);
+                assert!(step.settled_at_rest);
+                saw_motion_event = true;
+                break;
+            }
+        }
+        assert!(saw_motion_event, "expected StreamEvent::Motion broadcast");
+
+        let trace = http_get(http_addr, "/motion/last-trace");
+        assert!(trace.starts_with("HTTP/1.1 200 OK"), "{trace}");
+        assert!(
+            trace.contains("\"stop_reason\":\"operator_stop\""),
+            "{trace}"
+        );
+        assert!(trace.contains("\"settled_at_rest\":true"), "{trace}");
+
+        let metrics = http_get(http_addr, "/metrics");
+        assert!(metrics.contains("mouse_motion_enabled 1"), "{metrics}");
+        assert!(
+            metrics.contains("mouse_forward_clearance_meters 1.100"),
+            "{metrics}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        drop(client);
+        handle.join().unwrap();
+    }
+
     #[test]
     fn persistent_daemon_fans_out_to_multiple_clients_and_serves_http_status_and_metrics() {
         let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1488,6 +2320,7 @@ mod tests {
             power_log: None,
             replay_bytes: Some(synthetic_ld19()),
             status_interval_secs: 0,
+            enable_motion: false,
         };
         let handle = thread::spawn(move || {
             run_daemon_with_listeners(cfg, tcp_l, Some(http_l), stop_bg).unwrap();

@@ -336,3 +336,119 @@ fn service_pause_guard_recovers_target_process_even_after_sigkill() {
     let _ = target.kill();
     let _ = target.wait();
 }
+
+#[test]
+fn stage2_daemon_writes_init_gimbal_drive_and_shutdown_stop_to_pty() {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+
+    let (_lidar, lidar_path) = pseudo_terminal();
+    let (mut uart_master, uart_path) = pseudo_terminal();
+
+    // Nonblocking master read so we can feed telemetry while draining every UART write.
+    unsafe {
+        let flags = libc::fcntl(uart_master.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(
+                uart_master.as_raw_fd(),
+                libc::F_SETFL,
+                flags | libc::O_NONBLOCK,
+            );
+        }
+    }
+
+    let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_addr = http_l.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let cfg = moused::daemon::DaemonConfig {
+        listen_addr: tcp_l.local_addr().unwrap().to_string(),
+        http_addr: Some(http_addr.to_string()),
+        lidar_dev: lidar_path,
+        uart_dev: Some(uart_path),
+        camera_dev: None,
+        power_log: None,
+        replay_bytes: None,
+        status_interval_secs: 0,
+        enable_motion: true,
+    };
+    let daemon = thread::spawn(move || {
+        moused::daemon::run_daemon_with_listeners(cfg, tcp_l, Some(http_l), stop_bg).unwrap();
+    });
+
+    let mut captured = String::new();
+    let mut buf = [0u8; 2048];
+    let mut drain = |master: &mut File, out: &mut String| {
+        loop {
+            match master.read(&mut buf) {
+                Ok(n) if n > 0 => out.push_str(&String::from_utf8_lossy(&buf[..n])),
+                _ => break,
+            }
+        }
+    };
+
+    // Wait for ESP32 init sequence (T=4 cmd=0, T=136 cmd=300, T=2 P=360 I=1600).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !captured.contains("\"T\":2") {
+        drain(&mut uart_master, &mut captured);
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        captured.contains("\"T\":4,\"cmd\":0"),
+        "captured: {captured}"
+    );
+    assert!(
+        captured.contains("\"T\":136,\"cmd\":300"),
+        "captured: {captured}"
+    );
+    assert!(
+        captured.contains("\"T\":2,\"P\":360,\"I\":1600"),
+        "captured: {captured}"
+    );
+
+    // Feed live telemetry lines so /drive preflight sees fresh ESP32 data, then send /gimbal & /drive.
+    let tel_line = concat!(
+        r#"{"T":1001,"L":0,"R":0,"odl":0,"odr":0,"el":0,"er":0,"v":1180,"#,
+        r#""ax":0,"ay":0,"az":8700,"gx":0,"gy":0,"gz":-8,"mx":0,"my":0,"mz":0,"fw":3}"#,
+        "\r\n"
+    );
+    let _ = uart_master.write_all(tel_line.as_bytes());
+    let _ = uart_master.write_all(tel_line.as_bytes());
+    thread::sleep(Duration::from_millis(50));
+
+    let post = |path: &str, body: &str| {
+        let mut s = TcpStream::connect(http_addr).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        write!(
+            s,
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut r = String::new();
+        let _ = s.read_to_string(&mut r);
+        r
+    };
+
+    let gimbal_resp = post("/gimbal", r#"{"pan_deg":15,"tilt_deg":10}"#);
+    assert!(gimbal_resp.starts_with("HTTP/1.1 200 OK"), "{gimbal_resp}");
+
+    // Pure in-place pivot drive works without forward LiDAR.
+    let drive_resp = post("/drive", r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#);
+    assert!(drive_resp.starts_with("HTTP/1.1 200 OK"), "{drive_resp}");
+
+    thread::sleep(Duration::from_millis(60));
+    drain(&mut uart_master, &mut captured);
+    assert!(captured.contains("\"T\":133"), "captured: {captured}");
+
+    // Stop daemon and verify fail-safe zero-stop + watchdog restore (T=136 cmd=3000) on UART.
+    stop.store(true, Ordering::Relaxed);
+    daemon.join().unwrap();
+    drain(&mut uart_master, &mut captured);
+    assert!(
+        captured.contains("\"T\":136,\"cmd\":3000"),
+        "expected watchdog restore on shutdown, got: {captured}"
+    );
+}
