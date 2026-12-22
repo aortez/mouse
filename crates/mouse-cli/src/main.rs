@@ -20,6 +20,7 @@ use std::{env, process::ExitCode};
 use mouse_sim::one_more_scan::{ScreenSide, Station, scan};
 
 const HELP: &str = "Usage: mouse status [HOST[:7421]] [--rover HOST[:7421]] [--json]
+       mouse doctor [HOST[:7421]] [--rover HOST[:7421]] [--json]
        mouse logs [HOST[:7421]] [--rover HOST[:7421]] [--daemon|--power|--chat] [--lines N] [--follow] [--json]
        mouse attach [HOST[:7421]] [--rover HOST[:7421]] [--vlm-url URL] [--vlm-model ID]
        mouse sectors [HOST[:7421]] [--rover HOST[:7421]] [--json]
@@ -84,6 +85,12 @@ fn main() -> ExitCode {
     match args.as_slice() {
         [cmd, rest @ ..] if cmd == "status" => {
             if let Err(message) = ops::run_status(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "doctor" => {
+            if let Err(message) = ops::run_doctor(rest) {
                 eprintln!("{message}");
                 return ExitCode::from(2);
             }

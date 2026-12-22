@@ -641,3 +641,166 @@ fn inspector_second_column_collapses_and_expands_cleanly() {
     assert!(harness.state().secondary_column_open());
     harness.get_by_label("Map metrics");
 }
+
+#[test]
+fn inspector_cards_fold_reorder_move_across_columns_persist_and_reset() {
+    use mouse_desktop::inspector::InspectorCard;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("mouse-desktop-layout-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let layout_path = tmp_dir.join("desktop_layout.json");
+
+    let app = MouseApp::new(DesktopConfig {
+        layout_path: Some(layout_path.clone()),
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+
+    let mut harness = Harness::builder()
+        .with_size([1360.0, 960.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+
+    // 1. Fold and unfold Map metrics while keeping its 1-line title visible.
+    assert!(!harness.state().is_card_collapsed(InspectorCard::MapMetrics));
+    harness.get_by_label("Known free");
+    harness.get_by_label("Collapse Map metrics").click();
+    harness.run();
+    assert!(harness.state().is_card_collapsed(InspectorCard::MapMetrics));
+    harness.get_by_label("Map metrics");
+    assert!(harness.query_by_label("Known free").is_none());
+
+    harness.get_by_label("Expand Map metrics").click();
+    harness.run();
+    assert!(!harness.state().is_card_collapsed(InspectorCard::MapMetrics));
+    harness.get_by_label("Known free");
+
+    // Leave Calibration folded so we also verify fold-state persistence.
+    harness
+        .get_by_label("Collapse Sensor mount calibration")
+        .scroll_to_me();
+    harness.run();
+    harness
+        .get_by_label("Collapse Sensor mount calibration")
+        .click();
+    harness.run();
+    assert!(
+        harness
+            .state()
+            .is_card_collapsed(InspectorCard::Calibration)
+    );
+
+    // 2. Reorder within Primary column (skipping hidden LiveCamera/VlmAdvisor in Patrol mode).
+    harness
+        .get_by_label("Move Next-best viewpoints (A / B / C) up")
+        .click();
+    harness.run();
+    let vp_idx = harness
+        .state()
+        .primary_cards()
+        .iter()
+        .position(|&c| c == InspectorCard::Viewpoints)
+        .unwrap();
+    let rs_idx = harness
+        .state()
+        .primary_cards()
+        .iter()
+        .position(|&c| c == InspectorCard::RoverStatus)
+        .unwrap();
+    assert!(vp_idx < rs_idx, "Viewpoints should move above RoverStatus");
+
+    // Reorder within Secondary column (MapMetrics moves past PolarBrain, skipping hidden PiLandmarks).
+    harness.get_by_label("Move Map metrics down").scroll_to_me();
+    harness.run();
+    harness.get_by_label("Move Map metrics down").click();
+    harness.run();
+    let mm_idx = harness
+        .state()
+        .secondary_cards()
+        .iter()
+        .position(|&c| c == InspectorCard::MapMetrics)
+        .unwrap();
+    let pb_idx = harness
+        .state()
+        .secondary_cards()
+        .iter()
+        .position(|&c| c == InspectorCard::PolarBrain)
+        .unwrap();
+    assert!(mm_idx > pb_idx, "MapMetrics should move below PolarBrain");
+
+    // 3. Collapse 2nd column, then move a Primary card into it -> auto-expands 2nd column.
+    harness.get_by_label("Collapse >>").click();
+    harness.run();
+    assert!(!harness.state().secondary_column_open());
+
+    harness
+        .get_by_label("Move Next-best viewpoints (A / B / C) to Map & Analytics")
+        .click();
+    harness.run();
+    assert!(
+        harness.state().secondary_column_open(),
+        "moving a card into the collapsed 2nd column must auto-expand it"
+    );
+    assert!(
+        harness
+            .state()
+            .secondary_cards()
+            .contains(&InspectorCard::Viewpoints)
+    );
+    assert!(
+        !harness
+            .state()
+            .primary_cards()
+            .contains(&InspectorCard::Viewpoints)
+    );
+
+    // Move Layers from Secondary into Primary.
+    harness
+        .get_by_label("Move Layers to Rover & Controls")
+        .scroll_to_me();
+    harness.run();
+    harness
+        .get_by_label("Move Layers to Rover & Controls")
+        .click();
+    harness.run();
+    assert!(
+        harness
+            .state()
+            .primary_cards()
+            .contains(&InspectorCard::Layers)
+    );
+    assert!(
+        !harness
+            .state()
+            .secondary_cards()
+            .contains(&InspectorCard::Layers)
+    );
+
+    // 4. Verify persisted JSON restores exact layout in a fresh MouseApp instance.
+    let expected_layout = harness.state().inspector_layout().clone();
+    assert!(!expected_layout.is_default());
+    let restored_app = MouseApp::new(DesktopConfig {
+        layout_path: Some(layout_path.clone()),
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+    assert_eq!(restored_app.inspector_layout(), &expected_layout);
+
+    // 5. Reset layout restores default columns, order, and fold states with zero repaint loops.
+    harness.get_by_label("Reset layout").click();
+    harness.run();
+    assert!(harness.state().inspector_layout().is_default());
+    assert!(
+        !harness
+            .state()
+            .is_card_collapsed(InspectorCard::Calibration)
+    );
+
+    let reloaded_after_reset = MouseApp::new(DesktopConfig {
+        layout_path: Some(layout_path),
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+    assert!(reloaded_after_reset.inspector_layout().is_default());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

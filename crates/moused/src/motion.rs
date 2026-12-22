@@ -462,6 +462,8 @@ pub enum StopReason {
     StaleLidar,
     StaleTelemetry,
     LowBattery,
+    TetherBlocked,
+    Esp32Reset,
     LeaseExpired,
     OperatorStop,
     InvalidCommand,
@@ -477,6 +479,8 @@ impl StopReason {
             Self::StaleLidar => "stale_lidar",
             Self::StaleTelemetry => "stale_telemetry",
             Self::LowBattery => "low_battery",
+            Self::TetherBlocked => "tether_blocked",
+            Self::Esp32Reset => "esp32_reset",
             Self::LeaseExpired => "lease_expired",
             Self::OperatorStop => "operator_stop",
             Self::InvalidCommand => "invalid_command",
@@ -1013,6 +1017,8 @@ pub struct MotionSupervisor {
     /// Latest 2D SLAM world pose from `LiveWorldState` (`map_revision > 0` once seeded).
     last_world_pose: Option<WorldPoseSample>,
     last_telemetry: Option<TelemetryInput>,
+    /// Fresh telemetry packets required after an ESP32 reset & reinit before motion resumes.
+    reinit_samples_required: u8,
     idle_gz_ema: f64,
     idle_gz_initialized: bool,
     last_imu_meta: ParsedImuMeta,
@@ -1035,6 +1041,7 @@ impl MotionSupervisor {
             virtual_obstacles: Vec::new(),
             last_world_pose: None,
             last_telemetry: None,
+            reinit_samples_required: 0,
             idle_gz_ema: 0.0,
             idle_gz_initialized: false,
             last_imu_meta: ParsedImuMeta::default(),
@@ -1052,6 +1059,16 @@ impl MotionSupervisor {
 
     pub fn is_idle(&self) -> bool {
         matches!(self.mode, Mode::Idle)
+    }
+
+    /// True while a wheel drive lease or driving step phase is actively issuing wheel commands
+    /// (false when idle or already settling at zero speed).
+    pub fn is_actively_driving(&self) -> bool {
+        match &self.mode {
+            Mode::Drive(_) => true,
+            Mode::Step(st) => matches!(st.phase, StepPhase::Driving),
+            Mode::Idle => false,
+        }
     }
 
     /// Update synthetic body-frame keep-out obstacle points (e.g. below-LiDAR floor boxes
@@ -1289,6 +1306,7 @@ impl MotionSupervisor {
         self.last_yaw_rate_rps = ((gz_for_rate - gz_bias_now) / GYRO_Z_LSB_PER_CW_DPS).to_radians();
         self.last_imu_meta = imu_meta;
         self.last_telemetry = Some(tel.clone());
+        self.reinit_samples_required = self.reinit_samples_required.saturating_sub(1);
 
         enum TelAction {
             None,
@@ -1502,6 +1520,12 @@ impl MotionSupervisor {
         if !matches!(self.mode, Mode::Idle) {
             return Err((409, "motion already active".to_owned()));
         }
+        if self.reinit_samples_required > 0 {
+            return Err((
+                503,
+                "ESP32 reinitializing after reset; waiting for fresh telemetry".to_owned(),
+            ));
+        }
         let tel = self
             .last_telemetry
             .as_ref()
@@ -1673,6 +1697,12 @@ impl MotionSupervisor {
                     .to_owned(),
             ));
         }
+        if self.reinit_samples_required > 0 {
+            return Err((
+                503,
+                "ESP32 reinitializing after reset; waiting for fresh telemetry".to_owned(),
+            ));
+        }
 
         let tel = self
             .last_telemetry
@@ -1751,6 +1781,49 @@ impl MotionSupervisor {
         Ok(self.tick(now_ms))
     }
 
+    /// Immediately abort any active motion when an unexpected ESP32 reset is detected,
+    /// re-queue the full ESP32 controller init sequence (including the 300 ms watchdog and PI
+    /// gains), and clear cached telemetry so subsequent commands require fresh post-init readings.
+    pub fn abort_for_esp32_reset(&mut self, now_ms: u64) -> SupervisorOutputs {
+        let mut out = SupervisorOutputs::default();
+        match &self.mode {
+            Mode::Idle => {
+                self.cmd_left_mps = 0.0;
+                self.cmd_right_mps = 0.0;
+                self.last_stop_reason = Some(StopReason::Esp32Reset);
+                if self.enabled {
+                    out.uart_lines.push(ESP32_ZERO_CMD.to_owned());
+                }
+            }
+            Mode::Drive(_) => {
+                self.halt_drive(StopReason::Esp32Reset, &mut out);
+            }
+            Mode::Step(_) => {
+                self.begin_step_settle_with_detail(
+                    now_ms,
+                    StopReason::Esp32Reset,
+                    Some(
+                        "ESP32 reset detected; motion halted and controller reinitialized"
+                            .to_owned(),
+                    ),
+                    &mut out,
+                );
+                self.finish_step(now_ms, false, &mut out);
+            }
+        }
+        if self.enabled {
+            for cmd in ESP32_INIT_COMMANDS {
+                out.uart_lines.push(cmd.to_owned());
+            }
+        }
+        self.last_telemetry = None;
+        self.idle_gz_initialized = false;
+        self.last_imu_meta = ParsedImuMeta::default();
+        self.last_yaw_rate_rps = 0.0;
+        self.reinit_samples_required = 2;
+        out
+    }
+
     /// Global immediate STOP (cancels any active step or drive lease without smoothing).
     pub fn stop(&mut self, now_ms: u64, reason: StopReason) -> SupervisorOutputs {
         let mut out = SupervisorOutputs::default();
@@ -1823,27 +1896,96 @@ impl MotionSupervisor {
             format!("{{\"T\":133,\"X\":{pan:.1},\"Y\":{tilt:.1},\"SPD\":{spd},\"ACC\":{acc}}}\n");
         Ok((self.gimbal, cmd, estimated_settle_ms))
     }
+}
 
-    /// Format compact 4-line OLED status (`T=3`) — only intended when `is_idle()`.
-    pub fn format_oled_lines(
-        v_volts: Option<f64>,
-        power_state: &str,
-        power_w: Option<f64>,
-        wifi_summary: Option<&str>,
-        fw_ver: Option<u64>,
-    ) -> Vec<String> {
-        let l0 = "Mouse moused v2".to_owned();
-        let l1 = match (v_volts, power_w) {
-            (Some(v), Some(w)) => format!("{v:.2}V {power_state} {w:.1}W"),
-            (Some(v), None) => format!("{v:.2}V {power_state}"),
-            _ => "Waiting ESP32...".to_owned(),
+/// Compact telemetry snapshot rendered onto the onboard 128x32 (4x20-char) SSD1306 OLED.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OledStatus<'a> {
+    pub v_volts: Option<f64>,
+    pub soc_pct: Option<f64>,
+    pub remaining_minutes: Option<f64>,
+    pub power_state: &'a str,
+    pub battery_level: &'a str,
+    pub tether_state: &'a str,
+    pub power_w: Option<f64>,
+    pub ipv4: Option<&'a str>,
+    pub wifi_rssi_dbm: Option<f64>,
+    pub cpu_temp_c: Option<f64>,
+    pub fw_ver: Option<u64>,
+    pub critical_shutdown_in_s: Option<u64>,
+}
+
+impl MotionSupervisor {
+    /// Format compact 4-line OLED status (`T=3`) — only intended when `is_idle()` or during
+    /// urgent critical-battery shutdown warnings.
+    pub fn format_oled_lines(status: &OledStatus<'_>) -> Vec<String> {
+        let lines = if status.battery_level == "critical" || status.critical_shutdown_in_s.is_some()
+        {
+            let l0 = "!! CRITICAL BATT !!".to_owned();
+            let l1 = match (status.v_volts, status.soc_pct) {
+                (Some(v), Some(soc)) => format!("{v:.2}V ({soc:.0}%)"),
+                (Some(v), None) => format!("{v:.2}V CRITICAL"),
+                _ => "LOW VOLTAGE".to_owned(),
+            };
+            let l2 = match status.critical_shutdown_in_s {
+                Some(0) => "SHUTTING DOWN PI...".to_owned(),
+                Some(rem) => format!("POWEROFF IN {rem}s"),
+                None => "PLUG IN CHARGER!".to_owned(),
+            };
+            let l3 = status.ipv4.unwrap_or("SAFE STOP ACTIVE").to_owned();
+            [l0, l1, l2, l3]
+        } else {
+            let l0 = match (status.v_volts, status.soc_pct) {
+                (Some(v), Some(soc)) => {
+                    let tail = if status.power_state == "full" {
+                        "FULL".to_owned()
+                    } else if status.power_state == "charging" {
+                        "CHG".to_owned()
+                    } else if let Some(mins) = status.remaining_minutes {
+                        let m = mins.round().max(0.0) as u64;
+                        if m >= 60 {
+                            format!("{}h{:02}m", m / 60, m % 60)
+                        } else {
+                            format!("~{m}m")
+                        }
+                    } else {
+                        status.power_state.to_owned()
+                    };
+                    format!("{soc:>3.0}% {v:.2}V {tail}")
+                }
+                (Some(v), None) => format!("{v:.2}V {}", status.power_state),
+                _ => "Waiting ESP32...".to_owned(),
+            };
+            let tether_tag = match status.tether_state {
+                "disconnected" => "ARMED",
+                "connected" => "CORD-IN",
+                _ => "TETHER?",
+            };
+            let l1 = match status.power_w {
+                Some(w) => format!("{w:.1}W {tether_tag}"),
+                None => tether_tag.to_owned(),
+            };
+            let l2 = match (status.ipv4, status.wifi_rssi_dbm) {
+                (Some(ip), Some(rssi)) => format!("{ip} {rssi:.0}"),
+                (Some(ip), None) => ip.to_owned(),
+                (None, Some(rssi)) => format!("wifi {rssi:.0}dBm"),
+                (None, None) => "net: offline".to_owned(),
+            };
+            let fw_tag = match status.fw_ver {
+                Some(fw) => format!("fw:v{fw}"),
+                None => "fw:stk".to_owned(),
+            };
+            let l3 = if status.battery_level == "low" {
+                format!("{fw_tag} LOW BATT!")
+            } else if let Some(tc) = status.cpu_temp_c {
+                format!("{fw_tag} {tc:.0}C READY")
+            } else {
+                format!("{fw_tag} READY")
+            };
+            [l0, l1, l2, l3]
         };
-        let l2 = wifi_summary.unwrap_or("net: offline").to_owned();
-        let l3 = match fw_ver {
-            Some(fw) => format!("fw:v{fw} READY"),
-            None => "fw:stock READY".to_owned(),
-        };
-        [l0, l1, l2, l3]
+
+        lines
             .into_iter()
             .enumerate()
             .map(|(idx, text)| {
@@ -1852,7 +1994,9 @@ impl MotionSupervisor {
             })
             .collect()
     }
+}
 
+impl MotionSupervisor {
     /// Periodic 20 ms supervisor tick (enforces leases, timeouts, stale sensors, and 20 Hz drive cadence).
     pub fn tick(&mut self, now_ms: u64) -> SupervisorOutputs {
         let mut out = SupervisorOutputs::default();

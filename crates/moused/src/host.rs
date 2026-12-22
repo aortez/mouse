@@ -4,6 +4,7 @@
 //! host resource metrics directly on its existing `/metrics` endpoint without extra daemons.
 
 use std::fs;
+use std::net::{IpAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -61,6 +62,62 @@ pub struct WifiIfaceStats {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DiskStats {
+    pub mount: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub used_ratio: f64,
+}
+
+/// Decoded Raspberry Pi firmware `get_throttled` bitmask (under-voltage & thermal flags).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PiThrottleFlags {
+    pub raw: u32,
+    pub raw_hex: String,
+    pub under_voltage_now: bool,
+    pub freq_capped_now: bool,
+    pub throttled_now: bool,
+    pub soft_temp_limit_now: bool,
+    pub under_voltage_occurred: bool,
+    pub freq_capped_occurred: bool,
+    pub throttled_occurred: bool,
+    pub soft_temp_limit_occurred: bool,
+}
+
+impl PiThrottleFlags {
+    pub fn from_raw(raw: u32) -> Self {
+        Self {
+            raw,
+            raw_hex: format!("0x{raw:x}"),
+            under_voltage_now: (raw & 0x00001) != 0,
+            freq_capped_now: (raw & 0x00002) != 0,
+            throttled_now: (raw & 0x00004) != 0,
+            soft_temp_limit_now: (raw & 0x00008) != 0,
+            under_voltage_occurred: (raw & 0x10000) != 0,
+            freq_capped_occurred: (raw & 0x20000) != 0,
+            throttled_occurred: (raw & 0x40000) != 0,
+            soft_temp_limit_occurred: (raw & 0x80000) != 0,
+        }
+    }
+}
+
+pub fn parse_throttled_hex(raw: &str) -> Option<PiThrottleFlags> {
+    let trimmed = raw.trim();
+    let hex_part = trimmed
+        .strip_prefix("throttled=")
+        .unwrap_or(trimmed)
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    if hex_part.is_empty() {
+        return None;
+    }
+    u32::from_str_radix(hex_part, 16)
+        .ok()
+        .map(PiThrottleFlags::from_raw)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HostSnapshot {
     pub cpu_cores: u32,
     pub cpu_usage_ratio: f64,
@@ -82,6 +139,12 @@ pub struct HostSnapshot {
     pub net: Vec<NetIfaceStats>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wifi: Vec<WifiIfaceStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttled: Option<PiThrottleFlags>,
 }
 
 pub struct HostMetricsTracker {
@@ -138,6 +201,9 @@ impl HostMetricsTracker {
                 };
             }
         }
+        snap.ipv4 = detect_primary_ipv4();
+        snap.disk = sample_disk_stats("/");
+        snap.throttled = read_pi_throttled_flags();
         Some(snap)
     }
 
@@ -207,7 +273,71 @@ impl HostMetricsTracker {
             cpu_temp_c,
             net,
             wifi,
+            ipv4: None,
+            disk: None,
+            throttled: None,
         })
+    }
+}
+
+fn read_pi_throttled_flags() -> Option<PiThrottleFlags> {
+    const PATHS: &[&str] = &[
+        "/sys/devices/platform/soc/soc:firmware/get_throttled",
+        "/sys/devices/platform/soc/soc:firmware/raspberrypi-hwmon/hwmon/hwmon0/in0_lcrit_alarm",
+    ];
+    for path in PATHS {
+        if let Ok(raw) = fs::read_to_string(path)
+            && let Some(flags) = parse_throttled_hex(&raw)
+        {
+            return Some(flags);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn sample_disk_stats(mount: &str) -> Option<DiskStats> {
+    let c_path = std::ffi::CString::new(mount).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize
+    } else {
+        stat.f_bsize
+    };
+    let total_bytes = stat.f_blocks.saturating_mul(frsize);
+    let available_bytes = stat.f_bavail.saturating_mul(frsize);
+    let free_bytes = stat.f_bfree.saturating_mul(frsize);
+    let used_bytes = total_bytes.saturating_sub(free_bytes);
+    let used_ratio = if total_bytes > 0 {
+        (used_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Some(DiskStats {
+        mount: mount.to_owned(),
+        total_bytes,
+        available_bytes,
+        used_bytes,
+        used_ratio,
+    })
+}
+
+#[cfg(not(unix))]
+fn sample_disk_stats(_mount: &str) -> Option<DiskStats> {
+    None
+}
+
+/// Discover the primary non-loopback LAN IPv4 address without sending network traffic.
+fn detect_primary_ipv4() -> Option<String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip.to_string()),
+        _ => None,
     }
 }
 
@@ -462,5 +592,29 @@ Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE
         assert!((s2.cpu_user_seconds - 12.50).abs() < 1e-6);
         assert!((s2.cpu_system_seconds - 5.50).abs() < 1e-6);
         assert!((s2.cpu_idle_seconds - 87.50).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_pi_throttled_flags_and_samples_root_disk() {
+        let ok = parse_throttled_hex("0x0\n").unwrap();
+        assert!(!ok.under_voltage_now && !ok.under_voltage_occurred && !ok.throttled_now);
+
+        let brownout = parse_throttled_hex("throttled=0x50005\n").unwrap();
+        assert_eq!(brownout.raw, 0x50005);
+        assert!(brownout.under_voltage_now);
+        assert!(brownout.throttled_now);
+        assert!(brownout.under_voltage_occurred);
+        assert!(brownout.throttled_occurred);
+        assert!(!brownout.freq_capped_now);
+
+        assert!(parse_throttled_hex("").is_none());
+        assert!(parse_throttled_hex("not-hex").is_none());
+
+        #[cfg(unix)]
+        {
+            let disk = sample_disk_stats("/").expect("root statvfs should succeed");
+            assert!(disk.total_bytes > 0);
+            assert!((0.0..=1.0).contains(&disk.used_ratio));
+        }
     }
 }

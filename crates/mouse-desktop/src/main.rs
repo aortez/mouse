@@ -37,6 +37,7 @@ Options:
   --offset-cm N                  Forward scanner offset from turning centre in cm (default: 5.8)
   --mask START-END|none          Rear chassis occlusion mask in raw degrees (default: 66-148)
   --log-dir DIR                  Directory for persistent JSONL logs (default: work/desktop-logs)
+  --layout-file FILE.json        Path to persist inspector card layout (default: ~/.config/mouse/desktop_layout.json)
   --screenshot FILE.png          Render the configured frame to a PNG and exit
   --size WxH                     Initial window dimensions in pixels (default: 1280x820)
   -h, --help                     Print this help message";
@@ -124,6 +125,7 @@ fn main() -> ExitCode {
         ..DesktopConfig::default()
     };
     let mut log_dir = PathBuf::from("work/desktop-logs");
+    let mut explicit_layout_path: Option<PathBuf> = None;
     let mut size = [1280.0_f32, 820.0_f32];
 
     let mut iter = args.iter().map(String::as_str);
@@ -211,6 +213,7 @@ fn main() -> ExitCode {
                 }
                 "--mask" => config.mount.masked_raw_deg = parse_mask(val()?)?,
                 "--log-dir" => log_dir = PathBuf::from(val()?),
+                "--layout-file" => explicit_layout_path = Some(PathBuf::from(val()?)),
                 "--screenshot" => config.screenshot_path = Some(PathBuf::from(val()?)),
                 "--size" => size = parse_size(val()?)?,
                 other => return Err(format!("unknown option {other}")),
@@ -223,6 +226,14 @@ fn main() -> ExitCode {
         eprintln!("{err}\n\n{HELP}");
         return ExitCode::from(2);
     }
+
+    config.layout_path = if let Some(path) = explicit_layout_path {
+        Some(path)
+    } else if config.screenshot_path.is_some() {
+        None
+    } else {
+        mouse_desktop::inspector::InspectorLayout::default_config_path()
+    };
 
     match Logger::open(&log_dir) {
         Ok(logger) => config.logger = logger,

@@ -35,6 +35,8 @@ scp -q "scripts/step_guard.py" "${TARGET}:~/.local/bin/step_guard.py.new"
 
 UNIT_CONTENT="$(sed -e "s|__MOUSE_USER__|${REMOTE_USER}|g" -e "s|__MOUSE_HOME__|${REMOTE_HOME}|g" deploy/moused.service)"
 JOURNALD_CONTENT="$(cat deploy/mouse-journald.conf)"
+WIFI_PS_CONTENT="$(cat deploy/mouse-wifi-powersave.service)"
+UDEV_RULES_CONTENT="$(cat deploy/99-mouse-devices.rules)"
 
 ssh -o BatchMode=yes "$TARGET" "ENABLE_SERVICE=${ENABLE_SERVICE} bash -s" <<EOF
 set -euo pipefail
@@ -54,12 +56,49 @@ else
   sudo rm -f /etc/systemd/journald.conf.d/mouse.conf.new
 fi
 
+cat <<'UDEV' | sudo tee /etc/udev/rules.d/99-mouse-devices.rules.new >/dev/null
+${UDEV_RULES_CONTENT}
+UDEV
+UDEV_UPDATED=0
+if ! sudo cmp -s /etc/udev/rules.d/99-mouse-devices.rules /etc/udev/rules.d/99-mouse-devices.rules.new 2>/dev/null; then
+  sudo mv /etc/udev/rules.d/99-mouse-devices.rules.new /etc/udev/rules.d/99-mouse-devices.rules
+  UDEV_UPDATED=1
+else
+  sudo rm -f /etc/udev/rules.d/99-mouse-devices.rules.new
+fi
+if [ "\${UDEV_UPDATED}" = "1" ] || [ ! -e /dev/mouse-lidar ] || [ ! -e /dev/mouse-camera ]; then
+  sudo udevadm control --reload-rules
+  sudo udevadm trigger --subsystem-match=tty --subsystem-match=video4linux
+  sudo udevadm settle --timeout=5 || true
+fi
+if [ "\${ENABLE_SERVICE}" = "1" ]; then
+  if [ ! -e /dev/mouse-lidar ]; then
+    echo "ERROR: /dev/mouse-lidar symlink did not materialize after udevadm trigger" >&2
+    ls -l /dev/ttyUSB* /dev/mouse-* 2>/dev/null || true
+    exit 1
+  fi
+  ls -l /dev/mouse-lidar
+  if [ -e /dev/mouse-camera ]; then
+    ls -l /dev/mouse-camera
+  else
+    echo "WARN: /dev/mouse-camera not present (camera will stay offline until attached)" >&2
+  fi
+fi
+
+sudo tee /etc/systemd/system/mouse-wifi-powersave.service >/dev/null <<'WUNIT'
+${WIFI_PS_CONTENT}
+WUNIT
+
 sudo tee /etc/systemd/system/moused.service >/dev/null <<'UNIT'
 ${UNIT_CONTENT}
 UNIT
 sudo systemctl daemon-reload
 
 if [ "\${ENABLE_SERVICE}" = "1" ]; then
+  if [ -x /sbin/iw ] || [ -x /usr/sbin/iw ]; then
+    sudo systemctl enable mouse-wifi-powersave.service || true
+    sudo systemctl start mouse-wifi-powersave.service || true
+  fi
   if systemctl is-enabled --quiet rasprover.service 2>/dev/null; then
     sudo systemctl disable rasprover.service
   fi

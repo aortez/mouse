@@ -1,6 +1,7 @@
 //! Core streaming session logic for `moused` (live read-only serial and mock replay).
 
 pub mod daemon;
+pub mod devices;
 pub mod host;
 pub mod log;
 pub mod motion;

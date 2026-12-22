@@ -369,11 +369,10 @@ fn stage2_daemon_writes_init_gimbal_drive_and_shutdown_stop_to_pty() {
         lidar_dev: lidar_path,
         uart_dev: Some(uart_path),
         camera_dev: None,
-        power_log: None,
-        chat_log: None,
         replay_bytes: None,
         status_interval_secs: 0,
         enable_motion: true,
+        ..moused::daemon::DaemonConfig::default()
     };
     let daemon = thread::spawn(move || {
         moused::daemon::run_daemon_with_listeners(cfg, tcp_l, Some(http_l), stop_bg).unwrap();

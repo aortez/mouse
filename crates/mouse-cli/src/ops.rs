@@ -4,9 +4,13 @@
 //! can inspect live telemetry, tail daemon/power/chat logs, control gimbal/tether state,
 //! and chat with Mouse via an OpenAI-compatible VLM without manual SSH boilerplate.
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, BufRead, Write};
+use std::net::{IpAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::rover_cmd::{
     execute_go, format_go_result, format_landmark_line, format_landmarks_report, format_map_report,
@@ -24,6 +28,14 @@ use mouse_vlm::{
 use serde_json::{Value, json};
 
 const DEFAULT_ROVER_PORT: u16 = 7421;
+/// Cached hostname -> IPv4 fallback entries expire after 24 hours.
+const HOST_CACHE_TTL_SECS: u64 = 24 * 3_600;
+
+fn now_unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 /// Normalize a user-supplied rover address (`host`, `host:7421`, or `http://host:7421`)
 /// into a clean `http://host:port` base URL.
@@ -58,14 +70,197 @@ pub fn normalize_rover_http(raw: &str) -> Result<String, String> {
     }
 }
 
-fn resolve_rover(explicit: Option<String>) -> Result<String, String> {
-    let raw = explicit
+fn default_host_cache_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("mouse").join("hosts.json"));
+    }
+    let home = std::env::var("HOME").ok()?;
+    if home.trim().is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(home)
+            .join(".cache")
+            .join("mouse")
+            .join("hosts.json"),
+    )
+}
+
+fn split_http_host_port(url: &str) -> Option<(&str, &str, u16)> {
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
+        ("https://", r)
+    } else {
+        ("http://", url.strip_prefix("http://")?)
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.starts_with('[') {
+        return None;
+    }
+    let (host, port_str) = authority.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    Some((scheme, host, port))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedRover {
+    pub base_url: String,
+    /// `(hostname, ipv4)` captured from live DNS resolution so callers persist the cache
+    /// entry only after receiving a verified `moused` HTTP response.
+    pub verified_host_ipv4: Option<(String, String)>,
+    pub fallback_note: Option<String>,
+}
+
+fn load_host_cache_raw(path: &Path) -> BTreeMap<String, Value> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn lookup_fresh_cached_ipv4(path: &Path, host: &str, now_s: u64) -> Option<String> {
+    let map = load_host_cache_raw(path);
+    let entry = map.get(host)?;
+    let ipv4 = entry.get("ipv4").and_then(Value::as_str)?;
+    let updated_s = entry.get("updated_unix_s").and_then(Value::as_u64)?;
+    if now_s.saturating_sub(updated_s) > HOST_CACHE_TTL_SECS {
+        return None;
+    }
+    ipv4.parse::<std::net::Ipv4Addr>().ok()?;
+    Some(ipv4.to_owned())
+}
+
+fn save_host_cache_entry_at(path: &Path, host: &str, ipv4: &str, now_s: u64) {
+    let mut map = load_host_cache_raw(path);
+    map.insert(
+        host.to_owned(),
+        json!({
+            "ipv4": ipv4,
+            "updated_unix_s": now_s,
+        }),
+    );
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(body) = serde_json::to_string_pretty(&map) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, format!("{body}\n")).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Persist a resolved hostname -> IPv4 mapping only after a verified `moused` HTTP response.
+pub(crate) fn record_verified_rover_host(resolved: &ResolvedRover) {
+    if let Some((ref host, ref ipv4)) = resolved.verified_host_ipv4
+        && let Some(path) = default_host_cache_path()
+    {
+        save_host_cache_entry_at(&path, host, ipv4, now_unix_s());
+    }
+}
+
+/// Resolve a rover HTTP base URL with optional TTL-bounded IPv4 cache fallback.
+///
+/// - Never writes to the cache on DNS resolution alone; callers must invoke
+///   [`record_verified_rover_host`] only after a verified `moused` response.
+/// - Only allows cached IPv4 fallback when `allow_cached_fallback` is true (read-only
+///   queries). Mutating and actuator commands refuse stale/cached IP fallback when live
+///   DNS fails so reassigned DHCP addresses can never receive unintended motion commands.
+pub(crate) fn resolve_rover_with_policy(
+    raw: &str,
+    allow_cached_fallback: bool,
+    cache_path: Option<&Path>,
+    now_s: u64,
+) -> Result<ResolvedRover, String> {
+    let url = normalize_rover_http(raw)?;
+    let Some((scheme, host, port)) = split_http_host_port(&url) else {
+        return Ok(ResolvedRover {
+            base_url: url,
+            verified_host_ipv4: None,
+            fallback_note: None,
+        });
+    };
+    if host.parse::<IpAddr>().is_ok() || host.eq_ignore_ascii_case("localhost") {
+        return Ok(ResolvedRover {
+            base_url: url,
+            verified_host_ipv4: None,
+            fallback_note: None,
+        });
+    }
+    if let Ok(addrs) = (host, port).to_socket_addrs()
+        && let Some(v4) = addrs
+            .filter_map(|a| match a.ip() {
+                IpAddr::V4(ip) => Some(ip.to_string()),
+                IpAddr::V6(_) => None,
+            })
+            .next()
+    {
+        let host_owned = host.to_owned();
+        return Ok(ResolvedRover {
+            base_url: url,
+            verified_host_ipv4: Some((host_owned, v4)),
+            fallback_note: None,
+        });
+    }
+    if let Some(p) = cache_path
+        && let Some(cached_ip) = lookup_fresh_cached_ipv4(p, host, now_s)
+    {
+        if allow_cached_fallback {
+            let fallback_url = format!("{scheme}{cached_ip}:{port}");
+            let note = format!(
+                "note: DNS/mDNS lookup for {host} failed; using cached IPv4 {cached_ip} (read-only)"
+            );
+            return Ok(ResolvedRover {
+                base_url: fallback_url,
+                verified_host_ipv4: None,
+                fallback_note: Some(note),
+            });
+        }
+        return Err(format!(
+            "DNS/mDNS lookup for {host} failed; refusing cached IPv4 fallback ({cached_ip}) for mutating/actuator command (verify rover with `mouse doctor` or pass the IPv4 explicitly)"
+        ));
+    }
+    if !allow_cached_fallback {
+        return Err(format!(
+            "DNS/mDNS lookup for {host} failed; pass an explicit IPv4 address for mutating/actuator commands"
+        ));
+    }
+    Ok(ResolvedRover {
+        base_url: url,
+        verified_host_ipv4: None,
+        fallback_note: None,
+    })
+}
+
+fn rover_arg_or_env(explicit: Option<String>) -> Result<String, String> {
+    explicit
         .or_else(|| std::env::var("MOUSE_ROVER").ok())
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
-            "missing rover address: pass --rover HOST[:7421] (or set MOUSE_ROVER)".to_owned()
-        })?;
-    normalize_rover_http(&raw)
+            "missing rover address: pass HOST[:7421] or --rover HOST[:7421] (or set MOUSE_ROVER)"
+                .to_owned()
+        })
+}
+
+/// Resolve rover for read-only inspection commands (permits non-expired cached IPv4 fallback).
+pub(crate) fn resolve_rover_readonly(explicit: Option<String>) -> Result<ResolvedRover, String> {
+    let raw = rover_arg_or_env(explicit)?;
+    let cache = default_host_cache_path();
+    let resolved = resolve_rover_with_policy(&raw, true, cache.as_deref(), now_unix_s())?;
+    if let Some(ref msg) = resolved.fallback_note {
+        eprintln!("{msg}");
+    }
+    Ok(resolved)
+}
+
+/// Resolve rover for mutating or actuator commands (requires live resolution or explicit IP;
+/// never falls back to a cached IPv4 address).
+pub(crate) fn resolve_rover_mutating(explicit: Option<String>) -> Result<String, String> {
+    let raw = rover_arg_or_env(explicit)?;
+    let cache = default_host_cache_path();
+    let resolved = resolve_rover_with_policy(&raw, false, cache.as_deref(), now_unix_s())?;
+    Ok(resolved.base_url)
 }
 
 /// Format a Unix epoch second as `YYYY-MM-DD HH:MM:SSZ` (pure std, no external deps).
@@ -228,8 +423,18 @@ pub fn format_status_report(rover: &str, v: &Value) -> String {
                 )
             })
             .unwrap_or_else(|| "n/a".to_owned());
+        let ip_str = host["ipv4"]
+            .as_str()
+            .map_or(String::new(), |ip| format!("  ip={ip}"));
+        let disk_str = host["disk"]["used_ratio"]
+            .as_f64()
+            .map_or(String::new(), |r| format!("  disk={:.0}%", r * 100.0));
+        let throttle_str = host["throttled"]["raw"]
+            .as_u64()
+            .filter(|&raw| raw != 0)
+            .map_or(String::new(), |raw| format!("  THROTTLED=0x{raw:x}"));
         out.push_str(&format!(
-            "  Host:    cpu={cpu:.1}%  ram={mem_used:.0}/{mem_tot:.0}MiB  temp={temp}  wifi={wifi}\n"
+            "  Host:    cpu={cpu:.1}%  ram={mem_used:.0}/{mem_tot:.0}MiB  temp={temp}  wifi={wifi}{ip_str}{disk_str}{throttle_str}\n"
         ));
     }
 
@@ -245,6 +450,88 @@ pub fn format_status_report(rover: &str, v: &Value) -> String {
         }
     }
     out
+}
+
+pub fn format_doctor_report(rover: &str, v: &Value) -> String {
+    let mut out = String::new();
+    let healthy = v["healthy"].as_bool().unwrap_or(false);
+    let src = v["source"].as_str().unwrap_or("?");
+    let verdict = if healthy { "HEALTHY" } else { "UNHEALTHY" };
+    out.push_str(&format!(
+        "Mouse Doctor @ {rover}  [{verdict}] (source={src})\n"
+    ));
+    if let Some(checks) = v["checks"].as_array() {
+        for chk in checks {
+            let tag = match chk["status"].as_str().unwrap_or("?") {
+                "ok" => " OK ",
+                "warn" => "WARN",
+                "err" => "ERR ",
+                _ => " ?? ",
+            };
+            let sub = chk["subsystem"].as_str().unwrap_or("?");
+            let summary = chk["summary"].as_str().unwrap_or("");
+            out.push_str(&format!("  [{tag}] {sub:<9} {summary}\n"));
+        }
+    }
+    if let Some(warns) = v["warnings"].as_array()
+        && !warns.is_empty()
+    {
+        out.push_str(&format!("  Warnings: {}\n", warns.len()));
+    }
+    if let Some(errs) = v["errors"].as_array()
+        && !errs.is_empty()
+    {
+        out.push_str(&format!("  Errors:   {}\n", errs.len()));
+    }
+    out
+}
+
+pub fn run_doctor(args: &[String]) -> Result<(), String> {
+    let mut rover_arg: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover_arg = Some(
+                    args.get(i)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .ok_or("--rover requires HOST[:7421]")?,
+                );
+            }
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!("Usage: mouse doctor [HOST[:7421]] [--rover HOST[:7421]] [--json]");
+                return Ok(());
+            }
+            other if !other.starts_with('-') && rover_arg.is_none() => {
+                rover_arg = Some(other.to_owned());
+            }
+            other => return Err(format!("unknown doctor option: {other}")),
+        }
+        i += 1;
+    }
+
+    let resolved = resolve_rover_readonly(rover_arg)?;
+    let rover = &resolved.base_url;
+    let devices = rover_get_json(rover, "/devices", Duration::from_secs(5))?;
+    if devices.get("healthy").is_some() {
+        record_verified_rover_host(&resolved);
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&devices).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", format_doctor_report(rover, &devices));
+    }
+    if !devices["healthy"].as_bool().unwrap_or(false) {
+        return Err("mouse doctor found one or more errors".to_owned());
+    }
+    Ok(())
 }
 
 pub fn run_status(args: &[String]) -> Result<(), String> {
@@ -269,16 +556,20 @@ pub fn run_status(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let rover_http = resolve_rover(rover)?;
-    let val = rover_get_json(&rover_http, "/status", Duration::from_secs(3))?;
+    let resolved = resolve_rover_readonly(rover)?;
+    let rover_http = &resolved.base_url;
+    let val = rover_get_json(rover_http, "/status", Duration::from_secs(3))?;
+    if val.get("version").is_some() {
+        record_verified_rover_host(&resolved);
+    }
     if as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
         );
     } else {
-        print!("{}", format_status_report(&rover_http, &val));
-        if let Ok(m) = rover_get_json(&rover_http, "/map", Duration::from_secs(2))
+        print!("{}", format_status_report(rover_http, &val));
+        if let Ok(m) = rover_get_json(rover_http, "/map", Duration::from_secs(2))
             && m["ok"].as_bool() == Some(true)
         {
             let x = m["pose"]["x_m"].as_f64().unwrap_or(0.0);
@@ -427,12 +718,14 @@ pub fn run_logs(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let rover_http = resolve_rover(rover)?;
-    let mut cursor = fetch_and_print_logs(&rover_http, kind, limit, None, as_json)?;
+    let resolved = resolve_rover_readonly(rover)?;
+    let rover_http = &resolved.base_url;
+    let mut cursor = fetch_and_print_logs(rover_http, kind, limit, None, as_json)?;
+    record_verified_rover_host(&resolved);
     if follow {
         loop {
             thread::sleep(Duration::from_millis(500));
-            match fetch_and_print_logs(&rover_http, kind, 100, cursor, as_json) {
+            match fetch_and_print_logs(rover_http, kind, 100, cursor, as_json) {
                 Ok(next) => cursor = next,
                 Err(err) => {
                     eprintln!("[logs] poll warning: {err}");
@@ -532,7 +825,7 @@ pub fn run_attach(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let rover_http = resolve_rover(rover)?;
+    let rover_http = resolve_rover_mutating(rover)?;
     let endpoint = vlm_url
         .filter(|s| !s.trim().is_empty())
         .map(|base_url| VlmEndpoint {
@@ -882,5 +1175,77 @@ mod tests {
         assert!(rendered.contains("2023-11-14 22:13:20Z #3 [desktop]"));
         assert!(rendered.contains("Q: Are you charging?"));
         assert!(rendered.contains("A: Cannot directly tell."));
+    }
+
+    #[test]
+    fn formats_doctor_report_and_falls_back_to_cached_ipv4_when_dns_fails() {
+        let report = json!({
+            "ok": true,
+            "healthy": false,
+            "source": "live",
+            "warnings": ["disk: / 88.0% full"],
+            "errors": ["pi_power: 5V UNDER-VOLTAGE ACTIVE (0x50001)"],
+            "checks": [
+                {"subsystem": "lidar", "status": "ok", "summary": "online (120 scans)"},
+                {"subsystem": "disk", "status": "warn", "summary": "/ 88.0% full"},
+                {"subsystem": "pi_power", "status": "err", "summary": "5V UNDER-VOLTAGE ACTIVE (0x50001)"}
+            ]
+        });
+        let text = format_doctor_report("http://rover-host:7421", &report);
+        assert!(text.contains("[UNHEALTHY]"), "{text}");
+        assert!(text.contains("[ OK ] lidar"), "{text}");
+        assert!(text.contains("[WARN] disk"), "{text}");
+        assert!(text.contains("[ERR ] pi_power"), "{text}");
+
+        let dir = std::env::temp_dir().join(format!("mouse-cli-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = dir.join("hosts.json");
+        let now_s = 1_750_000_000u64;
+        save_host_cache_entry_at(
+            &cache,
+            "nonexistent-rover-test.invalid",
+            "10.20.30.40",
+            now_s,
+        );
+
+        // Fresh cached IPv4 works for read-only resolution.
+        let ro = resolve_rover_with_policy(
+            "nonexistent-rover-test.invalid",
+            true,
+            Some(&cache),
+            now_s + 60,
+        )
+        .unwrap();
+        assert_eq!(ro.base_url, "http://10.20.30.40:7421");
+        assert!(ro.fallback_note.is_some());
+
+        // Actuator/mutating resolution MUST refuse cached IPv4 fallback when DNS fails.
+        let mut_err = resolve_rover_with_policy(
+            "nonexistent-rover-test.invalid",
+            false,
+            Some(&cache),
+            now_s + 60,
+        )
+        .unwrap_err();
+        assert!(
+            mut_err.contains("refusing cached IPv4 fallback"),
+            "{mut_err}"
+        );
+
+        // Expired cached entries (> 24 h) are ignored even for read-only resolution.
+        let expired = resolve_rover_with_policy(
+            "nonexistent-rover-test.invalid",
+            true,
+            Some(&cache),
+            now_s + HOST_CACHE_TTL_SECS + 10,
+        )
+        .unwrap();
+        assert_eq!(
+            expired.base_url,
+            "http://nonexistent-rover-test.invalid:7421"
+        );
+        assert!(expired.fallback_note.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

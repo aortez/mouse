@@ -22,16 +22,18 @@ use mouse_sim::{comparison, frontier::ExplorePolicy, ld19};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::devices::{CameraHealth, DeviceEvalInput, DeviceHealthTracker, DevicesReport};
 use crate::host::HostMetricsTracker;
 use crate::log::{self, LogLevel, RateLimitedCounter};
 use crate::motion::{
-    DEFAULT_DRIVE_LEASE_MS, DriveRequest, GimbalRequest, MotionSupervisor, StepMove, StopReason,
-    SupervisorOutputs, TelemetryInput, WorldPoseSample,
+    DEFAULT_DRIVE_LEASE_MS, DriveRequest, GimbalRequest, MotionSupervisor, OledStatus, StepMove,
+    StopReason, SupervisorOutputs, TelemetryInput, WorldPoseSample,
 };
 #[cfg(unix)]
 use crate::motion::{ESP32_INIT_COMMANDS, ESP32_RESTORE_WATCHDOG_CMD, ESP32_ZERO_CMD};
 use crate::power::{
     PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker, TetherState, append_jsonl_rotating,
+    read_tether_gpio,
 };
 use crate::world::{LandmarkUpsert, LiveWorldState};
 use crate::{PROTOCOL_VERSION, RevolutionFramer, StreamEvent, hex_decode, hex_encode};
@@ -59,10 +61,35 @@ pub struct DaemonConfig {
     pub uart_dev: Option<String>,
     pub camera_dev: Option<String>,
     pub power_log: Option<PathBuf>,
+    pub power_state: Option<PathBuf>,
     pub chat_log: Option<PathBuf>,
     pub replay_bytes: Option<Vec<u8>>,
     pub status_interval_secs: u64,
+    pub critical_shutdown_secs: u64,
+    pub tether_gpio_file: Option<PathBuf>,
+    pub tether_gpio_active_low: bool,
     pub enable_motion: bool,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: "127.0.0.1:7420".to_owned(),
+            http_addr: None,
+            lidar_dev: "/dev/ttyUSB0".to_owned(),
+            uart_dev: Some("/dev/ttyAMA0".to_owned()),
+            camera_dev: Some("/dev/video0".to_owned()),
+            power_log: None,
+            power_state: None,
+            chat_log: None,
+            replay_bytes: None,
+            status_interval_secs: DEFAULT_STATUS_INTERVAL_SECS,
+            critical_shutdown_secs: 0,
+            tether_gpio_file: None,
+            tether_gpio_active_low: false,
+            enable_motion: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -173,6 +200,8 @@ struct Esp32Diag {
     ticks_l: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ticks_r: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ina219_overflow: Option<bool>,
 }
 
 fn parse_esp32_diag(raw: &str) -> Option<Esp32Diag> {
@@ -188,6 +217,9 @@ fn parse_esp32_diag(raw: &str) -> Option<Esp32Diag> {
         ctrl_missed_deadlines: v.get("miss").and_then(Value::as_u64),
         ticks_l: v.get("el").and_then(Value::as_i64),
         ticks_r: v.get("er").and_then(Value::as_i64),
+        ina219_overflow: v
+            .get("ovf")
+            .and_then(|val| val.as_bool().or_else(|| val.as_u64().map(|n| n != 0))),
     };
     if diag.fw.is_some()
         || diag.esp32_ms.is_some()
@@ -201,6 +233,8 @@ fn parse_esp32_diag(raw: &str) -> Option<Esp32Diag> {
     }
 }
 
+type SafeShutdownHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
 struct HubState {
     source: String,
     started_at: Instant,
@@ -212,9 +246,14 @@ struct HubState {
     chat_history: VecDeque<ChatLogEntry>,
     next_chat_seq: u64,
     host: HostMetricsTracker,
+    devices: DeviceHealthTracker,
     motion: MotionSupervisor,
     world: LiveWorldState,
     uart_tx: Option<SyncSender<String>>,
+    tether_gpio_file: Option<PathBuf>,
+    tether_gpio_active_low: bool,
+    last_gpio_poll: Instant,
+    on_safe_shutdown: Option<SafeShutdownHook>,
     last_oled_refresh: Instant,
     last_power_broadcast_ms: Option<u64>,
     last_telemetry: Option<StreamEvent>,
@@ -235,10 +274,15 @@ struct HubState {
 }
 
 impl HubState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         source: String,
         started_at: Instant,
         power_log: Option<PathBuf>,
+        power_state: Option<PathBuf>,
+        critical_shutdown_secs: u64,
+        tether_gpio_file: Option<PathBuf>,
+        tether_gpio_active_low: bool,
         chat_log: Option<PathBuf>,
         enable_motion: bool,
         uart_tx: Option<SyncSender<String>>,
@@ -279,20 +323,40 @@ impl HubState {
             heading_deg: p.heading_deg,
             map_revision: world.map_revision(),
         }));
+        let mut power = PowerTracker::with_config(power_log, power_state, critical_shutdown_secs);
+        if let Some(ref gpio_path) = tether_gpio_file {
+            let (gpio_state, gpio_src) = match read_tether_gpio(gpio_path, tether_gpio_active_low) {
+                Some(st) => (st, "gpio_switch"),
+                None => (TetherState::Unknown, "gpio_switch_error"),
+            };
+            if let Some(ev) = power.set_tether_state(gpio_state, gpio_src, 0, now_unix_s()) {
+                power_history.push_back(PowerHistoryEntry {
+                    seq: next_power_seq,
+                    event: ev,
+                });
+                next_power_seq += 1;
+            }
+        }
+        let devices = DeviceHealthTracker::new(None, None, source == "replay");
         Self {
             source,
             started_at,
             started_unix_s: now_unix_s(),
-            power: PowerTracker::new(power_log),
+            power,
             power_history,
             next_power_seq,
             chat_log_path: chat_log,
             chat_history,
             next_chat_seq,
             host: HostMetricsTracker::new(),
+            devices,
             motion,
             world,
             uart_tx,
+            tether_gpio_file,
+            tether_gpio_active_low,
+            last_gpio_poll: started_at,
+            on_safe_shutdown: None,
             last_oled_refresh: started_at - OLED_REFRESH_INTERVAL,
             last_power_broadcast_ms: None,
             last_telemetry: None,
@@ -444,10 +508,158 @@ impl HubState {
         }
     }
 
+    fn enforce_tether_motion_veto(&mut self, now_ms: u64) {
+        if !self.motion.is_enabled() || !self.motion.is_actively_driving() {
+            return;
+        }
+        let p = self.power.snapshot();
+        if !p.tether_state.is_safe_for_motion() || p.state.is_on_charger() {
+            let stop_out = self.motion.stop(now_ms, StopReason::TetherBlocked);
+            self.apply_motion_outputs(now_ms, stop_out);
+            log::warn(
+                "motion",
+                &format!(
+                    "halted active motion: tether_state={} ({}) charging_estimate={}",
+                    p.tether_state.as_str(),
+                    p.tether_source,
+                    p.state.as_str()
+                ),
+            );
+        }
+    }
+
+    /// Refresh configured barrel-jack tether GPIO switch (failing safe to `Unknown` if missing
+    /// or unreadable) and immediately halt active motion if tether/power becomes unsafe.
+    fn refresh_tether_gpio(&mut self, force: bool) {
+        let now_ms = self.mono_ms();
+        let unix_s = now_unix_s();
+        if let Some(ref gpio_path) = self.tether_gpio_file {
+            let should_poll = force
+                || !self.motion.is_idle()
+                || self.last_gpio_poll.elapsed() >= Duration::from_millis(250);
+            if should_poll {
+                self.last_gpio_poll = Instant::now();
+                let (gpio_state, gpio_src) =
+                    match read_tether_gpio(gpio_path, self.tether_gpio_active_low) {
+                        Some(st) => (st, "gpio_switch"),
+                        None => (TetherState::Unknown, "gpio_switch_error"),
+                    };
+                // Never let a periodic "disconnected" poll override an explicit operator lock
+                // (`Connected`/`Unknown`), while always enforcing a hardware Connected or error state.
+                let cur = self.power.snapshot();
+                let keep_operator_lock = gpio_state == TetherState::Disconnected
+                    && cur.tether_source == "operator"
+                    && !cur.tether_state.is_safe_for_motion();
+                if !keep_operator_lock
+                    && let Some(ev) = self
+                        .power
+                        .set_tether_state(gpio_state, gpio_src, now_ms, unix_s)
+                {
+                    log::info("power", &format!("{}: {}", ev.kind.as_str(), ev.detail));
+                    self.record_power_history(ev.clone());
+                    let power_ev =
+                        build_power_stream_event(now_ms, &self.power.snapshot(), Some(&ev));
+                    self.broadcast_event(&power_ev);
+                }
+            }
+        }
+        self.enforce_tether_motion_veto(now_ms);
+    }
+
     fn tick_motion(&mut self) {
+        self.refresh_tether_gpio(false);
         let now_ms = self.mono_ms();
         let out = self.motion.tick(now_ms);
         self.apply_motion_outputs(now_ms, out);
+    }
+
+    fn report_safe_shutdown_failure(&mut self, err: &str) {
+        let now_ms = self.mono_ms();
+        let unix_s = now_unix_s();
+        let fail_ev = self.power.report_safe_shutdown_failed(now_ms, unix_s, err);
+        log::error("power", &fail_ev.detail);
+        self.record_power_history(fail_ev.clone());
+        self.force_refresh_oled();
+        let power_ev = build_power_stream_event(now_ms, &self.power.snapshot(), Some(&fail_ev));
+        self.broadcast_event(&power_ev);
+    }
+
+    #[cfg(test)]
+    fn poll_platform_safety(&mut self) {
+        self.poll_platform_safety_with_hub(None);
+    }
+
+    fn poll_platform_safety_with_hub(&mut self, hub_arc: Option<&Arc<Mutex<HubState>>>) {
+        self.refresh_tether_gpio(false);
+        let now_ms = self.mono_ms();
+        let unix_s = now_unix_s();
+
+        // Check sustained critical-battery safe shutdown timer.
+        if let Some(ev) = self.power.poll_safe_shutdown(now_ms, unix_s) {
+            log::error("power", &format!("{}: {}", ev.kind.as_str(), ev.detail));
+            self.record_power_history(ev.clone());
+            let stop_out = self.motion.stop(now_ms, StopReason::LowBattery);
+            self.apply_motion_outputs(now_ms, stop_out);
+            self.force_refresh_oled();
+            let power_ev = build_power_stream_event(now_ms, &self.power.snapshot(), Some(&ev));
+            self.broadcast_event(&power_ev);
+            if let Some(hook) = self.on_safe_shutdown.clone() {
+                if let Err(err) = hook(&ev.detail) {
+                    self.report_safe_shutdown_failure(&err);
+                }
+            } else if self.source == "live" {
+                let weak_hub = hub_arc.map(Arc::downgrade);
+                thread::spawn(move || {
+                    // Allow UART OLED alert & zero-stop packets to flush before powering off.
+                    thread::sleep(Duration::from_millis(500));
+                    let res = match Command::new("sudo")
+                        .args(["-n", "systemctl", "poweroff"])
+                        .status()
+                    {
+                        Ok(st) if st.success() => Ok(()),
+                        Ok(st) => Err(format!("systemctl poweroff exited with status {st}")),
+                        Err(err) => Err(format!("failed to invoke systemctl poweroff: {err}")),
+                    };
+                    if let Err(err) = res {
+                        if let Some(hub) = weak_hub.and_then(|w| w.upgrade()) {
+                            if let Ok(mut guard) = hub.lock() {
+                                guard.report_safe_shutdown_failure(&err);
+                            }
+                        } else {
+                            log::error("power", &err);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn force_refresh_oled(&mut self) {
+        if !self.motion.is_enabled() {
+            return;
+        }
+        self.last_oled_refresh = Instant::now();
+        let p = self.power.snapshot();
+        let host = self.host.sample();
+        let status = OledStatus {
+            v_volts: (p.samples > 0).then_some(p.v_volts),
+            soc_pct: (p.samples > 0).then_some(p.soc_pct),
+            remaining_minutes: p.remaining_minutes,
+            power_state: p.state.as_str(),
+            battery_level: p.level.as_str(),
+            tether_state: p.tether_state.as_str(),
+            power_w: self.esp32_diag.as_ref().and_then(|d| d.power_w),
+            ipv4: host.as_ref().and_then(|h| h.ipv4.as_deref()),
+            wifi_rssi_dbm: host
+                .as_ref()
+                .and_then(|h| h.wifi.first().map(|w| w.signal_dbm)),
+            cpu_temp_c: host.as_ref().and_then(|h| h.cpu_temp_c),
+            fw_ver: self.esp32_diag.as_ref().and_then(|d| d.fw),
+            critical_shutdown_in_s: p.critical_shutdown_in_s,
+        };
+        for line in MotionSupervisor::format_oled_lines(&status) {
+            self.queue_uart_line(line);
+        }
     }
 
     fn maybe_refresh_oled(&mut self) {
@@ -457,25 +669,7 @@ impl HubState {
         if self.last_oled_refresh.elapsed() < OLED_REFRESH_INTERVAL {
             return;
         }
-        self.last_oled_refresh = Instant::now();
-        let p = self.power.snapshot();
-        let v_opt = (p.samples > 0).then_some(p.v_volts);
-        let power_w = self.esp32_diag.as_ref().and_then(|d| d.power_w);
-        let fw = self.esp32_diag.as_ref().and_then(|d| d.fw);
-        let wifi = self.host.sample().and_then(|h| {
-            h.wifi
-                .first()
-                .map(|w| format!("{} {:.0}dBm", w.iface, w.signal_dbm))
-        });
-        for line in MotionSupervisor::format_oled_lines(
-            v_opt,
-            p.state.as_str(),
-            power_w,
-            wifi.as_deref(),
-            fw,
-        ) {
-            self.queue_uart_line(line);
-        }
+        self.force_refresh_oled();
     }
 
     fn sync_world_to_motion(&mut self) {
@@ -569,27 +763,23 @@ impl HubState {
                 raw_esp32,
                 ..
             } => {
-                self.world.observe_telemetry(
-                    *mono_ms, *l_mps, *r_mps, *odl_cm, *odr_cm, *el_ticks, *er_ticks, *gz_raw,
-                );
-                self.sync_world_to_motion();
-                let out = self.motion.observe_telemetry(TelemetryInput {
-                    mono_ms: *mono_ms,
-                    v_volts: *v_volts,
-                    l_mps: *l_mps,
-                    r_mps: *r_mps,
-                    odl_cm: *odl_cm,
-                    odr_cm: *odr_cm,
-                    el_ticks: *el_ticks,
-                    er_ticks: *er_ticks,
-                    gz_raw: *gz_raw,
-                    raw_line: raw_esp32.clone(),
-                });
-                motion_out = Some((*mono_ms, out));
                 self.telemetry_total += 1;
+                let mut esp32_reset = false;
                 if let Some(raw) = raw_esp32
                     && let Some(diag) = parse_esp32_diag(raw)
                 {
+                    if let Some(esp_ms) = diag.esp32_ms
+                        && self.devices.observe_esp32_ms(esp_ms)
+                    {
+                        esp32_reset = true;
+                        log::error(
+                            "esp32",
+                            &format!(
+                                "detected ESP32 reset (reboots_total={}, esp_ms={esp_ms}) -> halting motion and reinitializing controller (300ms watchdog + PI gains)",
+                                self.devices.esp32_reboots_total
+                            ),
+                        );
+                    }
                     if let Some(miss) = diag.ctrl_missed_deadlines
                         && let Some(delta) = self.miss_warn_limiter.check(Instant::now(), miss)
                     {
@@ -602,6 +792,29 @@ impl HubState {
                         );
                     }
                     self.esp32_diag = Some(diag);
+                }
+
+                if esp32_reset {
+                    let out = self.motion.abort_for_esp32_reset(*mono_ms);
+                    motion_out = Some((*mono_ms, out));
+                } else {
+                    self.world.observe_telemetry(
+                        *mono_ms, *l_mps, *r_mps, *odl_cm, *odr_cm, *el_ticks, *er_ticks, *gz_raw,
+                    );
+                    self.sync_world_to_motion();
+                    let out = self.motion.observe_telemetry(TelemetryInput {
+                        mono_ms: *mono_ms,
+                        v_volts: *v_volts,
+                        l_mps: *l_mps,
+                        r_mps: *r_mps,
+                        odl_cm: *odl_cm,
+                        odr_cm: *odr_cm,
+                        el_ticks: *el_ticks,
+                        er_ticks: *er_ticks,
+                        gz_raw: *gz_raw,
+                        raw_line: raw_esp32.clone(),
+                    });
+                    motion_out = Some((*mono_ms, out));
                 }
                 self.last_telemetry = Some(event.clone());
                 let motors_idle = *l_mps == 0.0 && *r_mps == 0.0;
@@ -617,6 +830,9 @@ impl HubState {
                     bus_a,
                     bus_w,
                 );
+                if !esp32_reset {
+                    self.enforce_tether_motion_veto(*mono_ms);
+                }
                 if !self.esp32_seen {
                     self.esp32_seen = true;
                     let fw_tag = self
@@ -644,6 +860,7 @@ impl HubState {
                         PowerEventKind::BatteryLow | PowerEventKind::BatteryCritical => {
                             LogLevel::Warn
                         }
+                        PowerEventKind::SafeShutdown => LogLevel::Error,
                         _ => LogLevel::Info,
                     };
                     log::log(
@@ -786,6 +1003,39 @@ impl HubState {
             "tether_state": p.tether_state,
             "tether_source": p.tether_source,
             "battery_level": p.level,
+        })
+    }
+
+    fn devices_report(&mut self, camera_health: CameraHealth) -> DevicesReport {
+        let now_ms = self.mono_ms();
+        let p = self.power.snapshot();
+        let host = self.host.sample();
+        let motion = self.motion.status(now_ms);
+        let last_tel_mono_ms = match &self.last_telemetry {
+            Some(StreamEvent::Telemetry { mono_ms, .. }) => Some(*mono_ms),
+            _ => None,
+        };
+        let diag = self.esp32_diag.as_ref();
+        self.devices.evaluate(&DeviceEvalInput {
+            source: &self.source,
+            now_ms,
+            scans_total: self.scans_total,
+            crc_errors_total: self.crc_errors_total,
+            last_scan_mono_ms: self.last_scan_mono_ms,
+            telemetry_total: self.telemetry_total,
+            last_tel_mono_ms,
+            fw: diag.and_then(|d| d.fw),
+            esp32_ms: diag.and_then(|d| d.esp32_ms),
+            ctrl_max_dt_us: diag.and_then(|d| d.ctrl_max_dt_us),
+            ctrl_missed_deadlines: diag.and_then(|d| d.ctrl_missed_deadlines),
+            ina219_overflow: diag.and_then(|d| d.ina219_overflow),
+            camera: camera_health,
+            motion_enabled: motion.motion_enabled,
+            pan_deg: motion.gimbal.pan_deg,
+            tilt_deg: motion.gimbal.tilt_deg,
+            servo_errors_total: self.servo_errors_total,
+            power: &p,
+            host: host.as_ref(),
         })
     }
 
@@ -961,6 +1211,30 @@ impl HubState {
             );
             let _ = writeln!(out, "# TYPE mouse_battery_remaining_wh gauge");
             let _ = writeln!(out, "mouse_battery_remaining_wh {:.2}", p.remaining_wh);
+            let _ = writeln!(
+                out,
+                "# HELP mouse_battery_usable_wh Configured or calibrated usable 3S pack capacity in watt-hours."
+            );
+            let _ = writeln!(out, "# TYPE mouse_battery_usable_wh gauge");
+            let _ = writeln!(out, "mouse_battery_usable_wh {:.2}", p.usable_wh);
+            let _ = writeln!(
+                out,
+                "# HELP mouse_battery_soc_calibrated 1 when usable_wh has been fitted to a full-to-low discharge cycle."
+            );
+            let _ = writeln!(out, "# TYPE mouse_battery_soc_calibrated gauge");
+            let _ = writeln!(
+                out,
+                "mouse_battery_soc_calibrated {}",
+                if p.soc_calibrated { 1 } else { 0 }
+            );
+            if let Some(secs) = p.critical_shutdown_in_s {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_battery_critical_shutdown_seconds Remaining seconds before critical-battery safe shutdown."
+                );
+                let _ = writeln!(out, "# TYPE mouse_battery_critical_shutdown_seconds gauge");
+                let _ = writeln!(out, "mouse_battery_critical_shutdown_seconds {secs}");
+            }
             if let Some(mins) = p.remaining_minutes {
                 let _ = writeln!(
                     out,
@@ -1152,6 +1426,76 @@ impl HubState {
                 let _ = writeln!(out, "# TYPE mouse_host_cpu_temp_celsius gauge");
                 let _ = writeln!(out, "mouse_host_cpu_temp_celsius {temp_c:.2}");
             }
+            if let Some(d) = &h.disk {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_disk_total_bytes Total root filesystem capacity in bytes."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_disk_total_bytes gauge");
+                let _ = writeln!(
+                    out,
+                    "mouse_host_disk_total_bytes{{mount=\"{}\"}} {}",
+                    d.mount, d.total_bytes
+                );
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_disk_available_bytes Available root filesystem space in bytes."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_disk_available_bytes gauge");
+                let _ = writeln!(
+                    out,
+                    "mouse_host_disk_available_bytes{{mount=\"{}\"}} {}",
+                    d.mount, d.available_bytes
+                );
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_disk_used_ratio Fraction of root filesystem used (0..1)."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_disk_used_ratio gauge");
+                let _ = writeln!(
+                    out,
+                    "mouse_host_disk_used_ratio{{mount=\"{}\"}} {:.4}",
+                    d.mount, d.used_ratio
+                );
+            }
+            if let Some(th) = &h.throttled {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_throttled_bitmask Raw Raspberry Pi firmware get_throttled bitmask."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_throttled_bitmask gauge");
+                let _ = writeln!(out, "mouse_host_throttled_bitmask {}", th.raw);
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_under_voltage_now 1 if Pi 5V under-voltage is currently active."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_under_voltage_now gauge");
+                let _ = writeln!(
+                    out,
+                    "mouse_host_under_voltage_now {}",
+                    if th.under_voltage_now { 1 } else { 0 }
+                );
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_under_voltage_occurred 1 if Pi 5V under-voltage occurred since boot."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_under_voltage_occurred gauge");
+                let _ = writeln!(
+                    out,
+                    "mouse_host_under_voltage_occurred {}",
+                    if th.under_voltage_occurred { 1 } else { 0 }
+                );
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_thermal_throttled_now 1 if Pi CPU thermal throttling is currently active."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_thermal_throttled_now gauge");
+                let _ = writeln!(
+                    out,
+                    "mouse_host_thermal_throttled_now {}",
+                    if th.throttled_now { 1 } else { 0 }
+                );
+            }
             if !h.net.is_empty() {
                 let _ = writeln!(
                     out,
@@ -1282,6 +1626,54 @@ impl HubState {
                     );
                 }
             }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP mouse_device_online 1 when a serial sensor link is currently open/online."
+        );
+        let _ = writeln!(out, "# TYPE mouse_device_online gauge");
+        let _ = writeln!(
+            out,
+            "mouse_device_online{{device=\"lidar\"}} {}",
+            if self.devices.lidar.connected { 1 } else { 0 }
+        );
+        let _ = writeln!(
+            out,
+            "mouse_device_online{{device=\"esp32_uart\"}} {}",
+            if self.devices.uart.connected { 1 } else { 0 }
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mouse_device_disconnects_total Total unexpected serial device disconnects since daemon start."
+        );
+        let _ = writeln!(out, "# TYPE mouse_device_disconnects_total counter");
+        let _ = writeln!(
+            out,
+            "mouse_device_disconnects_total{{device=\"lidar\"}} {}",
+            self.devices.lidar.disconnects_total
+        );
+        let _ = writeln!(
+            out,
+            "mouse_device_disconnects_total{{device=\"esp32_uart\"}} {}",
+            self.devices.uart.disconnects_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mouse_esp32_reboots_total Total unexpected ESP32 resets detected via millis() wrap/backstep."
+        );
+        let _ = writeln!(out, "# TYPE mouse_esp32_reboots_total counter");
+        let _ = writeln!(
+            out,
+            "mouse_esp32_reboots_total {}",
+            self.devices.esp32_reboots_total
+        );
+        if let Some(ovf) = self.esp32_diag.as_ref().and_then(|d| d.ina219_overflow) {
+            let _ = writeln!(
+                out,
+                "# HELP mouse_ina219_overflow 1 when ESP32 INA219 ADC reports overflow."
+            );
+            let _ = writeln!(out, "# TYPE mouse_ina219_overflow gauge");
+            let _ = writeln!(out, "mouse_ina219_overflow {}", if ovf { 1 } else { 0 });
         }
         out
     }
@@ -1420,14 +1812,24 @@ pub fn run_daemon_with_listeners(
     } else {
         (None, None)
     };
-    let hub = Arc::new(Mutex::new(HubState::new(
-        source,
+    let mut hub_init = HubState::new(
+        source.clone(),
         started_at,
         config.power_log,
+        config.power_state,
+        config.critical_shutdown_secs,
+        config.tether_gpio_file,
+        config.tether_gpio_active_low,
         config.chat_log,
         config.enable_motion,
         uart_tx,
-    )));
+    );
+    hub_init.devices = DeviceHealthTracker::new(
+        (!config.lidar_dev.is_empty()).then(|| config.lidar_dev.clone()),
+        config.uart_dev.clone(),
+        source == "replay",
+    );
+    let hub = Arc::new(Mutex::new(hub_init));
     let camera = Arc::new(CameraStream::new(config.camera_dev.clone()));
 
     // 1. Sensor reader & motion writer thread (continuous even when 0 TCP clients are attached).
@@ -1520,6 +1922,7 @@ pub fn run_daemon_with_listeners(
         let _ = h.join();
     }
     if let Ok(mut guard) = hub.lock() {
+        guard.power.save_state();
         let summary = guard.format_status_line();
         log::info("boot", &format!("moused stopping ({summary})"));
     }
@@ -1734,13 +2137,23 @@ fn run_live_serial_feed(
         // LiDAR is always opened strictly O_RDONLY.
         if lidar.is_none() && last_lidar_retry.elapsed() >= Duration::from_secs(2) {
             last_lidar_retry = Instant::now();
-            if let Ok(dev) = ReadOnlySerial::open(lidar_dev, libc::B230400) {
-                log::info(
-                    "serial",
-                    &format!("opened lidar {lidar_dev} @ 230400 (O_RDONLY)"),
-                );
-                lidar = Some(dev);
-                framer = RevolutionFramer::default();
+            match ReadOnlySerial::open(lidar_dev, libc::B230400) {
+                Ok(dev) => {
+                    log::info(
+                        "serial",
+                        &format!("opened lidar {lidar_dev} @ 230400 (O_RDONLY)"),
+                    );
+                    if let Ok(mut guard) = hub.lock() {
+                        guard.devices.record_lidar_open();
+                    }
+                    lidar = Some(dev);
+                    framer = RevolutionFramer::default();
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = hub.lock() {
+                        guard.devices.record_lidar_error(err.to_string(), false);
+                    }
+                }
             }
         }
         // UART is O_RDONLY by default, and O_RDWR only when --enable-motion is explicitly set.
@@ -1749,32 +2162,42 @@ fn run_live_serial_feed(
             && last_uart_retry.elapsed() >= Duration::from_secs(2)
         {
             last_uart_retry = Instant::now();
-            if let Ok(port) = UartPort::open(path, enable_motion) {
-                let mode_tag = if enable_motion { "O_RDWR" } else { "O_RDONLY" };
-                log::info(
-                    "serial",
-                    &format!("opened uart {path} @ 115200 ({mode_tag})"),
-                );
-                if enable_motion {
-                    let mut init_ok = true;
-                    for cmd in ESP32_INIT_COMMANDS {
-                        if let Err(err) = port.write_line(cmd) {
-                            log::warn("motion", &format!("ESP32 init write failed: {err}"));
-                            init_ok = false;
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(15));
+            match UartPort::open(path, enable_motion) {
+                Ok(port) => {
+                    let mode_tag = if enable_motion { "O_RDWR" } else { "O_RDONLY" };
+                    log::info(
+                        "serial",
+                        &format!("opened uart {path} @ 115200 ({mode_tag})"),
+                    );
+                    if let Ok(mut guard) = hub.lock() {
+                        guard.devices.record_uart_open();
                     }
-                    if init_ok {
-                        log::info(
-                            "motion",
-                            "initialized ESP32 (module=0 watchdog=300ms pid=360/1600)",
-                        );
+                    if enable_motion {
+                        let mut init_ok = true;
+                        for cmd in ESP32_INIT_COMMANDS {
+                            if let Err(err) = port.write_line(cmd) {
+                                log::warn("motion", &format!("ESP32 init write failed: {err}"));
+                                init_ok = false;
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                        if init_ok {
+                            log::info(
+                                "motion",
+                                "initialized ESP32 (module=0 watchdog=300ms pid=360/1600)",
+                            );
+                        }
+                    }
+                    uart = Some(port);
+                    uart_buf.clear();
+                    uart_synced = false;
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = hub.lock() {
+                        guard.devices.record_uart_error(err.to_string(), false);
                     }
                 }
-                uart = Some(port);
-                uart_buf.clear();
-                uart_synced = false;
             }
         }
 
@@ -1828,6 +2251,11 @@ fn run_live_serial_feed(
                         "serial",
                         &format!("lidar {lidar_dev} disconnected, will retry"),
                     );
+                    if let Ok(mut guard) = hub.lock() {
+                        guard
+                            .devices
+                            .record_lidar_error("disconnected".to_owned(), true);
+                    }
                     lidar = None;
                 }
             }
@@ -1871,16 +2299,24 @@ fn run_live_serial_feed(
                             uart_dev.unwrap_or("unknown")
                         ),
                     );
+                    if let Ok(mut guard) = hub.lock() {
+                        guard
+                            .devices
+                            .record_uart_error("disconnected".to_owned(), true);
+                    }
                     uart = None;
                 }
             }
         }
 
-        if enable_motion {
-            if let Ok(mut guard) = hub.lock() {
+        if let Ok(mut guard) = hub.lock() {
+            guard.poll_platform_safety_with_hub(Some(hub));
+            if enable_motion {
                 guard.tick_motion();
                 guard.maybe_refresh_oled();
             }
+        }
+        if enable_motion {
             drain_uart_queue(&mut uart, uart_rx);
         }
     }
@@ -2058,6 +2494,7 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 fn start_step_http(hub: &Arc<Mutex<HubState>>, mv: StepMove) -> (u16, Vec<u8>) {
     match hub.lock() {
         Ok(mut g) => {
+            g.refresh_tether_gpio(true);
             let now_ms = g.mono_ms();
             let p = g.power.snapshot();
             if g.motion.status(now_ms).motion_enabled
@@ -2152,13 +2589,48 @@ fn handle_http_conn(
                     ),
                     Ok(req) => match hub.lock() {
                         Ok(mut g) => {
+                            g.refresh_tether_gpio(true);
                             let now_ms = g.mono_ms();
-                            let ev = g.power.set_tether_state(
-                                req.state,
-                                "operator",
-                                now_ms,
-                                now_unix_s(),
-                            );
+                            if let Some(ref gpio_path) = g.tether_gpio_file
+                                && req.state == TetherState::Disconnected
+                            {
+                                let hw = read_tether_gpio(gpio_path, g.tether_gpio_active_low);
+                                if hw != Some(TetherState::Disconnected) {
+                                    let snap = g.power.snapshot();
+                                    let reason = match hw {
+                                        Some(TetherState::Connected) => {
+                                            "hardware tether switch reports connected"
+                                        }
+                                        None => "hardware tether switch is unreadable",
+                                        _ => "hardware tether switch is not disconnected",
+                                    };
+                                    return write_http(
+                                        &mut stream,
+                                        http_status_text(409),
+                                        "application/json",
+                                        &json!({
+                                            "error": format!("cannot override tether switch: {reason}"),
+                                            "power": snap,
+                                        })
+                                        .to_string()
+                                        .into_bytes(),
+                                        false,
+                                    )
+                                    .map(|_| ())
+                                    .unwrap_or(());
+                                }
+                            }
+                            let src = if g.tether_gpio_file.is_some()
+                                && req.state == TetherState::Disconnected
+                            {
+                                "gpio_switch"
+                            } else {
+                                "operator"
+                            };
+                            let ev = g
+                                .power
+                                .set_tether_state(req.state, src, now_ms, now_unix_s());
+                            g.enforce_tether_motion_veto(now_ms);
                             let snap = g.power.snapshot();
                             if let Some(ev) = &ev {
                                 g.record_power_history(ev.clone());
@@ -2267,6 +2739,7 @@ fn handle_http_conn(
                     ),
                     Ok(req) => match hub.lock() {
                         Ok(mut g) => {
+                            g.refresh_tether_gpio(true);
                             let now_ms = g.mono_ms();
                             let p = g.power.snapshot();
                             if g.motion.status(now_ms).motion_enabled
@@ -2554,14 +3027,18 @@ fn handle_http_conn(
         "/status" | "/" => {
             let body = hub
                 .lock()
-                .map(|mut g| serde_json::to_vec_pretty(&g.status_json()).unwrap_or_default())
+                .map(|mut g| {
+                    g.refresh_tether_gpio(true);
+                    serde_json::to_vec_pretty(&g.status_json()).unwrap_or_default()
+                })
                 .unwrap_or_else(|_| b"{}".to_vec());
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
         }
         "/motion" => {
             let body = hub
                 .lock()
-                .map(|g| {
+                .map(|mut g| {
+                    g.refresh_tether_gpio(true);
                     let now_ms = g.mono_ms();
                     let p = g.power.snapshot();
                     let mut val = serde_json::to_value(g.motion.status(now_ms)).unwrap_or_default();
@@ -2650,6 +3127,16 @@ fn handle_http_conn(
                 }))
                 .unwrap_or_else(|_| br#"{"kind":"daemon","entries":[]}"#.to_vec()),
             };
+            let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
+        }
+        "/devices" => {
+            let cam_health = camera.health();
+            let body = hub
+                .lock()
+                .map(|mut g| {
+                    serde_json::to_vec_pretty(&g.devices_report(cam_health)).unwrap_or_default()
+                })
+                .unwrap_or_else(|_| br#"{"ok":false,"healthy":false}"#.to_vec());
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
         }
         "/metrics" => {
@@ -2807,6 +3294,7 @@ const MAX_MJPEG_BUF_BYTES: usize = 512 * 1024;
 struct CameraState {
     latest: Option<(u64, Instant, Arc<Vec<u8>>)>,
     next_seq: u64,
+    errors_total: u64,
     last_demand: Option<Instant>,
     last_error: Option<String>,
     worker_active: bool,
@@ -2826,6 +3314,47 @@ impl CameraStream {
         Self {
             device,
             inner: Arc::new((Mutex::new(CameraState::default()), Condvar::new())),
+        }
+    }
+
+    fn health(&self) -> CameraHealth {
+        let Some(ref dev) = self.device else {
+            return CameraHealth {
+                device: None,
+                state: "disabled",
+                active: false,
+                frames_total: 0,
+                errors_total: 0,
+                last_error: None,
+            };
+        };
+        let (lock, _) = &*self.inner;
+        match lock.lock() {
+            Ok(st) => {
+                let state = if st.worker_active {
+                    "online"
+                } else if st.last_error.is_some() {
+                    "error"
+                } else {
+                    "standby"
+                };
+                CameraHealth {
+                    device: Some(dev.clone()),
+                    state,
+                    active: st.worker_active,
+                    frames_total: st.next_seq,
+                    errors_total: st.errors_total,
+                    last_error: st.last_error.clone(),
+                }
+            }
+            Err(_) => CameraHealth {
+                device: Some(dev.clone()),
+                state: "error",
+                active: false,
+                frames_total: 0,
+                errors_total: 1,
+                last_error: Some("camera state lock poisoned".to_owned()),
+            },
         }
     }
 
@@ -2951,6 +3480,7 @@ fn run_camera_worker(
         Ok(c) => c,
         Err(e) => {
             if let Ok(mut st) = lock.lock() {
+                st.errors_total += 1;
                 st.last_error = Some(format!("failed to run ffmpeg: {e}"));
                 st.worker_active = false;
                 cvar.notify_all();
@@ -3018,10 +3548,11 @@ fn run_camera_worker(
     log::info("camera", &format!("stopped idle MJPEG stream on {dev}"));
     if let Ok(mut st) = lock.lock() {
         st.worker_active = false;
-        if let Some(msg) = err_msg
-            && st.latest.is_none()
-        {
-            st.last_error = Some(msg);
+        if let Some(msg) = err_msg {
+            st.errors_total += 1;
+            if st.latest.is_none() {
+                st.last_error = Some(msg);
+            }
         }
         cvar.notify_all();
     }
@@ -3110,11 +3641,10 @@ mod tests {
             lidar_dev: String::new(),
             uart_dev: None,
             camera_dev: None,
-            power_log: None,
-            chat_log: None,
             replay_bytes: Some(synthetic_ld19()),
             status_interval_secs: 0,
             enable_motion: false,
+            ..DaemonConfig::default()
         };
         let handle = thread::spawn(move || {
             run_daemon_with_listeners(cfg, tcp_l, Some(http_l), stop_bg).unwrap();
@@ -3158,11 +3688,10 @@ mod tests {
             lidar_dev: String::new(),
             uart_dev: None,
             camera_dev: None,
-            power_log: None,
-            chat_log: None,
             replay_bytes: Some(synthetic_ld19()),
             status_interval_secs: 0,
             enable_motion: true,
+            ..DaemonConfig::default()
         };
         let handle = thread::spawn(move || {
             run_daemon_with_listeners(cfg, tcp_l, Some(http_l), stop_bg).unwrap();
@@ -3360,11 +3889,10 @@ mod tests {
             lidar_dev: String::new(),
             uart_dev: None,
             camera_dev: None,
-            power_log: None,
-            chat_log: None,
             replay_bytes: Some(synthetic_ld19()),
             status_interval_secs: 0,
             enable_motion: false,
+            ..DaemonConfig::default()
         };
         let handle = thread::spawn(move || {
             run_daemon_with_listeners(cfg, tcp_l, Some(http_l), stop_bg).unwrap();
@@ -3454,9 +3982,285 @@ mod tests {
         assert!(logs_power.starts_with("HTTP/1.1 200 OK"), "{logs_power}");
         assert!(logs_power.contains("\"kind\": \"boot\""), "{logs_power}");
 
+        let devices = http_get(http_addr, "/devices");
+        assert!(devices.starts_with("HTTP/1.1 200 OK"), "{devices}");
+        assert!(devices.contains("\"healthy\": true"), "{devices}");
+        assert!(devices.contains("\"subsystem\": \"lidar\""), "{devices}");
+        assert!(devices.contains("\"subsystem\": \"camera\""), "{devices}");
+
         stop.store(true, Ordering::Relaxed);
         drop(c1);
         drop(c2);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn oled_formatting_and_safe_shutdown_hook_stop_motion_and_alert_oled() {
+        let normal = MotionSupervisor::format_oled_lines(&OledStatus {
+            v_volts: Some(11.62),
+            soc_pct: Some(58.0),
+            remaining_minutes: Some(85.0),
+            power_state: "discharging",
+            battery_level: "ok",
+            tether_state: "disconnected",
+            power_w: Some(6.4),
+            ipv4: Some("10.0.0.42"),
+            wifi_rssi_dbm: Some(-48.0),
+            cpu_temp_c: Some(46.2),
+            fw_ver: Some(5),
+            critical_shutdown_in_s: None,
+        });
+        assert_eq!(normal.len(), 4);
+        assert!(normal[0].contains("58% 11.62V 1h25m"), "{}", normal[0]);
+        assert!(normal[1].contains("6.4W ARMED"), "{}", normal[1]);
+        assert!(normal[2].contains("10.0.0.42 -48"), "{}", normal[2]);
+        assert!(normal[3].contains("fw:v5 46C READY"), "{}", normal[3]);
+
+        let crit = MotionSupervisor::format_oled_lines(&OledStatus {
+            v_volts: Some(9.95),
+            soc_pct: Some(1.0),
+            remaining_minutes: Some(0.0),
+            power_state: "discharging",
+            battery_level: "critical",
+            tether_state: "disconnected",
+            power_w: Some(6.0),
+            ipv4: Some("10.0.0.42"),
+            wifi_rssi_dbm: Some(-48.0),
+            cpu_temp_c: Some(46.0),
+            fw_ver: Some(5),
+            critical_shutdown_in_s: Some(12),
+        });
+        assert!(crit[0].contains("CRITICAL BATT"), "{}", crit[0]);
+        assert!(crit[2].contains("POWEROFF IN 12s"), "{}", crit[2]);
+
+        // Exercise HubState GPIO tether polling + critical-battery safe shutdown callback.
+        let dir = std::env::temp_dir().join(format!("mouse-daemon-safety-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gpio_file = dir.join("tether_pin");
+        std::fs::write(&gpio_file, "0\n").unwrap(); // disconnected (active-high)
+
+        let (uart_tx, uart_rx) = mpsc::sync_channel::<String>(32);
+        let started_at = Instant::now() - Duration::from_secs(120);
+        let mut hub = HubState::new(
+            "replay".to_owned(),
+            started_at,
+            None,
+            Some(dir.join("power_state.json")),
+            5, // 5 s sustained critical threshold
+            Some(gpio_file.clone()),
+            false,
+            None,
+            true,
+            Some(uart_tx.clone()),
+        );
+        assert_eq!(hub.power.snapshot().tether_state, TetherState::Disconnected);
+        assert_eq!(hub.power.snapshot().tether_source, "gpio_switch");
+
+        let fired = Arc::new(Mutex::new(Vec::<String>::new()));
+        let fired_cb = Arc::clone(&fired);
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        hub.on_safe_shutdown = Some(Arc::new(move |detail: &str| {
+            let n = attempts_cb.fetch_add(1, Ordering::Relaxed) + 1;
+            fired_cb.lock().unwrap().push(detail.to_owned());
+            if n == 1 {
+                Err("simulated poweroff exit 1".to_owned())
+            } else {
+                Ok(())
+            }
+        }));
+
+        // Start a step while GPIO reports disconnected, then unlink the GPIO file -> must fail safe
+        // to Unknown (gpio_switch_error) and immediately halt the active step with TetherBlocked.
+        let base_ms = hub.mono_ms();
+        hub.observe_event(StreamEvent::Telemetry {
+            mono_ms: base_ms,
+            v_volts: 11.80,
+            pan_deg: Some(0.0),
+            tilt_deg: Some(0.0),
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: Some(
+                "{\"T\":1001,\"L\":0,\"R\":0,\"v\":1180,\"fw\":5,\"ms\":30000}\r\n".to_owned(),
+            ),
+        });
+        let (_sid, start_out) = hub
+            .motion
+            .start_step(base_ms, StepMove::parse_spec("pivot:45").unwrap())
+            .unwrap();
+        hub.apply_motion_outputs(base_ms, start_out);
+        assert!(!hub.motion.is_idle());
+
+        let _ = std::fs::remove_file(&gpio_file);
+        hub.poll_platform_safety();
+        assert_eq!(hub.power.snapshot().tether_state, TetherState::Unknown);
+        assert_eq!(hub.power.snapshot().tether_source, "gpio_switch_error");
+        assert_eq!(
+            hub.motion.status(hub.mono_ms()).last_stop_reason,
+            Some(StopReason::TetherBlocked)
+        );
+        // Complete settle with 5 quiet samples, then restore GPIO = "0" (disconnected).
+        for i in 1..=6u64 {
+            let t = hub.mono_ms() + i * 50;
+            hub.observe_event(StreamEvent::Telemetry {
+                mono_ms: t,
+                v_volts: 11.80,
+                pan_deg: Some(0.0),
+                tilt_deg: Some(0.0),
+                odl_cm: 0.0,
+                odr_cm: 0.0,
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                l_mps: 0.0,
+                r_mps: 0.0,
+                gz_raw: 0,
+                raw_esp32: Some(format!(
+                    "{{\"T\":1001,\"L\":0,\"R\":0,\"v\":1180,\"fw\":5,\"ms\":{}}}\r\n",
+                    30_000 + i * 50
+                )),
+            });
+        }
+        assert!(hub.motion.is_idle());
+
+        // Start another step, then inject an ESP32 millis() backstep -> must immediately abort to
+        // idle (Esp32Reset), re-queue ESP32_INIT_COMMANDS (including T=136), and block new steps
+        // until 2 fresh telemetry frames arrive.
+        std::fs::write(&gpio_file, "0\n").unwrap();
+        hub.refresh_tether_gpio(true);
+        let t_step2 = hub.mono_ms();
+        let (_sid2, out2) = hub
+            .motion
+            .start_step(t_step2, StepMove::parse_spec("pivot:45").unwrap())
+            .unwrap();
+        hub.apply_motion_outputs(t_step2, out2);
+        while uart_rx.try_recv().is_ok() {}
+        hub.observe_event(StreamEvent::Telemetry {
+            mono_ms: t_step2 + 50,
+            v_volts: 11.80,
+            pan_deg: Some(0.0),
+            tilt_deg: Some(0.0),
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: Some(
+                "{\"T\":1001,\"L\":0,\"R\":0,\"v\":1180,\"fw\":5,\"ms\":200}\r\n".to_owned(),
+            ),
+        });
+        assert!(hub.motion.is_idle());
+        assert_eq!(
+            hub.motion.status(t_step2 + 50).last_stop_reason,
+            Some(StopReason::Esp32Reset)
+        );
+        assert_eq!(hub.devices.esp32_reboots_total, 1);
+        let mut reset_writes = Vec::new();
+        while let Ok(l) = uart_rx.try_recv() {
+            reset_writes.push(l);
+        }
+        assert!(
+            reset_writes
+                .iter()
+                .any(|l| l.contains("\"T\":136,\"cmd\":300")),
+            "ESP32 reset must re-send 300ms watchdog init: {reset_writes:?}"
+        );
+        assert!(
+            hub.motion
+                .start_step(t_step2 + 60, StepMove::parse_spec("pivot:45").unwrap())
+                .is_err(),
+            "motion must reject commands until fresh post-reset telemetry arrives"
+        );
+
+        // Feed fresh critical battery telemetry spanning > 5 s right up to `hub.mono_ms()` so
+        // safe shutdown fires attempt #1 (which returns Err -> arms retry), then verify retry #2!
+        let mut crit_hub = HubState::new(
+            "replay".to_owned(),
+            Instant::now() - Duration::from_secs(120),
+            None,
+            Some(dir.join("power_state.json")),
+            5, // 5 s sustained critical threshold
+            Some(gpio_file.clone()),
+            false,
+            None,
+            true,
+            Some(uart_tx),
+        );
+        crit_hub.on_safe_shutdown = hub.on_safe_shutdown.clone();
+        let now_crit = crit_hub.mono_ms();
+        for step in 0..=16u64 {
+            let t = now_crit.saturating_sub(8_000) + step * 500;
+            crit_hub.observe_event(StreamEvent::Telemetry {
+                mono_ms: t,
+                v_volts: 9.92,
+                pan_deg: Some(0.0),
+                tilt_deg: Some(0.0),
+                odl_cm: 0.0,
+                odr_cm: 0.0,
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                l_mps: 0.0,
+                r_mps: 0.0,
+                gz_raw: 0,
+                raw_esp32: None,
+            });
+        }
+        crit_hub.poll_platform_safety();
+        assert_eq!(
+            fired.lock().unwrap().len(),
+            1,
+            "first safe shutdown attempt must fire"
+        );
+        assert!(
+            crit_hub.power.snapshot().critical_shutdown_in_s.is_some(),
+            "failed poweroff must arm a bounded retry countdown instead of latching at 0"
+        );
+        // Advance hub clock across the 15 s retry backoff with periodic fresh critical telemetry
+        // (1 s cadence) so stale-telemetry guards remain satisfied -> attempt #2 succeeds!
+        for _ in 0..=(crate::power::SAFE_SHUTDOWN_RETRY_SECS + 1) {
+            crit_hub.started_at -= Duration::from_secs(1);
+            let t_tick = crit_hub.mono_ms();
+            crit_hub.observe_event(StreamEvent::Telemetry {
+                mono_ms: t_tick,
+                v_volts: 9.92,
+                pan_deg: Some(0.0),
+                tilt_deg: Some(0.0),
+                odl_cm: 0.0,
+                odr_cm: 0.0,
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                l_mps: 0.0,
+                r_mps: 0.0,
+                gz_raw: 0,
+                raw_esp32: None,
+            });
+            crit_hub.poll_platform_safety();
+        }
+        assert_eq!(
+            fired.lock().unwrap().len(),
+            2,
+            "safe shutdown must retry after backoff while critical conditions persist"
+        );
+        let mut uart_lines = Vec::new();
+        while let Ok(l) = uart_rx.try_recv() {
+            uart_lines.push(l);
+        }
+        assert!(
+            uart_lines.iter().any(|l| l == ESP32_ZERO_CMD),
+            "safe shutdown must send ESP32 zero-stop: {uart_lines:?}"
+        );
+        assert!(
+            uart_lines.iter().any(|l| l.contains("CRITICAL BATT")),
+            "safe shutdown must write urgent OLED alert: {uart_lines:?}"
+        );
+        assert!(dir.join("power_state.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
