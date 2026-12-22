@@ -80,10 +80,19 @@ const WAYPOINT_DECEL_DIST_M: f64 = 0.14;
 const WAYPOINT_PIVOT_ENTER_DEG: f64 = 78.0;
 const WAYPOINT_PIVOT_EXIT_DEG: f64 = 48.0;
 const WAYPOINT_MAX_OMEGA_RPS: f64 = 1.35;
-const WAYPOINT_OMEGA_ACCEL_RPS2: f64 = 2.0;
-/// Blended multi-waypoint transition & polyline lookahead radii.
-const PATH_BLEND_RADIUS_M: f64 = 0.095;
-const PATH_LOOKAHEAD_M: f64 = 0.22;
+const WAYPOINT_OMEGA_ACCEL_RPS2: f64 = 3.6;
+/// Blended multi-waypoint transition & adaptive polyline lookahead radii.
+const PATH_BLEND_RADIUS_M: f64 = 0.055;
+const PATH_LOOKAHEAD_MIN_M: f64 = 0.135;
+const PATH_LOOKAHEAD_MAX_M: f64 = 0.21;
+/// Look far enough along the polyline (`0.50 m`) to see upcoming lobe curvature across
+/// `~0.26 m` inflection/crossover segments so Mouse doesn't accelerate to 0.16 m/s right before Lobe 2.
+const PATH_CURVATURE_PREVIEW_M: f64 = 0.50;
+/// Sustainable rolling yaw-rate budget (`rad/s`) used to size corner speed from curvature preview.
+const PATH_CURVE_OMEGA_BUDGET_RPS: f64 = 0.62;
+/// Higher pivot-entry threshold for continuous multi-waypoint paths so brief carpet perturbations
+/// stay rolling rather than stalling into an in-place reverse pivot.
+const PATH_PIVOT_ENTER_DEG: f64 = 105.0;
 /// Effective track width during rolling curved arcs (feedforward prior for yaw-rate PI loop).
 const EFFECTIVE_ARC_TRACK_WIDTH_M: f64 = 0.28;
 /// Pi-local closed-loop yaw-rate PI controller gains (corrects carpet scrub & inner-wheel drag).
@@ -91,8 +100,8 @@ const EFFECTIVE_ARC_TRACK_WIDTH_M: f64 = 0.28;
 const YAW_RATE_KP_MPS_PER_RPS: f64 = 0.055;
 const YAW_RATE_KI_MPS_PER_RAD: f64 = 0.22;
 const YAW_RATE_INT_CLAMP_MPS: f64 = 0.12;
-/// Maximum slew rate of the differential steering component `(L - R)/2` (`0.035 m/s` per 50 ms tick).
-const YAW_RATE_DIFF_SLEW_MPS2: f64 = 0.70;
+/// Maximum slew rate of the differential steering component `(L - R)/2` (`0.050 m/s` per 50 ms tick).
+const YAW_RATE_DIFF_SLEW_MPS2: f64 = 1.00;
 /// Minimum inner-wheel velocity during forward rolling arcs so the ESP32 TB6612 driver stays
 /// out of active short-brake (`target == 0.0`) and never anchors one side on carpet.
 const INNER_WHEEL_ROLL_MIN_MPS: f64 = 0.025;
@@ -867,11 +876,12 @@ impl YawRateController {
         }
 
         let ff_diff = omega_target_rps * (EFFECTIVE_ARC_TRACK_WIDTH_M * 0.5);
-        // During forward rolling arcs, keep the inner wheel >= INNER_WHEEL_ROLL_MIN_MPS so the
-        // ESP32 motor driver neither flips direction pins into reverse PWM nor engages TB6612
-        // active short-brake (`0.000 m/s`), which otherwise anchors one side on carpet.
-        // True in-place pivots or extreme spins retain full counter-rotating differential range.
-        let forward_rolling_arc = v_mps > 0.04 && ff_diff.abs() <= v_mps * 1.15;
+        // During forward rolling arcs (including tight R=0.18 m figure-eight lobes at v=0.08 m/s),
+        // keep the inner wheel >= INNER_WHEEL_ROLL_MIN_MPS so the ESP32 motor driver neither flips
+        // direction pins into reverse PWM nor engages TB6612 active short-brake (`0.000 m/s`),
+        // which otherwise anchors one side on carpet and cuts turning rate in half.
+        // True in-place pivots (`v <= 0.04`) or extreme spot-spins retain counter-rotation.
+        let forward_rolling_arc = v_mps > 0.04 && ff_diff.abs() <= v_mps * 2.50;
         let inner_floor = if forward_rolling_arc {
             INNER_WHEEL_ROLL_MIN_MPS.min(v_mps * 0.5)
         } else {
@@ -2245,7 +2255,7 @@ fn advance_blended_path_index(
         let seg_y = wp.1 - prev.1;
         let seg_len = seg_x.hypot(seg_y).max(1e-4);
         let along = ((local_x_m - wp.0) * seg_x + (local_y_m - wp.1) * seg_y) / seg_len;
-        let passed = along >= -0.02 && dist_wp <= 0.16;
+        let passed = along >= -0.01 && dist_wp <= 0.12;
         if dist_wp <= PATH_BLEND_RADIUS_M || passed {
             *path_idx += 1;
         } else {
@@ -2254,25 +2264,81 @@ fn advance_blended_path_index(
     }
 }
 
+/// Peak discrete Menger curvature (`rad/m`) over the next `PATH_CURVATURE_PREVIEW_M` of polyline,
+/// used to shorten lookahead on tight lobes and preview upcoming corners before reaching them.
+fn path_upcoming_curvature(
+    waypoints: &[(f64, f64)],
+    path_idx: usize,
+    local_x_m: f64,
+    local_y_m: f64,
+) -> f64 {
+    if waypoints.len() < 2 {
+        return 0.0;
+    }
+    let start_idx = path_idx.min(waypoints.len() - 1);
+    let mut prev = if start_idx == 0 {
+        (0.0, 0.0)
+    } else {
+        waypoints[start_idx - 1]
+    };
+    let mut cur = waypoints[start_idx];
+    let mut dist_ahead = (cur.0 - local_x_m).hypot(cur.1 - local_y_m);
+    let mut max_kappa = 0.0_f64;
+
+    for next in &waypoints[start_idx + 1..] {
+        let ux = cur.0 - prev.0;
+        let uy = cur.1 - prev.1;
+        let vx = next.0 - cur.0;
+        let vy = next.1 - cur.1;
+        let wx = next.0 - prev.0;
+        let wy = next.1 - prev.1;
+        let lu = ux.hypot(uy);
+        let lv = vx.hypot(vy);
+        let lw = wx.hypot(wy);
+        if lu > 1e-3 && lv > 1e-3 && lw > 1e-3 {
+            let cross = (ux * vy - uy * vx).abs();
+            let kappa = (2.0 * cross) / (lu * lv * lw);
+            max_kappa = max_kappa.max(kappa);
+        }
+        if dist_ahead >= PATH_CURVATURE_PREVIEW_M {
+            break;
+        }
+        dist_ahead += lv;
+        prev = cur;
+        cur = *next;
+    }
+    max_kappa.min(12.0)
+}
+
+/// Multi-segment polyline lookahead point `lookahead_m` ahead along `waypoints[path_idx..]`.
 fn path_lookahead_point(
     waypoints: &[(f64, f64)],
     path_idx: usize,
     local_x_m: f64,
     local_y_m: f64,
+    lookahead_m: f64,
 ) -> (f64, f64) {
-    let cur = waypoints[path_idx.min(waypoints.len() - 1)];
+    let mut idx = path_idx.min(waypoints.len() - 1);
+    let mut cur = waypoints[idx];
     let rem_cur = (cur.0 - local_x_m).hypot(cur.1 - local_y_m);
-    if path_idx + 1 < waypoints.len() && rem_cur < PATH_LOOKAHEAD_M {
-        let next = waypoints[path_idx + 1];
+    if rem_cur >= lookahead_m || idx + 1 >= waypoints.len() {
+        return cur;
+    }
+    let mut extra = lookahead_m - rem_cur;
+    while idx + 1 < waypoints.len() {
+        let next = waypoints[idx + 1];
         let seg_x = next.0 - cur.0;
         let seg_y = next.1 - cur.1;
         let seg_len = seg_x.hypot(seg_y).max(1e-4);
-        let extra = (PATH_LOOKAHEAD_M - rem_cur).max(0.0);
-        let t = (extra / seg_len).clamp(0.0, 1.0);
-        (cur.0 + t * seg_x, cur.1 + t * seg_y)
-    } else {
-        cur
+        if extra <= seg_len {
+            let t = (extra / seg_len).clamp(0.0, 1.0);
+            return (cur.0 + t * seg_x, cur.1 + t * seg_y);
+        }
+        extra -= seg_len;
+        cur = next;
+        idx += 1;
     }
+    cur
 }
 
 fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
@@ -2370,7 +2436,17 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
         StepMove::Path { waypoints } => {
             advance_blended_path_index(waypoints, st.local_x_m, st.local_y_m, &mut st.path_idx);
             let final_leg = st.path_idx + 1 >= waypoints.len();
-            let (tx, ty) = path_lookahead_point(waypoints, st.path_idx, st.local_x_m, st.local_y_m);
+            let kappa_preview =
+                path_upcoming_curvature(waypoints, st.path_idx, st.local_x_m, st.local_y_m);
+            let lookahead_m = (PATH_LOOKAHEAD_MAX_M / (1.0 + 0.09 * kappa_preview))
+                .clamp(PATH_LOOKAHEAD_MIN_M, PATH_LOOKAHEAD_MAX_M);
+            let (tx, ty) = path_lookahead_point(
+                waypoints,
+                st.path_idx,
+                st.local_x_m,
+                st.local_y_m,
+                lookahead_m,
+            );
             let gx = tx - st.local_x_m;
             let gy = ty - st.local_y_m;
             let look_dist = gx.hypot(gy);
@@ -2380,8 +2456,7 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
                 if err_deg.abs() <= WAYPOINT_PIVOT_EXIT_DEG {
                     st.waypoint_aligning = false;
                 }
-            } else if err_deg.abs() > WAYPOINT_PIVOT_ENTER_DEG && look_dist > WAYPOINT_PASS_RADIUS_M
-            {
+            } else if err_deg.abs() > PATH_PIVOT_ENTER_DEG && look_dist > WAYPOINT_PASS_RADIUS_M {
                 st.waypoint_aligning = true;
             }
 
@@ -2397,21 +2472,31 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
                     ramp_toward(st.cur_pivot_mps, target_mag, MAX_PIVOT_ACCEL_MPS2 * dt_s);
                 (sign * st.cur_pivot_mps, -sign * st.cur_pivot_mps)
             } else {
-                let lookahead = look_dist.max(0.18);
+                let lookahead = look_dist.max(0.11);
                 let curvature = 2.0 * err_deg.to_radians().sin() / lookahead;
-                let align = err_deg.to_radians().cos().clamp(0.35, 1.0);
-                let curve_scale = 1.0 / (1.0 + 0.18 * curvature.abs());
+                // Curvature-preview speed budget: hold a steady sustainable speed around tight
+                // lobes and decelerate *before* entering upcoming curves out of straight crossings.
+                let kappa_eff = curvature.abs().max(kappa_preview);
+                let curve_v = if kappa_eff > 0.25 {
+                    (PATH_CURVE_OMEGA_BUDGET_RPS / kappa_eff)
+                        .clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS)
+                } else {
+                    WAYPOINT_CRUISE_MPS
+                };
+                // Only trim speed for heading error beyond normal pure-pursuit lead angle (~25°).
+                let excess_err_rad = (err_deg.abs() - 25.0).max(0.0).to_radians();
+                let align = excess_err_rad.cos().clamp(0.45, 1.0);
                 // Blend smoothly through intermediate waypoints without decelerating to zero;
                 // taper speed only when approaching the final goal.
                 let target_v = if final_leg {
                     let &(fx, fy) = waypoints.last().unwrap();
                     let rem_final = (fx - st.local_x_m).hypot(fy - st.local_y_m);
                     let decel = (rem_final / WAYPOINT_DECEL_DIST_M).clamp(0.0, 1.0);
-                    (WAYPOINT_MIN_MPS + (WAYPOINT_CRUISE_MPS - WAYPOINT_MIN_MPS) * decel)
-                        * align
-                        * curve_scale
+                    let goal_cap =
+                        WAYPOINT_MIN_MPS + (WAYPOINT_CRUISE_MPS - WAYPOINT_MIN_MPS) * decel;
+                    curve_v.min(goal_cap) * align
                 } else {
-                    WAYPOINT_CRUISE_MPS * align * curve_scale
+                    curve_v * align
                 };
                 let target_v = target_v.clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS);
                 st.cur_linear_mps = if target_v > st.cur_linear_mps {
@@ -2818,6 +2903,17 @@ mod tests {
             assert!(
                 l >= INNER_WHEEL_ROLL_MIN_MPS - 1e-6 && r > l && r <= MAX_WHEEL_MPS + 1e-6,
                 "left rolling arc should keep inner wheel above short-brake floor: L={l:.3} R={r:.3}"
+            );
+        }
+
+        // Tight R=0.18 m rolling lobe at low forward speed (`v=0.08`, `omega=±0.95`) must ALSO
+        // stay on the rolling inner-wheel floor instead of snapping into reverse PWM.
+        let mut tight_ctrl = YawRateController::default();
+        for _ in 0..20 {
+            let (l, r) = tight_ctrl.compute(0.08, 0.95, 0.35, 0.05);
+            assert!(
+                r >= INNER_WHEEL_ROLL_MIN_MPS - 1e-6 && l > r && l <= MAX_WHEEL_MPS + 1e-6,
+                "tight forward lobe must keep inner wheel rolling: L={l:.3} R={r:.3}"
             );
         }
 
@@ -3368,5 +3464,194 @@ mod tests {
             closure_err_m <= 0.045,
             "real ground pose should return within 4.5 cm of start despite 20% carpet scrub (err={closure_err_m:.3} m)"
         );
+    }
+
+    #[test]
+    fn figure_eight_inset_completes_both_lobes_and_settles_on_completion_or_abort() {
+        // Exact 12-waypoint B (`inset-nominal`) figure-eight course (two 18 cm lobes: CW front-right,
+        // crossing through origin (0, 0) at waypoint 6, then CCW rear-left finishing at (0, 0)).
+        let inset_nominal: Vec<(f64, f64)> = vec![
+            (0.262, 0.020),
+            (0.358, 0.152),
+            (0.307, 0.307),
+            (0.152, 0.358),
+            (0.020, 0.262),
+            (0.000, 0.000),
+            (-0.020, -0.262),
+            (-0.152, -0.358),
+            (-0.307, -0.307),
+            (-0.358, -0.152),
+            (-0.262, -0.020),
+            (0.000, 0.000),
+        ];
+        let inset_mirror: Vec<(f64, f64)> = inset_nominal.iter().map(|&(x, y)| (x, -y)).collect();
+
+        // Verify curvature preview sees Lobe 2's curvature across the 0.262 m collinear crossover leg.
+        let cross_preview_kappa = path_upcoming_curvature(&inset_nominal, 5, 0.01, 0.12);
+        assert!(
+            cross_preview_kappa > 3.5,
+            "curvature preview must see upcoming Lobe 2 curve across the crossover (got {cross_preview_kappa:.2} rad/m)"
+        );
+
+        for (label, wps) in [
+            ("inset-nominal", inset_nominal.clone()),
+            ("inset-mirror", inset_mirror),
+        ] {
+            let mv = StepMove::path(wps).expect("12-waypoint figure eight must parse cleanly");
+            let mut sup = MotionSupervisor::new(true);
+            let clear = synth_ld19_rev(1500);
+            let _ = sup.observe_lidar(200, &clear);
+            let _ = sup.observe_telemetry(tel(200, 11.80, 0.0, 0.0, 0, 0, 0));
+            let _ = sup.start_step(210, mv).expect("figure eight starts");
+
+            let (mut el, mut er) = (0.0_f64, 0.0_f64);
+            let mut max_path_idx = 0usize;
+            let mut saw_cw_turn = false;
+            let mut saw_ccw_turn = false;
+            let mut pivot_ticks = 0usize;
+            let mut min_wheel_cmd = f64::INFINITY;
+            let mut min_crossing_m = f64::INFINITY;
+            let mut saw_zero_cmd_on_finish = false;
+            let mut finished = None;
+
+            for step_i in 1..=560_u64 {
+                let t = 210 + step_i * 50;
+                if step_i.is_multiple_of(2) {
+                    let _ = sup.observe_lidar(t, &clear);
+                }
+                let (l_mps, r_mps) = (sup.cmd_left_mps, sup.cmd_right_mps);
+                if let Mode::Step(st) = &sup.mode
+                    && matches!(st.phase, StepPhase::Driving)
+                {
+                    max_path_idx = max_path_idx.max(st.path_idx);
+                    if st.waypoint_aligning {
+                        pivot_ticks += 1;
+                    }
+                    if step_i > 1 {
+                        min_wheel_cmd = min_wheel_cmd.min(l_mps.min(r_mps));
+                    }
+                    if st.path_idx == 5 || st.path_idx == 6 {
+                        min_crossing_m = min_crossing_m.min(st.local_x_m.hypot(st.local_y_m));
+                    }
+                }
+                el += (l_mps * 0.05 * 100.0) / CM_PER_TICK;
+                er += (r_mps * 0.05 * 100.0) / CM_PER_TICK;
+                let omega_dps = ((l_mps - r_mps) / EFFECTIVE_ARC_TRACK_WIDTH_M).to_degrees();
+                if omega_dps > 15.0 {
+                    saw_cw_turn = true;
+                }
+                if omega_dps < -15.0 {
+                    saw_ccw_turn = true;
+                }
+                let gz = (omega_dps * GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+                let tel_out = sup.observe_telemetry(tel(
+                    t,
+                    11.80,
+                    l_mps,
+                    r_mps,
+                    el.round() as i64,
+                    er.round() as i64,
+                    gz,
+                ));
+                if tel_out.uart_lines.iter().any(|l| l == ESP32_ZERO_CMD) {
+                    saw_zero_cmd_on_finish = true;
+                }
+                let done = tel_out.completed_step.or_else(|| {
+                    let tick_out = sup.tick(t);
+                    if tick_out.uart_lines.iter().any(|l| l == ESP32_ZERO_CMD) {
+                        saw_zero_cmd_on_finish = true;
+                    }
+                    tick_out.completed_step
+                });
+                if let Some(done) = done {
+                    finished = Some(done);
+                    break;
+                }
+            }
+
+            let done = finished.unwrap_or_else(|| panic!("{label} should complete and settle"));
+            assert_eq!(done.stop_reason, StopReason::TargetReached, "{label}");
+            assert!(done.settled_at_rest, "{label} must settle at rest");
+            assert!(
+                done.duration_ms <= 23_000,
+                "{label} should finish with >= 3 s margin inside 26 s budget (got {} ms)",
+                done.duration_ms
+            );
+            assert_eq!(
+                max_path_idx, 11,
+                "{label} must advance through waypoint 6 and finish on waypoint 12 (max_idx={max_path_idx})"
+            );
+            assert!(
+                saw_cw_turn && saw_ccw_turn,
+                "{label} must exercise both CW and CCW lobes"
+            );
+            assert_eq!(pivot_ticks, 0, "{label} must not enter in-place pivot");
+            assert!(
+                min_wheel_cmd >= INNER_WHEEL_ROLL_MIN_MPS - 1e-6,
+                "{label} must maintain rolling inner wheel >= {INNER_WHEEL_ROLL_MIN_MPS} m/s (got {min_wheel_cmd:.3})"
+            );
+            assert!(
+                min_crossing_m <= 0.030,
+                "{label} middle pass should cross within 3.0 cm of origin (got {:.2} cm)",
+                min_crossing_m * 100.0
+            );
+            assert!(
+                saw_zero_cmd_on_finish,
+                "{label} must emit ESP32_ZERO_CMD on stop"
+            );
+            assert_eq!((sup.cmd_left_mps, sup.cmd_right_mps), (0.0, 0.0));
+        }
+
+        // Verify mid-figure-eight operator abort immediately zeroes commands and achieves verified rest.
+        let mv = StepMove::path(inset_nominal).unwrap();
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1500);
+        let _ = sup.observe_lidar(200, &clear);
+        let _ = sup.observe_telemetry(tel(200, 11.80, 0.0, 0.0, 0, 0, 0));
+        let _ = sup.start_step(210, mv).unwrap();
+        let (mut el, mut er) = (0.0_f64, 0.0_f64);
+        for step_i in 1..=20_u64 {
+            let t = 210 + step_i * 50;
+            if step_i % 2 == 0 {
+                let _ = sup.observe_lidar(t, &clear);
+            }
+            let (l, r) = (sup.cmd_left_mps, sup.cmd_right_mps);
+            el += (l * 0.05 * 100.0) / CM_PER_TICK;
+            er += (r * 0.05 * 100.0) / CM_PER_TICK;
+            let _ =
+                sup.observe_telemetry(tel(t, 11.80, l, r, el.round() as i64, er.round() as i64, 0));
+            let _ = sup.tick(t);
+        }
+        assert!(
+            matches!(sup.mode, Mode::Step(_)),
+            "path must still be actively driving before operator abort"
+        );
+        let abort_t = 210 + 21 * 50;
+        let stop_out = sup.stop(abort_t, StopReason::OperatorStop);
+        assert!(stop_out.uart_lines.iter().any(|l| l == ESP32_ZERO_CMD));
+        assert_eq!((sup.cmd_left_mps, sup.cmd_right_mps), (0.0, 0.0));
+        let mut aborted = None;
+        for settle_i in 1..=10_u64 {
+            let t = abort_t + settle_i * 50;
+            if let Some(done) = sup
+                .observe_telemetry(tel(
+                    t,
+                    11.80,
+                    0.0,
+                    0.0,
+                    el.round() as i64,
+                    er.round() as i64,
+                    0,
+                ))
+                .completed_step
+                .or_else(|| sup.tick(t).completed_step)
+            {
+                aborted = Some(done);
+                break;
+            }
+        }
+        let aborted = aborted.expect("mid-path abort must settle at verified rest");
+        assert_eq!(aborted.stop_reason, StopReason::OperatorStop);
+        assert!(aborted.settled_at_rest);
     }
 }
