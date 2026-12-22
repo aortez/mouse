@@ -27,6 +27,7 @@ use mouse_sim::{
 use moused::session::SessionRecord;
 use serde_json::json;
 
+pub use crate::inspector::{InspectorCard, InspectorColumn, InspectorLayout};
 use crate::live::{LiveRoverState, LiveStatus, next_step_spec_for_candidate};
 use crate::log::Logger;
 use crate::motion_lab::MotionLabState;
@@ -61,6 +62,9 @@ pub struct DesktopConfig {
     /// Estimated sensor calibration used when interpreting scans and building belief maps.
     pub mount: Mount,
     pub screenshot_path: Option<PathBuf>,
+    /// Optional JSON file path used to load and persist inspector card layout.
+    /// Defaults to `None` so headless tests and screenshots stay hermetic.
+    pub layout_path: Option<PathBuf>,
     pub logger: Logger,
 }
 
@@ -83,6 +87,7 @@ impl Default for DesktopConfig {
             physical_mount: Mount::mouse(),
             mount: Mount::mouse(),
             screenshot_path: None,
+            layout_path: None,
             logger: Logger::noop(),
         }
     }
@@ -101,19 +106,12 @@ struct CandidatesKey {
     pose_deg_cdeg: i64,
 }
 
-/// Logical inspector cards that can be arranged across the workbench inspector columns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum InspectorCard {
-    RoverStatus,
-    LiveCamera,
-    VlmAdvisor,
-    PiLandmarks,
-    Viewpoints,
-    MapMetrics,
-    PolarBrain,
-    BeliefHistory,
-    Layers,
-    Calibration,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardAction {
+    ToggleFold(InspectorCard),
+    MoveUp(InspectorCard),
+    MoveDown(InspectorCard),
+    MoveColumn(InspectorCard),
 }
 
 #[derive(Clone)]
@@ -163,9 +161,8 @@ pub struct MouseApp {
     show_trail: bool,
     show_landmarks: bool,
 
-    secondary_column_open: bool,
-    primary_cards: Vec<InspectorCard>,
-    secondary_cards: Vec<InspectorCard>,
+    inspector_layout: InspectorLayout,
+    layout_path: Option<PathBuf>,
 
     policy: ExplorePolicy,
     selected_candidate: usize,
@@ -262,6 +259,12 @@ impl MouseApp {
             }),
         );
 
+        let inspector_layout = config
+            .layout_path
+            .as_deref()
+            .and_then(InspectorLayout::load_from_file)
+            .unwrap_or_default();
+
         let mut app = Self {
             mode,
             mount: config.mount,
@@ -286,21 +289,8 @@ impl MouseApp {
             show_truth: true,
             show_trail: true,
             show_landmarks: true,
-            secondary_column_open: true,
-            primary_cards: vec![
-                InspectorCard::RoverStatus,
-                InspectorCard::LiveCamera,
-                InspectorCard::VlmAdvisor,
-                InspectorCard::Viewpoints,
-            ],
-            secondary_cards: vec![
-                InspectorCard::MapMetrics,
-                InspectorCard::PiLandmarks,
-                InspectorCard::PolarBrain,
-                InspectorCard::BeliefHistory,
-                InspectorCard::Layers,
-                InspectorCard::Calibration,
-            ],
+            inspector_layout,
+            layout_path: config.layout_path,
             policy: ExplorePolicy::Geometry,
             selected_candidate: 0,
             cached_candidates: Vec::new(),
@@ -327,15 +317,37 @@ impl MouseApp {
     }
 
     pub fn secondary_column_open(&self) -> bool {
-        self.secondary_column_open
+        self.inspector_layout.secondary_column_open
     }
 
     pub fn primary_cards(&self) -> &[InspectorCard] {
-        &self.primary_cards
+        &self.inspector_layout.primary_cards
     }
 
     pub fn secondary_cards(&self) -> &[InspectorCard] {
-        &self.secondary_cards
+        &self.inspector_layout.secondary_cards
+    }
+
+    pub fn inspector_layout(&self) -> &InspectorLayout {
+        &self.inspector_layout
+    }
+
+    pub fn is_card_collapsed(&self, card: InspectorCard) -> bool {
+        self.inspector_layout.is_collapsed(card)
+    }
+
+    fn persist_inspector_layout(&self, action: &str) {
+        self.logger.record(
+            "inspector_layout_change",
+            json!({
+                "action": action,
+                "secondary_column_open": self.inspector_layout.secondary_column_open,
+                "collapsed_count": self.inspector_layout.collapsed_cards.len(),
+            }),
+        );
+        if let Some(path) = &self.layout_path {
+            let _ = self.inspector_layout.save_to_file(path);
+        }
     }
 
     pub fn current_step(&self) -> usize {
@@ -774,28 +786,47 @@ impl MouseApp {
                                 .color(Color32::from_rgb(105, 227, 206))
                                 .strong(),
                         );
-                        if !self.secondary_column_open {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .small_button("<< Map & Analytics")
-                                    .on_hover_text("Expand the second inspector column")
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !self.inspector_layout.secondary_column_open
+                                && ui
+                                    .small_button("<< Map")
+                                    .on_hover_text("Expand the Map & Analytics inspector column")
                                     .clicked()
-                                {
-                                    self.secondary_column_open = true;
-                                }
-                            });
-                        }
+                            {
+                                self.inspector_layout.secondary_column_open = true;
+                                self.persist_inspector_layout("expand_secondary");
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.inspector_layout.is_default(),
+                                    egui::Button::new(RichText::new("Reset layout").size(11.0))
+                                        .small(),
+                                )
+                                .on_hover_text(
+                                    "Restore default inspector columns, card order, and fold states",
+                                )
+                                .clicked()
+                            {
+                                self.inspector_layout.reset();
+                                self.persist_inspector_layout("reset");
+                            }
+                        });
                     });
                     ui.add_space(6.0);
-                    let cards = self.primary_cards.clone();
+                    let cards = self.inspector_layout.primary_cards.clone();
                     egui::ScrollArea::vertical()
                         .id_salt("inspector_primary_scroll")
                         .show(ui, |ui| {
-                            self.render_inspector_column(ui, &cards, &snap);
+                            self.render_inspector_column(
+                                ui,
+                                InspectorColumn::Primary,
+                                &cards,
+                                &snap,
+                            );
                         });
                 });
 
-            if self.secondary_column_open {
+            if self.inspector_layout.secondary_column_open {
                 egui::Panel::right("inspector_secondary")
                     .resizable(true)
                     .default_size(315.0)
@@ -822,16 +853,22 @@ impl MouseApp {
                                     )
                                     .clicked()
                                 {
-                                    self.secondary_column_open = false;
+                                    self.inspector_layout.secondary_column_open = false;
+                                    self.persist_inspector_layout("collapse_secondary");
                                 }
                             });
                         });
                         ui.add_space(6.0);
-                        let cards = self.secondary_cards.clone();
+                        let cards = self.inspector_layout.secondary_cards.clone();
                         egui::ScrollArea::vertical()
                             .id_salt("inspector_secondary_scroll")
                             .show(ui, |ui| {
-                                self.render_inspector_column(ui, &cards, &snap);
+                                self.render_inspector_column(
+                                    ui,
+                                    InspectorColumn::Secondary,
+                                    &cards,
+                                    &snap,
+                                );
                             });
                     });
             } else {
@@ -853,7 +890,8 @@ impl MouseApp {
                                 .on_hover_text("Expand Map & Analytics column")
                                 .clicked()
                             {
-                                self.secondary_column_open = true;
+                                self.inspector_layout.secondary_column_open = true;
+                                self.persist_inspector_layout("expand_secondary");
                             }
                         });
                     });
@@ -942,11 +980,13 @@ impl MouseApp {
                         self.pan_px = Vec2::ZERO;
                     }
                     if ui
-                        .selectable_label(self.secondary_column_open, "2nd Column")
+                        .selectable_label(self.inspector_layout.secondary_column_open, "2nd Column")
                         .on_hover_text("Show or collapse the Map & Analytics inspector column")
                         .clicked()
                     {
-                        self.secondary_column_open = !self.secondary_column_open;
+                        self.inspector_layout.secondary_column_open =
+                            !self.inspector_layout.secondary_column_open;
+                        self.persist_inspector_layout("toggle_secondary");
                     }
                 }
             });
@@ -1671,10 +1711,13 @@ impl MouseApp {
     fn render_inspector_column(
         &mut self,
         ui: &mut Ui,
+        col: InspectorColumn,
         cards: &[InspectorCard],
         snap: &InspectorSnapshot,
     ) {
         let mut rendered_any = false;
+        let mut pending_action: Option<CardAction> = None;
+
         for &card in cards {
             if !self.card_is_visible(card) {
                 continue;
@@ -1683,11 +1726,210 @@ impl MouseApp {
                 ui.add_space(8.0);
             }
             rendered_any = true;
+            let collapsed = self.inspector_layout.is_collapsed(card);
             inspector_card_frame().show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                self.render_inspector_card(ui, card, snap);
+                ui.push_id(card, |ui| {
+                    if let Some(act) = self.render_card_header(ui, card, col) {
+                        pending_action = Some(act);
+                    }
+                    if !collapsed {
+                        ui.add_space(4.0);
+                        self.render_inspector_card(ui, card, snap);
+                    }
+                });
             });
         }
+
+        if !rendered_any {
+            ui.label(
+                RichText::new(
+                    "No visible cards in this column. Use << / >> on a card header to move it here.",
+                )
+                .size(11.5)
+                .color(Color32::from_rgb(122, 140, 156)),
+            );
+        }
+
+        if let Some(act) = pending_action {
+            match act {
+                CardAction::ToggleFold(card) => {
+                    let now_collapsed = self.inspector_layout.toggle_collapsed(card);
+                    self.persist_inspector_layout(if now_collapsed {
+                        "fold_card"
+                    } else {
+                        "unfold_card"
+                    });
+                }
+                CardAction::MoveUp(card) => {
+                    let vis: Vec<(InspectorCard, bool)> = InspectorCard::ALL
+                        .iter()
+                        .map(|&c| (c, self.card_is_visible(c)))
+                        .collect();
+                    if self
+                        .inspector_layout
+                        .move_up(card, |c| vis.iter().any(|&(k, v)| k == c && v))
+                    {
+                        self.persist_inspector_layout("move_card_up");
+                    }
+                }
+                CardAction::MoveDown(card) => {
+                    let vis: Vec<(InspectorCard, bool)> = InspectorCard::ALL
+                        .iter()
+                        .map(|&c| (c, self.card_is_visible(c)))
+                        .collect();
+                    if self
+                        .inspector_layout
+                        .move_down(card, |c| vis.iter().any(|&(k, v)| k == c && v))
+                    {
+                        self.persist_inspector_layout("move_card_down");
+                    }
+                }
+                CardAction::MoveColumn(card) => {
+                    if self.inspector_layout.move_to_other_column(card) {
+                        self.persist_inspector_layout("move_card_column");
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_card_header(
+        &self,
+        ui: &mut Ui,
+        card: InspectorCard,
+        col: InspectorColumn,
+    ) -> Option<CardAction> {
+        let collapsed = self.inspector_layout.is_collapsed(card);
+        let title = card.title();
+        let can_up = self
+            .inspector_layout
+            .can_move_up(card, |c| self.card_is_visible(c));
+        let can_down = self
+            .inspector_layout
+            .can_move_down(card, |c| self.card_is_visible(c));
+        let move_glyph = match col {
+            InspectorColumn::Primary => "<<",
+            InspectorColumn::Secondary => ">>",
+        };
+        let move_hint = format!("Move {title} to {}", col.opposite().label());
+        let fold_glyph = if collapsed { ">" } else { "v" };
+        let fold_hint = if collapsed {
+            format!("Expand {title}")
+        } else {
+            format!("Collapse {title}")
+        };
+        let up_hint = format!("Move {title} up");
+        let down_hint = format!("Move {title} down");
+
+        let header_btn = |glyph: &str, color: Color32, min_w: f32| {
+            egui::Button::new(
+                RichText::new(glyph)
+                    .font(FontId::monospace(10.5))
+                    .color(color),
+            )
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .min_size(vec2(min_w, 18.0))
+        };
+
+        let (left_action, right_action) = egui::Sides::new().shrink_left().spacing(4.0).show(
+            ui,
+            |ui| {
+                let mut left = None;
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let fold_resp = ui
+                    .add(header_btn(
+                        fold_glyph,
+                        Color32::from_rgb(105, 227, 206),
+                        16.0,
+                    ))
+                    .on_hover_text(&fold_hint);
+                fold_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &fold_hint)
+                });
+                if fold_resp.clicked() {
+                    left = Some(CardAction::ToggleFold(card));
+                }
+
+                let title_color = if card == InspectorCard::PiLandmarks {
+                    Color32::from_rgb(255, 206, 92)
+                } else if collapsed {
+                    Color32::from_rgb(156, 176, 194)
+                } else {
+                    Color32::from_rgb(220, 234, 245)
+                };
+                let title_resp = ui.add(
+                    egui::Label::new(RichText::new(title).size(12.5).strong().color(title_color))
+                        .truncate()
+                        .sense(Sense::click()),
+                );
+                if title_resp.clicked() {
+                    left = Some(CardAction::ToggleFold(card));
+                }
+                if card == InspectorCard::PiLandmarks {
+                    ui.label(
+                        RichText::new(format!("({})", self.live.landmarks.len()))
+                            .font(FontId::monospace(10.5))
+                            .color(Color32::from_rgb(255, 206, 92)),
+                    );
+                } else if card == InspectorCard::VlmAdvisor && self.live.vlm_busy {
+                    ui.spinner();
+                }
+                left
+            },
+            |ui| {
+                // `egui::Sides` lays out the right closure right-to-left, so adding
+                // move -> down -> up renders visually left-to-right as `^ v <<` / `^ v >>`.
+                let mut right = None;
+                ui.spacing_mut().item_spacing.x = 1.0;
+                let muted = Color32::from_rgb(138, 160, 178);
+                let dim = Color32::from_rgb(66, 84, 98);
+
+                let move_resp = ui
+                    .add(header_btn(
+                        move_glyph,
+                        Color32::from_rgb(105, 227, 206),
+                        22.0,
+                    ))
+                    .on_hover_text(&move_hint);
+                move_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &move_hint)
+                });
+                if move_resp.clicked() {
+                    right = Some(CardAction::MoveColumn(card));
+                }
+
+                let down_resp = ui
+                    .add_enabled(
+                        can_down,
+                        header_btn("v", if can_down { muted } else { dim }, 16.0),
+                    )
+                    .on_hover_text(&down_hint);
+                down_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, can_down, &down_hint)
+                });
+                if down_resp.clicked() {
+                    right = Some(CardAction::MoveDown(card));
+                }
+
+                let up_resp = ui
+                    .add_enabled(
+                        can_up,
+                        header_btn("^", if can_up { muted } else { dim }, 16.0),
+                    )
+                    .on_hover_text(&up_hint);
+                up_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, can_up, &up_hint)
+                });
+                if up_resp.clicked() {
+                    right = Some(CardAction::MoveUp(card));
+                }
+                right
+            },
+        );
+
+        right_action.or(left_action)
     }
 
     fn render_inspector_card(
@@ -1898,7 +2140,7 @@ impl MouseApp {
 
     fn render_card_live_camera(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.live.camera_enabled, "Live Camera");
+            ui.checkbox(&mut self.live.camera_enabled, "Stream video");
             if self.live.camera_enabled && self.live.camera_fps > 0.1 {
                 ui.label(
                     RichText::new(format!("{:.1} fps", self.live.camera_fps))
@@ -1947,17 +2189,6 @@ impl MouseApp {
     }
 
     fn render_card_vlm_advisor(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("VLM Vision Advisor")
-                    .size(12.5_f32)
-                    .strong()
-                    .color(Color32::from_rgb(206, 224, 238)),
-            );
-            if self.live.vlm_busy {
-                ui.spinner();
-            }
-        });
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.live.vlm_url)
@@ -2130,12 +2361,6 @@ impl MouseApp {
     }
 
     fn render_card_pi_landmarks(&self, ui: &mut Ui) {
-        ui.label(
-            RichText::new(format!("Pi Landmarks ({})", self.live.landmarks.len()))
-                .size(12.5)
-                .strong()
-                .color(Color32::from_rgb(255, 206, 92)),
-        );
         for lm in &self.live.landmarks {
             let (brg, range) = self.live.landmark_relative_polar(lm);
             let (badge, col) = if lm.low_obstacle {
@@ -2171,8 +2396,6 @@ impl MouseApp {
         let known_pct = 100.0 * (snap.metrics.counts.free + snap.metrics.counts.occupied) as f64
             / snap.total_cells.max(1) as f64;
 
-        ui.label(RichText::new("Map metrics").size(13.5).strong());
-        ui.add_space(4.0);
         ui.columns(2, |cols| {
             metric_card(
                 &mut cols[0],
@@ -2221,11 +2444,6 @@ impl MouseApp {
     }
 
     fn render_card_viewpoints(&mut self, ui: &mut Ui) {
-        ui.label(
-            RichText::new("Next-best viewpoints (A / B / C)")
-                .size(13.5)
-                .strong(),
-        );
         let cand_out = render_candidates_panel(
             ui,
             &self.cached_candidates,
@@ -2248,11 +2466,6 @@ impl MouseApp {
     }
 
     fn render_card_polar_brain(&self, ui: &mut Ui, snap: &InspectorSnapshot) {
-        ui.label(
-            RichText::new("Ego-centric polar brain input")
-                .size(13.5)
-                .strong(),
-        );
         if self.mode == WorkbenchMode::Playground {
             let ctrl = self.runtime.snapshot().controller;
             let desc = match ctrl {
@@ -2290,16 +2503,10 @@ impl MouseApp {
     }
 
     fn render_card_belief_history(&self, ui: &mut Ui) {
-        ui.label(
-            RichText::new("Belief evolution over time")
-                .size(13.5)
-                .strong(),
-        );
         self.render_history_chart(ui);
     }
 
     fn render_card_layers(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Layers").size(13.5).strong());
         ui.checkbox(&mut self.show_candidates, "Candidate viewpoints (A/B/C)");
         ui.checkbox(&mut self.show_changes, "Highlight recent & cleared changes");
         ui.checkbox(&mut self.show_frontiers, "Frontier cells (amber)");
@@ -2322,11 +2529,6 @@ impl MouseApp {
     }
 
     fn render_card_calibration(&mut self, ui: &mut Ui) {
-        ui.label(
-            RichText::new("Sensor mount calibration")
-                .size(13.5)
-                .strong(),
-        );
         let mut cal_changed = false;
         if ui
             .checkbox(&mut self.mask_enabled, "Mask rear gimbal [66°, 148°)")
