@@ -2,9 +2,11 @@
 
 pub mod comparison;
 pub mod frontier;
+pub mod landmarks;
 pub mod ld19;
 pub mod learned_nav;
 mod learned_nav_weights;
+pub mod map_render;
 pub mod occupancy;
 pub mod one_more_scan;
 pub mod patrol;

@@ -9,3 +9,7 @@ publish = false
 
 [dependencies]
 rapier2d.workspace = true
+ab_glyph = "0.2.33"
+epaint_default_fonts = "0.34.3"
+serde = { version = "1", features = ["derive"] }
+tiny-skia = "0.11.4"
