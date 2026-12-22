@@ -10,7 +10,10 @@ pub mod client;
 
 use std::fmt::Write as _;
 
-use mouse_sim::{comparison::bearing_deg, frontier::CandidateView, occupancy::Pose};
+use mouse_sim::{
+    comparison::bearing_deg, frontier::CandidateView, landmarks::SpatialMap, map_render,
+    occupancy::Pose,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -157,6 +160,46 @@ pub fn base64_encode(bytes: &[u8]) -> String {
         _ => {}
     }
     out
+}
+
+/// Add the same frozen rover-up map used to describe the available camera viewpoints.
+/// Callers using a scan counter instead of the occupancy epoch must stamp both
+/// snapshots with that counter when they freeze the observation.
+pub fn build_chat_completion_payload_with_map(
+    model: &str,
+    req: &VlmAdvisorRequest,
+    map: &SpatialMap,
+) -> Result<Value, String> {
+    if map.revision != req.map_revision
+        || map.pose != req.pose.into()
+        || map.viewpoints.len() != req.candidates.len()
+        || !map.viewpoints.iter().zip(&req.candidates).all(|(v, c)| {
+            let (f, r) = map.pose.local(v.pose.position);
+            let angle = if f.hypot(r) > 0.05 {
+                r.atan2(f).to_degrees()
+            } else {
+                bearing_deg(v.pose.heading_deg, map.pose.heading_deg)
+            };
+            let distance: f64 = v.path.windows(2).map(|w| w[0].distance(w[1])).sum();
+            v.id == c.id
+                && bearing_deg(angle, c.rel_bearing_deg).abs() <= 0.1
+                && (distance - c.travel_m).abs() <= 0.01
+        })
+    {
+        return Err(
+            "map and advisor must describe the same revision, pose and candidate routes".into(),
+        );
+    }
+    let image = base64_encode(&map_render::render_png(map)?);
+    let mut payload = build_chat_completion_payload(model, req);
+    let parts = payload["messages"][1]["content"]
+        .as_array_mut()
+        .expect("user parts");
+    parts.push(json!({"type":"text","text":"Local map, rover forward up. White is LiDAR free, dark is occupied, blue-gray is unknown. The amber cone gives camera direction. Red pins mark keep-outs that LiDAR can miss. Avoid routes crossing them. Labels are observations only."}));
+    parts.push(
+        json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{image}")}}),
+    );
+    Ok(payload)
 }
 
 /// Build an OpenAI-compatible `/v1/chat/completions` multimodal JSON request body.
@@ -502,6 +545,50 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn frozen_map_appends_png_and_rejects_a_stale_revision_or_wrong_label() {
+        use mouse_sim::{
+            frontier::{ExplorePolicy, recommend_views},
+            occupancy::{Mount, OccupancyGrid},
+            patrol::DynamicRoom,
+        };
+        let mut grid = OccupancyGrid::centered(2.5, 0.05);
+        let pose = Pose::default();
+        let mount = Mount::mouse();
+        grid.integrate_scan(
+            pose,
+            &mount,
+            &DynamicRoom::default().simulate_scan(pose, &mount),
+        );
+        let views = recommend_views(&grid, pose, &mount, ExplorePolicy::Geometry);
+        assert!(!views.is_empty());
+        let mut map = map_render::snapshot(&grid, pose, 0., 68., &[], &views, &[]);
+        let req = VlmAdvisorRequest {
+            pose,
+            map_revision: map.revision,
+            mission: "explore".into(),
+            forward_clearance_m: None,
+            vitals: None,
+            candidates: views
+                .iter()
+                .map(|v| VlmCandidateSummary::from_candidate(pose, v, grid.cell_m()))
+                .collect(),
+            frames: vec![],
+        };
+        let payload = build_chat_completion_payload_with_map("vision", &req, &map).unwrap();
+        assert!(
+            payload["messages"][1]["content"][2]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,iVBOR")
+        );
+        map.revision += 1;
+        assert!(build_chat_completion_payload_with_map("vision", &req, &map).is_err());
+        map.revision -= 1;
+        map.viewpoints[0].id = "Z".into();
+        assert!(build_chat_completion_payload_with_map("vision", &req, &map).is_err());
     }
 
     #[test]

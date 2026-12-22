@@ -7,6 +7,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use mouse_sim::landmarks::SpatialMap;
 use serde_json::{Value, json};
 
 use crate::{
@@ -265,6 +266,23 @@ pub fn request_advice(
     endpoint: &VlmEndpoint,
     req: &VlmAdvisorRequest,
 ) -> Result<VlmDecision, String> {
+    request_inner(endpoint, req, None)
+}
+
+/// Pair camera frames with an annotated snapshot frozen at the same map revision.
+pub fn request_advice_with_map(
+    endpoint: &VlmEndpoint,
+    req: &VlmAdvisorRequest,
+    map: &SpatialMap,
+) -> Result<VlmDecision, String> {
+    request_inner(endpoint, req, Some(map))
+}
+
+fn request_inner(
+    endpoint: &VlmEndpoint,
+    req: &VlmAdvisorRequest,
+    map: Option<&SpatialMap>,
+) -> Result<VlmDecision, String> {
     if req.frames.is_empty() {
         return Err("at least one camera frame is required for VLM advice".to_owned());
     }
@@ -282,7 +300,10 @@ pub fn request_advice(
     };
     let url = parse_http_url(&endpoint.base_url)?;
     let path = join_api_path(&url.base_path, "/v1/chat/completions");
-    let payload = build_chat_completion_payload(&model, req);
+    let payload = match map {
+        Some(map) => crate::build_chat_completion_payload_with_map(&model, req, map)?,
+        None => build_chat_completion_payload(&model, req),
+    };
     let body_bytes = serde_json::to_vec(&payload).map_err(|e| format!("serialize payload: {e}"))?;
 
     let sid = endpoint
@@ -512,27 +533,36 @@ pub fn post_rover_chat(
     Ok(())
 }
 
-fn post_rover_gimbal(rover_http: &str, body: Value) -> Result<(), String> {
-    let url = parse_http_url(rover_http)?;
-    let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
-    let resp = http_exchange(
-        &url.host_port,
-        &url.host_header,
-        "POST",
-        "/gimbal",
-        None,
-        None,
-        Some(&bytes),
-        Duration::from_secs(3),
-    )?;
-    if resp.status != 200 {
-        return Err(format!(
-            "rover /gimbal returned HTTP {}: {}",
-            resp.status,
-            String::from_utf8_lossy(&resp.body)
-        ));
+fn post_rover_gimbal(rover_http: &str, body: Value) -> Result<Value, String> {
+    let (status, reply) = rover_post_json(rover_http, "/gimbal", &body, Duration::from_secs(3))?;
+    if status != 200 {
+        return Err(format!("rover /gimbal returned HTTP {status}: {reply}"));
     }
-    Ok(())
+    Ok(reply)
+}
+
+fn settle_delay(
+    old: Option<(f64, f64)>,
+    target: (f64, f64),
+    response: &Value,
+) -> Result<Duration, String> {
+    // Older servers have no estimate. Allow travel on both axes or the worst
+    // full stroke on the first move when the previous pose is unavailable.
+    let ms = response["estimated_settle_ms"]
+        .as_u64()
+        .filter(|v| *v > 0)
+        .unwrap_or_else(|| {
+            let travel = old.map_or(425., |(x, y)| (target.0 - x).abs() + (target.1 - y).abs());
+            if travel < 1. {
+                150
+            } else {
+                (720. + 6.5 * travel).ceil() as u64
+            }
+        });
+    if ms > 10000 {
+        return Err("invalid gimbal settle estimate".into());
+    }
+    Ok(Duration::from_millis(ms))
 }
 
 /// Default 3-view panoramic sweep angles `(label, pan_deg, tilt_deg)`.
@@ -548,32 +578,33 @@ pub fn capture_gimbal_panorama(
     rover_http: &str,
     views: &[(&str, f64, f64)],
 ) -> Result<Vec<VlmFrame>, String> {
-    // Warm up camera stream before panning so frames arrive in ~30 ms after each move.
-    let mut last_seq = fetch_rover_snapshot(rover_http).ok().and_then(|(s, _)| s);
+    let mut prior =
+        fetch_rover_vitals(rover_http).and_then(|v| v.gimbal_pan_deg.zip(v.gimbal_tilt_deg));
     let mut frames = Vec::with_capacity(views.len());
 
     let sweep_res = (|| -> Result<(), String> {
         for &(label, pan_deg, tilt_deg) in views {
-            post_rover_gimbal(
+            let reply = post_rover_gimbal(
                 rover_http,
                 json!({ "pan_deg": pan_deg, "tilt_deg": tilt_deg, "speed": 450, "acc": 30 }),
             )?;
-            // Wait for servo travel & exposure settle, then grab a strictly newer frame.
-            thread::sleep(Duration::from_millis(650));
+            let pan_deg = reply["gimbal"]["pan_deg"].as_f64().unwrap_or(pan_deg);
+            let tilt_deg = reply["gimbal"]["tilt_deg"].as_f64().unwrap_or(tilt_deg);
+            let target = (pan_deg, tilt_deg);
+            thread::sleep(settle_delay(prior, target, &reply)?);
+            prior = Some(target);
+            // The most recent cached exposure could still have been mid-pan.
+            let (cached, _) = fetch_rover_snapshot(rover_http)?;
             let mut captured = None;
             for _ in 0..4 {
+                thread::sleep(Duration::from_millis(90));
                 let (seq, bytes) = fetch_rover_snapshot(rover_http)?;
-                if seq.is_none() || seq != last_seq {
-                    last_seq = seq;
+                if cached.is_none() || seq.zip(cached).is_some_and(|(new, old)| new > old) {
                     captured = Some(bytes);
                     break;
                 }
-                thread::sleep(Duration::from_millis(120));
             }
-            let jpeg_bytes = match captured {
-                Some(b) => b,
-                None => fetch_rover_snapshot(rover_http)?.1,
-            };
+            let jpeg_bytes = captured.ok_or("camera returned a stale frame after settling")?;
             frames.push(VlmFrame {
                 label: label.to_owned(),
                 pan_deg,
@@ -585,8 +616,9 @@ pub fn capture_gimbal_panorama(
     })();
 
     // Always recenter gimbal cleanly even if one frame failed.
-    let _ = post_rover_gimbal(rover_http, json!({ "center": true }));
+    let reset = post_rover_gimbal(rover_http, json!({ "center": true }));
     sweep_res?;
+    reset?;
     Ok(frames)
 }
 
@@ -597,6 +629,23 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn settle_delay_prefers_pi_estimate_and_accounts_for_both_axes() {
+        let old = Some((-60., 0.));
+        let new = (60., 10.);
+        assert_eq!(
+            settle_delay(old, new, &json!({})).unwrap().as_millis(),
+            1565
+        );
+        assert_eq!(
+            settle_delay(old, new, &json!({"estimated_settle_ms":1400}))
+                .unwrap()
+                .as_millis(),
+            1400
+        );
+        assert!(settle_delay(old, new, &json!({"estimated_settle_ms":u64::MAX})).is_err());
+    }
 
     #[test]
     fn lists_models_and_parses_chunked_chat_completion_from_mock_server() {
