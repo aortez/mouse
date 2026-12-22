@@ -1,0 +1,12 @@
+[Unit]
+Description=Disable wlan0 Wi-Fi power management on Mouse for reliable mDNS and low-latency teleop
+After=network-online.target sys-subsystem-net-devices-wlan0.device
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/sbin/iw dev wlan0 set power_save off
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

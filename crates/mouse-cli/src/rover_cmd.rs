@@ -12,18 +12,7 @@ use std::time::{Duration, Instant};
 use mouse_vlm::client::{fetch_rover_snapshot, rover_get_json, rover_post_json};
 use serde_json::{Value, json};
 
-use crate::ops::{format_unix_utc, normalize_rover_http};
-
-fn resolve_rover(explicit: Option<String>) -> Result<String, String> {
-    let raw = explicit
-        .or_else(|| std::env::var("MOUSE_ROVER").ok())
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            "missing rover address: pass HOST[:7421] or --rover HOST[:7421] (or set MOUSE_ROVER)"
-                .to_owned()
-        })?;
-    normalize_rover_http(&raw)
-}
+use crate::ops::{format_unix_utc, resolve_rover};
 
 pub(crate) fn url_encode_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());

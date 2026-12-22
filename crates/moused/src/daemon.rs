@@ -22,6 +22,7 @@ use mouse_sim::{comparison, frontier::ExplorePolicy, ld19};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::devices::{CameraHealth, DeviceEvalInput, DeviceHealthTracker, DevicesReport};
 use crate::host::HostMetricsTracker;
 use crate::log::{self, LogLevel, RateLimitedCounter};
 use crate::motion::{
@@ -199,6 +200,8 @@ struct Esp32Diag {
     ticks_l: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ticks_r: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ina219_overflow: Option<bool>,
 }
 
 fn parse_esp32_diag(raw: &str) -> Option<Esp32Diag> {
@@ -214,6 +217,9 @@ fn parse_esp32_diag(raw: &str) -> Option<Esp32Diag> {
         ctrl_missed_deadlines: v.get("miss").and_then(Value::as_u64),
         ticks_l: v.get("el").and_then(Value::as_i64),
         ticks_r: v.get("er").and_then(Value::as_i64),
+        ina219_overflow: v
+            .get("ovf")
+            .and_then(|val| val.as_bool().or_else(|| val.as_u64().map(|n| n != 0))),
     };
     if diag.fw.is_some()
         || diag.esp32_ms.is_some()
@@ -240,6 +246,7 @@ struct HubState {
     chat_history: VecDeque<ChatLogEntry>,
     next_chat_seq: u64,
     host: HostMetricsTracker,
+    devices: DeviceHealthTracker,
     motion: MotionSupervisor,
     world: LiveWorldState,
     uart_tx: Option<SyncSender<String>>,
@@ -327,6 +334,7 @@ impl HubState {
             });
             next_power_seq += 1;
         }
+        let devices = DeviceHealthTracker::new(None, None, source == "replay");
         Self {
             source,
             started_at,
@@ -338,6 +346,7 @@ impl HubState {
             chat_history,
             next_chat_seq,
             host: HostMetricsTracker::new(),
+            devices,
             motion,
             world,
             uart_tx,
@@ -705,6 +714,17 @@ impl HubState {
                 if let Some(raw) = raw_esp32
                     && let Some(diag) = parse_esp32_diag(raw)
                 {
+                    if let Some(esp_ms) = diag.esp32_ms
+                        && self.devices.observe_esp32_ms(esp_ms)
+                    {
+                        log::warn(
+                            "esp32",
+                            &format!(
+                                "detected ESP32 reset (reboots_total={}, esp_ms={esp_ms})",
+                                self.devices.esp32_reboots_total
+                            ),
+                        );
+                    }
                     if let Some(miss) = diag.ctrl_missed_deadlines
                         && let Some(delta) = self.miss_warn_limiter.check(Instant::now(), miss)
                     {
@@ -902,6 +922,39 @@ impl HubState {
             "tether_state": p.tether_state,
             "tether_source": p.tether_source,
             "battery_level": p.level,
+        })
+    }
+
+    fn devices_report(&mut self, camera_health: CameraHealth) -> DevicesReport {
+        let now_ms = self.mono_ms();
+        let p = self.power.snapshot();
+        let host = self.host.sample();
+        let motion = self.motion.status(now_ms);
+        let last_tel_mono_ms = match &self.last_telemetry {
+            Some(StreamEvent::Telemetry { mono_ms, .. }) => Some(*mono_ms),
+            _ => None,
+        };
+        let diag = self.esp32_diag.as_ref();
+        self.devices.evaluate(&DeviceEvalInput {
+            source: &self.source,
+            now_ms,
+            scans_total: self.scans_total,
+            crc_errors_total: self.crc_errors_total,
+            last_scan_mono_ms: self.last_scan_mono_ms,
+            telemetry_total: self.telemetry_total,
+            last_tel_mono_ms,
+            fw: diag.and_then(|d| d.fw),
+            esp32_ms: diag.and_then(|d| d.esp32_ms),
+            ctrl_max_dt_us: diag.and_then(|d| d.ctrl_max_dt_us),
+            ctrl_missed_deadlines: diag.and_then(|d| d.ctrl_missed_deadlines),
+            ina219_overflow: diag.and_then(|d| d.ina219_overflow),
+            camera: camera_health,
+            motion_enabled: motion.motion_enabled,
+            pan_deg: motion.gimbal.pan_deg,
+            tilt_deg: motion.gimbal.tilt_deg,
+            servo_errors_total: self.servo_errors_total,
+            power: &p,
+            host: host.as_ref(),
         })
     }
 
@@ -1292,6 +1345,76 @@ impl HubState {
                 let _ = writeln!(out, "# TYPE mouse_host_cpu_temp_celsius gauge");
                 let _ = writeln!(out, "mouse_host_cpu_temp_celsius {temp_c:.2}");
             }
+            if let Some(d) = &h.disk {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_disk_total_bytes Total root filesystem capacity in bytes."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_disk_total_bytes gauge");
+                let _ = writeln!(
+                    out,
+                    "mouse_host_disk_total_bytes{{mount=\"{}\"}} {}",
+                    d.mount, d.total_bytes
+                );
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_disk_available_bytes Available root filesystem space in bytes."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_disk_available_bytes gauge");
+                let _ = writeln!(
+                    out,
+                    "mouse_host_disk_available_bytes{{mount=\"{}\"}} {}",
+                    d.mount, d.available_bytes
+                );
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_disk_used_ratio Fraction of root filesystem used (0..1)."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_disk_used_ratio gauge");
+                let _ = writeln!(
+                    out,
+                    "mouse_host_disk_used_ratio{{mount=\"{}\"}} {:.4}",
+                    d.mount, d.used_ratio
+                );
+            }
+            if let Some(th) = &h.throttled {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_throttled_bitmask Raw Raspberry Pi firmware get_throttled bitmask."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_throttled_bitmask gauge");
+                let _ = writeln!(out, "mouse_host_throttled_bitmask {}", th.raw);
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_under_voltage_now 1 if Pi 5V under-voltage is currently active."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_under_voltage_now gauge");
+                let _ = writeln!(
+                    out,
+                    "mouse_host_under_voltage_now {}",
+                    if th.under_voltage_now { 1 } else { 0 }
+                );
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_under_voltage_occurred 1 if Pi 5V under-voltage occurred since boot."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_under_voltage_occurred gauge");
+                let _ = writeln!(
+                    out,
+                    "mouse_host_under_voltage_occurred {}",
+                    if th.under_voltage_occurred { 1 } else { 0 }
+                );
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_thermal_throttled_now 1 if Pi CPU thermal throttling is currently active."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_thermal_throttled_now gauge");
+                let _ = writeln!(
+                    out,
+                    "mouse_host_thermal_throttled_now {}",
+                    if th.throttled_now { 1 } else { 0 }
+                );
+            }
             if !h.net.is_empty() {
                 let _ = writeln!(
                     out,
@@ -1422,6 +1545,54 @@ impl HubState {
                     );
                 }
             }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP mouse_device_online 1 when a serial sensor link is currently open/online."
+        );
+        let _ = writeln!(out, "# TYPE mouse_device_online gauge");
+        let _ = writeln!(
+            out,
+            "mouse_device_online{{device=\"lidar\"}} {}",
+            if self.devices.lidar.connected { 1 } else { 0 }
+        );
+        let _ = writeln!(
+            out,
+            "mouse_device_online{{device=\"esp32_uart\"}} {}",
+            if self.devices.uart.connected { 1 } else { 0 }
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mouse_device_disconnects_total Total unexpected serial device disconnects since daemon start."
+        );
+        let _ = writeln!(out, "# TYPE mouse_device_disconnects_total counter");
+        let _ = writeln!(
+            out,
+            "mouse_device_disconnects_total{{device=\"lidar\"}} {}",
+            self.devices.lidar.disconnects_total
+        );
+        let _ = writeln!(
+            out,
+            "mouse_device_disconnects_total{{device=\"esp32_uart\"}} {}",
+            self.devices.uart.disconnects_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mouse_esp32_reboots_total Total unexpected ESP32 resets detected via millis() wrap/backstep."
+        );
+        let _ = writeln!(out, "# TYPE mouse_esp32_reboots_total counter");
+        let _ = writeln!(
+            out,
+            "mouse_esp32_reboots_total {}",
+            self.devices.esp32_reboots_total
+        );
+        if let Some(ovf) = self.esp32_diag.as_ref().and_then(|d| d.ina219_overflow) {
+            let _ = writeln!(
+                out,
+                "# HELP mouse_ina219_overflow 1 when ESP32 INA219 ADC reports overflow."
+            );
+            let _ = writeln!(out, "# TYPE mouse_ina219_overflow gauge");
+            let _ = writeln!(out, "mouse_ina219_overflow {}", if ovf { 1 } else { 0 });
         }
         out
     }
@@ -1560,8 +1731,8 @@ pub fn run_daemon_with_listeners(
     } else {
         (None, None)
     };
-    let hub = Arc::new(Mutex::new(HubState::new(
-        source,
+    let mut hub_init = HubState::new(
+        source.clone(),
         started_at,
         config.power_log,
         config.power_state,
@@ -1571,7 +1742,13 @@ pub fn run_daemon_with_listeners(
         config.chat_log,
         config.enable_motion,
         uart_tx,
-    )));
+    );
+    hub_init.devices = DeviceHealthTracker::new(
+        (!config.lidar_dev.is_empty()).then(|| config.lidar_dev.clone()),
+        config.uart_dev.clone(),
+        source == "replay",
+    );
+    let hub = Arc::new(Mutex::new(hub_init));
     let camera = Arc::new(CameraStream::new(config.camera_dev.clone()));
 
     // 1. Sensor reader & motion writer thread (continuous even when 0 TCP clients are attached).
@@ -1879,13 +2056,23 @@ fn run_live_serial_feed(
         // LiDAR is always opened strictly O_RDONLY.
         if lidar.is_none() && last_lidar_retry.elapsed() >= Duration::from_secs(2) {
             last_lidar_retry = Instant::now();
-            if let Ok(dev) = ReadOnlySerial::open(lidar_dev, libc::B230400) {
-                log::info(
-                    "serial",
-                    &format!("opened lidar {lidar_dev} @ 230400 (O_RDONLY)"),
-                );
-                lidar = Some(dev);
-                framer = RevolutionFramer::default();
+            match ReadOnlySerial::open(lidar_dev, libc::B230400) {
+                Ok(dev) => {
+                    log::info(
+                        "serial",
+                        &format!("opened lidar {lidar_dev} @ 230400 (O_RDONLY)"),
+                    );
+                    if let Ok(mut guard) = hub.lock() {
+                        guard.devices.record_lidar_open();
+                    }
+                    lidar = Some(dev);
+                    framer = RevolutionFramer::default();
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = hub.lock() {
+                        guard.devices.record_lidar_error(err.to_string(), false);
+                    }
+                }
             }
         }
         // UART is O_RDONLY by default, and O_RDWR only when --enable-motion is explicitly set.
@@ -1894,32 +2081,42 @@ fn run_live_serial_feed(
             && last_uart_retry.elapsed() >= Duration::from_secs(2)
         {
             last_uart_retry = Instant::now();
-            if let Ok(port) = UartPort::open(path, enable_motion) {
-                let mode_tag = if enable_motion { "O_RDWR" } else { "O_RDONLY" };
-                log::info(
-                    "serial",
-                    &format!("opened uart {path} @ 115200 ({mode_tag})"),
-                );
-                if enable_motion {
-                    let mut init_ok = true;
-                    for cmd in ESP32_INIT_COMMANDS {
-                        if let Err(err) = port.write_line(cmd) {
-                            log::warn("motion", &format!("ESP32 init write failed: {err}"));
-                            init_ok = false;
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(15));
+            match UartPort::open(path, enable_motion) {
+                Ok(port) => {
+                    let mode_tag = if enable_motion { "O_RDWR" } else { "O_RDONLY" };
+                    log::info(
+                        "serial",
+                        &format!("opened uart {path} @ 115200 ({mode_tag})"),
+                    );
+                    if let Ok(mut guard) = hub.lock() {
+                        guard.devices.record_uart_open();
                     }
-                    if init_ok {
-                        log::info(
-                            "motion",
-                            "initialized ESP32 (module=0 watchdog=300ms pid=360/1600)",
-                        );
+                    if enable_motion {
+                        let mut init_ok = true;
+                        for cmd in ESP32_INIT_COMMANDS {
+                            if let Err(err) = port.write_line(cmd) {
+                                log::warn("motion", &format!("ESP32 init write failed: {err}"));
+                                init_ok = false;
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                        if init_ok {
+                            log::info(
+                                "motion",
+                                "initialized ESP32 (module=0 watchdog=300ms pid=360/1600)",
+                            );
+                        }
+                    }
+                    uart = Some(port);
+                    uart_buf.clear();
+                    uart_synced = false;
+                }
+                Err(err) => {
+                    if let Ok(mut guard) = hub.lock() {
+                        guard.devices.record_uart_error(err.to_string(), false);
                     }
                 }
-                uart = Some(port);
-                uart_buf.clear();
-                uart_synced = false;
             }
         }
 
@@ -1973,6 +2170,11 @@ fn run_live_serial_feed(
                         "serial",
                         &format!("lidar {lidar_dev} disconnected, will retry"),
                     );
+                    if let Ok(mut guard) = hub.lock() {
+                        guard
+                            .devices
+                            .record_lidar_error("disconnected".to_owned(), true);
+                    }
                     lidar = None;
                 }
             }
@@ -2016,6 +2218,11 @@ fn run_live_serial_feed(
                             uart_dev.unwrap_or("unknown")
                         ),
                     );
+                    if let Ok(mut guard) = hub.lock() {
+                        guard
+                            .devices
+                            .record_uart_error("disconnected".to_owned(), true);
+                    }
                     uart = None;
                 }
             }
@@ -2800,6 +3007,16 @@ fn handle_http_conn(
             };
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
         }
+        "/devices" => {
+            let cam_health = camera.health();
+            let body = hub
+                .lock()
+                .map(|mut g| {
+                    serde_json::to_vec_pretty(&g.devices_report(cam_health)).unwrap_or_default()
+                })
+                .unwrap_or_else(|_| br#"{"ok":false,"healthy":false}"#.to_vec());
+            let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
+        }
         "/metrics" => {
             let body = hub
                 .lock()
@@ -2955,6 +3172,7 @@ const MAX_MJPEG_BUF_BYTES: usize = 512 * 1024;
 struct CameraState {
     latest: Option<(u64, Instant, Arc<Vec<u8>>)>,
     next_seq: u64,
+    errors_total: u64,
     last_demand: Option<Instant>,
     last_error: Option<String>,
     worker_active: bool,
@@ -2974,6 +3192,47 @@ impl CameraStream {
         Self {
             device,
             inner: Arc::new((Mutex::new(CameraState::default()), Condvar::new())),
+        }
+    }
+
+    fn health(&self) -> CameraHealth {
+        let Some(ref dev) = self.device else {
+            return CameraHealth {
+                device: None,
+                state: "disabled",
+                active: false,
+                frames_total: 0,
+                errors_total: 0,
+                last_error: None,
+            };
+        };
+        let (lock, _) = &*self.inner;
+        match lock.lock() {
+            Ok(st) => {
+                let state = if st.worker_active {
+                    "online"
+                } else if st.last_error.is_some() {
+                    "error"
+                } else {
+                    "standby"
+                };
+                CameraHealth {
+                    device: Some(dev.clone()),
+                    state,
+                    active: st.worker_active,
+                    frames_total: st.next_seq,
+                    errors_total: st.errors_total,
+                    last_error: st.last_error.clone(),
+                }
+            }
+            Err(_) => CameraHealth {
+                device: Some(dev.clone()),
+                state: "error",
+                active: false,
+                frames_total: 0,
+                errors_total: 1,
+                last_error: Some("camera state lock poisoned".to_owned()),
+            },
         }
     }
 
@@ -3099,6 +3358,7 @@ fn run_camera_worker(
         Ok(c) => c,
         Err(e) => {
             if let Ok(mut st) = lock.lock() {
+                st.errors_total += 1;
                 st.last_error = Some(format!("failed to run ffmpeg: {e}"));
                 st.worker_active = false;
                 cvar.notify_all();
@@ -3166,10 +3426,11 @@ fn run_camera_worker(
     log::info("camera", &format!("stopped idle MJPEG stream on {dev}"));
     if let Ok(mut st) = lock.lock() {
         st.worker_active = false;
-        if let Some(msg) = err_msg
-            && st.latest.is_none()
-        {
-            st.last_error = Some(msg);
+        if let Some(msg) = err_msg {
+            st.errors_total += 1;
+            if st.latest.is_none() {
+                st.last_error = Some(msg);
+            }
         }
         cvar.notify_all();
     }
@@ -3598,6 +3859,12 @@ mod tests {
         let logs_power = http_get(http_addr, "/logs?kind=power&limit=20");
         assert!(logs_power.starts_with("HTTP/1.1 200 OK"), "{logs_power}");
         assert!(logs_power.contains("\"kind\": \"boot\""), "{logs_power}");
+
+        let devices = http_get(http_addr, "/devices");
+        assert!(devices.starts_with("HTTP/1.1 200 OK"), "{devices}");
+        assert!(devices.contains("\"healthy\": true"), "{devices}");
+        assert!(devices.contains("\"subsystem\": \"lidar\""), "{devices}");
+        assert!(devices.contains("\"subsystem\": \"camera\""), "{devices}");
 
         stop.store(true, Ordering::Relaxed);
         drop(c1);
