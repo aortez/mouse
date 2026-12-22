@@ -11,6 +11,7 @@ mod stress;
 mod supervisor;
 mod trace;
 mod train_nav;
+mod vision;
 
 use std::{env, process::ExitCode};
 
@@ -43,6 +44,8 @@ const HELP: &str = "Usage: mouse gym one-more-scan
                       [--scenario nominal|sensor-noise|drive-bias|sim-to-real]
                       [--move forward:M|pivot:DEG]... [--steps N] [--no-align] [--json]
        mouse gym trace FILE.json [FILE2.json ...] [--json]
+       mouse gym vision --vlm-url URL [--vlm-model ID] [--rover HOST:7421 [--panorama] | --image FILE.jpg | --list-models]
+                        [--mission TEXT] [--json]
 
 One More Scan compares three stations in four cardboard layouts.
 Two Boxes compares simulated or raw LD19 readings with the measured box faces.
@@ -59,6 +62,7 @@ Watchdog checks whether the wheels settled before any backup stop, with and with
 Supervisor tests local stop rules under a virtual clock with no hardware access.
 Step executes bounded supervised single-step moves (forward <= 0.25 m, pivot <= 90°) with 2D scan-to-map alignment.
 Trace analyzes timestamped step_guard recordings (breakaway asymmetry, coast, rest settling, gyro vs. LiDAR truth).
+Vision captures a live frame or 3-view gimbal panorama from Stage 2 moused and asks an OpenAI-compatible VLM advisor.
 Scan numbers start at 1. Use --html to write a standalone viewer to stdout.";
 
 fn main() -> ExitCode {
@@ -109,6 +113,12 @@ fn main() -> ExitCode {
         }
         [cmd, gym, rest @ ..] if cmd == "gym" && gym == "train-nav" => {
             if let Err(message) = train_nav::run(rest) {
+                eprintln!("{message}\n\n{HELP}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, gym, rest @ ..] if cmd == "gym" && gym == "vision" => {
+            if let Err(message) = vision::run(rest) {
                 eprintln!("{message}\n\n{HELP}");
                 return ExitCode::from(2);
             }

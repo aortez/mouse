@@ -46,6 +46,8 @@ pub struct DesktopConfig {
     pub recordings: Vec<RecordingInput>,
     pub trace_paths: Vec<PathBuf>,
     pub connect_target: Option<String>,
+    pub vlm_url: Option<String>,
+    pub vlm_model: Option<String>,
     pub initial_step: Option<usize>,
     pub autoplay: bool,
     pub cell_m: f64,
@@ -68,6 +70,8 @@ impl Default for DesktopConfig {
             recordings: Vec::new(),
             trace_paths: Vec::new(),
             connect_target: None,
+            vlm_url: None,
+            vlm_model: None,
             initial_step: None,
             autoplay: false,
             cell_m: DEFAULT_CELL_M,
@@ -164,6 +168,7 @@ impl MouseApp {
         let motion_lab = MotionLabState::new(&config.trace_paths)?;
         let auto_connect = config.connect_target.is_some();
         let mut live = LiveRoverState::new(rec_extent, config.cell_m, config.connect_target);
+        live.configure_vlm(config.vlm_url, config.vlm_model);
         if auto_connect {
             live.connect();
         }
@@ -425,6 +430,7 @@ impl MouseApp {
             || self.live.is_auto_stepping()
             || self.live.is_live_driving()
             || self.live.is_gliding()
+            || self.live.vlm_busy
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
@@ -1645,6 +1651,170 @@ impl MouseApp {
                                     .font(FontId::monospace(10.5))
                                     .color(Color32::from_rgb(122, 140, 156)),
                             );
+                        }
+                    });
+
+                // VLM Vision & Exploration Advisor Card.
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(15, 22, 30))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 68)))
+                    .corner_radius(6.0_f32)
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("VLM Vision Advisor")
+                                    .size(12.0_f32)
+                                    .strong()
+                                    .color(Color32::from_rgb(206, 224, 238)),
+                            );
+                            if self.live.vlm_busy {
+                                ui.spinner();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.live.vlm_url)
+                                    .hint_text("http://127.0.0.1:8080")
+                                    .desired_width(155.0_f32),
+                            );
+                            if ui
+                                .add_enabled(!self.live.vlm_busy, egui::Button::new("Detect"))
+                                .on_hover_text("Query GET /v1/models on the VLM endpoint")
+                                .clicked()
+                            {
+                                self.live.probe_vlm_models();
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.live.vlm_model)
+                                    .hint_text("model ID (auto if blank)")
+                                    .desired_width(ui.available_width().max(120.0_f32)),
+                            );
+                        });
+                        if !self.live.vlm_models.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                for m in self.live.vlm_models.clone() {
+                                    let active = self.live.vlm_model == m;
+                                    let short = m.chars().take(28).collect::<String>();
+                                    if ui.selectable_label(active, short).clicked() {
+                                        self.live.vlm_model = m;
+                                    }
+                                }
+                            });
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.live.vlm_mission)
+                                .hint_text("Mission goal...")
+                                .desired_width(ui.available_width().max(120.0_f32)),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            let can_ask = !self.live.vlm_busy && !self.live.vlm_url.trim().is_empty();
+                            if ui
+                                .add_enabled(can_ask, egui::Button::new("Ask View"))
+                                .on_hover_text(
+                                    "Send current camera view + candidate viewpoints to the VLM",
+                                )
+                                .clicked()
+                            {
+                                let cands = self.cached_candidates.clone();
+                                self.live.ask_vlm(false, &cands);
+                            }
+                            if ui
+                                .add_enabled(
+                                    can_ask && self.live.stage2_motion_enabled,
+                                    egui::Button::new("Panorama Sweep"),
+                                )
+                                .on_hover_text(
+                                    "Pan gimbal (-60°, 0°, +60°), recenter, and ask VLM across all 3 views",
+                                )
+                                .clicked()
+                            {
+                                let cands = self.cached_candidates.clone();
+                                self.live.ask_vlm(true, &cands);
+                            }
+                        });
+                        if let Some(st) = &self.live.vlm_status {
+                            ui.label(
+                                RichText::new(st)
+                                    .font(FontId::monospace(10.5))
+                                    .color(Color32::from_rgb(142, 162, 180)),
+                            );
+                        }
+                        if let Some(dec) = self.live.vlm_decision.clone() {
+                            ui.separator();
+                            let stale = dec.map_revision != self.live.scans_received;
+                            if stale {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Map updated since advice (rev {} -> {})",
+                                        dec.map_revision, self.live.scans_received
+                                    ))
+                                    .font(FontId::monospace(10.0))
+                                    .color(Color32::from_rgb(255, 187, 105)),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(&dec.scene_summary)
+                                    .size(11.5_f32)
+                                    .color(Color32::from_rgb(218, 232, 242)),
+                            );
+                            if !dec.landmarks.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("Seen: {}", dec.landmarks.join(" · ")))
+                                        .font(FontId::monospace(10.5))
+                                        .color(Color32::from_rgb(105, 227, 206)),
+                                );
+                            }
+                            if !dec.reason.is_empty() {
+                                ui.label(
+                                    RichText::new(&dec.reason)
+                                        .size(11.0_f32)
+                                        .color(Color32::from_rgb(156, 176, 194)),
+                                );
+                            }
+                            if let Some(ref pick_id) = dec.chosen_candidate
+                                && let Some((idx, cand)) = self
+                                    .cached_candidates
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, c)| c.id.to_string().eq_ignore_ascii_case(pick_id))
+                                    .map(|(i, c)| (i, c.clone()))
+                            {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .button(format!("Select {pick_id}"))
+                                        .clicked()
+                                    {
+                                        self.selected_candidate = idx;
+                                    }
+                                    let can_glide = self.live.stage2_motion_enabled
+                                        && self.live.step_armed
+                                        && !self.live.is_stepping()
+                                        && !self.live.is_gliding()
+                                        && !cand.path.is_empty();
+                                    if ui
+                                        .add_enabled(
+                                            can_glide,
+                                            egui::Button::new(
+                                                RichText::new(format!("Glide -> {pick_id}"))
+                                                    .color(Color32::from_rgb(18, 28, 34))
+                                                    .strong(),
+                                            )
+                                            .fill(Color32::from_rgb(92, 224, 198)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.selected_candidate = idx;
+                                        if let Err(err) = self.live.start_glide_to_candidate(&cand) {
+                                            self.live.saved_notice =
+                                                Some(format!("Glide error: {err}"));
+                                        }
+                                    }
+                                });
+                            }
                         }
                     });
             }

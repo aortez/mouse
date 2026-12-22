@@ -11,6 +11,7 @@ eframe = { version = "0.34", default-features = false, features = ["accesskit", 
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 mouse-motion = { path = "../mouse-motion" }
 mouse-sim.workspace = true
+mouse-vlm.workspace = true
 moused = { path = "../moused" }
 serde_json = "1"
 

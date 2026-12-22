@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 mouse-motion.workspace = true
 mouse-sim.workspace = true
+mouse-vlm.workspace = true
 moused = { path = "../moused" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

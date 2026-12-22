@@ -24,6 +24,8 @@ Options:
                                  Playground room layout (default: two-boxes)
   --controller scripted|learned  Playground nav controller (default: scripted)
   --connect HOST:PORT|ssh://HOST Connect directly to a live or replay moused stream
+  --vlm-url URL                  OpenAI-compatible VLM server URL (env: MOUSE_VLM_URL)
+  --vlm-model ID                 VLM model identifier (env: MOUSE_VLM_MODEL, else auto)
   --session FILE.ndjson          Replay a saved first-class live session recording
   --station [LABEL=]FILE[@X,Y,D] Append a raw LD19 capture at chassis pose (m, m, clockwise deg)
   --trace FILE.json              Open one or more step_guard.py recordings in Motion Lab
@@ -163,6 +165,8 @@ fn main() -> ExitCode {
                     };
                 }
                 "--connect" => config.connect_target = Some(val()?.to_owned()),
+                "--vlm-url" => config.vlm_url = Some(val()?.to_owned()),
+                "--vlm-model" => config.vlm_model = Some(val()?.to_owned()),
                 "--session" => config.session_path = Some(PathBuf::from(val()?)),
                 "--station" => config.recordings.push(parse_station(val()?)?),
                 "--trace" => config.trace_paths.push(PathBuf::from(val()?)),
