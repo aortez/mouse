@@ -22,7 +22,7 @@ const CRIT_EXIT_V: f64 = 10.25;
 const IDLE_SETTLE_MS: u64 = 3_000;
 const CHARGER_JUMP_V: f64 = 0.25;
 const CHARGER_HIGH_V: f64 = 12.35;
-const CHARGER_RISE_V_PER_MIN: f64 = 0.015;
+const CHARGER_RISE_V_PER_MIN: f64 = 0.045;
 const DETACH_DROP_V: f64 = -0.25;
 const DETACH_FALL_V_PER_MIN: f64 = -0.05;
 const FULL_V: f64 = 12.50;
@@ -354,6 +354,9 @@ impl PowerTracker {
                 if let Some((prev_v, reason)) = jump_trigger.or(high_trigger).or(slope_trigger) {
                     self.snapshot.state = PowerState::Charging;
                     self.full_since_ms = None;
+                    self.idle_history.clear();
+                    self.idle_history.push_back((mono_ms, ema));
+                    self.last_history_ms = Some(mono_ms);
                     self.push_event(
                         emitted,
                         PowerEvent {
@@ -377,6 +380,9 @@ impl PowerTracker {
                 if let Some((prev_v, reason)) = drop_trigger.or(fall_trigger) {
                     self.snapshot.state = PowerState::Discharging;
                     self.full_since_ms = None;
+                    self.idle_history.clear();
+                    self.idle_history.push_back((mono_ms, ema));
+                    self.last_history_ms = Some(mono_ms);
                     self.push_event(
                         emitted,
                         PowerEvent {
@@ -585,18 +591,20 @@ mod tests {
             );
         }
 
-        // Simulate a 2 s motor burst sagging 11.20 -> 10.75 V, then rebounding back to 11.20 V.
+        // Simulate a 2 s motor burst sagging 11.20 -> 10.75 V, then rebounding back to 11.20 V
+        // followed by slow +0.025 V/min post-drive chemical relaxation over 60 s.
         for _ in 0..10 {
             t += 200;
             let _ = tracker.observe(t, 1_700_000_000 + t / 1000, 10.75, false);
         }
-        for _ in 0..12 {
+        for step in 0..120 {
             t += 500;
-            let evs = tracker.observe(t, 1_700_000_000 + t / 1000, 11.20, true);
+            let relaxed_v = 11.20 + 0.025 * (step as f64 / 120.0);
+            let evs = tracker.observe(t, 1_700_000_000 + t / 1000, relaxed_v, true);
             assert!(
                 !evs.iter()
                     .any(|e| e.kind == PowerEventKind::ChargerAttached),
-                "motor sag rebound must never trigger false ChargerAttached: {evs:?}"
+                "motor sag rebound / slow relaxation must never trigger false ChargerAttached: {evs:?}"
             );
         }
         assert_eq!(tracker.snapshot().state, PowerState::Discharging);
