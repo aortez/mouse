@@ -123,6 +123,33 @@ pub fn format_status_report(rover: &str, v: &Value) -> String {
         let chg = p["state"].as_str().unwrap_or("?");
         let tether = p["tether_state"].as_str().unwrap_or("?");
         let tsrc = p["tether_source"].as_str().unwrap_or("?");
+        let soc = p["soc_pct"].as_f64();
+        let rem_wh = p["remaining_wh"].as_f64();
+        let rem_min = p["remaining_minutes"].as_f64();
+        let cal = p["soc_calibrated"].as_bool().unwrap_or(false);
+        if let Some(pct) = soc {
+            let filled = ((pct / 10.0).round() as usize).clamp(0, 10);
+            let bar: String = (0..10)
+                .map(|idx| if idx < filled { '█' } else { '░' })
+                .collect();
+            let rt_str = if chg == "charging" || chg == "full" {
+                chg.to_owned()
+            } else if let Some(m) = rem_min {
+                let tot = m.max(0.0).round() as u64;
+                if tot >= 60 {
+                    format!("~{}h{:02}m left", tot / 60, tot % 60)
+                } else {
+                    format!("~{tot}m left")
+                }
+            } else {
+                "n/a".to_owned()
+            };
+            let wh_str = rem_wh.map_or(String::new(), |w| format!(" · ~{w:.1}Wh"));
+            let tag = if cal { "" } else { " (est.)" };
+            out.push_str(&format!(
+                "  Battery: [{bar}] {pct:3.0}%  {rt_str}{wh_str}{tag}\n"
+            ));
+        }
         out.push_str(&format!(
             "  Power:   {volts:.2}V (ema {ema:.2}V, {dv_dt:+.3} V/min)  level={level}  charging_est={chg}  tether={tether} ({tsrc})\n"
         ));

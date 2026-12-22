@@ -1523,58 +1523,22 @@ impl MouseApp {
         }
         if self.mode == WorkbenchMode::Live {
             if let Some(tel) = self.live.telemetry {
-                let (state_txt, v_col) = if let Some(p) = &self.live.power {
-                    let col = match (p.state, p.level) {
-                        (
-                            moused::power::PowerState::Charging | moused::power::PowerState::Full,
-                            _,
-                        ) => Color32::from_rgb(71, 240, 166),
-                        (_, moused::power::BatteryLevel::Critical) => {
-                            Color32::from_rgb(255, 110, 110)
-                        }
-                        (_, moused::power::BatteryLevel::Low) => Color32::from_rgb(255, 187, 105),
-                        _ => Color32::from_rgb(105, 227, 206),
-                    };
-                    let slope = if p.dv_dt_v_per_min.abs() >= 0.02 {
-                        format!(" ({:+.2} V/m)", p.dv_dt_v_per_min)
-                    } else {
-                        String::new()
-                    };
-                    (format!(" · {}{slope}", p.state.as_str()), col)
-                } else {
-                    let col = if tel.v_volts >= 10.6 {
-                        Color32::from_rgb(71, 240, 166)
-                    } else if tel.v_volts >= 10.1 {
-                        Color32::from_rgb(255, 187, 105)
-                    } else {
-                        Color32::from_rgb(255, 110, 110)
-                    };
-                    (String::new(), col)
+                draw_battery_estimator_widget(ui, tel.v_volts, self.live.power.as_ref());
+                let gimbal = match (tel.pan_deg, tel.tilt_deg) {
+                    (Some(pan), Some(tilt)) => format!("Gimbal pan {pan:+.1}° tilt {tilt:+.1}°"),
+                    _ if self.live.stage2_motion_enabled => {
+                        format!(
+                            "Gimbal {:+.0}° / {:+.0}°",
+                            self.live.gimbal_pan_deg, self.live.gimbal_tilt_deg
+                        )
+                    }
+                    _ => "Gimbal angles unavailable".to_owned(),
                 };
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("Battery {:.2} V{state_txt}", tel.v_volts))
-                            .font(FontId::monospace(11.5))
-                            .color(v_col),
-                    );
-                    let gimbal = match (tel.pan_deg, tel.tilt_deg) {
-                        (Some(pan), Some(tilt)) => {
-                            format!("· Gimbal pan {pan:+.1}° tilt {tilt:+.1}°")
-                        }
-                        _ if self.live.stage2_motion_enabled => {
-                            format!(
-                                "· Gimbal {:+.0}° / {:+.0}°",
-                                self.live.gimbal_pan_deg, self.live.gimbal_tilt_deg
-                            )
-                        }
-                        _ => "· Gimbal angles unavailable".to_owned(),
-                    };
-                    ui.label(
-                        RichText::new(gimbal)
-                            .font(FontId::monospace(11.5))
-                            .color(Color32::from_rgb(162, 182, 199)),
-                    );
-                });
+                ui.label(
+                    RichText::new(gimbal)
+                        .font(FontId::monospace(11.0))
+                        .color(Color32::from_rgb(162, 182, 199)),
+                );
                 if let Some(p) = &self.live.power {
                     let (tether_label, tether_col) = match p.tether_state {
                         moused::power::TetherState::Disconnected => (
@@ -2767,4 +2731,176 @@ fn draw_rover(
         Stroke::new(2.0_f32, Color32::from_rgb(237, 245, 252)),
     );
     painter.circle_filled(scanner_pt, 3.6, Color32::from_rgb(236, 151, 214));
+}
+
+fn format_remaining_hm(minutes: f64) -> String {
+    let total = minutes.max(0.0).round() as u64;
+    let h = total / 60;
+    let m = total % 60;
+    if h > 0 {
+        format!("~{h}h {m:02}m left")
+    } else {
+        format!("~{m}m left")
+    }
+}
+
+/// Graphical + numeric 3S Li-ion battery life remaining estimator widget for Live Rover.
+fn draw_battery_estimator_widget(
+    ui: &mut Ui,
+    tel_volts: f64,
+    power: Option<&crate::live::LivePowerStatus>,
+) {
+    let soc_pct = power.map_or_else(
+        || moused::power::estimate_soc_from_ocv(tel_volts + 0.125),
+        |p| p.soc_pct,
+    );
+    let soc_frac = (soc_pct / 100.0).clamp(0.0, 1.0) as f32;
+    let state = power.map_or(moused::power::PowerState::Unknown, |p| p.state);
+    let level = power.map_or(moused::power::BatteryLevel::Ok, |p| p.level);
+    let on_charger = state.is_on_charger();
+    let calibrated = power.is_some_and(|p| p.soc_calibrated);
+
+    let fill_col = if on_charger {
+        Color32::from_rgb(71, 240, 166)
+    } else if level == moused::power::BatteryLevel::Critical || soc_pct < 15.0 {
+        Color32::from_rgb(255, 110, 110)
+    } else if level == moused::power::BatteryLevel::Low || soc_pct < 38.0 {
+        Color32::from_rgb(255, 187, 105)
+    } else {
+        Color32::from_rgb(82, 228, 204)
+    };
+
+    let primary_status = match state {
+        moused::power::PowerState::Full => "Full".to_owned(),
+        moused::power::PowerState::Charging => "Charging".to_owned(),
+        _ => power
+            .and_then(|p| p.remaining_minutes)
+            .map(format_remaining_hm)
+            .unwrap_or_else(|| "est.".to_owned()),
+    };
+
+    let frame = egui::Frame::new()
+        .fill(Color32::from_rgb(13, 24, 34))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 56, 72)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(8, 6));
+
+    let resp = frame
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                // Graphical battery icon: shell + cap + smooth fill + quarter dividers + bolt glyph.
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(60.0, 26.0), Sense::hover());
+                let painter = ui.painter();
+                let body = Rect::from_min_size(
+                    pos2(icon_rect.min.x, icon_rect.min.y + 1.0),
+                    vec2(53.0, 24.0),
+                );
+                let cap = Rect::from_min_size(
+                    pos2(body.max.x + 1.0, body.center().y - 5.0),
+                    vec2(4.0, 10.0),
+                );
+                painter.rect_filled(body, CornerRadius::same(4), Color32::from_rgb(9, 16, 23));
+                painter.rect_filled(cap, CornerRadius::same(2), Color32::from_rgb(130, 152, 170));
+
+                let inner = body.shrink(3.0);
+                let fill_w = (inner.width() * soc_frac).clamp(0.0, inner.width());
+                if fill_w >= 1.0 {
+                    let fill_rect = Rect::from_min_size(inner.min, vec2(fill_w, inner.height()));
+                    painter.rect_filled(fill_rect, CornerRadius::same(2), fill_col);
+                }
+
+                // Subtle 25% / 50% / 75% cell division hairlines.
+                for q in [0.25_f32, 0.50, 0.75] {
+                    let x = inner.min.x + inner.width() * q;
+                    painter.line_segment(
+                        [pos2(x, inner.min.y + 1.0), pos2(x, inner.max.y - 1.0)],
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(10, 17, 24, 150)),
+                    );
+                }
+
+                painter.rect_stroke(
+                    body,
+                    CornerRadius::same(4),
+                    Stroke::new(1.5_f32, Color32::from_rgb(136, 158, 176)),
+                    StrokeKind::Inside,
+                );
+
+                // Crisp two-triangle lightning bolt overlay when actively charging.
+                if on_charger {
+                    let c = body.center();
+                    let top_tri = vec![
+                        pos2(c.x + 2.0, c.y - 7.0),
+                        pos2(c.x - 4.0, c.y + 1.0),
+                        pos2(c.x + 0.5, c.y + 1.0),
+                    ];
+                    let bot_tri = vec![
+                        pos2(c.x - 0.5, c.y - 1.0),
+                        pos2(c.x + 4.0, c.y - 1.0),
+                        pos2(c.x - 2.0, c.y + 7.0),
+                    ];
+                    for tri in [top_tri, bot_tri] {
+                        painter.add(egui::Shape::convex_polygon(
+                            tri,
+                            Color32::from_rgb(245, 255, 250),
+                            Stroke::new(0.8_f32, Color32::from_rgb(10, 20, 26)),
+                        ));
+                    }
+                }
+
+                ui.add_space(4.0_f32);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{soc_pct:.0}%"))
+                                .size(15.5_f32)
+                                .strong()
+                                .color(fill_col),
+                        );
+                        ui.label(
+                            RichText::new(&primary_status)
+                                .font(FontId::monospace(11.5))
+                                .strong()
+                                .color(Color32::from_rgb(224, 236, 246)),
+                        );
+                        if !calibrated {
+                            ui.label(
+                                RichText::new("est")
+                                    .font(FontId::monospace(9.5))
+                                    .color(Color32::from_rgb(132, 152, 170)),
+                            );
+                        }
+                    });
+                    let mut detail = format!("{tel_volts:.2} V");
+                    if let Some(p) = power {
+                        if let Some(w) = p.ema_load_w {
+                            detail.push_str(&format!(" · {w:.1} W"));
+                        }
+                        detail.push_str(&format!(" · {:.1} Wh", p.remaining_wh));
+                        if p.dv_dt_v_per_min.abs() >= 0.02 {
+                            detail.push_str(&format!(" ({:+.2} V/m)", p.dv_dt_v_per_min));
+                        }
+                    }
+                    ui.label(
+                        RichText::new(detail)
+                            .font(FontId::monospace(10.5))
+                            .color(Color32::from_rgb(154, 176, 194)),
+                    );
+                });
+            });
+        })
+        .response;
+
+    resp.on_hover_text(format!(
+        "Load-compensated 3S Li-ion estimator ({:.1} Wh nominal usable pack).\n\
+         State: {} · Level: {}\n\
+         Calibration: {} (will refine after a full discharge curve).",
+        moused::power::USABLE_PACK_WH,
+        state.as_str(),
+        level.as_str(),
+        if calibrated {
+            "calibrated"
+        } else {
+            "initial uncalibrated model"
+        }
+    ));
 }

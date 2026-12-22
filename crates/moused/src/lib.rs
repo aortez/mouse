@@ -80,6 +80,16 @@ pub enum StreamEvent {
         v_volts: f64,
         ema_v: f64,
         dv_dt_v_per_min: f64,
+        #[serde(default)]
+        soc_pct: f64,
+        #[serde(default)]
+        remaining_wh: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remaining_minutes: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ema_load_w: Option<f64>,
+        #[serde(default)]
+        soc_calibrated: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recent_event: Option<String>,
     },

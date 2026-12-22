@@ -43,6 +43,50 @@ const FULL_FLAT_SLOPE_V_PER_MIN: f64 = 0.015;
 const FULL_HOLD_MS: u64 = 120_000;
 const SLOPE_MIN_SPAN_MS: u64 = 45_000;
 
+/// Initial load-compensated 3S Li-ion (18650) battery life estimator parameters.
+/// Calibrated roughly from observed idle/driving runs (`12.24 V` full float down to `10.95 V`
+/// under ~5.8-6.8 W bus load); explicitly flagged `soc_calibrated = false` until fitted to a
+/// complete 100%-to-cutoff discharge curve.
+pub const USABLE_PACK_WH: f64 = 16.0;
+const PACK_R_INT_OHM: f64 = 0.25;
+const DEFAULT_LOAD_W: f64 = 6.0;
+const MIN_RUNTIME_LOAD_W: f64 = 1.5;
+
+/// Piecewise-linear 3S Li-ion open-circuit voltage (load-compensated `V_bus + I * R_int`) to SoC %.
+const OCV_3S_CURVE: &[(f64, f64)] = &[
+    (10.05, 0.0),   // ~3.35 V/cell cutoff knee
+    (10.50, 5.0),   // ~3.50 V/cell
+    (10.85, 12.0),  // ~3.62 V/cell
+    (11.15, 25.0),  // ~3.72 V/cell
+    (11.50, 48.0),  // ~3.83 V/cell
+    (11.85, 68.0),  // ~3.95 V/cell
+    (12.10, 85.0),  // ~4.03 V/cell
+    (12.35, 100.0), // ~4.12 V/cell (matches 12.24 V full float at 0.45 A load)
+];
+
+/// Map a load-compensated 3S open-circuit voltage to an estimated state-of-charge percentage `[0, 100]`.
+pub fn estimate_soc_from_ocv(ocv_v: f64) -> f64 {
+    if !ocv_v.is_finite() {
+        return 0.0;
+    }
+    if ocv_v <= OCV_3S_CURVE[0].0 {
+        return OCV_3S_CURVE[0].1;
+    }
+    let last = OCV_3S_CURVE[OCV_3S_CURVE.len() - 1];
+    if ocv_v >= last.0 {
+        return last.1;
+    }
+    for win in OCV_3S_CURVE.windows(2) {
+        let (v0, s0) = win[0];
+        let (v1, s1) = win[1];
+        if ocv_v <= v1 {
+            let frac = ((ocv_v - v0) / (v1 - v0)).clamp(0.0, 1.0);
+            return s0 + frac * (s1 - s0);
+        }
+    }
+    last.1
+}
+
 const MAX_EVENTS: usize = 200;
 const HISTORY_WINDOW_MS: u64 = 120_000;
 const HISTORY_SAMPLE_MS: u64 = 1_000;
@@ -204,6 +248,21 @@ pub struct PowerSnapshot {
     /// Provenance of `tether_state` (e.g. `boot_unknown`, `inferred_charging`, `operator`).
     #[serde(default)]
     pub tether_source: String,
+    /// Estimated state-of-charge percentage `[0, 100]` from load-compensated 3S OCV curve.
+    #[serde(default)]
+    pub soc_pct: f64,
+    /// Estimated remaining usable energy (`Wh`) above cutoff.
+    #[serde(default)]
+    pub remaining_wh: f64,
+    /// Estimated remaining runtime in minutes at smoothed bus load (`None` while charging/full).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_minutes: Option<f64>,
+    /// Smoothed INA219 electrical load in watts used for runtime estimation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ema_load_w: Option<f64>,
+    /// False while using the initial uncalibrated 3S 18650 curve; flips true after full-pack calibration.
+    #[serde(default)]
+    pub soc_calibrated: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -223,6 +282,10 @@ pub struct PowerTracker {
     cycle_peak_v: f64,
     /// Slow rolling baseline of INA219 electrical bus load (watts) to spot step load changes.
     load_baseline_w: Option<f64>,
+    /// Smoothed INA219 bus load (watts) for steady runtime estimation (~30 s time constant).
+    ema_load_w: Option<f64>,
+    /// Smoothed INA219 bus current (amps) for IR-drop OCV compensation.
+    ema_current_a: Option<f64>,
     /// Monotonic timestamp until which slope-based charger inference is paused after a load step.
     load_transient_until_ms: u64,
     /// Sustained transition debounce `(kind, first_seen_mono_ms)`.
@@ -257,6 +320,8 @@ impl PowerTracker {
             idle_ema_v: 0.0,
             cycle_peak_v: 0.0,
             load_baseline_w: None,
+            ema_load_w: None,
+            ema_current_a: None,
             load_transient_until_ms: 0,
             pending_transition: None,
             idle_history: VecDeque::with_capacity(128),
@@ -388,6 +453,11 @@ impl PowerTracker {
                 cycle_wh: 0.0,
                 tether_state,
                 tether_source,
+                soc_pct: 0.0,
+                remaining_wh: 0.0,
+                remaining_minutes: None,
+                ema_load_w: None,
+                soc_calibrated: false,
             };
             self.idle_ema_v = v_volts;
             self.cycle_peak_v = v_volts;
@@ -396,7 +466,15 @@ impl PowerTracker {
                 && w > 0.0
             {
                 self.load_baseline_w = Some(w);
+                self.ema_load_w = Some(w);
             }
+            if let Some(a) = current_a
+                && a.is_finite()
+                && a >= 0.0
+            {
+                self.ema_current_a = Some(a);
+            }
+            self.update_soc_estimate(true, current_a, power_w, true);
             if motors_idle {
                 self.idle_since_ms = Some(mono_ms);
                 self.idle_history.push_back((mono_ms, v_volts));
@@ -501,7 +579,73 @@ impl PowerTracker {
         }
 
         self.update_battery_level(mono_ms, unix_s, &mut emitted);
+        self.update_soc_estimate(motors_idle, current_a, power_w, false);
         emitted
+    }
+
+    fn update_soc_estimate(
+        &mut self,
+        motors_idle: bool,
+        current_a: Option<f64>,
+        power_w: Option<f64>,
+        initial: bool,
+    ) {
+        if let Some(w) = power_w
+            && w.is_finite()
+            && w > 0.0
+        {
+            self.ema_load_w = Some(match self.ema_load_w {
+                Some(prev) if !initial => 0.992 * prev + 0.008 * w,
+                _ => w,
+            });
+        }
+        if let Some(a) = current_a
+            && a.is_finite()
+            && a >= 0.0
+        {
+            self.ema_current_a = Some(match self.ema_current_a {
+                Some(prev) if !initial => 0.95 * prev + 0.05 * a,
+                _ => a,
+            });
+        }
+
+        // Compensate terminal voltage for IR drop (`V_ocv ≈ V_bus + I * R_int`) when idle
+        // so opening the camera or a short motor pulse does not cause the SoC bar to twitch.
+        let i_comp = self.ema_current_a.unwrap_or_else(|| {
+            self.ema_load_w.unwrap_or(DEFAULT_LOAD_W) / self.snapshot.ema_v.max(9.0)
+        });
+        let v_ref = if motors_idle {
+            self.idle_ema_v
+        } else {
+            self.snapshot.ema_v
+        };
+        let raw_soc = estimate_soc_from_ocv(v_ref + i_comp * PACK_R_INT_OHM);
+        let smoothed_soc = if initial {
+            raw_soc
+        } else if motors_idle {
+            0.985 * self.snapshot.soc_pct + 0.015 * raw_soc
+        } else {
+            // Hold very gently during brief motor current spikes.
+            0.997 * self.snapshot.soc_pct + 0.003 * raw_soc
+        }
+        .clamp(0.0, 100.0);
+
+        let remaining_wh = (smoothed_soc / 100.0) * USABLE_PACK_WH;
+        let load_w = self
+            .ema_load_w
+            .unwrap_or(DEFAULT_LOAD_W)
+            .max(MIN_RUNTIME_LOAD_W);
+        let remaining_minutes = if self.snapshot.state.is_on_charger() {
+            None
+        } else {
+            Some((remaining_wh / load_w) * 60.0)
+        };
+
+        self.snapshot.soc_pct = (smoothed_soc * 10.0).round() / 10.0;
+        self.snapshot.remaining_wh = (remaining_wh * 100.0).round() / 100.0;
+        self.snapshot.remaining_minutes = remaining_minutes.map(|m| (m * 10.0).round() / 10.0);
+        self.snapshot.ema_load_w = self.ema_load_w.map(|w| (w * 100.0).round() / 100.0);
+        self.snapshot.soc_calibrated = false;
     }
 
     fn update_slope_and_charger_state(
@@ -1261,5 +1405,57 @@ mod tests {
         let active = fs::read_to_string(&base).unwrap();
         assert!(active.contains("rotation test event #11"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn estimates_load_compensated_soc_and_runtime_on_battery_vs_charger() {
+        assert_eq!(estimate_soc_from_ocv(9.80), 0.0);
+        assert_eq!(estimate_soc_from_ocv(10.05), 0.0);
+        assert!((estimate_soc_from_ocv(11.50) - 48.0).abs() < 0.01);
+        assert_eq!(estimate_soc_from_ocv(12.35), 100.0);
+        assert_eq!(estimate_soc_from_ocv(12.60), 100.0);
+
+        let mut tracker = PowerTracker::new(None);
+        // Unplugged at 11.82 V under 6.8 W (~0.575 A -> OCV ~11.96 V -> ~75% SoC).
+        tracker.observe_with_bus(0, 1_700_000_000, 11.82, true, Some(0.575), Some(6.8));
+        let snap = tracker.snapshot();
+        assert!(
+            (70.0..=82.0).contains(&snap.soc_pct),
+            "expected ~75% SoC at 11.82V/6.8W, got {}",
+            snap.soc_pct
+        );
+        let mins = snap
+            .remaining_minutes
+            .expect("runtime estimate should be present off-charger");
+        assert!(
+            (90.0..=130.0).contains(&mins),
+            "expected ~100-115 min remaining at 6.8W, got {mins}"
+        );
+        assert!(!snap.soc_calibrated);
+
+        // Opening camera jumps load by +2 W and sags bus voltage by 0.04 V: load-compensated
+        // SoC should stay steady within ~1% instead of dropping sharply.
+        let soc_before = snap.soc_pct;
+        for step in 1..=40 {
+            tracker.observe_with_bus(
+                step * 50,
+                1_700_000_000 + step / 20,
+                11.78,
+                true,
+                Some(0.745),
+                Some(8.8),
+            );
+        }
+        let soc_after = tracker.snapshot().soc_pct;
+        assert!(
+            (soc_after - soc_before).abs() < 1.5,
+            "load-compensated SoC drifted too much on camera load step: {soc_before} -> {soc_after}"
+        );
+
+        // When charging, runtime countdown is suppressed (None).
+        let mut chg = PowerTracker::new(None);
+        chg.observe_with_bus(0, 1_700_000_000, 12.40, true, Some(0.45), Some(5.5));
+        assert_eq!(chg.snapshot().state, PowerState::Charging);
+        assert!(chg.snapshot().remaining_minutes.is_none());
     }
 }

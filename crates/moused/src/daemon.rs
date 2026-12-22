@@ -726,6 +726,8 @@ impl HubState {
             "motion_enabled": motion.motion_enabled,
             "motion_mode": motion.mode,
             "battery_volts": (p.samples > 0).then_some((p.v_volts * 100.0).round() / 100.0),
+            "battery_soc_pct": (p.samples > 0).then_some(p.soc_pct),
+            "battery_remaining_minutes": (p.samples > 0).then_some(p.remaining_minutes).flatten(),
             "power_state": p.state,
             "charging_estimate": p.state,
             "tether_state": p.tether_state,
@@ -894,6 +896,26 @@ impl HubState {
             let _ = writeln!(out, "# HELP mouse_battery_level 0=ok, 1=low, 2=critical.");
             let _ = writeln!(out, "# TYPE mouse_battery_level gauge");
             let _ = writeln!(out, "mouse_battery_level {}", p.level.as_metric_value());
+            let _ = writeln!(
+                out,
+                "# HELP mouse_battery_soc_pct Estimated 3S pack state of charge percentage (0-100)."
+            );
+            let _ = writeln!(out, "# TYPE mouse_battery_soc_pct gauge");
+            let _ = writeln!(out, "mouse_battery_soc_pct {:.1}", p.soc_pct);
+            let _ = writeln!(
+                out,
+                "# HELP mouse_battery_remaining_wh Estimated remaining usable battery energy in watt-hours."
+            );
+            let _ = writeln!(out, "# TYPE mouse_battery_remaining_wh gauge");
+            let _ = writeln!(out, "mouse_battery_remaining_wh {:.2}", p.remaining_wh);
+            if let Some(mins) = p.remaining_minutes {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_battery_remaining_minutes Estimated remaining runtime in minutes at smoothed bus load."
+                );
+                let _ = writeln!(out, "# TYPE mouse_battery_remaining_minutes gauge");
+                let _ = writeln!(out, "mouse_battery_remaining_minutes {:.1}", mins);
+            }
             let _ = writeln!(
                 out,
                 "# HELP mouse_tether_state 0=disconnected, 1=unknown, 2=connected."
@@ -1225,6 +1247,11 @@ fn build_power_stream_event(
         v_volts: snap.v_volts,
         ema_v: snap.ema_v,
         dv_dt_v_per_min: snap.dv_dt_v_per_min,
+        soc_pct: snap.soc_pct,
+        remaining_wh: snap.remaining_wh,
+        remaining_minutes: snap.remaining_minutes,
+        ema_load_w: snap.ema_load_w,
+        soc_calibrated: snap.soc_calibrated,
         recent_event: recent.map(|e| format!("{}: {}", e.kind.as_str(), e.detail)),
     }
 }

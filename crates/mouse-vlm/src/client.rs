@@ -376,6 +376,8 @@ pub fn fetch_rover_vitals(rover_http: &str) -> Option<VlmVitals> {
         battery_level: has_power
             .then(|| p["level"].as_str().map(ToOwned::to_owned))
             .flatten(),
+        soc_pct: has_power.then(|| p["soc_pct"].as_f64()).flatten(),
+        remaining_minutes: has_power.then(|| p["remaining_minutes"].as_f64()).flatten(),
         power_w: v["esp32"]["power_w"].as_f64(),
         cycle_duration_s: has_power.then(|| p["cycle_duration_s"].as_u64()).flatten(),
         gimbal_pan_deg: v["motion"]["gimbal"]["pan_deg"].as_f64(),

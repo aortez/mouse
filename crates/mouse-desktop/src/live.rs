@@ -47,6 +47,11 @@ pub struct LivePowerStatus {
     pub v_volts: f64,
     pub ema_v: f64,
     pub dv_dt_v_per_min: f64,
+    pub soc_pct: f64,
+    pub remaining_wh: f64,
+    pub remaining_minutes: Option<f64>,
+    pub ema_load_w: Option<f64>,
+    pub soc_calibrated: bool,
     pub recent_event: Option<String>,
 }
 
@@ -2238,6 +2243,11 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
             v_volts,
             ema_v,
             dv_dt_v_per_min,
+            soc_pct,
+            remaining_wh,
+            remaining_minutes,
+            ema_load_w,
+            soc_calibrated,
             recent_event,
         } => {
             let _ = tx.send(WorkerMsg::Power(LivePowerStatus {
@@ -2248,6 +2258,11 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
                 v_volts,
                 ema_v,
                 dv_dt_v_per_min,
+                soc_pct,
+                remaining_wh,
+                remaining_minutes,
+                ema_load_w,
+                soc_calibrated,
                 recent_event,
             }));
         }

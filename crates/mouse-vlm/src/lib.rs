@@ -73,6 +73,12 @@ pub struct VlmVitals {
     pub tether_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battery_level: Option<String>,
+    /// Estimated state-of-charge percentage (initial uncalibrated 3S OCV model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soc_pct: Option<f64>,
+    /// Estimated remaining runtime in minutes at smoothed bus load (`None` while charging).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_minutes: Option<f64>,
     /// Measured INA219 electrical load consumption (watts) on the DC-DC branch, not charging current.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_w: Option<f64>,
@@ -197,6 +203,18 @@ pub fn build_chat_completion_payload(model: &str, req: &VlmAdvisorRequest) -> Va
         }
         if let Some(lvl) = &v.battery_level {
             parts.push(format!("battery_level={lvl}"));
+        }
+        if let Some(soc) = v.soc_pct {
+            let rt = v
+                .remaining_minutes
+                .map(|m| {
+                    let tot = m.max(0.0).round() as u64;
+                    format!(", ~{}h{:02}m remaining", tot / 60, tot % 60)
+                })
+                .unwrap_or_default();
+            parts.push(format!(
+                "estimated_battery={soc:.0}%{rt} (uncalibrated 3S model)"
+            ));
         }
         if let Some(w) = v.power_w {
             parts.push(format!("measured_bus_load={w:.1}W (system consumption)"));
