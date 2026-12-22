@@ -77,7 +77,7 @@ const WAYPOINT_MIN_MPS: f64 = 0.08;
 const WAYPOINT_ARRIVE_RADIUS_M: f64 = 0.030;
 const WAYPOINT_PASS_RADIUS_M: f64 = 0.085;
 const WAYPOINT_DECEL_DIST_M: f64 = 0.14;
-const WAYPOINT_PIVOT_ENTER_DEG: f64 = 65.0;
+const WAYPOINT_PIVOT_ENTER_DEG: f64 = 78.0;
 const WAYPOINT_PIVOT_EXIT_DEG: f64 = 48.0;
 const WAYPOINT_MAX_OMEGA_RPS: f64 = 1.35;
 const WAYPOINT_OMEGA_ACCEL_RPS2: f64 = 2.0;
@@ -830,9 +830,7 @@ impl YawRateController {
             0.0
         };
         let max_diff = if forward_rolling_arc {
-            (v_mps - inner_floor)
-                .max(0.0)
-                .min((MAX_WHEEL_MPS - inner_floor) * 0.5)
+            (MAX_WHEEL_MPS - inner_floor) * 0.5
         } else {
             MAX_WHEEL_MPS
         };
@@ -855,14 +853,22 @@ impl YawRateController {
         .clamp(-max_diff, max_diff);
         self.prev_diff_mps = diff;
 
-        // Preserve requested steering curvature if `|v| + |diff|` would saturate a wheel.
-        let max_v_for_diff = (MAX_WHEEL_MPS - diff.abs()).max(0.0);
-        let v_eff = v_mps.clamp(-max_v_for_diff, max_v_for_diff);
-        let left = (v_eff + diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
-        let right = (v_eff - diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
         if forward_rolling_arc {
-            (left.max(inner_floor), right.max(inner_floor))
+            // Keep the inner wheel rolling >= `inner_floor` (unbraked) while lifting the outer
+            // wheel up to `MAX_WHEEL_MPS` when a tight carpet turn needs full `2 * |diff|` span.
+            let half_span = diff.abs();
+            let lo = inner_floor + half_span;
+            let hi = (MAX_WHEEL_MPS - half_span).max(lo);
+            let v_eff = v_mps.clamp(lo, hi);
+            let left = (v_eff + diff).clamp(inner_floor, MAX_WHEEL_MPS);
+            let right = (v_eff - diff).clamp(inner_floor, MAX_WHEEL_MPS);
+            (left, right)
         } else {
+            // Preserve requested steering curvature if `|v| + |diff|` would saturate a wheel.
+            let max_v_for_diff = (MAX_WHEEL_MPS - diff.abs()).max(0.0);
+            let v_eff = v_mps.clamp(-max_v_for_diff, max_v_for_diff);
+            let left = (v_eff + diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
+            let right = (v_eff - diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
             (left, right)
         }
     }
