@@ -30,6 +30,18 @@ pub(super) struct Sample {
     _el: Option<i64>,
     #[serde(default, rename = "er")]
     _er: Option<i64>,
+    #[serde(default, rename = "pl")]
+    _pl: Option<i16>,
+    #[serde(default, rename = "pr")]
+    _pr: Option<i16>,
+    #[serde(default, rename = "il")]
+    _il: Option<i16>,
+    #[serde(default, rename = "ir")]
+    _ir: Option<i16>,
+    #[serde(default, rename = "dt")]
+    _dt: Option<u32>,
+    #[serde(default, rename = "miss")]
+    _miss: Option<u32>,
     #[serde(default, rename = "ma")]
     _ma: Option<i32>,
     #[serde(default, rename = "mw")]
@@ -62,9 +74,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_v2_fields_and_still_rejects_unknown_or_gimbal_keys() {
-        let v2 = r#"{"T":1001,"L":0.15,"R":-0.15,"ax":1,"ay":2,"az":8700,"gx":0,"gy":0,"gz":-10,"mx":0,"my":0,"mz":0,"odl":1,"odr":-1,"el":84,"er":-84,"v":1170,"ma":550,"mw":6435,"fw":2}"#;
-        let parsed: Feedback = serde_json::from_str(v2).expect("v2 module-0 telemetry parses");
+    fn accepts_v2_and_v3_fields_and_still_rejects_unknown_or_gimbal_keys() {
+        let v3 = r#"{"T":1001,"L":0.15,"R":-0.15,"ax":1,"ay":2,"az":8700,"gx":0,"gy":0,"gz":-10,"mx":0,"my":0,"mz":0,"odl":1,"odr":-1,"el":84,"er":-84,"pl":48,"pr":-48,"il":3,"ir":-3,"dt":10015,"miss":0,"v":1170,"ma":550,"mw":6435,"fw":3}"#;
+        let parsed: Feedback = serde_json::from_str(v3).expect("v3 module-0 telemetry parses");
         assert_eq!(parsed.speeds_mps, [0.15, -0.15]);
         assert_eq!(parsed.centivolts, 1170);
 

@@ -98,7 +98,11 @@ class Guard:
             self.odo = odo
         self.samples += 1
         self.last_report = us()
-        require(channel.send(raw) == len(raw), "feedback channel failed")
+        try:
+            require(channel.send(raw) == len(raw), "feedback channel failed")
+        except (BrokenPipeError, ConnectionResetError):
+            return False
+        return True
 
     def _forward(self, command):
         require(self.enabled, "wheel output disabled")
@@ -147,7 +151,10 @@ class Guard:
                 return "guard_session_limit"
             msg = None
             if channel in readable:
-                packet = channel.recv(513)
+                try:
+                    packet = channel.recv(513)
+                except ConnectionResetError:
+                    return "worker_exit"
                 if not packet:
                     return "worker_exit"
                 require(len(packet) <= 512, "oversized worker message")
@@ -157,7 +164,20 @@ class Guard:
                     return msg["reason"]
                 require(msg["action"] == "forward", "invalid worker action")
             if self.fd in readable:
-                self._receive_uart(channel)
+                if self._receive_uart(channel) is False:
+                    while select.select([channel], [], [], 0)[0]:
+                        try:
+                            packet = channel.recv(513)
+                        except ConnectionResetError:
+                            return "worker_exit"
+                        if not packet:
+                            return "worker_exit"
+                        require(len(packet) <= 512, "oversized worker message")
+                        end_msg = json.loads(packet)
+                        record(self.events, "worker", end_msg)
+                        if end_msg["action"] == "stop":
+                            return end_msg["reason"]
+                    return "worker_exit"
             if msg is not None:
                 require(
                     not select.select([channel], [], [], 0)[0], "queued worker action"
