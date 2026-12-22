@@ -1397,7 +1397,7 @@ impl MouseApp {
                             .color(Color32::from_rgb(162, 182, 199)),
                     );
                     let pan_resp = ui.add(
-                        egui::Slider::new(&mut self.live.gimbal_pan_deg, -160.0_f32..=160.0_f32)
+                        egui::Slider::new(&mut self.live.gimbal_pan_deg, -90.0_f32..=90.0_f32)
                             .text("Pan°")
                             .step_by(1.0),
                     );

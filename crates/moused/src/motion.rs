@@ -113,6 +113,10 @@ const PIVOT_ENCODER_LIMIT_FACTOR: f64 = 1.35;
 
 /// Swept-shoulder forward & curved-arc LiDAR Reflex geometry (matching `step_guard.py` & `mouse_sim::reflex`).
 const ROVER_RADIUS_M: f64 = 0.145;
+/// Physical chassis half-width (`0.19 m` wide + `1 cm` tolerance) and half-length
+/// (`0.23 m` long + `1 cm` tolerance) for oriented curved-arc Reflex checks.
+const ROVER_HALF_WIDTH_M: f64 = 0.105;
+const ROVER_HALF_LENGTH_M: f64 = 0.125;
 const SCANNER_FORWARD_OFFSET_M: f64 = 0.058;
 const SWEPT_SHOULDER_RADIUS_M: f64 = ROVER_RADIUS_M + 0.022;
 const SWEPT_FORWARD_MARGIN_M: f64 = 0.045;
@@ -131,8 +135,9 @@ const SETTLE_QUIET_SAMPLES: usize = 5;
 const SETTLE_MAX_MS: u64 = 1_400;
 
 /// Safe pan/tilt gimbal angle & speed bounds (degrees / servo units).
-pub const GIMBAL_PAN_MIN_DEG: f64 = -160.0;
-pub const GIMBAL_PAN_MAX_DEG: f64 = 160.0;
+/// Pan is capped to `±90°` to stay gentle on the camera cable harness.
+pub const GIMBAL_PAN_MIN_DEG: f64 = -90.0;
+pub const GIMBAL_PAN_MAX_DEG: f64 = 90.0;
 pub const GIMBAL_TILT_MIN_DEG: f64 = -25.0;
 pub const GIMBAL_TILT_MAX_DEG: f64 = 80.0;
 pub const GIMBAL_MAX_SPEED: u16 = 1200;
@@ -565,11 +570,24 @@ pub fn evaluate_ld19_clearance(rev_bytes: &[u8]) -> LidarClearance {
     evaluate_ld19_scan(rev_bytes).0
 }
 
-/// Compute the minimum approaching outer-body margin (`dist - ROVER_RADIUS_M`) along the
+/// Signed distance from a chassis-body-frame point `(local_x right, local_y fwd)` to
+/// Mouse's oriented rectangular chassis footprint (`[-half_w, +half_w] × [-half_l, +half_l]`).
+fn point_to_chassis_box_dist(local_x: f64, local_y: f64) -> f64 {
+    let ex = local_x.abs() - ROVER_HALF_WIDTH_M;
+    let ey = local_y.abs() - ROVER_HALF_LENGTH_M;
+    if ex > 0.0 || ey > 0.0 {
+        ex.max(0.0).hypot(ey.max(0.0))
+    } else {
+        ex.max(ey)
+    }
+}
+
+/// Compute the minimum approaching oriented chassis-box margin along the
 /// commanded circular `(v_mps, omega_rps)` arc over the lookahead + scan-age + braking horizon.
 ///
-/// Only counts obstacles the rover is actively approaching (`d < d0 - 2 mm`) so a stationary box
-/// parked beside Mouse never blocks curving *away* from it.
+/// Only counts obstacles the rover is actively approaching (`d < d0 - 2 mm` or intersecting
+/// the chassis box) so passing cleanly alongside a narrow pylon/doorframe or curving *away*
+/// from a parked box never false-vetoes.
 pub fn curved_arc_min_margin_m(
     near_points: &[(f32, f32)],
     v_mps: f64,
@@ -582,15 +600,16 @@ pub fn curved_arc_min_margin_m(
     let lookahead_s = (scan_age_s.max(0.0) + CURVED_ARC_LOOKAHEAD_S).clamp(0.25, 0.70);
     let arc_len_m = (v_mps * lookahead_s + BRAKING_MARGIN_M).clamp(0.08, 0.22);
     const SAMPLES: usize = 6;
-    let mut stations = [(0.0_f64, 0.0_f64); SAMPLES];
+    let mut stations = [(0.0_f64, 0.0_f64, 1.0_f64, 0.0_f64); SAMPLES];
     for (idx, slot) in stations.iter_mut().enumerate() {
         let s = arc_len_m * ((idx + 1) as f64 / SAMPLES as f64);
         *slot = if omega_rps.abs() < 0.02 {
-            (0.0, s)
+            (0.0, s, 1.0, 0.0)
         } else {
             let r_turn = v_mps / omega_rps;
             let th = s / r_turn;
-            (r_turn * (1.0 - th.cos()), r_turn * th.sin())
+            let (sin_th, cos_th) = th.sin_cos();
+            (r_turn * (1.0 - cos_th), r_turn * sin_th, cos_th, sin_th)
         };
     }
 
@@ -598,14 +617,17 @@ pub fn curved_arc_min_margin_m(
     for &(ox_f, oy_f) in near_points {
         let ox = f64::from(ox_f);
         let oy = f64::from(oy_f);
-        let d0 = ox.hypot(oy);
-        for &(px, py) in &stations {
-            let d = (ox - px).hypot(oy - py);
-            if d < d0 - 0.002 {
-                let margin = d - ROVER_RADIUS_M;
-                if margin < min_margin {
-                    min_margin = margin;
-                }
+        let d0 = point_to_chassis_box_dist(ox, oy);
+        for &(px, py, cos_th, sin_th) in &stations {
+            let dx = ox - px;
+            let dy = oy - py;
+            // Transform obstacle into chassis body frame at clockwise yaw `th`:
+            // +right = (cos_th, -sin_th), +fwd = (sin_th, cos_th).
+            let lx = dx * cos_th - dy * sin_th;
+            let ly = dx * sin_th + dy * cos_th;
+            let d = point_to_chassis_box_dist(lx, ly);
+            if (d < d0 - 0.002 || d < 0.0) && d < min_margin {
+                min_margin = d;
             }
         }
     }
@@ -2498,8 +2520,9 @@ mod tests {
             })
             .expect("gimbal clamps cleanly");
         assert_eq!(st.pan_deg, GIMBAL_PAN_MAX_DEG);
+        assert_eq!(st.pan_deg, 90.0);
         assert_eq!(st.tilt_deg, GIMBAL_TILT_MIN_DEG);
-        assert!((1500..=1900).contains(&settle_ms));
+        assert!((1200..=1450).contains(&settle_ms));
         assert!(cmd.contains("\"T\":133"));
         assert!(cmd.contains("\"SPD\":1200"));
         assert!(cmd.contains("\"ACC\":100"));
@@ -2759,6 +2782,21 @@ mod tests {
         let side_wall = synth_ld19_with_corner(1500, -0.205, 0.0);
         let _ = sup.observe_lidar(200, &side_wall);
         let _ = sup.observe_telemetry(tel(200, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        // 5. Passing parallel alongside a narrow pylon at (-0.16, +0.08) (5.5 cm side clearance
+        //    outside Mouse's 10.5 cm half-width) is allowed straight ahead, while curving left
+        //    into it is still vetoed.
+        let side_pylon = [(-0.16_f32, 0.08_f32)];
+        let straight_margin = curved_arc_min_margin_m(&side_pylon, 0.14, 0.0, 0.02);
+        assert!(
+            straight_margin.is_none_or(|m| m >= CURVED_ARC_MIN_MARGIN_M),
+            "parallel pylon 5.5 cm beside wheel should pass straight: {straight_margin:?}"
+        );
+        let into_pylon_margin = curved_arc_min_margin_m(&side_pylon, 0.14, -0.70, 0.02);
+        assert!(
+            into_pylon_margin.is_some_and(|m| m < CURVED_ARC_MIN_MARGIN_M),
+            "curving left into nearby pylon must veto: {into_pylon_margin:?}"
+        );
         let escape_ok = sup.set_drive(
             210,
             DriveRequest {
