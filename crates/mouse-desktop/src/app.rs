@@ -1756,6 +1756,14 @@ impl MouseApp {
                                     .color(Color32::from_rgb(255, 187, 105)),
                                 );
                             }
+                            if let Some(ans) = &dec.answer {
+                                ui.label(
+                                    RichText::new(ans)
+                                        .size(12.0_f32)
+                                        .strong()
+                                        .color(Color32::from_rgb(122, 245, 206)),
+                                );
+                            }
                             ui.label(
                                 RichText::new(&dec.scene_summary)
                                     .size(11.5_f32)

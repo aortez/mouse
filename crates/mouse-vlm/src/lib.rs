@@ -56,6 +56,29 @@ impl VlmCandidateSummary {
     }
 }
 
+/// Live onboard rover vitals (proprioception) supplied to the VLM alongside camera views.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VlmVitals {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_v: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_duration_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gimbal_pan_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gimbal_tilt_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_temp_c: Option<f64>,
+}
+
 /// Complete frozen observation bundle sent to a VLM advisor at one map revision.
 #[derive(Clone, Debug)]
 pub struct VlmAdvisorRequest {
@@ -63,6 +86,7 @@ pub struct VlmAdvisorRequest {
     pub mission: String,
     pub pose: Pose,
     pub forward_clearance_m: Option<f64>,
+    pub vitals: Option<VlmVitals>,
     pub candidates: Vec<VlmCandidateSummary>,
     pub frames: Vec<VlmFrame>,
 }
@@ -73,6 +97,9 @@ pub struct VlmDecision {
     pub map_revision: u64,
     pub model: String,
     pub latency_ms: u64,
+    /// Direct answer when the user's mission/prompt asks a question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
     pub scene_summary: String,
     pub landmarks: Vec<String>,
     /// Validated candidate ID matching one of the frozen request candidates (or `None`).
@@ -120,25 +147,28 @@ pub fn base64_encode(bytes: &[u8]) -> String {
 /// Build an OpenAI-compatible `/v1/chat/completions` multimodal JSON request body.
 pub fn build_chat_completion_payload(model: &str, req: &VlmAdvisorRequest) -> Value {
     let system_prompt = concat!(
-        "You are the vision advisor for a small wheeled indoor rover equipped with a pan-tilt camera ",
-        "and 2D LiDAR. Camera pan angles are clockwise from rover forward (negative = left, 0 = straight ahead, ",
-        "positive = right). You advise exploration only; a separate hardware safety reflex controls wheels.\n",
+        "You are Mouse, a small wheeled indoor rover equipped with a pan-tilt camera, 2D LiDAR, ",
+        "and onboard battery/power telemetry. Camera pan angles are clockwise from rover forward ",
+        "(negative = left, 0 = straight ahead, positive = right). If your vitals say power_state is ",
+        "'charging' or 'full', your charger cord is plugged in right now and you should note that you ",
+        "should not drive off your cord. You advise exploration only; a separate hardware safety reflex controls wheels.\n",
         "Respond ONLY with a single compact JSON object matching this exact schema (no markdown fences):\n",
-        "{\"scene_summary\": \"1-2 sentence description of what is visible\", ",
+        "{\"answer\": \"direct 1-2 sentence answer if the user asked a question, else null\", ",
+        "\"scene_summary\": \"1-2 sentence description of what is visible\", ",
         "\"landmarks\": [\"short noun phrase\", ...], ",
         "\"chosen_candidate\": \"A\" or null, ",
         "\"suggested_bearing_deg\": number or null, ",
         "\"confidence\": 0.0..1.0, ",
-        "\"reason\": \"concise explanation tied to visible doorways, obstacles, or mission goal\"}"
+        "\"reason\": \"concise explanation tied to visible doorways, obstacles, vitals, or mission goal\"}"
     );
 
-    let mut prompt = String::with_capacity(512);
+    let mut prompt = String::with_capacity(640);
     let mission = if req.mission.trim().is_empty() {
         "Explore the room efficiently, prioritizing doorways, open floor, and unseen areas."
     } else {
         req.mission.trim()
     };
-    let _ = writeln!(prompt, "Mission: {mission}");
+    let _ = writeln!(prompt, "User prompt / mission: {mission}");
     let _ = writeln!(
         prompt,
         "Rover pose: x={:+.2}m, y={:+.2}m, heading={:.1} deg (map rev {}).",
@@ -146,6 +176,38 @@ pub fn build_chat_completion_payload(model: &str, req: &VlmAdvisorRequest) -> Va
     );
     if let Some(clr) = req.forward_clearance_m {
         let _ = writeln!(prompt, "Forward LiDAR clearance: {clr:.2} m.");
+    }
+    if let Some(v) = &req.vitals {
+        let mut parts = Vec::new();
+        if let Some(volts) = v.battery_v {
+            parts.push(format!("battery={volts:.2}V"));
+        }
+        if let Some(st) = &v.power_state {
+            let tether = if st == "charging" || st == "full" {
+                " (charger cord plugged in)"
+            } else {
+                " (on battery, untethered)"
+            };
+            parts.push(format!("power_state={st}{tether}"));
+        }
+        if let Some(lvl) = &v.battery_level {
+            parts.push(format!("level={lvl}"));
+        }
+        if let Some(w) = v.power_w {
+            parts.push(format!("bus_draw={w:.1}W"));
+        }
+        if let Some(s) = v.cycle_duration_s {
+            parts.push(format!("cycle={}m{}s", s / 60, s % 60));
+        }
+        if let (Some(p), Some(t)) = (v.gimbal_pan_deg, v.gimbal_tilt_deg) {
+            parts.push(format!("gimbal=pan {p:+.0}deg/tilt {t:+.0}deg"));
+        }
+        if let Some(temp) = v.cpu_temp_c {
+            parts.push(format!("cpu_temp={temp:.1}C"));
+        }
+        if !parts.is_empty() {
+            let _ = writeln!(prompt, "Onboard vitals: {}.", parts.join(", "));
+        }
     }
     if req.candidates.is_empty() {
         let _ = writeln!(
@@ -258,6 +320,12 @@ pub fn parse_vlm_decision(
         .and_then(|slice| serde_json::from_str::<Value>(slice).ok());
 
     if let Some(v) = parsed_obj {
+        let answer = v
+            .get("answer")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+            .map(ToOwned::to_owned);
         let scene_summary = v
             .get("scene_summary")
             .and_then(Value::as_str)
@@ -311,6 +379,7 @@ pub fn parse_vlm_decision(
             map_revision,
             model,
             latency_ms,
+            answer,
             scene_summary,
             landmarks,
             chosen_candidate,
@@ -325,6 +394,7 @@ pub fn parse_vlm_decision(
         map_revision,
         model,
         latency_ms,
+        answer: None,
         scene_summary: cleaned.trim().to_owned(),
         landmarks: Vec::new(),
         chosen_candidate: None,
@@ -421,6 +491,11 @@ mod tests {
             mission: "Find the open doorway".into(),
             pose: Pose::default(),
             forward_clearance_m: Some(0.85),
+            vitals: Some(VlmVitals {
+                battery_v: Some(12.15),
+                power_state: Some("charging".into()),
+                ..VlmVitals::default()
+            }),
             candidates: cands.clone(),
             frames: vec![VlmFrame {
                 label: "center".into(),
@@ -435,14 +510,24 @@ mod tests {
         let user_content = payload["messages"][1]["content"].as_array().unwrap();
         assert_eq!(user_content.len(), 3);
         assert!(
+            user_content[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("power_state=charging (charger cord plugged in)")
+        );
+        assert!(
             user_content[2]["image_url"]["url"]
                 .as_str()
                 .unwrap()
                 .starts_with("data:image/jpeg;base64,/9j/")
         );
 
-        let reply = "<think>Doorway on left matches A</think>\n```json\n{\"scene_summary\":\"A doorway is open on the left.\",\"landmarks\":[\"doorway\",\"chair\"],\"chosen_candidate\":\"a\",\"suggested_bearing_deg\":-40,\"confidence\":0.88,\"reason\":\"Open hallway visible left\"}\n```";
+        let reply = "<think>Doorway on left matches A</think>\n```json\n{\"answer\":\"Yes, I am charging at 12.15 V.\",\"scene_summary\":\"A doorway is open on the left.\",\"landmarks\":[\"doorway\",\"chair\"],\"chosen_candidate\":\"a\",\"suggested_bearing_deg\":-40,\"confidence\":0.88,\"reason\":\"Open hallway visible left\"}\n```";
         let dec = parse_vlm_decision(reply, 42, "vision-model".into(), 310, &cands);
+        assert_eq!(
+            dec.answer.as_deref(),
+            Some("Yes, I am charging at 12.15 V.")
+        );
         assert_eq!(dec.chosen_candidate.as_deref(), Some("A"));
         assert_eq!(dec.landmarks, vec!["doorway", "chair"]);
         assert!((dec.confidence - 0.88).abs() < 1e-6);

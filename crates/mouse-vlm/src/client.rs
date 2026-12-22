@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::{
-    VlmAdvisorRequest, VlmDecision, VlmFrame, build_chat_completion_payload,
+    VlmAdvisorRequest, VlmDecision, VlmFrame, VlmVitals, build_chat_completion_payload,
     extract_completion_text, parse_vlm_decision,
 };
 
@@ -343,6 +343,43 @@ pub fn fetch_rover_snapshot(rover_http: &str) -> Result<(Option<u64>, Vec<u8>), 
     Ok((resp.frame_seq, resp.body))
 }
 
+/// Fetch current onboard vitals (battery, charging state, bus draw, gimbal, temp) from `GET /status`.
+pub fn fetch_rover_vitals(rover_http: &str) -> Option<VlmVitals> {
+    let url = parse_http_url(rover_http).ok()?;
+    let resp = http_exchange(
+        &url.host_port,
+        &url.host_header,
+        "GET",
+        "/status",
+        None,
+        None,
+        None,
+        Duration::from_secs(2),
+    )
+    .ok()?;
+    if resp.status != 200 {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&resp.body).ok()?;
+    let p = &v["power"];
+    let has_power = p["samples"].as_u64().unwrap_or(0) > 0;
+    Some(VlmVitals {
+        battery_v: has_power.then(|| p["v_volts"].as_f64()).flatten(),
+        power_state: has_power
+            .then(|| p["state"].as_str().map(ToOwned::to_owned))
+            .flatten(),
+        battery_level: has_power
+            .then(|| p["level"].as_str().map(ToOwned::to_owned))
+            .flatten(),
+        power_w: v["esp32"]["power_w"].as_f64(),
+        cycle_duration_s: has_power.then(|| p["cycle_duration_s"].as_u64()).flatten(),
+        gimbal_pan_deg: v["motion"]["gimbal"]["pan_deg"].as_f64(),
+        gimbal_tilt_deg: v["motion"]["gimbal"]["tilt_deg"].as_f64(),
+        motion_enabled: v["motion"]["motion_enabled"].as_bool(),
+        cpu_temp_c: v["host"]["cpu_temp_c"].as_f64(),
+    })
+}
+
 /// Fetch current forward LiDAR clearance (metres) from Stage 2 `GET /motion`.
 pub fn fetch_rover_clearance(rover_http: &str) -> Option<f64> {
     let url = parse_http_url(rover_http).ok()?;
@@ -502,6 +539,7 @@ mod tests {
             mission: "Find doorway".into(),
             pose: Pose::default(),
             forward_clearance_m: Some(1.1),
+            vitals: None,
             candidates: vec![crate::VlmCandidateSummary {
                 id: "A".into(),
                 kind: "Frontier".into(),

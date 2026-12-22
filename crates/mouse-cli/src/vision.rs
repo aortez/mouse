@@ -9,7 +9,7 @@ use mouse_vlm::{
     VlmAdvisorRequest, VlmFrame,
     client::{
         DEFAULT_PANORAMA_VIEWS, VlmEndpoint, capture_gimbal_panorama, fetch_rover_clearance,
-        fetch_rover_snapshot, list_models, request_advice,
+        fetch_rover_snapshot, fetch_rover_vitals, list_models, request_advice,
     },
 };
 
@@ -75,7 +75,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let (frames, clearance_m) = if let Some(path) = image_path {
+    let (frames, clearance_m, vitals) = if let Some(path) = image_path {
         let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         (
             vec![VlmFrame {
@@ -89,9 +89,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 jpeg_bytes: bytes,
             }],
             None,
+            None,
         )
     } else if let Some(rover) = rover_http {
         let clr = fetch_rover_clearance(&rover);
+        let vitals = fetch_rover_vitals(&rover);
         let frames = if panorama {
             capture_gimbal_panorama(&rover, &DEFAULT_PANORAMA_VIEWS)?
         } else {
@@ -103,7 +105,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 jpeg_bytes: bytes,
             }]
         };
-        (frames, clr)
+        (frames, clr, vitals)
     } else {
         return Err("provide --rover HOST:7421 or --image FILE.jpg (or --list-models)".to_owned());
     };
@@ -113,6 +115,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         mission,
         pose: Pose::default(),
         forward_clearance_m: clearance_m,
+        vitals,
         candidates: Vec::new(),
         frames,
     };
@@ -130,6 +133,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             decision.latency_ms,
             decision.confidence * 100.0
         );
+        if let Some(ans) = &decision.answer {
+            println!("Answer:    {ans}");
+        }
         println!("Scene:     {}", decision.scene_summary);
         if !decision.landmarks.is_empty() {
             println!("Landmarks: {}", decision.landmarks.join(", "));

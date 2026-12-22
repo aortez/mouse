@@ -23,7 +23,7 @@ use mouse_vlm::{
     VlmAdvisorRequest, VlmCandidateSummary, VlmDecision, VlmFrame,
     client::{
         DEFAULT_PANORAMA_VIEWS, VlmEndpoint, capture_gimbal_panorama, fetch_rover_snapshot,
-        list_models, request_advice,
+        fetch_rover_vitals, list_models, request_advice,
     },
 };
 use moused::{
@@ -865,6 +865,7 @@ impl LiveRoverState {
 
         thread::spawn(move || {
             let res = (|| -> Result<VlmDecision, String> {
+                let vitals = fetch_rover_vitals(&rover_http);
                 let frames = if panorama {
                     capture_gimbal_panorama(&rover_http, &DEFAULT_PANORAMA_VIEWS)?
                 } else {
@@ -881,6 +882,7 @@ impl LiveRoverState {
                     mission,
                     pose,
                     forward_clearance_m: clearance,
+                    vitals,
                     candidates: cand_summaries,
                     frames,
                 };
