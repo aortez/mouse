@@ -28,6 +28,16 @@ const CHARGER_HIGH_V: f64 = 12.35;
 const CHARGER_RISE_V_PER_MIN: f64 = 0.045;
 const DETACH_DROP_V: f64 = -0.25;
 const DETACH_FALL_V_PER_MIN: f64 = -0.05;
+/// Require a real sustained drop below recent peak before slope-based detach fires, so a
+/// transient 0.04-0.05 V camera/CPU load ripple never flips charging -> discharging.
+const DETACH_MIN_DROP_FROM_PEAK_V: f64 = 0.08;
+const FAST_TRANSITION_HOLD_MS: u64 = 3_000;
+const SLOPE_ATTACH_HOLD_MS: u64 = 10_000;
+const SLOPE_DETACH_HOLD_MS: u64 = 15_000;
+/// Suppress slope-based charger inference briefly whenever electrical bus load steps abruptly
+/// (e.g., starting live camera MJPEG or a Pi CPU burst).
+const LOAD_STEP_W: f64 = 0.75;
+const LOAD_STEP_SETTLE_MS: u64 = 15_000;
 const FULL_V: f64 = 12.50;
 const FULL_FLAT_SLOPE_V_PER_MIN: f64 = 0.015;
 const FULL_HOLD_MS: u64 = 120_000;
@@ -92,6 +102,37 @@ impl BatteryLevel {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TetherState {
+    #[default]
+    Unknown,
+    Connected,
+    Disconnected,
+}
+
+impl TetherState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Connected => "connected",
+            Self::Disconnected => "disconnected",
+        }
+    }
+
+    pub fn as_metric_value(self) -> i32 {
+        match self {
+            Self::Disconnected => 0,
+            Self::Unknown => 1,
+            Self::Connected => 2,
+        }
+    }
+
+    pub fn is_safe_for_motion(self) -> bool {
+        self == Self::Disconnected
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PowerEventKind {
@@ -102,6 +143,7 @@ pub enum PowerEventKind {
     BatteryLow,
     BatteryCritical,
     BatteryRecovered,
+    TetherChanged,
 }
 
 impl PowerEventKind {
@@ -114,6 +156,7 @@ impl PowerEventKind {
             Self::BatteryLow => "battery_low",
             Self::BatteryCritical => "battery_critical",
             Self::BatteryRecovered => "battery_recovered",
+            Self::TetherChanged => "tether_changed",
         }
     }
 }
@@ -150,15 +193,40 @@ pub struct PowerSnapshot {
     /// Integrated DC bus amp-hours (`Ah`) during the current cycle (when INA219 is present).
     #[serde(default)]
     pub cycle_ah: f64,
-    /// Integrated DC bus watt-hours (`Wh`) during the current cycle (when INA219 is present).
+    /// Integrated DC bus watt-hours (`Wh`) of electrical load during the current cycle.
     #[serde(default)]
     pub cycle_wh: f64,
+    /// Separate physical charging-cord tether state (`connected`, `disconnected`, `unknown`).
+    /// Wheel motion requires explicit `disconnected` confirmation because INA219 measures load
+    /// rather than charger input current and cannot detect an unpowered cable.
+    #[serde(default)]
+    pub tether_state: TetherState,
+    /// Provenance of `tether_state` (e.g. `boot_unknown`, `inferred_charging`, `operator`).
+    #[serde(default)]
+    pub tether_source: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingStateKind {
+    AttachFast,
+    AttachSlope,
+    DetachFast,
+    DetachSlope,
+    DischargeFromUnknown,
 }
 
 pub struct PowerTracker {
     snapshot: PowerSnapshot,
     /// Smoothed voltage updated strictly during settled idle periods (immune to motor load sag).
     idle_ema_v: f64,
+    /// Peak settled idle voltage observed during the current cycle (used to reject tiny ripples).
+    cycle_peak_v: f64,
+    /// Slow rolling baseline of INA219 electrical bus load (watts) to spot step load changes.
+    load_baseline_w: Option<f64>,
+    /// Monotonic timestamp until which slope-based charger inference is paused after a load step.
+    load_transient_until_ms: u64,
+    /// Sustained transition debounce `(kind, first_seen_mono_ms)`.
+    pending_transition: Option<(PendingStateKind, u64)>,
     /// 1 Hz rolling `(mono_ms, idle_ema_v)` history over the last 120 seconds (idle samples only).
     idle_history: VecDeque<(u64, f64)>,
     last_history_ms: Option<u64>,
@@ -168,7 +236,7 @@ pub struct PowerTracker {
     cycle_started_ms: u64,
     prev_sample_ms: Option<u64>,
     events: VecDeque<PowerEvent>,
-    event_counts: [u64; 7],
+    event_counts: [u64; 8],
     log_path: Option<PathBuf>,
 }
 
@@ -181,8 +249,16 @@ impl Default for PowerTracker {
 impl PowerTracker {
     pub fn new(log_path: Option<PathBuf>) -> Self {
         Self {
-            snapshot: PowerSnapshot::default(),
+            snapshot: PowerSnapshot {
+                tether_state: TetherState::Unknown,
+                tether_source: "boot_unknown".to_owned(),
+                ..PowerSnapshot::default()
+            },
             idle_ema_v: 0.0,
+            cycle_peak_v: 0.0,
+            load_baseline_w: None,
+            load_transient_until_ms: 0,
+            pending_transition: None,
             idle_history: VecDeque::with_capacity(128),
             last_history_ms: None,
             idle_since_ms: None,
@@ -191,7 +267,7 @@ impl PowerTracker {
             cycle_started_ms: 0,
             prev_sample_ms: None,
             events: VecDeque::with_capacity(MAX_EVENTS),
-            event_counts: [0; 7],
+            event_counts: [0; 8],
             log_path,
         }
     }
@@ -204,7 +280,7 @@ impl PowerTracker {
         self.events.iter().cloned().collect()
     }
 
-    pub fn event_counts(&self) -> [(PowerEventKind, u64); 7] {
+    pub fn event_counts(&self) -> [(PowerEventKind, u64); 8] {
         [
             (PowerEventKind::Boot, self.event_counts[0]),
             (PowerEventKind::ChargerAttached, self.event_counts[1]),
@@ -213,11 +289,43 @@ impl PowerTracker {
             (PowerEventKind::BatteryLow, self.event_counts[4]),
             (PowerEventKind::BatteryCritical, self.event_counts[5]),
             (PowerEventKind::BatteryRecovered, self.event_counts[6]),
+            (PowerEventKind::TetherChanged, self.event_counts[7]),
         ]
     }
 
     pub fn latest_event(&self) -> Option<&PowerEvent> {
         self.events.back()
+    }
+
+    /// Explicitly update physical tether status (e.g., operator confirmation via `POST /tether`
+    /// or a future barrel-jack detection switch).
+    pub fn set_tether_state(
+        &mut self,
+        state: TetherState,
+        source: &str,
+        mono_ms: u64,
+        unix_s: u64,
+    ) -> Option<PowerEvent> {
+        let prev = self.snapshot.tether_state;
+        let prev_src = self.snapshot.tether_source.clone();
+        self.snapshot.tether_state = state;
+        self.snapshot.tether_source = source.to_owned();
+        if prev == state && prev_src == source {
+            return None;
+        }
+        let mut emitted = Vec::new();
+        self.push_event(
+            &mut emitted,
+            PowerEvent {
+                unix_s,
+                mono_ms,
+                kind: PowerEventKind::TetherChanged,
+                v_volts: self.snapshot.v_volts,
+                prev_v_volts: None,
+                detail: format!("{} -> {} (source={source})", prev.as_str(), state.as_str()),
+            },
+        );
+        emitted.into_iter().next()
     }
 
     /// Observe one voltage reading from `T=1001` telemetry (without INA219 current/power).
@@ -250,11 +358,20 @@ impl PowerTracker {
         if self.snapshot.samples == 0 {
             self.cycle_started_ms = mono_ms;
             self.prev_sample_ms = Some(mono_ms);
+            let high_v_boot = v_volts >= CHARGER_HIGH_V;
+            let (tether_state, tether_source) = if high_v_boot {
+                (TetherState::Connected, "inferred_charging".to_owned())
+            } else {
+                (
+                    self.snapshot.tether_state,
+                    self.snapshot.tether_source.clone(),
+                )
+            };
             self.snapshot = PowerSnapshot {
-                state: if v_volts >= CHARGER_HIGH_V {
+                state: if high_v_boot {
                     PowerState::Charging
                 } else {
-                    PowerState::Discharging
+                    PowerState::Unknown
                 },
                 level: initial_level(v_volts),
                 v_volts,
@@ -269,8 +386,17 @@ impl PowerTracker {
                 cycle_start_v: v_volts,
                 cycle_ah: 0.0,
                 cycle_wh: 0.0,
+                tether_state,
+                tether_source,
             };
             self.idle_ema_v = v_volts;
+            self.cycle_peak_v = v_volts;
+            if let Some(w) = power_w
+                && w.is_finite()
+                && w > 0.0
+            {
+                self.load_baseline_w = Some(w);
+            }
             if motors_idle {
                 self.idle_since_ms = Some(mono_ms);
                 self.idle_history.push_back((mono_ms, v_volts));
@@ -285,10 +411,11 @@ impl PowerTracker {
                     v_volts,
                     prev_v_volts: None,
                     detail: format!(
-                        "initial {:.2} V ({}, {})",
+                        "initial {:.2} V (charging_estimate={}, level={}, tether={})",
                         v_volts,
                         self.snapshot.state.as_str(),
-                        self.snapshot.level.as_str()
+                        self.snapshot.level.as_str(),
+                        self.snapshot.tether_state.as_str()
                     ),
                 },
             );
@@ -331,11 +458,30 @@ impl PowerTracker {
             // until the bus settles back to rest.
             self.idle_since_ms = None;
             self.full_since_ms = None;
+            self.pending_transition = None;
         } else {
             let idle_start = *self.idle_since_ms.get_or_insert(mono_ms);
             let idle_for_ms = mono_ms.saturating_sub(idle_start);
             if idle_for_ms >= IDLE_SETTLE_MS {
+                // Track electrical bus load steps (e.g., turning on the camera stream or a CPU
+                // burst) so IR voltage sag under a step change in load is not misread as an unplug.
+                if let Some(w) = power_w
+                    && w.is_finite()
+                    && w > 0.0
+                {
+                    if let Some(base) = self.load_baseline_w {
+                        if (w - base).abs() >= LOAD_STEP_W {
+                            self.load_transient_until_ms =
+                                mono_ms.saturating_add(LOAD_STEP_SETTLE_MS);
+                            self.pending_transition = None;
+                        }
+                        self.load_baseline_w = Some(0.95 * base + 0.05 * w);
+                    } else {
+                        self.load_baseline_w = Some(w);
+                    }
+                }
                 self.idle_ema_v = 0.70 * self.idle_ema_v + 0.30 * v_volts;
+                self.cycle_peak_v = self.cycle_peak_v.max(self.idle_ema_v);
                 let should_record = self
                     .last_history_ms
                     .is_none_or(|prev| mono_ms.saturating_sub(prev) >= HISTORY_SAMPLE_MS);
@@ -403,83 +549,186 @@ impl PowerTracker {
             .copied();
         let short_jump_v = jump_ref.map(|(_, v_prev)| (ema - v_prev, v_prev));
 
+        // During an electrical load transient (e.g., live camera start), hold off on inferring a
+        // charger state flip until voltage stabilizes under the new load.
+        if mono_ms < self.load_transient_until_ms {
+            self.pending_transition = None;
+            return;
+        }
+
+        let confirm_hold = |pending: &mut Option<(PendingStateKind, u64)>,
+                            kind: PendingStateKind,
+                            hold_ms: u64|
+         -> bool {
+            match *pending {
+                Some((prev_kind, since)) if prev_kind == kind => {
+                    mono_ms.saturating_sub(since) >= hold_ms
+                }
+                _ => {
+                    *pending = Some((kind, mono_ms));
+                    false
+                }
+            }
+        };
+
         match self.snapshot.state {
             PowerState::Unknown | PowerState::Discharging => {
                 let jump_trigger = short_jump_v
                     .filter(|&(dv, _)| dv >= CHARGER_JUMP_V)
-                    .map(|(dv, vp)| (vp, format!("+{dv:.2} V jump")));
-                let high_trigger = (ema >= CHARGER_HIGH_V && slope_v_per_min >= -0.02)
-                    .then(|| (ema, format!("bus {:.2} V >= {:.2} V", ema, CHARGER_HIGH_V)));
-                let slope_trigger = (slope_v_per_min >= CHARGER_RISE_V_PER_MIN)
-                    .then(|| (ema, format!("rising {:+.2} V/min", slope_v_per_min)));
+                    .map(|(dv, vp)| (PendingStateKind::AttachFast, vp, format!("+{dv:.2} V jump")));
+                let high_trigger = (ema >= CHARGER_HIGH_V && slope_v_per_min >= -0.02).then(|| {
+                    (
+                        PendingStateKind::AttachFast,
+                        ema,
+                        format!("bus {:.2} V >= {:.2} V", ema, CHARGER_HIGH_V),
+                    )
+                });
+                let slope_trigger = (slope_v_per_min >= CHARGER_RISE_V_PER_MIN).then(|| {
+                    (
+                        PendingStateKind::AttachSlope,
+                        ema,
+                        format!("rising {:+.2} V/min", slope_v_per_min),
+                    )
+                });
 
-                if let Some((prev_v, reason)) = jump_trigger.or(high_trigger).or(slope_trigger) {
-                    let summary = self.format_cycle_summary("discharged", prev_v);
-                    self.snapshot.state = PowerState::Charging;
-                    self.reset_cycle(mono_ms, ema);
-                    self.full_since_ms = None;
-                    self.idle_history.clear();
-                    self.idle_history.push_back((mono_ms, ema));
-                    self.last_history_ms = Some(mono_ms);
-                    self.push_event(
-                        emitted,
-                        PowerEvent {
-                            unix_s,
-                            mono_ms,
-                            kind: PowerEventKind::ChargerAttached,
-                            v_volts: ema,
-                            prev_v_volts: Some(prev_v),
-                            detail: format!("{reason}{summary}"),
-                        },
-                    );
+                if let Some((kind, prev_v, reason)) =
+                    jump_trigger.or(high_trigger).or(slope_trigger)
+                {
+                    let hold_ms = if kind == PendingStateKind::AttachFast {
+                        FAST_TRANSITION_HOLD_MS
+                    } else {
+                        SLOPE_ATTACH_HOLD_MS
+                    };
+                    if confirm_hold(&mut self.pending_transition, kind, hold_ms) {
+                        self.pending_transition = None;
+                        let verb = if self.snapshot.state == PowerState::Discharging {
+                            "discharged"
+                        } else {
+                            "monitored"
+                        };
+                        let summary = self.format_cycle_summary(verb, prev_v);
+                        self.snapshot.state = PowerState::Charging;
+                        self.snapshot.tether_state = TetherState::Connected;
+                        self.snapshot.tether_source = "inferred_charging".to_owned();
+                        self.reset_cycle(mono_ms, ema);
+                        self.full_since_ms = None;
+                        self.idle_history.clear();
+                        self.idle_history.push_back((mono_ms, ema));
+                        self.last_history_ms = Some(mono_ms);
+                        self.push_event(
+                            emitted,
+                            PowerEvent {
+                                unix_s,
+                                mono_ms,
+                                kind: PowerEventKind::ChargerAttached,
+                                v_volts: ema,
+                                prev_v_volts: Some(prev_v),
+                                detail: format!("{reason}{summary}"),
+                            },
+                        );
+                    }
+                } else if self.snapshot.state == PowerState::Unknown {
+                    let drop_below_peak = self.cycle_peak_v - ema;
+                    let fast_drop = short_jump_v.is_some_and(|(dv, _)| dv <= DETACH_DROP_V);
+                    let sustained_fall = slope_v_per_min <= -CHARGER_RISE_V_PER_MIN
+                        && drop_below_peak >= DETACH_MIN_DROP_FROM_PEAK_V;
+                    if fast_drop || sustained_fall {
+                        let hold_ms = if fast_drop {
+                            FAST_TRANSITION_HOLD_MS
+                        } else {
+                            SLOPE_DETACH_HOLD_MS
+                        };
+                        if confirm_hold(
+                            &mut self.pending_transition,
+                            PendingStateKind::DischargeFromUnknown,
+                            hold_ms,
+                        ) {
+                            self.pending_transition = None;
+                            self.snapshot.state = PowerState::Discharging;
+                        }
+                    } else {
+                        self.pending_transition = None;
+                    }
+                } else {
+                    self.pending_transition = None;
                 }
             }
             PowerState::Charging | PowerState::Full => {
+                let drop_below_peak = self.cycle_peak_v - ema;
                 let drop_trigger = short_jump_v
                     .filter(|&(dv, _)| dv <= DETACH_DROP_V)
-                    .map(|(dv, vp)| (vp, format!("{dv:.2} V drop")));
-                let fall_trigger = (ema < 12.20 && slope_v_per_min <= DETACH_FALL_V_PER_MIN)
-                    .then(|| (ema, format!("falling {:+.2} V/min", slope_v_per_min)));
+                    .map(|(dv, vp)| (PendingStateKind::DetachFast, vp, format!("{dv:.2} V drop")));
+                let fall_trigger = (ema < 12.20
+                    && slope_v_per_min <= DETACH_FALL_V_PER_MIN
+                    && drop_below_peak >= DETACH_MIN_DROP_FROM_PEAK_V)
+                    .then(|| {
+                        (
+                            PendingStateKind::DetachSlope,
+                            ema,
+                            format!(
+                                "falling {:+.2} V/min (-{drop_below_peak:.2} V from peak)",
+                                slope_v_per_min
+                            ),
+                        )
+                    });
 
-                if let Some((prev_v, reason)) = drop_trigger.or(fall_trigger) {
-                    let summary = self.format_cycle_summary("on charger", prev_v);
-                    self.snapshot.state = PowerState::Discharging;
-                    self.reset_cycle(mono_ms, ema);
-                    self.full_since_ms = None;
-                    self.idle_history.clear();
-                    self.idle_history.push_back((mono_ms, ema));
-                    self.last_history_ms = Some(mono_ms);
-                    self.push_event(
-                        emitted,
-                        PowerEvent {
-                            unix_s,
-                            mono_ms,
-                            kind: PowerEventKind::ChargerDetached,
-                            v_volts: ema,
-                            prev_v_volts: Some(prev_v),
-                            detail: format!("{reason}{summary}"),
-                        },
-                    );
-                } else if self.snapshot.state == PowerState::Charging {
-                    if ema >= FULL_V && slope_v_per_min.abs() <= FULL_FLAT_SLOPE_V_PER_MIN {
-                        let since = *self.full_since_ms.get_or_insert(mono_ms);
-                        if mono_ms.saturating_sub(since) >= FULL_HOLD_MS {
-                            let summary = self.format_cycle_summary("charged", ema);
-                            self.snapshot.state = PowerState::Full;
-                            self.push_event(
-                                emitted,
-                                PowerEvent {
-                                    unix_s,
-                                    mono_ms,
-                                    kind: PowerEventKind::ChargeFull,
-                                    v_volts: ema,
-                                    prev_v_volts: None,
-                                    detail: format!("steady at {:.2} V{summary}", ema),
-                                },
-                            );
-                        }
+                if let Some((kind, prev_v, reason)) = drop_trigger.or(fall_trigger) {
+                    let hold_ms = if kind == PendingStateKind::DetachFast {
+                        FAST_TRANSITION_HOLD_MS
                     } else {
+                        SLOPE_DETACH_HOLD_MS
+                    };
+                    if confirm_hold(&mut self.pending_transition, kind, hold_ms) {
+                        self.pending_transition = None;
+                        let summary = self.format_cycle_summary("on charger", prev_v);
+                        self.snapshot.state = PowerState::Discharging;
+                        // Voltage dropping never proves the cable is physically unplugged (an
+                        // unpowered cord can remain attached), so downgrade an inferred tether to
+                        // Unknown rather than claiming Disconnected.
+                        if self.snapshot.tether_source == "inferred_charging" {
+                            self.snapshot.tether_state = TetherState::Unknown;
+                            self.snapshot.tether_source = "detach_unverified".to_owned();
+                        }
+                        self.reset_cycle(mono_ms, ema);
                         self.full_since_ms = None;
+                        self.idle_history.clear();
+                        self.idle_history.push_back((mono_ms, ema));
+                        self.last_history_ms = Some(mono_ms);
+                        self.push_event(
+                            emitted,
+                            PowerEvent {
+                                unix_s,
+                                mono_ms,
+                                kind: PowerEventKind::ChargerDetached,
+                                v_volts: ema,
+                                prev_v_volts: Some(prev_v),
+                                detail: format!("{reason}{summary}"),
+                            },
+                        );
+                    }
+                } else {
+                    self.pending_transition = None;
+                    if self.snapshot.state == PowerState::Charging {
+                        if ema >= FULL_V && slope_v_per_min.abs() <= FULL_FLAT_SLOPE_V_PER_MIN {
+                            let since = *self.full_since_ms.get_or_insert(mono_ms);
+                            if mono_ms.saturating_sub(since) >= FULL_HOLD_MS {
+                                let summary = self.format_cycle_summary("charged", ema);
+                                self.snapshot.state = PowerState::Full;
+                                self.push_event(
+                                    emitted,
+                                    PowerEvent {
+                                        unix_s,
+                                        mono_ms,
+                                        kind: PowerEventKind::ChargeFull,
+                                        v_volts: ema,
+                                        prev_v_volts: None,
+                                        detail: format!("steady at {:.2} V{summary}", ema),
+                                    },
+                                );
+                            }
+                        } else {
+                            self.full_since_ms = None;
+                        }
                     }
                 }
             }
@@ -488,6 +737,7 @@ impl PowerTracker {
 
     fn reset_cycle(&mut self, mono_ms: u64, start_v: f64) {
         self.cycle_started_ms = mono_ms;
+        self.cycle_peak_v = start_v;
         self.snapshot.cycle_duration_s = 0;
         self.snapshot.cycle_start_v = start_v;
         self.snapshot.cycle_ah = 0.0;
@@ -615,6 +865,7 @@ impl PowerTracker {
             PowerEventKind::BatteryLow => 4,
             PowerEventKind::BatteryCritical => 5,
             PowerEventKind::BatteryRecovered => 6,
+            PowerEventKind::TetherChanged => 7,
         };
         self.event_counts[idx] += 1;
         if self.events.len() >= MAX_EVENTS {
@@ -708,11 +959,12 @@ mod tests {
     fn detects_charger_attach_detach_and_ignores_motor_sag_rebound() {
         let mut tracker = PowerTracker::new(None);
         let mut t = 0u64;
-        // Boot at 11.20 V idle.
+        // Boot at 11.20 V idle: charging estimate and tether must start Unknown, not Discharging.
         let boot = tracker.observe(t, 1_700_000_000, 11.20, true);
         assert_eq!(boot.len(), 1);
         assert_eq!(boot[0].kind, PowerEventKind::Boot);
-        assert_eq!(tracker.snapshot().state, PowerState::Discharging);
+        assert_eq!(tracker.snapshot().state, PowerState::Unknown);
+        assert_eq!(tracker.snapshot().tether_state, TetherState::Unknown);
 
         // Stay idle for 10 s at 11.20 V.
         for _ in 0..20 {
@@ -740,11 +992,11 @@ mod tests {
                 "motor sag rebound / slow relaxation must never trigger false ChargerAttached: {evs:?}"
             );
         }
-        assert_eq!(tracker.snapshot().state, PowerState::Discharging);
+        assert_eq!(tracker.snapshot().state, PowerState::Unknown);
 
-        // Plug in AC charger while idle: voltage jumps 11.20 -> 11.75 V (+0.55 V).
+        // Plug in AC charger while idle: sustained +0.55 V jump (11.20 -> 11.75 V for > 3 s).
         let mut attached = false;
-        for _ in 0..16 {
+        for _ in 0..24 {
             t += 500;
             let evs = tracker.observe(t, 1_700_000_000 + t / 1000, 11.75, true);
             if evs
@@ -754,16 +1006,20 @@ mod tests {
                 attached = true;
             }
         }
-        assert!(attached, "expected ChargerAttached on +0.55 V idle jump");
+        assert!(
+            attached,
+            "expected ChargerAttached on sustained +0.55 V idle jump"
+        );
         assert_eq!(tracker.snapshot().state, PowerState::Charging);
+        assert_eq!(tracker.snapshot().tether_state, TetherState::Connected);
 
-        // Wait 10 s at 11.80 V, then unplug AC charger: voltage drops 11.80 -> 11.35 V (-0.45 V).
+        // Wait 10 s at 11.80 V, then unplug AC charger: sustained -0.45 V drop (11.80 -> 11.35 V).
         for _ in 0..20 {
             t += 500;
             let _ = tracker.observe(t, 1_700_000_000 + t / 1000, 11.80, true);
         }
         let mut detached = false;
-        for _ in 0..16 {
+        for _ in 0..24 {
             t += 500;
             let evs = tracker.observe(t, 1_700_000_000 + t / 1000, 11.35, true);
             if evs
@@ -773,8 +1029,109 @@ mod tests {
                 detached = true;
             }
         }
-        assert!(detached, "expected ChargerDetached on -0.45 V idle drop");
+        assert!(
+            detached,
+            "expected ChargerDetached on sustained -0.45 V idle drop"
+        );
         assert_eq!(tracker.snapshot().state, PowerState::Discharging);
+        // Voltage drop alone never proves the physical cord is disconnected.
+        assert_eq!(tracker.snapshot().tether_state, TetherState::Unknown);
+    }
+
+    #[test]
+    fn ignores_brief_voltage_dip_and_camera_load_step_while_charging() {
+        let mut tracker = PowerTracker::new(None);
+        let mut t = 0u64;
+        // Start charging at 12.22 V @ 5.5 W idle (simulate steady charging plateau).
+        let _ = tracker.observe_with_bus(t, 1_700_000_000, 12.40, true, Some(0.45), Some(5.5));
+        assert_eq!(tracker.snapshot().state, PowerState::Charging);
+        assert_eq!(tracker.snapshot().tether_state, TetherState::Connected);
+
+        // Settle at 12.22 V @ 5.54 W for 70 s (reproducing the 23:21:33 pre-incident plateau).
+        for _ in 0..140 {
+            t += 500;
+            let evs = tracker.observe_with_bus(
+                t,
+                1_700_000_000 + t / 1000,
+                12.22,
+                true,
+                Some(0.45),
+                Some(5.54),
+            );
+            assert!(
+                !evs.iter()
+                    .any(|e| e.kind == PowerEventKind::ChargerDetached),
+                "steady plateau should stay charging: {evs:?}"
+            );
+        }
+
+        // Reproduce the exact 23:21:37 incident: camera load jumps 5.54 W -> 7.50 W and bus sags
+        // 0.05 V (12.22 -> 12.17 V) for 10 s, then settles at 12.19 V @ 6.94 W for 30 s.
+        for i in 0..80 {
+            t += 500;
+            let (v, w) = if i < 20 { (12.17, 7.50) } else { (12.19, 6.94) };
+            let evs = tracker.observe_with_bus(
+                t,
+                1_700_000_000 + t / 1000,
+                v,
+                true,
+                Some(w / v),
+                Some(w),
+            );
+            assert!(
+                !evs.iter()
+                    .any(|e| e.kind == PowerEventKind::ChargerDetached),
+                "camera load step / 0.05 V dip must not emit false ChargerDetached: {evs:?}"
+            );
+        }
+        assert_eq!(tracker.snapshot().state, PowerState::Charging);
+        assert_eq!(tracker.snapshot().tether_state, TetherState::Connected);
+
+        // Also verify a 0.5 s dip without any power_w telemetry does not falsely detach.
+        for _ in 0..2 {
+            t += 250;
+            let evs = tracker.observe(t, 1_700_000_000 + t / 1000, 12.15, true);
+            assert!(
+                !evs.iter()
+                    .any(|e| e.kind == PowerEventKind::ChargerDetached),
+                "0.5 s dip must not falsely detach: {evs:?}"
+            );
+        }
+        assert_eq!(tracker.snapshot().state, PowerState::Charging);
+    }
+
+    #[test]
+    fn operator_tether_confirmation_is_overridden_if_charging_is_later_inferred() {
+        let mut tracker = PowerTracker::new(None);
+        let mut t = 0u64;
+        let _ = tracker.observe(t, 1_700_000_000, 11.40, true);
+        assert_eq!(tracker.snapshot().tether_state, TetherState::Unknown);
+        assert!(!tracker.snapshot().tether_state.is_safe_for_motion());
+
+        let ev = tracker
+            .set_tether_state(
+                TetherState::Disconnected,
+                "operator",
+                t + 500,
+                1_700_000_001,
+            )
+            .expect("expected TetherChanged event");
+        assert_eq!(ev.kind, PowerEventKind::TetherChanged);
+        assert_eq!(tracker.snapshot().tether_state, TetherState::Disconnected);
+        assert!(tracker.snapshot().tether_state.is_safe_for_motion());
+
+        // Settle idle, then plug charger in (+0.45 V sustained) -> auto-latches TetherState::Connected.
+        for _ in 0..20 {
+            t += 500;
+            let _ = tracker.observe(t, 1_700_000_000 + t / 1000, 11.40, true);
+        }
+        for _ in 0..24 {
+            t += 500;
+            let _ = tracker.observe(t, 1_700_000_000 + t / 1000, 11.85, true);
+        }
+        assert_eq!(tracker.snapshot().state, PowerState::Charging);
+        assert_eq!(tracker.snapshot().tether_state, TetherState::Connected);
+        assert!(!tracker.snapshot().tether_state.is_safe_for_motion());
     }
 
     #[test]

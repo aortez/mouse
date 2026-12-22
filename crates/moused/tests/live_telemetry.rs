@@ -435,7 +435,14 @@ fn stage2_daemon_writes_init_gimbal_drive_and_shutdown_stop_to_pty() {
     let gimbal_resp = post("/gimbal", r#"{"pan_deg":15,"tilt_deg":10}"#);
     assert!(gimbal_resp.starts_with("HTTP/1.1 200 OK"), "{gimbal_resp}");
 
-    // Pure in-place pivot drive works without forward LiDAR.
+    // Drive is blocked with 409 until operator confirms cord is disconnected.
+    let blocked = post("/drive", r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#);
+    assert!(blocked.starts_with("HTTP/1.1 409 Conflict"), "{blocked}");
+
+    let tether_resp = post("/tether", r#"{"state":"disconnected"}"#);
+    assert!(tether_resp.starts_with("HTTP/1.1 200 OK"), "{tether_resp}");
+
+    // Pure in-place pivot drive works without forward LiDAR once untethered.
     let drive_resp = post("/drive", r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#);
     assert!(drive_resp.starts_with("HTTP/1.1 200 OK"), "{drive_resp}");
 

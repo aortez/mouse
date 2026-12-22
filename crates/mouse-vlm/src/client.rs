@@ -368,6 +368,11 @@ pub fn fetch_rover_vitals(rover_http: &str) -> Option<VlmVitals> {
         power_state: has_power
             .then(|| p["state"].as_str().map(ToOwned::to_owned))
             .flatten(),
+        tether_state: p["tether_state"].as_str().map(ToOwned::to_owned),
+        tether_source: p["tether_source"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
         battery_level: has_power
             .then(|| p["level"].as_str().map(ToOwned::to_owned))
             .flatten(),

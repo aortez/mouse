@@ -26,7 +26,7 @@ use crate::motion::{
 };
 #[cfg(unix)]
 use crate::motion::{ESP32_INIT_COMMANDS, ESP32_RESTORE_WATCHDOG_CMD, ESP32_ZERO_CMD};
-use crate::power::{PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker};
+use crate::power::{PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker, TetherState};
 use crate::{PROTOCOL_VERSION, RevolutionFramer, StreamEvent, hex_decode, hex_encode};
 #[cfg(unix)]
 use crate::{ReadOnlySerial, ReadWriteSerial, parse_esp32_telemetry};
@@ -512,6 +512,9 @@ impl HubState {
             "motion_mode": motion.mode,
             "battery_volts": (p.samples > 0).then_some((p.v_volts * 100.0).round() / 100.0),
             "power_state": p.state,
+            "charging_estimate": p.state,
+            "tether_state": p.tether_state,
+            "tether_source": p.tether_source,
             "battery_level": p.level,
         })
     }
@@ -676,6 +679,16 @@ impl HubState {
             let _ = writeln!(out, "# HELP mouse_battery_level 0=ok, 1=low, 2=critical.");
             let _ = writeln!(out, "# TYPE mouse_battery_level gauge");
             let _ = writeln!(out, "mouse_battery_level {}", p.level.as_metric_value());
+            let _ = writeln!(
+                out,
+                "# HELP mouse_tether_state 0=disconnected, 1=unknown, 2=connected."
+            );
+            let _ = writeln!(out, "# TYPE mouse_tether_state gauge");
+            let _ = writeln!(
+                out,
+                "mouse_tether_state {}",
+                p.tether_state.as_metric_value()
+            );
             let _ = writeln!(
                 out,
                 "# HELP mouse_power_cycle_seconds Elapsed seconds in the current charge or discharge cycle."
@@ -993,6 +1006,7 @@ fn build_power_stream_event(
         mono_ms,
         state: snap.state,
         level: snap.level,
+        tether_state: snap.tether_state,
         v_volts: snap.v_volts,
         ema_v: snap.ema_v,
         dv_dt_v_per_min: snap.dv_dt_v_per_min,
@@ -1631,6 +1645,11 @@ fn default_http_lease_ms() -> u64 {
 }
 
 #[derive(Deserialize)]
+struct TetherHttpBody {
+    state: TetherState,
+}
+
+#[derive(Deserialize)]
 struct GimbalHttpBody {
     #[serde(default)]
     center: bool,
@@ -1754,6 +1773,47 @@ fn handle_http_conn(
                     false,
                 );
             }
+            "/tether" => {
+                let parsed: Result<TetherHttpBody, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) => match hub.lock() {
+                        Ok(mut g) => {
+                            let now_ms = g.mono_ms();
+                            let ev = g.power.set_tether_state(
+                                req.state,
+                                "operator",
+                                now_ms,
+                                now_unix_s(),
+                            );
+                            let snap = g.power.snapshot();
+                            if let Some(ev) = &ev {
+                                log::info("power", &format!("tether_changed: {}", ev.detail));
+                                let power_ev = build_power_stream_event(now_ms, &snap, Some(ev));
+                                g.broadcast_event(&power_ev);
+                            }
+                            (
+                                200u16,
+                                serde_json::to_vec(&json!({ "ok": true, "power": snap }))
+                                    .unwrap_or_default(),
+                            )
+                        }
+                        Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                    },
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
             "/step" => {
                 let parsed: Result<StepHttpBody, _> = serde_json::from_slice(&req_body);
                 let (code, body) = match parsed {
@@ -1768,30 +1828,51 @@ fn handle_http_conn(
                         Ok(mv) => match hub.lock() {
                             Ok(mut g) => {
                                 let now_ms = g.mono_ms();
-                                match g.motion.start_step(now_ms, mv) {
-                                    Ok((step_id, out)) => {
-                                        g.apply_motion_outputs(now_ms, out);
-                                        let status = g.motion.status(now_ms);
-                                        log::info(
-                                            "motion",
-                                            &format!(
-                                                "step #{step_id} started: {}",
-                                                mv.spec_string()
+                                let p = g.power.snapshot();
+                                if g.motion.status(now_ms).motion_enabled
+                                    && (!p.tether_state.is_safe_for_motion()
+                                        || p.state.is_on_charger())
+                                {
+                                    (
+                                        409u16,
+                                        json!({
+                                            "error": format!(
+                                                "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
+                                                p.tether_state.as_str(),
+                                                p.state.as_str()
                                             ),
-                                        );
-                                        (
-                                            202u16,
-                                            serde_json::to_vec(&json!({
-                                                "ok": true,
-                                                "step_id": step_id,
-                                                "move": mv.spec_string(),
-                                                "status": status,
-                                            }))
-                                            .unwrap_or_default(),
-                                        )
-                                    }
-                                    Err((code, msg)) => {
-                                        (code, json!({"error": msg}).to_string().into_bytes())
+                                            "tether_state": p.tether_state,
+                                            "charging_estimate": p.state,
+                                        })
+                                        .to_string()
+                                        .into_bytes(),
+                                    )
+                                } else {
+                                    match g.motion.start_step(now_ms, mv) {
+                                        Ok((step_id, out)) => {
+                                            g.apply_motion_outputs(now_ms, out);
+                                            let status = g.motion.status(now_ms);
+                                            log::info(
+                                                "motion",
+                                                &format!(
+                                                    "step #{step_id} started: {}",
+                                                    mv.spec_string()
+                                                ),
+                                            );
+                                            (
+                                                202u16,
+                                                serde_json::to_vec(&json!({
+                                                    "ok": true,
+                                                    "step_id": step_id,
+                                                    "move": mv.spec_string(),
+                                                    "status": status,
+                                                }))
+                                                .unwrap_or_default(),
+                                            )
+                                        }
+                                        Err((code, msg)) => {
+                                            (code, json!({"error": msg}).to_string().into_bytes())
+                                        }
                                     }
                                 }
                             }
@@ -1819,26 +1900,46 @@ fn handle_http_conn(
                     Ok(req) => match hub.lock() {
                         Ok(mut g) => {
                             let now_ms = g.mono_ms();
-                            let dreq = DriveRequest {
-                                v_mps: req.v_mps,
-                                omega_rps: req.omega_rps,
-                                lease_ms: req.lease_ms,
-                                allow_reverse: req.allow_reverse,
-                            };
-                            match g.motion.set_drive(now_ms, dreq) {
-                                Ok(out) => {
-                                    g.apply_motion_outputs(now_ms, out);
-                                    let status = g.motion.status(now_ms);
-                                    (
-                                        200u16,
-                                        serde_json::to_vec(
-                                            &json!({ "ok": true, "status": status }),
+                            let p = g.power.snapshot();
+                            if g.motion.status(now_ms).motion_enabled
+                                && (!p.tether_state.is_safe_for_motion() || p.state.is_on_charger())
+                            {
+                                (
+                                    409u16,
+                                    json!({
+                                        "error": format!(
+                                            "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
+                                            p.tether_state.as_str(),
+                                            p.state.as_str()
+                                        ),
+                                        "tether_state": p.tether_state,
+                                        "charging_estimate": p.state,
+                                    })
+                                    .to_string()
+                                    .into_bytes(),
+                                )
+                            } else {
+                                let dreq = DriveRequest {
+                                    v_mps: req.v_mps,
+                                    omega_rps: req.omega_rps,
+                                    lease_ms: req.lease_ms,
+                                    allow_reverse: req.allow_reverse,
+                                };
+                                match g.motion.set_drive(now_ms, dreq) {
+                                    Ok(out) => {
+                                        g.apply_motion_outputs(now_ms, out);
+                                        let status = g.motion.status(now_ms);
+                                        (
+                                            200u16,
+                                            serde_json::to_vec(
+                                                &json!({ "ok": true, "status": status }),
+                                            )
+                                            .unwrap_or_default(),
                                         )
-                                        .unwrap_or_default(),
-                                    )
-                                }
-                                Err((code, msg)) => {
-                                    (code, json!({"error": msg}).to_string().into_bytes())
+                                    }
+                                    Err((code, msg)) => {
+                                        (code, json!({"error": msg}).to_string().into_bytes())
+                                    }
                                 }
                             }
                         }
@@ -1956,7 +2057,14 @@ fn handle_http_conn(
                 .lock()
                 .map(|g| {
                     let now_ms = g.mono_ms();
-                    serde_json::to_vec_pretty(&g.motion.status(now_ms)).unwrap_or_default()
+                    let p = g.power.snapshot();
+                    let mut val = serde_json::to_value(g.motion.status(now_ms)).unwrap_or_default();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("tether_state".into(), json!(p.tether_state));
+                        obj.insert("tether_source".into(), json!(p.tether_source));
+                        obj.insert("charging_estimate".into(), json!(p.state));
+                    }
+                    serde_json::to_vec_pretty(&val).unwrap_or_default()
                 })
                 .unwrap_or_else(|_| b"{}".to_vec());
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
@@ -2443,13 +2551,37 @@ mod tests {
         assert!(motion.contains("\"mode\": \"idle\""), "{motion}");
         assert!(motion.contains("\"reflex_veto\": false"), "{motion}");
 
-        // Gimbal control + centering.
+        // Gimbal control + centering works even while tether_state is unknown.
         let g1 = http_post(http_addr, "/gimbal", r#"{"pan_deg":25,"tilt_deg":-10}"#);
         assert!(g1.starts_with("HTTP/1.1 200 OK"), "{g1}");
         assert!(g1.contains("\"pan_deg\":25.0"), "{g1}");
         let g2 = http_post(http_addr, "/gimbal", r#"{"center":true}"#);
         assert!(g2.starts_with("HTTP/1.1 200 OK"), "{g2}");
         assert!(g2.contains("\"pan_deg\":0.0"), "{g2}");
+
+        // Wheel motion is blocked with 409 Conflict until tether is explicitly disconnected.
+        let blocked_drive = http_post(
+            http_addr,
+            "/drive",
+            r#"{"v_mps":0.12,"omega_rps":0.0,"lease_ms":120}"#,
+        );
+        assert!(
+            blocked_drive.starts_with("HTTP/1.1 409 Conflict"),
+            "{blocked_drive}"
+        );
+        let blocked_step = http_post(http_addr, "/step", r#"{"move":"pivot:45"}"#);
+        assert!(
+            blocked_step.starts_with("HTTP/1.1 409 Conflict"),
+            "{blocked_step}"
+        );
+
+        // Operator confirms cord is disconnected -> wheel commands now succeed.
+        let tether_ok = http_post(http_addr, "/tether", r#"{"state":"disconnected"}"#);
+        assert!(tether_ok.starts_with("HTTP/1.1 200 OK"), "{tether_ok}");
+        assert!(
+            tether_ok.contains("\"tether_state\":\"disconnected\""),
+            "{tether_ok}"
+        );
 
         // Reverse rejected without allow_reverse=true.
         let bad_rev = http_post(http_addr, "/drive", r#"{"v_mps":-0.05,"omega_rps":0.0}"#);

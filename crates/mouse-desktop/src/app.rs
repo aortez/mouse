@@ -1559,6 +1559,52 @@ impl MouseApp {
                             .color(Color32::from_rgb(162, 182, 199)),
                     );
                 });
+                if let Some(p) = &self.live.power {
+                    let (tether_label, tether_col) = match p.tether_state {
+                        moused::power::TetherState::Disconnected => (
+                            "Tether: unplugged (floor armed)",
+                            Color32::from_rgb(71, 240, 166),
+                        ),
+                        moused::power::TetherState::Connected => (
+                            "Tether: connected (wheels locked)",
+                            Color32::from_rgb(255, 187, 105),
+                        ),
+                        moused::power::TetherState::Unknown => (
+                            "Tether: unknown (wheels locked)",
+                            Color32::from_rgb(255, 187, 105),
+                        ),
+                    };
+                    let cur_tether = p.tether_state;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(tether_label)
+                                .font(FontId::monospace(10.5))
+                                .color(tether_col),
+                        );
+                        if self.live.stage2_motion_enabled {
+                            if cur_tether != moused::power::TetherState::Disconnected {
+                                if ui
+                                    .small_button("Confirm Unplugged")
+                                    .on_hover_text(
+                                        "Confirm the charger cable is physically unplugged so moused allows wheel moves",
+                                    )
+                                    .clicked()
+                                {
+                                    self.live.set_tether_state(
+                                        moused::power::TetherState::Disconnected,
+                                    );
+                                }
+                            } else if ui
+                                .small_button("Mark Tethered")
+                                .on_hover_text("Lock wheel moves while plugged into the charger")
+                                .clicked()
+                            {
+                                self.live
+                                    .set_tether_state(moused::power::TetherState::Connected);
+                            }
+                        }
+                    });
+                }
                 if let Some(ev) = self
                     .live
                     .power

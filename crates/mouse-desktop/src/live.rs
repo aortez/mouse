@@ -32,7 +32,7 @@ use moused::{
         CompletedStep as Stage2CompletedStep, GIMBAL_PAN_MAX_DEG, GIMBAL_PAN_MIN_DEG,
         GIMBAL_TILT_MAX_DEG, GIMBAL_TILT_MIN_DEG, LidarClearance, evaluate_ld19_clearance,
     },
-    power::{BatteryLevel, PowerState},
+    power::{BatteryLevel, PowerState, TetherState},
     session::{SESSION_VERSION, SessionEvent, SessionRecord, SessionTelemetry},
 };
 
@@ -43,6 +43,7 @@ pub struct LivePowerStatus {
     pub mono_ms: u64,
     pub state: PowerState,
     pub level: BatteryLevel,
+    pub tether_state: TetherState,
     pub v_volts: f64,
     pub ema_v: f64,
     pub dv_dt_v_per_min: f64,
@@ -115,6 +116,7 @@ enum Stage2Cmd {
         tilt_deg: f64,
         center: bool,
     },
+    SetTether(TetherState),
     FetchLastTrace {
         label: String,
     },
@@ -259,6 +261,29 @@ impl Stage2Client {
                             Err(err) => {
                                 let _ = rep_tx
                                     .send(Stage2Reply::Notice(format!("Gimbal error: {err}")));
+                            }
+                        }
+                    }
+                    Stage2Cmd::SetTether(state) => {
+                        let body = serde_json::json!({ "state": state }).to_string();
+                        match stage2_http_request(&addr_bg, "POST", "/tether", Some(&body)) {
+                            Ok((200, _)) => {
+                                let _ = rep_tx.send(Stage2Reply::Notice(format!(
+                                    "Tether set to {} (operator)",
+                                    state.as_str()
+                                )));
+                            }
+                            Ok((code, resp)) => {
+                                let err = serde_json::from_str::<serde_json::Value>(&resp)
+                                    .ok()
+                                    .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
+                                    .unwrap_or_else(|| format!("HTTP {code}"));
+                                let _ = rep_tx
+                                    .send(Stage2Reply::Notice(format!("Tether error: {err}")));
+                            }
+                            Err(err) => {
+                                let _ = rep_tx
+                                    .send(Stage2Reply::Notice(format!("Tether error: {err}")));
                             }
                         }
                     }
@@ -1130,6 +1155,13 @@ impl LiveRoverState {
                 tilt_deg: 0.0,
                 center: true,
             });
+        }
+    }
+
+    /// Explicitly set physical charger-cord tether state over `POST /tether`.
+    pub fn set_tether_state(&mut self, state: TetherState) {
+        if let Some(client) = &self.stage2_client {
+            let _ = client.tx.send(Stage2Cmd::SetTether(state));
         }
     }
 
@@ -2183,6 +2215,7 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
             mono_ms,
             state,
             level,
+            tether_state,
             v_volts,
             ema_v,
             dv_dt_v_per_min,
@@ -2192,6 +2225,7 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
                 mono_ms,
                 state,
                 level,
+                tether_state,
                 v_volts,
                 ema_v,
                 dv_dt_v_per_min,
@@ -2664,6 +2698,29 @@ mod tests {
 
         live.step_armed = true;
         live.send_gimbal(20.0, -5.0);
+
+        // Before operator confirms the charger cord is unplugged, moused must reject wheel steps.
+        live.start_supervised_step("pivot:45").unwrap();
+        let reject_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < reject_deadline
+            && !live
+                .saved_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("wheel motion blocked"))
+        {
+            live.poll(&mount);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            live.saved_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("tether_state=unknown")),
+            "expected tether gate rejection notice, got: {:?}",
+            live.saved_notice
+        );
+
+        // Once the operator explicitly confirms the cord is unplugged, supervised steps run.
+        live.set_tether_state(moused::power::TetherState::Disconnected);
         live.start_supervised_step("pivot:45").unwrap();
         thread::sleep(Duration::from_millis(80));
         live.emergency_stop();

@@ -75,6 +75,8 @@ pub enum StreamEvent {
         mono_ms: u64,
         state: power::PowerState,
         level: power::BatteryLevel,
+        #[serde(default)]
+        tether_state: power::TetherState,
         v_volts: f64,
         ema_v: f64,
         dv_dt_v_per_min: f64,

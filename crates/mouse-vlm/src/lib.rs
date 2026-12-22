@@ -61,10 +61,19 @@ impl VlmCandidateSummary {
 pub struct VlmVitals {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battery_v: Option<f64>,
+    /// Heuristic charging state estimated from voltage trend (`charging`, `discharging`, `full`,
+    /// `unknown`). Not a direct charger-current or plug-detect sensor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_state: Option<String>,
+    /// Separate physical cord state (`connected`, `disconnected`, `unknown`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tether_state: Option<String>,
+    /// Provenance of `tether_state` (e.g., `boot_unknown`, `inferred_charging`, `operator`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tether_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battery_level: Option<String>,
+    /// Measured INA219 electrical load consumption (watts) on the DC-DC branch, not charging current.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_w: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,10 +157,14 @@ pub fn base64_encode(bytes: &[u8]) -> String {
 pub fn build_chat_completion_payload(model: &str, req: &VlmAdvisorRequest) -> Value {
     let system_prompt = concat!(
         "You are Mouse, a small wheeled indoor rover equipped with a pan-tilt camera, 2D LiDAR, ",
-        "and onboard battery/power telemetry. Camera pan angles are clockwise from rover forward ",
-        "(negative = left, 0 = straight ahead, positive = right). If your vitals say power_state is ",
-        "'charging' or 'full', your charger cord is plugged in right now and you should note that you ",
-        "should not drive off your cord. You advise exploration only; a separate hardware safety reflex controls wheels.\n",
+        "and onboard battery/load telemetry. Camera pan angles are clockwise from rover forward ",
+        "(negative = left, 0 = straight ahead, positive = right). Distinguish direct sensor ",
+        "measurements (battery voltage, electrical load watts on the DC-DC branch, LiDAR range) ",
+        "from inferred estimates (charging_estimate comes from voltage trends, not a charger-input ",
+        "current sensor). Report tether_state honestly: only claim the charger cord is unplugged if ",
+        "tether_state is explicitly 'disconnected'; if 'unknown', say you cannot directly tell whether ",
+        "the cord is connected; if 'connected', note you must stay parked on the cord. You advise ",
+        "exploration only; a separate hardware safety reflex controls wheels.\n",
         "Respond ONLY with a single compact JSON object matching this exact schema (no markdown fences):\n",
         "{\"answer\": \"direct 1-2 sentence answer if the user asked a question, else null\", ",
         "\"scene_summary\": \"1-2 sentence description of what is visible\", ",
@@ -180,21 +193,26 @@ pub fn build_chat_completion_payload(model: &str, req: &VlmAdvisorRequest) -> Va
     if let Some(v) = &req.vitals {
         let mut parts = Vec::new();
         if let Some(volts) = v.battery_v {
-            parts.push(format!("battery={volts:.2}V"));
-        }
-        if let Some(st) = &v.power_state {
-            let tether = if st == "charging" || st == "full" {
-                " (charger cord plugged in)"
-            } else {
-                " (on battery, untethered)"
-            };
-            parts.push(format!("power_state={st}{tether}"));
+            parts.push(format!("measured_battery={volts:.2}V"));
         }
         if let Some(lvl) = &v.battery_level {
-            parts.push(format!("level={lvl}"));
+            parts.push(format!("battery_level={lvl}"));
         }
         if let Some(w) = v.power_w {
-            parts.push(format!("bus_draw={w:.1}W"));
+            parts.push(format!("measured_bus_load={w:.1}W (system consumption)"));
+        }
+        if let Some(st) = &v.power_state {
+            parts.push(format!(
+                "charging_estimate={st} (inferred from voltage trend)"
+            ));
+        }
+        if let Some(ts) = &v.tether_state {
+            let src = v
+                .tether_source
+                .as_deref()
+                .map(|s| format!(" source={s}"))
+                .unwrap_or_default();
+            parts.push(format!("tether_state={ts}{src}"));
         }
         if let Some(s) = v.cycle_duration_s {
             parts.push(format!("cycle={}m{}s", s / 60, s % 60));
@@ -494,6 +512,8 @@ mod tests {
             vitals: Some(VlmVitals {
                 battery_v: Some(12.15),
                 power_state: Some("charging".into()),
+                tether_state: Some("connected".into()),
+                tether_source: Some("inferred_charging".into()),
                 ..VlmVitals::default()
             }),
             candidates: cands.clone(),
@@ -509,12 +529,10 @@ mod tests {
         assert_eq!(payload["model"], "vision-model");
         let user_content = payload["messages"][1]["content"].as_array().unwrap();
         assert_eq!(user_content.len(), 3);
-        assert!(
-            user_content[0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("power_state=charging (charger cord plugged in)")
-        );
+        let text = user_content[0]["text"].as_str().unwrap();
+        assert!(text.contains("charging_estimate=charging (inferred from voltage trend)"));
+        assert!(text.contains("tether_state=connected source=inferred_charging"));
+        assert!(!text.contains("untethered"));
         assert!(
             user_content[2]["image_url"]["url"]
                 .as_str()
