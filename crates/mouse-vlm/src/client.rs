@@ -196,10 +196,7 @@ fn http_exchange(
 
 fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    loop {
-        let Some(crlf) = data.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(crlf) = data.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&data[..crlf])
             .map_err(|_| "invalid UTF-8 in chunk size".to_owned())?
             .split(';')
