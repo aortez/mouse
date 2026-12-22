@@ -446,7 +446,7 @@ impl CameraWorker {
                     Ok((200, seq_opt, bytes)) => {
                         had_error = false;
                         if seq_opt.is_some() && seq_opt == last_seq {
-                            thread::sleep(Duration::from_millis(60));
+                            thread::sleep(Duration::from_millis(250));
                             continue;
                         }
                         if let Ok(img) =
@@ -486,9 +486,8 @@ impl CameraWorker {
                     }
                 }
                 let elapsed = t0.elapsed();
-                let target_period = Duration::from_millis(115);
-                if elapsed < target_period {
-                    thread::sleep(target_period - elapsed);
+                if elapsed < LIVE_CAMERA_PERIOD {
+                    thread::sleep(LIVE_CAMERA_PERIOD - elapsed);
                 }
             }
         });
@@ -551,6 +550,14 @@ fn stage2_http_get_bytes(addr: &str, path: &str) -> Result<(u16, Option<u64>, Ve
 /// a host-side smooth glide `/drive` lease (prevents driving on a frozen incoming stream).
 const GLIDE_MAX_TELEMETRY_STALE: Duration = Duration::from_millis(250);
 const GLIDE_MAX_SCAN_STALE: Duration = Duration::from_millis(450);
+/// Target live camera preview cadence (2 Hz keeps Rover CPU, Wi-Fi, and desktop UI calm).
+const LIVE_CAMERA_PERIOD: Duration = Duration::from_millis(500);
+/// Minimum interval between automatic stationary SLAM scan-match/fusion passes once seeded.
+const IDLE_STATIONARY_FUSE_INTERVAL: Duration = Duration::from_secs(1);
+/// Full-rate stationary scans fused after startup, motion, or pose changes before throttling.
+const STATIONARY_SEED_SCANS: u32 = 5;
+/// When more than this many scans queued while the window was paused, fuse only the newest scan.
+const SCAN_BACKLOG_COALESCE_THRESHOLD: usize = 2;
 
 struct ActiveGlide {
     follower: ArcFollower,
@@ -768,6 +775,8 @@ pub struct LiveRoverState {
     last_stream_mono_ms: u64,
     last_tel_received_at: Option<Instant>,
     last_scan_received_at: Option<Instant>,
+    last_stationary_fuse_at: Option<Instant>,
+    stationary_scans_fused: u32,
     last_recorded_pose: Pose,
     last_recorded_integrate: bool,
     last_recorded_mount: Option<Mount>,
@@ -841,6 +850,8 @@ impl LiveRoverState {
             last_stream_mono_ms: 0,
             last_tel_received_at: None,
             last_scan_received_at: None,
+            last_stationary_fuse_at: None,
+            stationary_scans_fused: 0,
             last_recorded_pose: Pose::default(),
             last_recorded_integrate: true,
             last_recorded_mount: None,
@@ -1444,6 +1455,8 @@ impl LiveRoverState {
         self.pose = pose;
         self.odometry.set_pose(pose);
         self.pending_pose_label = Some(label.into());
+        self.stationary_scans_fused = 0;
+        self.last_stationary_fuse_at = None;
     }
 
     /// Align the latest live scan against the current occupancy map and snap `self.pose`
@@ -1578,6 +1591,8 @@ impl LiveRoverState {
         self.click_waypoint_world = None;
         self.active_glide = None;
         self.camera_error = None;
+        self.stationary_scans_fused = 0;
+        self.last_stationary_fuse_at = None;
         if let Some(http_addr) = http_target {
             self.camera_worker = Some(CameraWorker::spawn(http_addr.clone(), self.camera_enabled));
             self.stage2_client = Some(Stage2Client::spawn(http_addr));
@@ -1609,6 +1624,8 @@ impl LiveRoverState {
         self.trail.push(self.pose);
         self.series.clear();
         self.odometry.reset(self.pose);
+        self.stationary_scans_fused = 0;
+        self.last_stationary_fuse_at = None;
         if !self.session_events.is_empty() {
             self.session_events.push(SessionEvent::ClearMap {
                 mono_ms: self.last_stream_mono_ms,
@@ -1790,9 +1807,20 @@ impl LiveRoverState {
             }
         }
         updated |= !pending.is_empty();
+        // If Wayland or a brief stall let multiple 10 Hz scans queue up, process all
+        // telemetry/status/motion messages in order, but only run heavy SLAM scan matching
+        // on the newest scan so returning to the window never locks the UI thread.
+        let mut total_scans = 0usize;
+        let mut last_scan_idx = None;
+        for (idx, msg) in pending.iter().enumerate() {
+            if matches!(msg, WorkerMsg::Scan { .. }) {
+                total_scans += 1;
+                last_scan_idx = Some(idx);
+            }
+        }
         let mut ended = false;
         let mut completed_stage2_steps = Vec::new();
-        for msg in pending {
+        for (msg_idx, msg) in pending.into_iter().enumerate() {
             match msg {
                 WorkerMsg::Status(st) => {
                     if let LiveStatus::Streaming(src) = &st {
@@ -1825,6 +1853,10 @@ impl LiveRoverState {
                         tel.er_ticks,
                         tel.gz_raw,
                     );
+                    if !self.odometry.is_stationary() {
+                        self.stationary_scans_fused = 0;
+                        self.last_stationary_fuse_at = None;
+                    }
                     if self.live_slam_enabled && self.active_step.is_none() {
                         self.pose = predicted;
                     }
@@ -1854,28 +1886,68 @@ impl LiveRoverState {
                     self.last_stream_mono_ms = self.last_stream_mono_ms.max(mono_ms);
                     self.scans_received = seq;
                     self.crc_errors = crc_errors;
+
+                    let skip_backlog_scan = total_scans > SCAN_BACKLOG_COALESCE_THRESHOLD
+                        && Some(msg_idx) != last_scan_idx;
+                    if skip_backlog_scan {
+                        let saved_integrate = self.integrate_map;
+                        self.integrate_map = false;
+                        self.sync_session_controls(mount);
+                        self.integrate_map = saved_integrate;
+                        self.session_events
+                            .push(SessionRecord::scan_event(seq, mono_ms, crc_errors, &raw));
+                        continue;
+                    }
+
                     self.last_lidar_clearance = Some(evaluate_ld19_clearance(&raw));
                     self.last_samples = samples;
 
-                    let fused_update =
-                        if self.live_slam_enabled && self.stage2_active_step.is_none() {
-                            self.odometry.set_pose(self.pose);
-                            let res = self.odometry.localize_and_fuse_scan(
-                                &mut self.grid,
-                                mount,
-                                &self.last_samples,
-                                self.integrate_map,
-                            );
-                            self.pose = res.pose;
-                            res.fused
-                        } else if self.integrate_map {
-                            Some(
-                                self.grid
-                                    .integrate_scan(self.pose, mount, &self.last_samples),
-                            )
-                        } else {
-                            None
-                        };
+                    if self.pose != self.last_recorded_pose {
+                        self.stationary_scans_fused = 0;
+                        self.last_stationary_fuse_at = None;
+                    }
+                    let is_active_motion = !self.odometry.is_stationary()
+                        || self.is_stepping()
+                        || self.is_live_driving()
+                        || self.is_gliding();
+                    if is_active_motion {
+                        self.stationary_scans_fused = 0;
+                        self.last_stationary_fuse_at = None;
+                    }
+                    let needs_seed =
+                        self.integrate_map && self.stationary_scans_fused < STATIONARY_SEED_SCANS;
+                    let stationary_due = self
+                        .last_stationary_fuse_at
+                        .is_none_or(|t| t.elapsed() >= IDLE_STATIONARY_FUSE_INTERVAL);
+                    let run_slam = is_active_motion || needs_seed || stationary_due;
+
+                    let fused_update = if !run_slam {
+                        None
+                    } else if self.live_slam_enabled && self.stage2_active_step.is_none() {
+                        self.odometry.set_pose(self.pose);
+                        let res = self.odometry.localize_and_fuse_scan(
+                            &mut self.grid,
+                            mount,
+                            &self.last_samples,
+                            self.integrate_map,
+                        );
+                        self.pose = res.pose;
+                        res.fused
+                    } else if self.integrate_map {
+                        Some(
+                            self.grid
+                                .integrate_scan(self.pose, mount, &self.last_samples),
+                        )
+                    } else {
+                        None
+                    };
+                    if run_slam && !is_active_motion {
+                        self.last_stationary_fuse_at = Some(Instant::now());
+                        if fused_update.is_some() {
+                            self.stationary_scans_fused =
+                                self.stationary_scans_fused.saturating_add(1);
+                        }
+                    }
 
                     // Record exact pose, mount, and actual fusion decision BEFORE the scan event
                     // so replaying the saved `.ndjson` reproduces the live map bit-for-bit.
@@ -2224,6 +2296,8 @@ impl LiveRoverState {
                         ));
                     }
                     if can_fuse {
+                        self.stationary_scans_fused = 0;
+                        self.last_stationary_fuse_at = None;
                         let last_scan =
                             self.grid
                                 .integrate_scan(self.pose, mount, &self.last_samples);
@@ -2984,5 +3058,111 @@ mod tests {
             "unexpected notice: {:?}",
             live.saved_notice
         );
+    }
+
+    fn synthetic_ring_samples(range_mm: u16) -> Vec<Sample> {
+        (0..360_u16)
+            .map(|deg| Sample {
+                angle_deg: f64::from(deg),
+                range_mm,
+                confidence: 200,
+            })
+            .collect()
+    }
+
+    fn attach_mock_worker(live: &mut LiveRoverState) -> Sender<WorkerMsg> {
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = thread::spawn(|| {});
+        live.worker = Some(ActiveWorker {
+            stop,
+            rx,
+            child_stdin_kill: None,
+            _handle: handle,
+        });
+        tx
+    }
+
+    #[test]
+    fn backlog_scans_coalesce_to_latest_without_dropping_telemetry() {
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(3.5, DEFAULT_CELL_M, None);
+        live.live_slam_enabled = true;
+        let tx = attach_mock_worker(&mut live);
+        let samples = synthetic_ring_samples(1400);
+
+        for i in 1..=15_u64 {
+            tx.send(WorkerMsg::Telemetry {
+                tel: LiveTelemetry {
+                    mono_ms: i * 100,
+                    v_volts: 11.8,
+                    el_ticks: Some(0),
+                    er_ticks: Some(0),
+                    ..LiveTelemetry::default()
+                },
+                raw_esp32: None,
+            })
+            .unwrap();
+            tx.send(WorkerMsg::Scan {
+                seq: i,
+                mono_ms: i * 100,
+                crc_errors: 0,
+                raw: Vec::new(),
+                samples: samples.clone(),
+            })
+            .unwrap();
+        }
+
+        assert!(live.poll(&mount));
+        assert_eq!(live.scans_received, 15);
+        assert_eq!(
+            live.grid.epoch(),
+            1,
+            "15 queued backlog scans should coalesce so only the newest scan fuses"
+        );
+        assert_eq!(live.telemetry.unwrap().mono_ms, 1500);
+    }
+
+    #[test]
+    fn stationary_live_slam_throttles_after_initial_seed() {
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(3.5, DEFAULT_CELL_M, None);
+        live.live_slam_enabled = true;
+        let tx = attach_mock_worker(&mut live);
+        let samples = synthetic_ring_samples(1400);
+
+        // Prime stationary telemetry so OdometryTracker knows wheels are at rest.
+        tx.send(WorkerMsg::Telemetry {
+            tel: LiveTelemetry {
+                mono_ms: 50,
+                v_volts: 11.8,
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                ..LiveTelemetry::default()
+            },
+            raw_esp32: None,
+        })
+        .unwrap();
+        assert!(live.poll(&mount));
+
+        for i in 1..=10_u64 {
+            tx.send(WorkerMsg::Scan {
+                seq: i,
+                mono_ms: i * 100,
+                crc_errors: 0,
+                raw: Vec::new(),
+                samples: samples.clone(),
+            })
+            .unwrap();
+            assert!(live.poll(&mount));
+        }
+
+        assert_eq!(live.scans_received, 10);
+        assert_eq!(
+            live.grid.epoch(),
+            STATIONARY_SEED_SCANS,
+            "stationary SLAM should fuse initial seed scans at full rate and then throttle"
+        );
+        assert!(live.last_lidar_clearance.is_some());
     }
 }

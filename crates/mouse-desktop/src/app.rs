@@ -1,6 +1,10 @@
 //! Native egui workbench for inspecting Mouse's evolving 2D world representation.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// Minimum interval between automatic frontier/viewpoint recomputations in Live mode.
+const LIVE_CANDIDATES_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 use eframe::egui::{
     self, Align, Color32, ColorImage, Context, CornerRadius, FontId, Key, Layout, Margin, Painter,
@@ -97,6 +101,17 @@ struct CandidatesKey {
     pose_deg_cdeg: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GridTextureKey {
+    mode: WorkbenchMode,
+    epoch: u32,
+    step: usize,
+    cols: usize,
+    rows: usize,
+    show_frontiers: bool,
+    show_changes: bool,
+}
+
 pub struct MouseApp {
     mode: WorkbenchMode,
     mount: Mount,
@@ -127,10 +142,12 @@ pub struct MouseApp {
     selected_candidate: usize,
     cached_candidates: Vec<CandidateView>,
     candidates_key: Option<CandidatesKey>,
+    last_candidates_refresh: Option<Instant>,
 
     zoom: f32,
     pan_px: Vec2,
     texture: Option<TextureHandle>,
+    texture_key: Option<GridTextureKey>,
     live_camera_texture: Option<TextureHandle>,
     live_camera_texture_gen: u64,
     theme_applied: bool,
@@ -243,9 +260,11 @@ impl MouseApp {
             selected_candidate: 0,
             cached_candidates: Vec::new(),
             candidates_key: None,
+            last_candidates_refresh: None,
             zoom: 1.0,
             pan_px: Vec2::ZERO,
             texture: None,
+            texture_key: None,
             live_camera_texture: None,
             live_camera_texture_gen: 0,
             theme_applied: false,
@@ -392,12 +411,29 @@ impl MouseApp {
         if self.candidates_key == Some(key) {
             return;
         }
+        // In Live mode, throttle automatic scan/pose viewpoint planning to ~1 Hz unless
+        // explicitly invalidated (Clear Map / Align / Set Pose / Policy / Mount change)
+        // or the very first scan just populated an empty grid.
+        if self.mode == WorkbenchMode::Live
+            && let Some(prev) = self.candidates_key
+            && prev.mode == key.mode
+            && prev.policy == key.policy
+            && prev.offset_key == key.offset_key
+            && prev.has_mask == key.has_mask
+            && !(prev.epoch == 0 && key.epoch > 0)
+            && self
+                .last_candidates_refresh
+                .is_some_and(|t| t.elapsed() < LIVE_CANDIDATES_MIN_INTERVAL)
+        {
+            return;
+        }
         let views = recommend_views(self.active_grid(), pose, &mount, self.policy);
         self.cached_candidates = views;
         if self.selected_candidate >= self.cached_candidates.len() {
             self.selected_candidate = 0;
         }
         self.candidates_key = Some(key);
+        self.last_candidates_refresh = Some(Instant::now());
     }
 
     fn dispatch_playground_candidate(&mut self, idx: usize) {
@@ -439,16 +475,15 @@ impl MouseApp {
             if self.mode == WorkbenchMode::Live {
                 self.refresh_candidates();
             }
-            ctx.request_repaint();
         }
-        if self.live.is_connected()
-            || self.live.is_stepping()
+        if self.live.is_stepping()
             || self.live.is_auto_stepping()
             || self.live.is_live_driving()
             || self.live.is_gliding()
-            || self.live.vlm_busy
         {
-            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if self.live.is_connected() || self.live.vlm_busy {
+            ctx.request_repaint_after(Duration::from_millis(66));
         }
         if self.live.camera_frame_gen != self.live_camera_texture_gen
             && let Some(frame) = &self.live.camera_latest
@@ -616,6 +651,7 @@ impl MouseApp {
         self.runtime
             .execute(RuntimeCommand::SetEstimatedMount(self.mount.clone()));
         self.candidates_key = None;
+        self.texture_key = None;
         self.refresh_candidates();
         self.logger.record(
             "calibration_change",
@@ -2279,18 +2315,38 @@ impl MouseApp {
             }
         }
 
-        let image = self.build_grid_image();
-        let tex_id = {
+        let (cols, rows, cell_m, min_x, min_y, epoch) = {
+            let g = self.active_grid();
+            (
+                g.cols(),
+                g.rows(),
+                g.cell_m(),
+                g.min_x_m(),
+                g.min_y_m(),
+                g.epoch(),
+            )
+        };
+        let tex_key = GridTextureKey {
+            mode: self.mode,
+            epoch,
+            step: self.current_step(),
+            cols,
+            rows,
+            show_frontiers: self.show_frontiers,
+            show_changes: self.show_changes,
+        };
+        let tex_id = if let Some(tex) = &self.texture
+            && self.texture_key == Some(tex_key)
+        {
+            tex.id()
+        } else {
+            let image = self.build_grid_image();
             let tex = self.texture.get_or_insert_with(|| {
                 ctx.load_texture("occupancy_grid", image.clone(), TextureOptions::NEAREST)
             });
             tex.set(image, TextureOptions::NEAREST);
+            self.texture_key = Some(tex_key);
             tex.id()
-        };
-
-        let (cols, rows, cell_m, min_x, min_y) = {
-            let g = self.active_grid();
-            (g.cols(), g.rows(), g.cell_m(), g.min_x_m(), g.min_y_m())
         };
         let world_w = cols as f64 * cell_m;
         let world_h = rows as f64 * cell_m;
