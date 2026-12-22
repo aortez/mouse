@@ -1,0 +1,328 @@
+//! Lightweight Linux host CPU, memory, load, and thermal metrics reader for `moused`.
+//!
+//! Uses only `/proc` and `/sys` via `std::fs` so the battery-powered rover exposes
+//! host resource metrics directly on its existing `/metrics` endpoint without extra daemons.
+
+use std::fs;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+const MIN_CPU_DELTA_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RawCpuJiffies {
+    user: u64,
+    nice: u64,
+    system: u64,
+    idle: u64,
+    iowait: u64,
+    irq: u64,
+    softirq: u64,
+    steal: u64,
+}
+
+impl RawCpuJiffies {
+    fn total(self) -> u64 {
+        self.user
+            .saturating_add(self.nice)
+            .saturating_add(self.system)
+            .saturating_add(self.idle)
+            .saturating_add(self.iowait)
+            .saturating_add(self.irq)
+            .saturating_add(self.softirq)
+            .saturating_add(self.steal)
+    }
+
+    fn idle_total(self) -> u64 {
+        self.idle.saturating_add(self.iowait)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HostSnapshot {
+    pub cpu_cores: u32,
+    pub cpu_usage_ratio: f64,
+    pub cpu_user_seconds: f64,
+    pub cpu_system_seconds: f64,
+    pub cpu_idle_seconds: f64,
+    pub cpu_iowait_seconds: f64,
+    pub cpu_other_seconds: f64,
+    pub load1: f64,
+    pub load5: f64,
+    pub load15: f64,
+    pub mem_total_bytes: u64,
+    pub mem_available_bytes: u64,
+    pub mem_used_bytes: u64,
+    pub mem_used_ratio: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_temp_c: Option<f64>,
+}
+
+pub struct HostMetricsTracker {
+    clk_tck: f64,
+    prev_cpu: Option<(Instant, RawCpuJiffies)>,
+    last_cpu_usage_ratio: f64,
+}
+
+impl Default for HostMetricsTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostMetricsTracker {
+    pub fn new() -> Self {
+        let mut tracker = Self {
+            clk_tck: clock_ticks_per_second(),
+            prev_cpu: None,
+            last_cpu_usage_ratio: 0.0,
+        };
+        // Seed baseline CPU counters at startup so the first /metrics scrape already has a valid delta.
+        if let Ok(stat) = fs::read_to_string("/proc/stat")
+            && let Some((jiffies, _)) = parse_proc_stat(&stat)
+        {
+            tracker.prev_cpu = Some((Instant::now(), jiffies));
+        }
+        tracker
+    }
+
+    pub fn sample(&mut self) -> Option<HostSnapshot> {
+        let stat_text = fs::read_to_string("/proc/stat").ok()?;
+        let mem_text = fs::read_to_string("/proc/meminfo").ok()?;
+        let load_text = fs::read_to_string("/proc/loadavg").ok()?;
+        let temp_text = fs::read_to_string("/sys/class/thermal/thermal_zone0/temp").ok();
+        self.sample_from_texts(
+            Instant::now(),
+            &stat_text,
+            &mem_text,
+            &load_text,
+            temp_text.as_deref(),
+        )
+    }
+
+    fn sample_from_texts(
+        &mut self,
+        now: Instant,
+        stat_text: &str,
+        mem_text: &str,
+        load_text: &str,
+        temp_text: Option<&str>,
+    ) -> Option<HostSnapshot> {
+        let (cpu, cpu_cores) = parse_proc_stat(stat_text)?;
+        let (mem_total_bytes, mem_available_bytes) = parse_proc_meminfo(mem_text)?;
+        let (load1, load5, load15) = parse_proc_loadavg(load_text)?;
+        let cpu_temp_c = temp_text.and_then(parse_thermal_temp_c);
+
+        match self.prev_cpu {
+            Some((prev_t, prev_j))
+                if now.saturating_duration_since(prev_t) >= MIN_CPU_DELTA_INTERVAL =>
+            {
+                let dt = cpu.total().saturating_sub(prev_j.total());
+                let di = cpu.idle_total().saturating_sub(prev_j.idle_total());
+                if dt > 0 {
+                    let busy = dt.saturating_sub(di);
+                    self.last_cpu_usage_ratio = (busy as f64 / dt as f64).clamp(0.0, 1.0);
+                }
+                self.prev_cpu = Some((now, cpu));
+            }
+            None => {
+                self.prev_cpu = Some((now, cpu));
+            }
+            Some(_) => {}
+        }
+
+        let mem_used_bytes = mem_total_bytes.saturating_sub(mem_available_bytes);
+        let mem_used_ratio = if mem_total_bytes > 0 {
+            (mem_used_bytes as f64 / mem_total_bytes as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let inv_hz = 1.0 / self.clk_tck.max(1.0);
+        Some(HostSnapshot {
+            cpu_cores,
+            cpu_usage_ratio: self.last_cpu_usage_ratio,
+            cpu_user_seconds: cpu.user.saturating_add(cpu.nice) as f64 * inv_hz,
+            cpu_system_seconds: cpu.system as f64 * inv_hz,
+            cpu_idle_seconds: cpu.idle as f64 * inv_hz,
+            cpu_iowait_seconds: cpu.iowait as f64 * inv_hz,
+            cpu_other_seconds: cpu
+                .irq
+                .saturating_add(cpu.softirq)
+                .saturating_add(cpu.steal) as f64
+                * inv_hz,
+            load1,
+            load5,
+            load15,
+            mem_total_bytes,
+            mem_available_bytes,
+            mem_used_bytes,
+            mem_used_ratio,
+            cpu_temp_c,
+        })
+    }
+}
+
+fn clock_ticks_per_second() -> f64 {
+    #[cfg(unix)]
+    {
+        // SAFETY: `sysconf(_SC_CLK_TCK)` is a pure POSIX query with no pointer arguments.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if hz > 0 {
+            return hz as f64;
+        }
+    }
+    100.0
+}
+
+fn parse_proc_stat(text: &str) -> Option<(RawCpuJiffies, u32)> {
+    let mut agg = None;
+    let mut cores = 0u32;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(tag) = parts.next() else { continue };
+        if tag == "cpu" {
+            let nums: Vec<u64> = parts.filter_map(|p| p.parse::<u64>().ok()).collect();
+            if nums.len() >= 4 {
+                agg = Some(RawCpuJiffies {
+                    user: nums[0],
+                    nice: nums[1],
+                    system: nums[2],
+                    idle: nums[3],
+                    iowait: *nums.get(4).unwrap_or(&0),
+                    irq: *nums.get(5).unwrap_or(&0),
+                    softirq: *nums.get(6).unwrap_or(&0),
+                    steal: *nums.get(7).unwrap_or(&0),
+                });
+            }
+        } else if let Some(rest) = tag.strip_prefix("cpu")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            cores += 1;
+        }
+    }
+    Some((agg?, cores.max(1)))
+}
+
+fn parse_proc_meminfo(text: &str) -> Option<(u64, u64)> {
+    let mut total_kib = None;
+    let mut avail_kib = None;
+    let mut free_kib = 0u64;
+    let mut buffers_kib = 0u64;
+    let mut cached_kib = 0u64;
+
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(val_str)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(val) = val_str.parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "MemTotal:" => total_kib = Some(val),
+            "MemAvailable:" => avail_kib = Some(val),
+            "MemFree:" => free_kib = val,
+            "Buffers:" => buffers_kib = val,
+            "Cached:" => cached_kib = val,
+            _ => {}
+        }
+    }
+    let total = total_kib?.saturating_mul(1024);
+    let avail = avail_kib
+        .unwrap_or_else(|| {
+            free_kib
+                .saturating_add(buffers_kib)
+                .saturating_add(cached_kib)
+        })
+        .saturating_mul(1024)
+        .min(total);
+    Some((total, avail))
+}
+
+fn parse_proc_loadavg(text: &str) -> Option<(f64, f64, f64)> {
+    let mut parts = text.split_whitespace();
+    let l1: f64 = parts.next()?.parse().ok()?;
+    let l5: f64 = parts.next()?.parse().ok()?;
+    let l15: f64 = parts.next()?.parse().ok()?;
+    if l1.is_finite() && l5.is_finite() && l15.is_finite() {
+        Some((l1, l5, l15))
+    } else {
+        None
+    }
+}
+
+fn parse_thermal_temp_c(text: &str) -> Option<f64> {
+    let raw: f64 = text.trim().parse().ok()?;
+    if !raw.is_finite() {
+        return None;
+    }
+    // Linux thermal zones report millidegrees Celsius (e.g. 46200 -> 46.2 C).
+    let deg_c = if raw > 200.0 { raw / 1000.0 } else { raw };
+    ((-40.0..=150.0).contains(&deg_c)).then_some(deg_c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_stat_meminfo_loadavg_and_computes_cpu_delta() {
+        let mut tracker = HostMetricsTracker {
+            clk_tck: 100.0,
+            prev_cpu: None,
+            last_cpu_usage_ratio: 0.0,
+        };
+        let stat1 = "\
+cpu  1000 100 500 8000 200 50 150 0 0 0
+cpu0 250 25 125 2000 50 12 38 0 0 0
+cpu1 250 25 125 2000 50 12 38 0 0 0
+cpu2 250 25 125 2000 50 13 37 0 0 0
+cpu3 250 25 125 2000 50 13 37 0 0 0
+";
+        let stat2 = "\
+cpu  1150 100 550 8750 250 50 150 0 0 0
+cpu0 288 25 138 2188 62 12 38 0 0 0
+cpu1 288 25 138 2188 62 12 38 0 0 0
+cpu2 287 25 137 2187 63 13 37 0 0 0
+cpu3 287 25 137 2187 63 13 37 0 0 0
+";
+        let mem = "\
+MemTotal:        8000000 kB
+MemFree:         2000000 kB
+MemAvailable:    6000000 kB
+Buffers:          500000 kB
+Cached:          3500000 kB
+";
+        let load = "0.24 0.18 0.12 1/234 5678\n";
+        let t0 = Instant::now();
+
+        let s1 = tracker
+            .sample_from_texts(t0, stat1, mem, load, Some("48750\n"))
+            .expect("first sample parses");
+        assert_eq!(s1.cpu_cores, 4);
+        assert_eq!(s1.mem_total_bytes, 8_000_000 * 1024);
+        assert_eq!(s1.mem_available_bytes, 6_000_000 * 1024);
+        assert_eq!(s1.mem_used_bytes, 2_000_000 * 1024);
+        assert!((s1.mem_used_ratio - 0.25).abs() < 1e-6);
+        assert!((s1.load1 - 0.24).abs() < 1e-6);
+        assert_eq!(s1.cpu_temp_c, Some(48.75));
+
+        // Second sample 1 s later: delta total = 150 + 50 + 750 + 50 = 1000; delta idle+iowait = 800 -> busy = 200 -> 20%.
+        let s2 = tracker
+            .sample_from_texts(
+                t0 + Duration::from_secs(1),
+                stat2,
+                mem,
+                load,
+                Some("49100\n"),
+            )
+            .expect("second sample parses");
+        assert!((s2.cpu_usage_ratio - 0.20).abs() < 1e-6);
+        assert!((s2.cpu_user_seconds - 12.50).abs() < 1e-6);
+        assert!((s2.cpu_system_seconds - 5.50).abs() < 1e-6);
+        assert!((s2.cpu_idle_seconds - 87.50).abs() < 1e-6);
+    }
+}

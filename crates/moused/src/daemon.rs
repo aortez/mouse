@@ -14,8 +14,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mouse_sim::{comparison, ld19};
-use serde_json::json;
+use serde::Serialize;
+use serde_json::{Value, json};
 
+use crate::host::HostMetricsTracker;
 use crate::power::{PowerEvent, PowerSnapshot, PowerTracker};
 use crate::{PROTOCOL_VERSION, RevolutionFramer, StreamEvent, hex_encode};
 #[cfg(unix)]
@@ -40,13 +42,55 @@ struct ClientSink {
     tx: SyncSender<Arc<String>>,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+struct Esp32Diag {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fw: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_a: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    power_w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ctrl_max_dt_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ctrl_missed_deadlines: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ticks_l: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ticks_r: Option<i64>,
+}
+
+fn parse_esp32_diag(raw: &str) -> Option<Esp32Diag> {
+    let v: Value = serde_json::from_str(raw.trim()).ok()?;
+    let diag = Esp32Diag {
+        fw: v.get("fw").and_then(Value::as_u64),
+        current_a: v.get("ma").and_then(Value::as_f64).map(|ma| ma / 1000.0),
+        power_w: v.get("mw").and_then(Value::as_f64).map(|mw| mw / 1000.0),
+        ctrl_max_dt_us: v.get("dt").and_then(Value::as_u64),
+        ctrl_missed_deadlines: v.get("miss").and_then(Value::as_u64),
+        ticks_l: v.get("el").and_then(Value::as_i64),
+        ticks_r: v.get("er").and_then(Value::as_i64),
+    };
+    if diag.fw.is_some()
+        || diag.current_a.is_some()
+        || diag.power_w.is_some()
+        || diag.ctrl_max_dt_us.is_some()
+    {
+        Some(diag)
+    } else {
+        None
+    }
+}
+
 struct HubState {
     source: String,
     started_at: Instant,
     started_unix_s: u64,
     power: PowerTracker,
+    host: HostMetricsTracker,
     last_power_broadcast_ms: Option<u64>,
     last_telemetry: Option<StreamEvent>,
+    esp32_diag: Option<Esp32Diag>,
     last_scan_mono_ms: Option<u64>,
     scans_total: u64,
     crc_errors_total: u64,
@@ -63,8 +107,10 @@ impl HubState {
             started_at: Instant::now(),
             started_unix_s: now_unix_s(),
             power: PowerTracker::new(power_log),
+            host: HostMetricsTracker::new(),
             last_power_broadcast_ms: None,
             last_telemetry: None,
+            esp32_diag: None,
             last_scan_mono_ms: None,
             scans_total: 0,
             crc_errors_total: 0,
@@ -109,9 +155,15 @@ impl HubState {
                 v_volts,
                 l_mps,
                 r_mps,
+                raw_esp32,
                 ..
             } => {
                 self.telemetry_total += 1;
+                if let Some(raw) = raw_esp32
+                    && let Some(diag) = parse_esp32_diag(raw)
+                {
+                    self.esp32_diag = Some(diag);
+                }
                 self.last_telemetry = Some(event.clone());
                 let motors_idle = *l_mps == 0.0 && *r_mps == 0.0;
                 let emitted = self
@@ -184,8 +236,9 @@ impl HubState {
         })
     }
 
-    fn status_json(&self) -> serde_json::Value {
+    fn status_json(&mut self) -> serde_json::Value {
         let p = self.power.snapshot();
+        let host = self.host.sample();
         let uptime_s = self.started_at.elapsed().as_secs_f64();
         let recent_events: Vec<PowerEvent> =
             self.power.events().into_iter().rev().take(20).collect();
@@ -200,15 +253,18 @@ impl HubState {
             "telemetry_total": self.telemetry_total,
             "servo_errors_total": self.servo_errors_total,
             "power": p,
+            "host": host,
+            "esp32": self.esp32_diag,
             "recent_power_events": recent_events,
             "last_telemetry": self.last_telemetry,
         })
     }
 
-    fn metrics_text(&self) -> String {
+    fn metrics_text(&mut self) -> String {
         let p = self.power.snapshot();
+        let host = self.host.sample();
         let uptime_s = self.started_at.elapsed().as_secs_f64();
-        let mut out = String::with_capacity(2048);
+        let mut out = String::with_capacity(4096);
         let _ = writeln!(out, "# HELP mouse_info Static daemon metadata.");
         let _ = writeln!(out, "# TYPE mouse_info gauge");
         let _ = writeln!(
@@ -318,6 +374,149 @@ impl HubState {
                     "mouse_power_events_total{{kind=\"{}\"}} {count}",
                     kind.as_str()
                 );
+            }
+        }
+        if let Some(diag) = &self.esp32_diag {
+            if let Some(a) = diag.current_a {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_battery_current_amps Live INA219 DC bus current in amperes."
+                );
+                let _ = writeln!(out, "# TYPE mouse_battery_current_amps gauge");
+                let _ = writeln!(out, "mouse_battery_current_amps {a:.3}");
+            }
+            if let Some(w) = diag.power_w {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_battery_power_watts Live INA219 DC bus power in watts."
+                );
+                let _ = writeln!(out, "# TYPE mouse_battery_power_watts gauge");
+                let _ = writeln!(out, "mouse_battery_power_watts {w:.3}");
+            }
+            if let Some(fw) = diag.fw {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_esp32_fw_version Running ESP32 motor controller firmware revision."
+                );
+                let _ = writeln!(out, "# TYPE mouse_esp32_fw_version gauge");
+                let _ = writeln!(out, "mouse_esp32_fw_version {fw}");
+            }
+            if let Some(dt) = diag.ctrl_max_dt_us {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_esp32_ctrl_max_dt_us Worst-case 100 Hz control loop interval in microseconds."
+                );
+                let _ = writeln!(out, "# TYPE mouse_esp32_ctrl_max_dt_us gauge");
+                let _ = writeln!(out, "mouse_esp32_ctrl_max_dt_us {dt}");
+            }
+            if let Some(miss) = diag.ctrl_missed_deadlines {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_esp32_ctrl_missed_deadlines_total Cumulative missed 100 Hz control deadlines."
+                );
+                let _ = writeln!(
+                    out,
+                    "# TYPE mouse_esp32_ctrl_missed_deadlines_total counter"
+                );
+                let _ = writeln!(out, "mouse_esp32_ctrl_missed_deadlines_total {miss}");
+            }
+        }
+        if let Some(h) = host {
+            let _ = writeln!(
+                out,
+                "# HELP mouse_host_cpu_cores Number of logical CPU cores on the rover host."
+            );
+            let _ = writeln!(out, "# TYPE mouse_host_cpu_cores gauge");
+            let _ = writeln!(out, "mouse_host_cpu_cores {}", h.cpu_cores);
+            let _ = writeln!(
+                out,
+                "# HELP mouse_host_cpu_usage_ratio Rover host CPU utilization ratio (0.0 to 1.0)."
+            );
+            let _ = writeln!(out, "# TYPE mouse_host_cpu_usage_ratio gauge");
+            let _ = writeln!(out, "mouse_host_cpu_usage_ratio {:.4}", h.cpu_usage_ratio);
+            let _ = writeln!(
+                out,
+                "# HELP mouse_host_cpu_seconds_total Cumulative rover host CPU seconds by mode."
+            );
+            let _ = writeln!(out, "# TYPE mouse_host_cpu_seconds_total counter");
+            let _ = writeln!(
+                out,
+                "mouse_host_cpu_seconds_total{{mode=\"user\"}} {:.2}",
+                h.cpu_user_seconds
+            );
+            let _ = writeln!(
+                out,
+                "mouse_host_cpu_seconds_total{{mode=\"system\"}} {:.2}",
+                h.cpu_system_seconds
+            );
+            let _ = writeln!(
+                out,
+                "mouse_host_cpu_seconds_total{{mode=\"idle\"}} {:.2}",
+                h.cpu_idle_seconds
+            );
+            let _ = writeln!(
+                out,
+                "mouse_host_cpu_seconds_total{{mode=\"iowait\"}} {:.2}",
+                h.cpu_iowait_seconds
+            );
+            let _ = writeln!(
+                out,
+                "mouse_host_cpu_seconds_total{{mode=\"other\"}} {:.2}",
+                h.cpu_other_seconds
+            );
+            let _ = writeln!(
+                out,
+                "# HELP mouse_host_load1 Rover host 1-minute load average."
+            );
+            let _ = writeln!(out, "# TYPE mouse_host_load1 gauge");
+            let _ = writeln!(out, "mouse_host_load1 {:.2}", h.load1);
+            let _ = writeln!(
+                out,
+                "# HELP mouse_host_load5 Rover host 5-minute load average."
+            );
+            let _ = writeln!(out, "# TYPE mouse_host_load5 gauge");
+            let _ = writeln!(out, "mouse_host_load5 {:.2}", h.load5);
+            let _ = writeln!(
+                out,
+                "# HELP mouse_host_load15 Rover host 15-minute load average."
+            );
+            let _ = writeln!(out, "# TYPE mouse_host_load15 gauge");
+            let _ = writeln!(out, "mouse_host_load15 {:.2}", h.load15);
+            let _ = writeln!(
+                out,
+                "# HELP mouse_host_memory_total_bytes Total physical RAM in bytes."
+            );
+            let _ = writeln!(out, "# TYPE mouse_host_memory_total_bytes gauge");
+            let _ = writeln!(out, "mouse_host_memory_total_bytes {}", h.mem_total_bytes);
+            let _ = writeln!(
+                out,
+                "# HELP mouse_host_memory_available_bytes Available RAM in bytes (MemAvailable)."
+            );
+            let _ = writeln!(out, "# TYPE mouse_host_memory_available_bytes gauge");
+            let _ = writeln!(
+                out,
+                "mouse_host_memory_available_bytes {}",
+                h.mem_available_bytes
+            );
+            let _ = writeln!(
+                out,
+                "# HELP mouse_host_memory_used_bytes Used RAM in bytes (MemTotal - MemAvailable)."
+            );
+            let _ = writeln!(out, "# TYPE mouse_host_memory_used_bytes gauge");
+            let _ = writeln!(out, "mouse_host_memory_used_bytes {}", h.mem_used_bytes);
+            let _ = writeln!(
+                out,
+                "# HELP mouse_host_memory_used_ratio Used RAM fraction (0.0 to 1.0)."
+            );
+            let _ = writeln!(out, "# TYPE mouse_host_memory_used_ratio gauge");
+            let _ = writeln!(out, "mouse_host_memory_used_ratio {:.4}", h.mem_used_ratio);
+            if let Some(temp_c) = h.cpu_temp_c {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_cpu_temp_celsius Rover host SoC temperature in degrees Celsius."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_cpu_temp_celsius gauge");
+                let _ = writeln!(out, "mouse_host_cpu_temp_celsius {temp_c:.2}");
             }
         }
         out
@@ -753,7 +952,7 @@ fn handle_http_conn(
         "/status" | "/" => {
             let body = hub
                 .lock()
-                .map(|g| serde_json::to_vec_pretty(&g.status_json()).unwrap_or_default())
+                .map(|mut g| serde_json::to_vec_pretty(&g.status_json()).unwrap_or_default())
                 .unwrap_or_else(|_| b"{}".to_vec());
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
         }
@@ -767,7 +966,7 @@ fn handle_http_conn(
         "/metrics" => {
             let body = hub
                 .lock()
-                .map(|g| g.metrics_text().into_bytes())
+                .map(|mut g| g.metrics_text().into_bytes())
                 .unwrap_or_default();
             let _ = write_http(
                 &mut stream,
@@ -998,6 +1197,11 @@ mod tests {
         );
         assert!(
             metrics.contains("mouse_odometer_cm{wheel=\"left\"} 0.0"),
+            "{metrics}"
+        );
+        assert!(metrics.contains("mouse_host_cpu_usage_ratio "), "{metrics}");
+        assert!(
+            metrics.contains("mouse_host_memory_used_bytes "),
             "{metrics}"
         );
 
