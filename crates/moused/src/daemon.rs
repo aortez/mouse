@@ -518,6 +518,136 @@ impl HubState {
                 let _ = writeln!(out, "# TYPE mouse_host_cpu_temp_celsius gauge");
                 let _ = writeln!(out, "mouse_host_cpu_temp_celsius {temp_c:.2}");
             }
+            if !h.net.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_net_receive_bytes_total Total network bytes received per interface."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_net_receive_bytes_total counter");
+                for n in &h.net {
+                    let _ = writeln!(
+                        out,
+                        "mouse_host_net_receive_bytes_total{{iface=\"{}\"}} {}",
+                        n.iface, n.rx_bytes
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_net_transmit_bytes_total Total network bytes transmitted per interface."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_net_transmit_bytes_total counter");
+                for n in &h.net {
+                    let _ = writeln!(
+                        out,
+                        "mouse_host_net_transmit_bytes_total{{iface=\"{}\"}} {}",
+                        n.iface, n.tx_bytes
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_net_receive_packets_total Total network packets received per interface."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_net_receive_packets_total counter");
+                for n in &h.net {
+                    let _ = writeln!(
+                        out,
+                        "mouse_host_net_receive_packets_total{{iface=\"{}\"}} {}",
+                        n.iface, n.rx_packets
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_net_transmit_packets_total Total network packets transmitted per interface."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_net_transmit_packets_total counter");
+                for n in &h.net {
+                    let _ = writeln!(
+                        out,
+                        "mouse_host_net_transmit_packets_total{{iface=\"{}\"}} {}",
+                        n.iface, n.tx_packets
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_net_receive_errors_total Total network receive errors and drops per interface."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_net_receive_errors_total counter");
+                for n in &h.net {
+                    let _ = writeln!(
+                        out,
+                        "mouse_host_net_receive_errors_total{{iface=\"{}\"}} {}",
+                        n.iface, n.rx_errors
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_net_transmit_errors_total Total network transmit errors and drops per interface."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_net_transmit_errors_total counter");
+                for n in &h.net {
+                    let _ = writeln!(
+                        out,
+                        "mouse_host_net_transmit_errors_total{{iface=\"{}\"}} {}",
+                        n.iface, n.tx_errors
+                    );
+                }
+                let has_carrier = h.net.iter().any(|n| n.carrier.is_some());
+                if has_carrier {
+                    let _ = writeln!(
+                        out,
+                        "# HELP mouse_host_net_carrier 1 when link carrier is up on the interface, 0 otherwise."
+                    );
+                    let _ = writeln!(out, "# TYPE mouse_host_net_carrier gauge");
+                    for n in &h.net {
+                        if let Some(up) = n.carrier {
+                            let _ = writeln!(
+                                out,
+                                "mouse_host_net_carrier{{iface=\"{}\"}} {}",
+                                n.iface,
+                                if up { 1 } else { 0 }
+                            );
+                        }
+                    }
+                }
+            }
+            if !h.wifi.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_wifi_signal_dbm Wi-Fi receive signal level (RSSI) in dBm."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_wifi_signal_dbm gauge");
+                for w in &h.wifi {
+                    let _ = writeln!(
+                        out,
+                        "mouse_host_wifi_signal_dbm{{iface=\"{}\"}} {:.1}",
+                        w.iface, w.signal_dbm
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_wifi_link_quality Wi-Fi link quality reported by kernel wireless stats."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_wifi_link_quality gauge");
+                for w in &h.wifi {
+                    let _ = writeln!(
+                        out,
+                        "mouse_host_wifi_link_quality{{iface=\"{}\"}} {:.1}",
+                        w.iface, w.link_quality
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_wifi_retries_total Cumulative Wi-Fi excessive-retry discarded packets."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_wifi_retries_total counter");
+                for w in &h.wifi {
+                    let _ = writeln!(
+                        out,
+                        "mouse_host_wifi_retries_total{{iface=\"{}\"}} {}",
+                        w.iface, w.retries
+                    );
+                }
+            }
         }
         out
     }

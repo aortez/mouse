@@ -1,4 +1,4 @@
-//! Lightweight Linux host CPU, memory, load, and thermal metrics reader for `moused`.
+//! Lightweight Linux host CPU, memory, load, thermal, network, and Wi-Fi metrics reader for `moused`.
 //!
 //! Uses only `/proc` and `/sys` via `std::fs` so the battery-powered rover exposes
 //! host resource metrics directly on its existing `/metrics` endpoint without extra daemons.
@@ -39,6 +39,27 @@ impl RawCpuJiffies {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NetIfaceStats {
+    pub iface: String,
+    pub rx_bytes: u64,
+    pub rx_packets: u64,
+    pub rx_errors: u64,
+    pub tx_bytes: u64,
+    pub tx_packets: u64,
+    pub tx_errors: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WifiIfaceStats {
+    pub iface: String,
+    pub link_quality: f64,
+    pub signal_dbm: f64,
+    pub retries: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HostSnapshot {
     pub cpu_cores: u32,
@@ -57,6 +78,10 @@ pub struct HostSnapshot {
     pub mem_used_ratio: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub net: Vec<NetIfaceStats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wifi: Vec<WifiIfaceStats>,
 }
 
 pub struct HostMetricsTracker {
@@ -92,15 +117,31 @@ impl HostMetricsTracker {
         let mem_text = fs::read_to_string("/proc/meminfo").ok()?;
         let load_text = fs::read_to_string("/proc/loadavg").ok()?;
         let temp_text = fs::read_to_string("/sys/class/thermal/thermal_zone0/temp").ok();
-        self.sample_from_texts(
+        let net_text = fs::read_to_string("/proc/net/dev").ok();
+        let wifi_text = fs::read_to_string("/proc/net/wireless").ok();
+        let mut snap = self.sample_from_texts(
             Instant::now(),
             &stat_text,
             &mem_text,
             &load_text,
             temp_text.as_deref(),
-        )
+            net_text.as_deref(),
+            wifi_text.as_deref(),
+        )?;
+        for iface in &mut snap.net {
+            let carrier_path = format!("/sys/class/net/{}/carrier", iface.iface);
+            if let Ok(raw) = fs::read_to_string(&carrier_path) {
+                iface.carrier = match raw.trim() {
+                    "1" => Some(true),
+                    "0" => Some(false),
+                    _ => None,
+                };
+            }
+        }
+        Some(snap)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sample_from_texts(
         &mut self,
         now: Instant,
@@ -108,11 +149,15 @@ impl HostMetricsTracker {
         mem_text: &str,
         load_text: &str,
         temp_text: Option<&str>,
+        net_text: Option<&str>,
+        wifi_text: Option<&str>,
     ) -> Option<HostSnapshot> {
         let (cpu, cpu_cores) = parse_proc_stat(stat_text)?;
         let (mem_total_bytes, mem_available_bytes) = parse_proc_meminfo(mem_text)?;
         let (load1, load5, load15) = parse_proc_loadavg(load_text)?;
         let cpu_temp_c = temp_text.and_then(parse_thermal_temp_c);
+        let net = net_text.map(parse_proc_net_dev).unwrap_or_default();
+        let wifi = wifi_text.map(parse_proc_net_wireless).unwrap_or_default();
 
         match self.prev_cpu {
             Some((prev_t, prev_j))
@@ -160,6 +205,8 @@ impl HostMetricsTracker {
             mem_used_bytes,
             mem_used_ratio,
             cpu_temp_c,
+            net,
+            wifi,
         })
     }
 }
@@ -264,12 +311,79 @@ fn parse_thermal_temp_c(text: &str) -> Option<f64> {
     ((-40.0..=150.0).contains(&deg_c)).then_some(deg_c)
 }
 
+fn parse_proc_net_dev(text: &str) -> Vec<NetIfaceStats> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(2) {
+        let Some((raw_iface, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let iface = raw_iface.trim();
+        if iface.is_empty() || iface == "lo" {
+            continue;
+        }
+        let nums: Vec<u64> = rest
+            .split_whitespace()
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect();
+        if nums.len() < 12 {
+            continue;
+        }
+        out.push(NetIfaceStats {
+            iface: iface.to_owned(),
+            rx_bytes: nums[0],
+            rx_packets: nums[1],
+            rx_errors: nums[2].saturating_add(nums[3]),
+            tx_bytes: nums[8],
+            tx_packets: nums[9],
+            tx_errors: nums[10].saturating_add(nums[11]),
+            carrier: None,
+        });
+    }
+    out.sort_by(|a, b| a.iface.cmp(&b.iface));
+    out
+}
+
+fn parse_proc_net_wireless(text: &str) -> Vec<WifiIfaceStats> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(2) {
+        let Some((raw_iface, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let iface = raw_iface.trim();
+        if iface.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = rest.split_whitespace().collect();
+        // Columns after iface: status, link, level, noise, nwid, crypt, frag, retry, misc, beacon
+        if cols.len() < 8 {
+            continue;
+        }
+        let Ok(link_quality) = cols[1].trim_end_matches('.').parse::<f64>() else {
+            continue;
+        };
+        let Ok(signal_dbm) = cols[2].trim_end_matches('.').parse::<f64>() else {
+            continue;
+        };
+        let retries = cols[7].parse::<u64>().unwrap_or(0);
+        if link_quality.is_finite() && signal_dbm.is_finite() {
+            out.push(WifiIfaceStats {
+                iface: iface.to_owned(),
+                link_quality,
+                signal_dbm,
+                retries,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.iface.cmp(&b.iface));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_proc_stat_meminfo_loadavg_and_computes_cpu_delta() {
+    fn parses_proc_stat_meminfo_loadavg_net_and_wifi() {
         let mut tracker = HostMetricsTracker {
             clk_tck: 100.0,
             prev_cpu: None,
@@ -297,10 +411,21 @@ Buffers:          500000 kB
 Cached:          3500000 kB
 ";
         let load = "0.24 0.18 0.12 1/234 5678\n";
+        let net = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:   24451     172    0    0    0     0          0         0    24451     172    0    0    0     0       0          0
+ wlan0: 7097020    7836    1    2    0     0          0       460  1445018    4883    3    4    0     0       0          0
+";
+        let wifi = "\
+Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE
+ face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22
+ wlan0: 0000   60.  -50.  -256        0      0      0      5      0        0
+";
         let t0 = Instant::now();
 
         let s1 = tracker
-            .sample_from_texts(t0, stat1, mem, load, Some("48750\n"))
+            .sample_from_texts(t0, stat1, mem, load, Some("48750\n"), Some(net), Some(wifi))
             .expect("first sample parses");
         assert_eq!(s1.cpu_cores, 4);
         assert_eq!(s1.mem_total_bytes, 8_000_000 * 1024);
@@ -309,6 +434,17 @@ Cached:          3500000 kB
         assert!((s1.mem_used_ratio - 0.25).abs() < 1e-6);
         assert!((s1.load1 - 0.24).abs() < 1e-6);
         assert_eq!(s1.cpu_temp_c, Some(48.75));
+        assert_eq!(s1.net.len(), 1);
+        assert_eq!(s1.net[0].iface, "wlan0");
+        assert_eq!(s1.net[0].rx_bytes, 7_097_020);
+        assert_eq!(s1.net[0].tx_bytes, 1_445_018);
+        assert_eq!(s1.net[0].rx_errors, 3);
+        assert_eq!(s1.net[0].tx_errors, 7);
+        assert_eq!(s1.wifi.len(), 1);
+        assert_eq!(s1.wifi[0].iface, "wlan0");
+        assert!((s1.wifi[0].link_quality - 60.0).abs() < 1e-6);
+        assert!((s1.wifi[0].signal_dbm - (-50.0)).abs() < 1e-6);
+        assert_eq!(s1.wifi[0].retries, 5);
 
         // Second sample 1 s later: delta total = 150 + 50 + 750 + 50 = 1000; delta idle+iowait = 800 -> busy = 200 -> 20%.
         let s2 = tracker
@@ -318,6 +454,8 @@ Cached:          3500000 kB
                 mem,
                 load,
                 Some("49100\n"),
+                Some(net),
+                Some(wifi),
             )
             .expect("second sample parses");
         assert!((s2.cpu_usage_ratio - 0.20).abs() < 1e-6);
