@@ -12,11 +12,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// 3S Li-ion low/critical warning thresholds (volts) with hysteresis to avoid chatter.
+/// 3S Li-ion low/critical warning thresholds (volts) with hysteresis & hold debounce.
 const LOW_ENTER_V: f64 = 10.60;
 const LOW_EXIT_V: f64 = 10.75;
 const CRIT_ENTER_V: f64 = 10.10;
 const CRIT_EXIT_V: f64 = 10.25;
+/// Require sustained voltage across Low/Recovered boundaries to ignore brief motor-load sag.
+const LOW_LEVEL_HOLD_MS: u64 = 3_000;
+const CRIT_LEVEL_HOLD_MS: u64 = 1_000;
 
 /// 1 Hz rolling `(mono_ms, ema_v)` history over the last 120 seconds (idle samples only).
 const IDLE_SETTLE_MS: u64 = 3_000;
@@ -138,6 +141,18 @@ pub struct PowerSnapshot {
     pub samples: u64,
     pub last_mono_ms: u64,
     pub last_unix_s: u64,
+    /// Duration of the current charging or discharging cycle in seconds.
+    #[serde(default)]
+    pub cycle_duration_s: u64,
+    /// Voltage at the start of the current charging/discharging cycle.
+    #[serde(default)]
+    pub cycle_start_v: f64,
+    /// Integrated DC bus amp-hours (`Ah`) during the current cycle (when INA219 is present).
+    #[serde(default)]
+    pub cycle_ah: f64,
+    /// Integrated DC bus watt-hours (`Wh`) during the current cycle (when INA219 is present).
+    #[serde(default)]
+    pub cycle_wh: f64,
 }
 
 pub struct PowerTracker {
@@ -149,6 +164,9 @@ pub struct PowerTracker {
     last_history_ms: Option<u64>,
     idle_since_ms: Option<u64>,
     full_since_ms: Option<u64>,
+    pending_level: Option<(BatteryLevel, u64)>,
+    cycle_started_ms: u64,
+    prev_sample_ms: Option<u64>,
     events: VecDeque<PowerEvent>,
     event_counts: [u64; 7],
     log_path: Option<PathBuf>,
@@ -169,6 +187,9 @@ impl PowerTracker {
             last_history_ms: None,
             idle_since_ms: None,
             full_since_ms: None,
+            pending_level: None,
+            cycle_started_ms: 0,
+            prev_sample_ms: None,
             events: VecDeque::with_capacity(MAX_EVENTS),
             event_counts: [0; 7],
             log_path,
@@ -199,8 +220,7 @@ impl PowerTracker {
         self.events.back()
     }
 
-    /// Observe one voltage reading from `T=1001` telemetry.
-    /// Returns any newly triggered power events (empty on steady-state ticks).
+    /// Observe one voltage reading from `T=1001` telemetry (without INA219 current/power).
     pub fn observe(
         &mut self,
         mono_ms: u64,
@@ -208,12 +228,28 @@ impl PowerTracker {
         v_volts: f64,
         motors_idle: bool,
     ) -> Vec<PowerEvent> {
+        self.observe_with_bus(mono_ms, unix_s, v_volts, motors_idle, None, None)
+    }
+
+    /// Observe one voltage + optional INA219 DC bus current/power reading from `T=1001` telemetry.
+    /// Returns any newly triggered power events (empty on steady-state ticks).
+    pub fn observe_with_bus(
+        &mut self,
+        mono_ms: u64,
+        unix_s: u64,
+        v_volts: f64,
+        motors_idle: bool,
+        current_a: Option<f64>,
+        power_w: Option<f64>,
+    ) -> Vec<PowerEvent> {
         if !v_volts.is_finite() || !(5.0..=20.0).contains(&v_volts) {
             return Vec::new();
         }
         let mut emitted = Vec::new();
 
         if self.snapshot.samples == 0 {
+            self.cycle_started_ms = mono_ms;
+            self.prev_sample_ms = Some(mono_ms);
             self.snapshot = PowerSnapshot {
                 state: if v_volts >= CHARGER_HIGH_V {
                     PowerState::Charging
@@ -229,6 +265,10 @@ impl PowerTracker {
                 samples: 1,
                 last_mono_ms: mono_ms,
                 last_unix_s: unix_s,
+                cycle_duration_s: 0,
+                cycle_start_v: v_volts,
+                cycle_ah: 0.0,
+                cycle_wh: 0.0,
             };
             self.idle_ema_v = v_volts;
             if motors_idle {
@@ -255,6 +295,27 @@ impl PowerTracker {
             return emitted;
         }
 
+        // Integrate DC bus Ah / Wh over clean sample intervals (<= 5 s gap).
+        if let Some(prev_ms) = self.prev_sample_ms {
+            let dt_ms = mono_ms.saturating_sub(prev_ms);
+            if dt_ms > 0 && dt_ms <= 5_000 {
+                let dt_h = dt_ms as f64 / 3_600_000.0;
+                if let Some(a) = current_a
+                    && a.is_finite()
+                    && a > 0.0
+                {
+                    self.snapshot.cycle_ah += a * dt_h;
+                }
+                if let Some(w) = power_w
+                    && w.is_finite()
+                    && w > 0.0
+                {
+                    self.snapshot.cycle_wh += w * dt_h;
+                }
+            }
+        }
+        self.prev_sample_ms = Some(mono_ms);
+
         // Smooth instantaneous ADC noise (EMA alpha=0.18 at ~20 Hz ≈ 0.25 s time constant).
         self.snapshot.samples += 1;
         self.snapshot.v_volts = v_volts;
@@ -263,6 +324,7 @@ impl PowerTracker {
         self.snapshot.max_v = self.snapshot.max_v.max(v_volts);
         self.snapshot.last_mono_ms = mono_ms;
         self.snapshot.last_unix_s = unix_s;
+        self.snapshot.cycle_duration_s = mono_ms.saturating_sub(self.cycle_started_ms) / 1000;
 
         if !motors_idle {
             // Motors drawing load sag the battery pack; pause charger attach/detach detection
@@ -352,7 +414,9 @@ impl PowerTracker {
                     .then(|| (ema, format!("rising {:+.2} V/min", slope_v_per_min)));
 
                 if let Some((prev_v, reason)) = jump_trigger.or(high_trigger).or(slope_trigger) {
+                    let summary = self.format_cycle_summary("discharged", prev_v);
                     self.snapshot.state = PowerState::Charging;
+                    self.reset_cycle(mono_ms, ema);
                     self.full_since_ms = None;
                     self.idle_history.clear();
                     self.idle_history.push_back((mono_ms, ema));
@@ -365,7 +429,7 @@ impl PowerTracker {
                             kind: PowerEventKind::ChargerAttached,
                             v_volts: ema,
                             prev_v_volts: Some(prev_v),
-                            detail: reason,
+                            detail: format!("{reason}{summary}"),
                         },
                     );
                 }
@@ -378,7 +442,9 @@ impl PowerTracker {
                     .then(|| (ema, format!("falling {:+.2} V/min", slope_v_per_min)));
 
                 if let Some((prev_v, reason)) = drop_trigger.or(fall_trigger) {
+                    let summary = self.format_cycle_summary("on charger", prev_v);
                     self.snapshot.state = PowerState::Discharging;
+                    self.reset_cycle(mono_ms, ema);
                     self.full_since_ms = None;
                     self.idle_history.clear();
                     self.idle_history.push_back((mono_ms, ema));
@@ -391,13 +457,14 @@ impl PowerTracker {
                             kind: PowerEventKind::ChargerDetached,
                             v_volts: ema,
                             prev_v_volts: Some(prev_v),
-                            detail: reason,
+                            detail: format!("{reason}{summary}"),
                         },
                     );
                 } else if self.snapshot.state == PowerState::Charging {
                     if ema >= FULL_V && slope_v_per_min.abs() <= FULL_FLAT_SLOPE_V_PER_MIN {
                         let since = *self.full_since_ms.get_or_insert(mono_ms);
                         if mono_ms.saturating_sub(since) >= FULL_HOLD_MS {
+                            let summary = self.format_cycle_summary("charged", ema);
                             self.snapshot.state = PowerState::Full;
                             self.push_event(
                                 emitted,
@@ -407,7 +474,7 @@ impl PowerTracker {
                                     kind: PowerEventKind::ChargeFull,
                                     v_volts: ema,
                                     prev_v_volts: None,
-                                    detail: format!("steady at {:.2} V", ema),
+                                    detail: format!("steady at {:.2} V{summary}", ema),
                                 },
                             );
                         }
@@ -419,10 +486,37 @@ impl PowerTracker {
         }
     }
 
+    fn reset_cycle(&mut self, mono_ms: u64, start_v: f64) {
+        self.cycle_started_ms = mono_ms;
+        self.snapshot.cycle_duration_s = 0;
+        self.snapshot.cycle_start_v = start_v;
+        self.snapshot.cycle_ah = 0.0;
+        self.snapshot.cycle_wh = 0.0;
+    }
+
+    fn format_cycle_summary(&self, verb: &str, end_v: f64) -> String {
+        let secs = self.snapshot.cycle_duration_s;
+        if secs < 5 {
+            return String::new();
+        }
+        let dur = format_duration_compact(secs);
+        if self.snapshot.cycle_wh >= 0.01 {
+            format!(
+                " ({verb} {dur}, {:.2}V -> {end_v:.2}V, {:.2}Ah / {:.2}Wh)",
+                self.snapshot.cycle_start_v, self.snapshot.cycle_ah, self.snapshot.cycle_wh
+            )
+        } else {
+            format!(
+                " ({verb} {dur}, {:.2}V -> {end_v:.2}V)",
+                self.snapshot.cycle_start_v
+            )
+        }
+    }
+
     fn update_battery_level(&mut self, mono_ms: u64, unix_s: u64, emitted: &mut Vec<PowerEvent>) {
         let ema = self.snapshot.ema_v;
         let prev = self.snapshot.level;
-        let next = match prev {
+        let candidate = match prev {
             BatteryLevel::Ok => {
                 if ema < CRIT_ENTER_V {
                     BatteryLevel::Critical
@@ -452,38 +546,64 @@ impl PowerTracker {
             }
         };
 
-        if next != prev {
-            self.snapshot.level = next;
-            let (kind, detail) = match next {
-                BatteryLevel::Critical => (
-                    PowerEventKind::BatteryCritical,
-                    format!("{:.2} V (< {:.2} V critical)", ema, CRIT_ENTER_V),
-                ),
-                BatteryLevel::Low if prev == BatteryLevel::Ok => (
-                    PowerEventKind::BatteryLow,
-                    format!("{:.2} V (< {:.2} V low)", ema, LOW_ENTER_V),
-                ),
-                BatteryLevel::Low => (
-                    PowerEventKind::BatteryRecovered,
-                    format!("{:.2} V (recovered from critical to low)", ema),
-                ),
-                BatteryLevel::Ok => (
-                    PowerEventKind::BatteryRecovered,
-                    format!("{:.2} V (recovered above {:.2} V)", ema, LOW_EXIT_V),
-                ),
-            };
-            self.push_event(
-                emitted,
-                PowerEvent {
-                    unix_s,
-                    mono_ms,
-                    kind,
-                    v_volts: ema,
-                    prev_v_volts: None,
-                    detail,
-                },
-            );
+        if candidate == prev {
+            self.pending_level = None;
+            return;
         }
+
+        let hold_ms = if candidate == BatteryLevel::Critical {
+            CRIT_LEVEL_HOLD_MS
+        } else {
+            LOW_LEVEL_HOLD_MS
+        };
+        let since = match self.pending_level {
+            Some((lvl, t0)) if lvl == candidate => t0,
+            _ => {
+                self.pending_level = Some((candidate, mono_ms));
+                return;
+            }
+        };
+        if mono_ms.saturating_sub(since) < hold_ms {
+            return;
+        }
+
+        self.pending_level = None;
+        self.snapshot.level = candidate;
+        let (kind, detail) = match candidate {
+            BatteryLevel::Critical => {
+                let summary = self.format_cycle_summary("after", ema);
+                (
+                    PowerEventKind::BatteryCritical,
+                    format!("{:.2} V (< {:.2} V critical){summary}", ema, CRIT_ENTER_V),
+                )
+            }
+            BatteryLevel::Low if prev == BatteryLevel::Ok => {
+                let summary = self.format_cycle_summary("after", ema);
+                (
+                    PowerEventKind::BatteryLow,
+                    format!("{:.2} V (< {:.2} V low){summary}", ema, LOW_ENTER_V),
+                )
+            }
+            BatteryLevel::Low => (
+                PowerEventKind::BatteryRecovered,
+                format!("{:.2} V (recovered from critical to low)", ema),
+            ),
+            BatteryLevel::Ok => (
+                PowerEventKind::BatteryRecovered,
+                format!("{:.2} V (recovered above {:.2} V)", ema, LOW_EXIT_V),
+            ),
+        };
+        self.push_event(
+            emitted,
+            PowerEvent {
+                unix_s,
+                mono_ms,
+                kind,
+                v_volts: ema,
+                prev_v_volts: None,
+                detail,
+            },
+        );
     }
 
     fn push_event(&mut self, emitted: &mut Vec<PowerEvent>, ev: PowerEvent) {
@@ -515,6 +635,19 @@ fn initial_level(v: f64) -> BatteryLevel {
         BatteryLevel::Low
     } else {
         BatteryLevel::Ok
+    }
+}
+
+fn format_duration_compact(secs: u64) -> String {
+    let hours = secs / 3_600;
+    let mins = (secs % 3_600) / 60;
+    let rem = secs % 60;
+    if hours > 0 {
+        format!("{hours}h{mins:02}m")
+    } else if mins > 0 {
+        format!("{mins}m{rem:02}s")
+    } else {
+        format!("{rem}s")
     }
 }
 
@@ -653,14 +786,57 @@ mod tests {
         let mut t = 0u64;
         let _ = tracker.observe(t, 1_700_000_000, 11.00, true);
 
-        // Discharge below 10.60 V -> Low.
-        let mut saw_low = false;
-        for _ in 0..20 {
+        // Verify brief 1.5 s motor-sag dips below 10.60 V do NOT bounce BatteryLow.
+        for _ in 0..3 {
             t += 500;
-            let evs = tracker.observe(t, 1_700_000_000 + t / 1000, 10.45, true);
-            saw_low |= evs.iter().any(|e| e.kind == PowerEventKind::BatteryLow);
+            let evs = tracker.observe_with_bus(
+                t,
+                1_700_000_000 + t / 1000,
+                10.52,
+                false,
+                Some(1.8),
+                Some(19.0),
+            );
+            assert!(
+                !evs.iter().any(|e| e.kind == PowerEventKind::BatteryLow),
+                "brief motor sag must not emit BatteryLow: {evs:?}"
+            );
         }
-        assert!(saw_low);
+        assert_eq!(tracker.snapshot().level, BatteryLevel::Ok);
+        // Rebound back above 10.60 V clears debounce timer cleanly.
+        for _ in 0..4 {
+            t += 500;
+            let _ = tracker.observe_with_bus(
+                t,
+                1_700_000_000 + t / 1000,
+                10.80,
+                true,
+                Some(0.5),
+                Some(5.4),
+            );
+        }
+
+        // Sustained discharge below 10.60 V (> 3 s hold) -> Low with cycle runtime & Ah/Wh summary.
+        let mut low_detail = None;
+        for _ in 0..24 {
+            t += 500;
+            let evs = tracker.observe_with_bus(
+                t,
+                1_700_000_000 + t / 1000,
+                10.45,
+                true,
+                Some(0.6),
+                Some(6.3),
+            );
+            if let Some(ev) = evs.iter().find(|e| e.kind == PowerEventKind::BatteryLow) {
+                low_detail = Some(ev.detail.clone());
+            }
+        }
+        let low_detail = low_detail.expect("expected sustained BatteryLow");
+        assert!(
+            low_detail.contains("Wh)"),
+            "expected cycle Wh summary: {low_detail}"
+        );
         assert_eq!(tracker.snapshot().level, BatteryLevel::Low);
 
         // Slight bounce to 10.68 V must stay Low due to +0.15 V hysteresis.
@@ -670,7 +846,7 @@ mod tests {
         }
         assert_eq!(tracker.snapshot().level, BatteryLevel::Low);
 
-        // Discharge below 10.10 V -> Critical.
+        // Discharge below 10.10 V (> 1 s hold) -> Critical.
         let mut saw_crit = false;
         for _ in 0..20 {
             t += 500;
@@ -682,9 +858,9 @@ mod tests {
         assert!(saw_crit);
         assert_eq!(tracker.snapshot().level, BatteryLevel::Critical);
 
-        // Charge back up to 11.20 V -> Recovered to Ok.
+        // Charge back up to 11.20 V (> 3 s hold) -> Recovered to Ok.
         let mut saw_rec = false;
-        for _ in 0..25 {
+        for _ in 0..30 {
             t += 500;
             let evs = tracker.observe(t, 1_700_000_000 + t / 1000, 11.20, true);
             saw_rec |= evs

@@ -338,9 +338,18 @@ impl HubState {
                 }
                 self.last_telemetry = Some(event.clone());
                 let motors_idle = *l_mps == 0.0 && *r_mps == 0.0;
-                let emitted = self
-                    .power
-                    .observe(*mono_ms, now_unix_s(), *v_volts, motors_idle);
+                let (bus_a, bus_w) = self
+                    .esp32_diag
+                    .as_ref()
+                    .map_or((None, None), |d| (d.current_a, d.power_w));
+                let emitted = self.power.observe_with_bus(
+                    *mono_ms,
+                    now_unix_s(),
+                    *v_volts,
+                    motors_idle,
+                    bus_a,
+                    bus_w,
+                );
                 if !self.esp32_seen {
                     self.esp32_seen = true;
                     let fw_tag = self
@@ -667,6 +676,24 @@ impl HubState {
             let _ = writeln!(out, "# HELP mouse_battery_level 0=ok, 1=low, 2=critical.");
             let _ = writeln!(out, "# TYPE mouse_battery_level gauge");
             let _ = writeln!(out, "mouse_battery_level {}", p.level.as_metric_value());
+            let _ = writeln!(
+                out,
+                "# HELP mouse_power_cycle_seconds Elapsed seconds in the current charge or discharge cycle."
+            );
+            let _ = writeln!(out, "# TYPE mouse_power_cycle_seconds gauge");
+            let _ = writeln!(out, "mouse_power_cycle_seconds {}", p.cycle_duration_s);
+            let _ = writeln!(
+                out,
+                "# HELP mouse_power_cycle_amp_hours Integrated DC bus amp-hours in the current cycle."
+            );
+            let _ = writeln!(out, "# TYPE mouse_power_cycle_amp_hours gauge");
+            let _ = writeln!(out, "mouse_power_cycle_amp_hours {:.4}", p.cycle_ah);
+            let _ = writeln!(
+                out,
+                "# HELP mouse_power_cycle_watt_hours Integrated DC bus watt-hours in the current cycle."
+            );
+            let _ = writeln!(out, "# TYPE mouse_power_cycle_watt_hours gauge");
+            let _ = writeln!(out, "mouse_power_cycle_watt_hours {:.3}", p.cycle_wh);
             let _ = writeln!(
                 out,
                 "# HELP mouse_power_events_total Total power and charger state transitions."
