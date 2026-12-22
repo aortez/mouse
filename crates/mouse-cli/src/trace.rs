@@ -31,13 +31,14 @@ struct TraceSummary {
 
 fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     let bytes = hex.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
+    let (pairs, rem) = bytes.as_chunks::<2>();
+    if !rem.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = (pair[0] as char).to_digit(16)?;
-        let lo = (pair[1] as char).to_digit(16)?;
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[hi_b, lo_b] in pairs {
+        let hi = (hi_b as char).to_digit(16)?;
+        let lo = (lo_b as char).to_digit(16)?;
         out.push(((hi << 4) | lo) as u8);
     }
     Some(out)

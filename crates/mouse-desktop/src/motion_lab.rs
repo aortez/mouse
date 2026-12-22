@@ -351,7 +351,7 @@ impl MotionLabState {
                     .fill(Color32::from_rgb(18, 31, 44))
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(10, 8))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(60, 96, 118)))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 96, 118)))
                     .show(ui, |ui| {
                         let cmd = latest_cmd(&loaded.trace.commands, ht);
                         let rx = nearest_rx(&loaded.trace.telemetry, ht);
@@ -429,7 +429,7 @@ impl MotionLabState {
                 .fill(bg)
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::symmetric(8, 6))
-                .stroke(Stroke::new(1.0, border))
+                .stroke(Stroke::new(1.0_f32, border))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(RichText::new(line).font(FontId::monospace(11.0)).color(
@@ -546,7 +546,7 @@ fn metric_card(ui: &mut Ui, title: &str, value: &str, subtitle: &str, accent: Co
         .fill(Color32::from_rgb(18, 30, 42))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(10, 8))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(38, 54, 70)))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 54, 70)))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(
@@ -581,7 +581,7 @@ fn allocate_plot_frame(
         outer,
         CornerRadius::same(8),
         Color32::from_rgb(14, 24, 34),
-        Stroke::new(1.0, Color32::from_rgb(36, 52, 66)),
+        Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66)),
         StrokeKind::Inside,
     );
     painter.text(
@@ -596,7 +596,7 @@ fn allocate_plot_frame(
     for &(lbl, col) in legend {
         painter.line_segment(
             [pos2(lx, legend_y + 6.0), pos2(lx + 10.0, legend_y + 6.0)],
-            Stroke::new(2.0, col),
+            Stroke::new(2.0_f32, col),
         );
         let galley = painter.layout_no_wrap(lbl.to_owned(), FontId::monospace(10.5), col);
         let w = galley.size().x;
@@ -644,7 +644,7 @@ fn draw_common_grid_and_markers(
         let py = y_of(yv);
         painter.line_segment(
             [pos2(inner.left(), py), pos2(inner.right(), py)],
-            Stroke::new(0.7, Color32::from_rgb(26, 40, 54)),
+            Stroke::new(0.7_f32, Color32::from_rgb(26, 40, 54)),
         );
         painter.text(
             pos2(inner.left() - 6.0, py),
@@ -659,7 +659,7 @@ fn draw_common_grid_and_markers(
         let zy = y_of(0.0);
         painter.line_segment(
             [pos2(inner.left(), zy), pos2(inner.right(), zy)],
-            Stroke::new(1.0, Color32::from_rgb(56, 78, 96)),
+            Stroke::new(1.0_f32, Color32::from_rgb(56, 78, 96)),
         );
     }
 
@@ -671,7 +671,7 @@ fn draw_common_grid_and_markers(
         let px = x_of(t);
         painter.line_segment(
             [pos2(px, inner.top()), pos2(px, inner.bottom())],
-            Stroke::new(0.7, Color32::from_rgb(24, 37, 50)),
+            Stroke::new(0.7_f32, Color32::from_rgb(24, 37, 50)),
         );
         let tick_val = if t.abs() < 0.5 { 0.0 } else { t };
         painter.text(
@@ -689,7 +689,7 @@ fn draw_common_grid_and_markers(
     if x0 >= inner.left() && x0 <= inner.right() {
         painter.line_segment(
             [pos2(x0, inner.top()), pos2(x0, inner.bottom())],
-            Stroke::new(1.2, Color32::from_rgb(105, 227, 206)),
+            Stroke::new(1.2_f32, Color32::from_rgb(105, 227, 206)),
         );
         painter.text(
             pos2(x0 + 3.0, inner.top() + 2.0),
@@ -704,7 +704,7 @@ fn draw_common_grid_and_markers(
         if xz >= inner.left() && xz <= inner.right() {
             painter.line_segment(
                 [pos2(xz, inner.top()), pos2(xz, inner.bottom())],
-                Stroke::new(1.2, Color32::from_rgb(255, 187, 105)),
+                Stroke::new(1.2_f32, Color32::from_rgb(255, 187, 105)),
             );
             painter.text(
                 pos2(xz + 3.0, inner.top() + 2.0),
@@ -719,7 +719,7 @@ fn draw_common_grid_and_markers(
             if xs >= inner.left() && xs <= inner.right() {
                 painter.line_segment(
                     [pos2(xs, inner.top()), pos2(xs, inner.bottom())],
-                    Stroke::new(1.2, Color32::from_rgb(71, 240, 166)),
+                    Stroke::new(1.2_f32, Color32::from_rgb(71, 240, 166)),
                 );
                 painter.text(
                     pos2(xs + 3.0, inner.top() + 14.0),
@@ -737,7 +737,7 @@ fn draw_common_grid_and_markers(
         if xh >= inner.left() && xh <= inner.right() {
             painter.line_segment(
                 [pos2(xh, inner.top()), pos2(xh, inner.bottom())],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
             );
         }
     }
@@ -847,7 +847,7 @@ fn draw_velocity_plot(
         &x_of,
         &y_of,
         t_max,
-        Stroke::new(1.5, cmd_l_col),
+        Stroke::new(1.5_f32, cmd_l_col),
     );
     draw_step_curve(
         &painter,
@@ -855,7 +855,7 @@ fn draw_velocity_plot(
         &x_of,
         &y_of,
         t_max,
-        Stroke::new(1.5, cmd_r_col),
+        Stroke::new(1.5_f32, cmd_r_col),
     );
 
     let meas_l: Vec<Pos2> = trace
@@ -873,7 +873,7 @@ fn draw_velocity_plot(
     if meas_l.len() >= 2 {
         painter.add(egui::Shape::line(
             meas_l.clone(),
-            Stroke::new(2.0, meas_l_col),
+            Stroke::new(2.0_f32, meas_l_col),
         ));
         for p in &meas_l {
             painter.circle_filled(*p, 2.1, meas_l_col);
@@ -882,7 +882,7 @@ fn draw_velocity_plot(
     if meas_r.len() >= 2 {
         painter.add(egui::Shape::line(
             meas_r.clone(),
-            Stroke::new(2.0, meas_r_col),
+            Stroke::new(2.0_f32, meas_r_col),
         ));
         for p in &meas_r {
             painter.circle_filled(*p, 2.1, meas_r_col);
@@ -954,7 +954,7 @@ fn draw_odometer_plot(
             &x_of,
             &y_of,
             t_max,
-            Stroke::new(1.4, trim_col),
+            Stroke::new(1.4_f32, trim_col),
         );
     }
 
@@ -971,10 +971,10 @@ fn draw_odometer_plot(
         .map(|s| pos2(x_of(s.t_ms), y_of(s.delta_odr_cm)))
         .collect();
     if pts_l.len() >= 2 {
-        painter.add(egui::Shape::line(pts_l, Stroke::new(2.2, odl_col)));
+        painter.add(egui::Shape::line(pts_l, Stroke::new(2.2_f32, odl_col)));
     }
     if pts_r.len() >= 2 {
-        painter.add(egui::Shape::line(pts_r, Stroke::new(2.2, odr_col)));
+        painter.add(egui::Shape::line(pts_r, Stroke::new(2.2_f32, odr_col)));
     }
 
     pointer_t_ms(&resp, inner, t_min, t_max)
@@ -1041,7 +1041,7 @@ fn draw_gyro_plot(
         let yt = y_of(lt.delta_deg);
         painter.line_segment(
             [pos2(inner.left(), yt), pos2(inner.right(), yt)],
-            Stroke::new(1.3, truth_col),
+            Stroke::new(1.3_f32, truth_col),
         );
         painter.text(
             pos2(inner.right() - 4.0, yt - 2.0),
@@ -1065,10 +1065,10 @@ fn draw_gyro_plot(
         .map(|s| pos2(x_of(s.t_ms), y_of(s.integrated_yaw_deg)))
         .collect();
     if rate_pts.len() >= 2 {
-        painter.add(egui::Shape::line(rate_pts, Stroke::new(1.4, rate_col)));
+        painter.add(egui::Shape::line(rate_pts, Stroke::new(1.4_f32, rate_col)));
     }
     if yaw_pts.len() >= 2 {
-        painter.add(egui::Shape::line(yaw_pts, Stroke::new(2.3, yaw_col)));
+        painter.add(egui::Shape::line(yaw_pts, Stroke::new(2.3_f32, yaw_col)));
     }
 
     pointer_t_ms(&resp, inner, t_min, t_max)
