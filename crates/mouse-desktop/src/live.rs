@@ -688,6 +688,8 @@ pub struct LiveRoverState {
     pub step_armed: bool,
     pub allow_reverse_drive: bool,
     pub live_slam_enabled: bool,
+    pub click_to_go_enabled: bool,
+    pub click_waypoint_world: Option<(f64, f64)>,
     pub camera_enabled: bool,
     pub camera_latest: Option<LiveCameraFrame>,
     pub camera_frame_gen: u64,
@@ -760,6 +762,8 @@ impl LiveRoverState {
             step_armed: false,
             allow_reverse_drive: false,
             live_slam_enabled: false,
+            click_to_go_enabled: false,
+            click_waypoint_world: None,
             camera_enabled: true,
             camera_latest: None,
             camera_frame_gen: 0,
@@ -1254,6 +1258,35 @@ impl LiveRoverState {
             .find_map(|cand| next_step_spec_for_candidate(self.pose, cand))
     }
 
+    /// Convert a clicked world map point `(wx, wy)` into a bounded Pi-local curved waypoint
+    /// `(dx_m forward, dy_m right)` relative to Mouse's current pose and dispatch it via Stage 2.
+    pub fn start_click_waypoint(&mut self, wx: f64, wy: f64) -> Result<String, String> {
+        if !self.stage2_motion_enabled {
+            return Err("Click-to-Go requires Stage 2 moused (--enable-motion)".into());
+        }
+        let dw_x = wx - self.pose.x_m;
+        let dw_y = wy - self.pose.y_m;
+        let raw_dist = dw_x.hypot(dw_y);
+        if raw_dist < 0.05 {
+            return Err("Click at least 5 cm away from Mouse".into());
+        }
+        let max_dist = 0.55;
+        let scale = if raw_dist > max_dist {
+            max_dist / raw_dist
+        } else {
+            1.0
+        };
+        let clamped_wx = self.pose.x_m + dw_x * scale;
+        let clamped_wy = self.pose.y_m + dw_y * scale;
+        let (sin_h, cos_h) = self.pose.heading_deg.to_radians().sin_cos();
+        let dx_m = (dw_x * sin_h + dw_y * cos_h) * scale;
+        let dy_m = (dw_x * cos_h - dw_y * sin_h) * scale;
+        let spec = format!("waypoint:{dx_m:+.3},{dy_m:+.3}");
+        self.start_supervised_step(spec.clone())?;
+        self.click_waypoint_world = Some((clamped_wx, clamped_wy));
+        Ok(spec)
+    }
+
     /// Execute one bounded supervised single-step move (via Stage 2 `moused` HTTP when available,
     /// keeping telemetry live throughout; otherwise falling back to legacy SSH `step_guard.py`).
     pub fn start_supervised_step(&mut self, move_spec: impl Into<String>) -> Result<(), String> {
@@ -1496,6 +1529,7 @@ impl LiveRoverState {
 
         self.stage2_motion_enabled = false;
         self.stage2_active_step = None;
+        self.click_waypoint_world = None;
         self.active_glide = None;
         self.camera_error = None;
         if let Some(http_addr) = http_target {
@@ -1512,6 +1546,7 @@ impl LiveRoverState {
         self.stage2_client = None;
         self.stage2_motion_enabled = false;
         self.stage2_active_step = None;
+        self.click_waypoint_world = None;
         self.camera_fps = 0.0;
         if matches!(
             self.status,
@@ -1686,6 +1721,7 @@ impl LiveRoverState {
                 }
                 Stage2Reply::StepRejected { move_spec, error } => {
                     self.stage2_active_step = None;
+                    self.click_waypoint_world = None;
                     if self.auto_steps_remaining > 0 {
                         self.auto_steps_remaining = 0;
                         self.auto_step_cooldown_until = None;
@@ -1830,6 +1866,7 @@ impl LiveRoverState {
         }
         for s2_step in completed_stage2_steps {
             self.stage2_active_step = None;
+            self.click_waypoint_world = None;
             let post_raw = s2_step.post_scan_hex.as_deref().and_then(hex_decode);
             let post_samples = post_raw
                 .as_deref()

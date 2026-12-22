@@ -1192,6 +1192,10 @@ impl MouseApp {
                         "Enable Pi-supervised moves (0.16 m/s fwd, gyro pivot, 10 Hz LiDAR Reflex, 300 ms ESP32 watchdog; Stage 2 also unlocks smooth WASD/Arrow driving & waypoint gliding)",
                     );
                 if self.live.stage2_motion_enabled {
+                    ui.checkbox(&mut self.live.click_to_go_enabled, "Click-to-Go")
+                        .on_hover_text(
+                            "Click anywhere on the Live Rover map to curve smoothly toward that spot (clamped to 55 cm per bounded move)",
+                        );
                     ui.checkbox(&mut self.live.live_slam_enabled, "Live SLAM")
                         .on_hover_text(
                             "Track pose at 20 Hz via 0.12 mm wheel ticks + gyro and fuse 10 Hz scan-matched sweeps while driving",
@@ -2347,6 +2351,25 @@ impl MouseApp {
             if response.drag_stopped() {
                 self.dragging_box = false;
             }
+        } else if self.mode == WorkbenchMode::Live
+            && self.live.click_to_go_enabled
+            && self.live.step_armed
+            && response.clicked_by(egui::PointerButton::Primary)
+            && let Some(ptr) = response.interact_pointer_pos()
+            && map_rect.contains(ptr)
+        {
+            let (wx, wy) = to_world(ptr);
+            match self.live.start_click_waypoint(wx, wy) {
+                Ok(spec) => {
+                    self.logger.record(
+                        "live_click_waypoint",
+                        json!({"wx": wx, "wy": wy, "move": spec}),
+                    );
+                }
+                Err(err) => {
+                    self.live.saved_notice = Some(format!("Click-to-Go: {err}"));
+                }
+            }
         } else if response.dragged() {
             self.pan_px += response.drag_delta();
         }
@@ -2528,6 +2551,23 @@ impl MouseApp {
                 pts,
                 Stroke::new(2.5_f32, Color32::from_rgb(92, 240, 188)),
             ));
+        }
+
+        if self.mode == WorkbenchMode::Live
+            && let Some((wx, wy)) = self.live.click_waypoint_world
+        {
+            let target_pt = to_screen(wx, wy);
+            let rover_pt = to_screen(pose.x_m, pose.y_m);
+            painter.line_segment(
+                [rover_pt, target_pt],
+                Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(92, 240, 188, 175)),
+            );
+            painter.circle_stroke(
+                target_pt,
+                8.0_f32,
+                Stroke::new(2.0_f32, Color32::from_rgb(92, 240, 188)),
+            );
+            painter.circle_filled(target_pt, 3.0_f32, Color32::from_rgb(235, 255, 248));
         }
 
         draw_rover(

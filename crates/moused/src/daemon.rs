@@ -1872,6 +1872,12 @@ struct StepHttpBody {
 }
 
 #[derive(Deserialize)]
+struct WaypointHttpBody {
+    dx_m: f64,
+    dy_m: f64,
+}
+
+#[derive(Deserialize)]
 struct DriveHttpBody {
     #[serde(default)]
     v_mps: f64,
@@ -1991,6 +1997,56 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+fn start_step_http(hub: &Arc<Mutex<HubState>>, mv: StepMove) -> (u16, Vec<u8>) {
+    match hub.lock() {
+        Ok(mut g) => {
+            let now_ms = g.mono_ms();
+            let p = g.power.snapshot();
+            if g.motion.status(now_ms).motion_enabled
+                && (!p.tether_state.is_safe_for_motion() || p.state.is_on_charger())
+            {
+                (
+                    409u16,
+                    json!({
+                        "error": format!(
+                            "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
+                            p.tether_state.as_str(),
+                            p.state.as_str()
+                        ),
+                        "tether_state": p.tether_state,
+                        "charging_estimate": p.state,
+                    })
+                    .to_string()
+                    .into_bytes(),
+                )
+            } else {
+                match g.motion.start_step(now_ms, mv) {
+                    Ok((step_id, out)) => {
+                        g.apply_motion_outputs(now_ms, out);
+                        let status = g.motion.status(now_ms);
+                        log::info(
+                            "motion",
+                            &format!("step #{step_id} started: {}", mv.spec_string()),
+                        );
+                        (
+                            202u16,
+                            serde_json::to_vec(&json!({
+                                "ok": true,
+                                "step_id": step_id,
+                                "move": mv.spec_string(),
+                                "status": status,
+                            }))
+                            .unwrap_or_default(),
+                        )
+                    }
+                    Err((code, msg)) => (code, json!({"error": msg}).to_string().into_bytes()),
+                }
+            }
+        }
+        Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+    }
+}
+
 fn handle_http_conn(
     mut stream: TcpStream,
     hub: &Arc<Mutex<HubState>>,
@@ -2082,59 +2138,29 @@ fn handle_http_conn(
                     ),
                     Ok(req) => match StepMove::parse_spec(&req.move_spec) {
                         Err(msg) => (400u16, json!({"error": msg}).to_string().into_bytes()),
-                        Ok(mv) => match hub.lock() {
-                            Ok(mut g) => {
-                                let now_ms = g.mono_ms();
-                                let p = g.power.snapshot();
-                                if g.motion.status(now_ms).motion_enabled
-                                    && (!p.tether_state.is_safe_for_motion()
-                                        || p.state.is_on_charger())
-                                {
-                                    (
-                                        409u16,
-                                        json!({
-                                            "error": format!(
-                                                "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
-                                                p.tether_state.as_str(),
-                                                p.state.as_str()
-                                            ),
-                                            "tether_state": p.tether_state,
-                                            "charging_estimate": p.state,
-                                        })
-                                        .to_string()
-                                        .into_bytes(),
-                                    )
-                                } else {
-                                    match g.motion.start_step(now_ms, mv) {
-                                        Ok((step_id, out)) => {
-                                            g.apply_motion_outputs(now_ms, out);
-                                            let status = g.motion.status(now_ms);
-                                            log::info(
-                                                "motion",
-                                                &format!(
-                                                    "step #{step_id} started: {}",
-                                                    mv.spec_string()
-                                                ),
-                                            );
-                                            (
-                                                202u16,
-                                                serde_json::to_vec(&json!({
-                                                    "ok": true,
-                                                    "step_id": step_id,
-                                                    "move": mv.spec_string(),
-                                                    "status": status,
-                                                }))
-                                                .unwrap_or_default(),
-                                            )
-                                        }
-                                        Err((code, msg)) => {
-                                            (code, json!({"error": msg}).to_string().into_bytes())
-                                        }
-                                    }
-                                }
-                            }
-                            Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
-                        },
+                        Ok(mv) => start_step_http(hub, mv),
+                    },
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
+            "/waypoint" => {
+                let parsed: Result<WaypointHttpBody, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) => match StepMove::waypoint(req.dx_m, req.dy_m) {
+                        Err(msg) => (400u16, json!({"error": msg}).to_string().into_bytes()),
+                        Ok(mv) => start_step_http(hub, mv),
                     },
                 };
                 let _ = write_http(

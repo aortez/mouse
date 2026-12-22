@@ -38,7 +38,11 @@ pub const MIN_FORWARD_M: f64 = 0.02;
 pub const MAX_FORWARD_M: f64 = 0.25;
 pub const MIN_PIVOT_DEG: f64 = 3.0;
 pub const MAX_PIVOT_DEG: f64 = 90.0;
+/// Bounded local-frame curved waypoint limits (`POST /waypoint` or `waypoint:DX,DY`).
+pub const MIN_WAYPOINT_M: f64 = 0.05;
+pub const MAX_WAYPOINT_M: f64 = 0.60;
 pub const MAX_STEP_DURATION_MS: u64 = 3_500;
+pub const MAX_WAYPOINT_DURATION_MS: u64 = 6_500;
 const STEP_DURATION_MARGIN_MS: u64 = 950;
 
 /// Smooth step speeds and S-curve ramp limits.
@@ -47,17 +51,33 @@ const STEP_LINEAR_MIN_MPS: f64 = 0.08;
 const STEP_LINEAR_LAUNCH_MPS: f64 = 0.07;
 const STEP_PIVOT_CRUISE_MPS: f64 = 0.15;
 const STEP_PIVOT_MIN_MPS: f64 = 0.08;
-const MAX_LINEAR_ACCEL_MPS2: f64 = 0.55;
+const STEP_PIVOT_LAUNCH_MPS: f64 = 0.08;
+const MAX_LINEAR_ACCEL_MPS2: f64 = 0.50;
+const MAX_PIVOT_ACCEL_MPS2: f64 = 0.35;
+const MAX_TRIM_SLEW_MPS2: f64 = 0.25;
 const MAX_DRIVE_ACCEL_MPS2: f64 = 0.45;
 const MAX_DRIVE_OMEGA_ACCEL_RPS2: f64 = 2.6;
 const MAX_DRIVE_LINEAR_MPS: f64 = 0.20;
 const MAX_DRIVE_REVERSE_MPS: f64 = 0.08;
 const MAX_DRIVE_OMEGA_RPS: f64 = 2.0;
 
-/// Heading-hold PD gains during forward steps.
-const FORWARD_YAW_KP: f64 = 0.025;
-const FORWARD_YAW_KD: f64 = 0.003;
-const FORWARD_YAW_TRIM_MAX_MPS: f64 = 0.12;
+/// Calmed, rate-limited heading-hold PD gains during forward steps.
+const FORWARD_YAW_KP: f64 = 0.014;
+const FORWARD_YAW_KD: f64 = 0.0015;
+const FORWARD_YAW_TRIM_MAX_MPS: f64 = 0.06;
+
+/// Curved waypoint pure-pursuit controller constants.
+const WAYPOINT_CRUISE_MPS: f64 = 0.16;
+const WAYPOINT_MIN_MPS: f64 = 0.08;
+const WAYPOINT_ARRIVE_RADIUS_M: f64 = 0.030;
+const WAYPOINT_PASS_RADIUS_M: f64 = 0.085;
+const WAYPOINT_DECEL_DIST_M: f64 = 0.14;
+const WAYPOINT_PIVOT_ENTER_DEG: f64 = 65.0;
+const WAYPOINT_PIVOT_EXIT_DEG: f64 = 48.0;
+const WAYPOINT_MAX_OMEGA_RPS: f64 = 1.35;
+const WAYPOINT_OMEGA_ACCEL_RPS2: f64 = 2.0;
+/// Effective track width during rolling curved arcs (less lateral scrub than stationary pivots).
+const EFFECTIVE_ARC_TRACK_WIDTH_M: f64 = 0.24;
 
 /// RaspRover kinematics & calibrated sensor scales.
 pub const TRACK_WIDTH_M: f64 = 0.125;
@@ -110,25 +130,61 @@ pub const ESP32_RESTORE_WATCHDOG_CMD: &str = "{\"T\":136,\"cmd\":3000}\n";
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StepMove {
-    Forward { distance_m: f64 },
-    Pivot { angle_deg: f64 },
+    Forward {
+        distance_m: f64,
+    },
+    Pivot {
+        angle_deg: f64,
+    },
+    /// Smooth curved local-frame waypoint: `+dx_m` forward, `+dy_m` right (clockwise +90°).
+    Waypoint {
+        dx_m: f64,
+        dy_m: f64,
+    },
 }
 
 impl StepMove {
-    pub fn parse_spec(spec: &str) -> Result<Self, String> {
-        let (kind, val_str) = spec
-            .trim()
-            .split_once(':')
-            .ok_or_else(|| format!("expected 'forward:M' or 'pivot:DEG', got '{spec}'"))?;
-        let val: f64 = val_str
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid numeric value in '{spec}'"))?;
-        if !val.is_finite() {
-            return Err(format!("non-finite value in '{spec}'"));
+    pub fn waypoint(dx_m: f64, dy_m: f64) -> Result<Self, String> {
+        if !dx_m.is_finite() || !dy_m.is_finite() {
+            return Err("waypoint dx_m and dy_m must be finite".to_owned());
         }
+        let dist = dx_m.hypot(dy_m);
+        if !(MIN_WAYPOINT_M..=MAX_WAYPOINT_M).contains(&dist) {
+            return Err(format!(
+                "waypoint distance {dist:.3} m outside [{MIN_WAYPOINT_M}, {MAX_WAYPOINT_M}]"
+            ));
+        }
+        Ok(Self::Waypoint { dx_m, dy_m })
+    }
+
+    pub fn parse_spec(spec: &str) -> Result<Self, String> {
+        let (kind, val_str) = spec.trim().split_once(':').ok_or_else(|| {
+            format!("expected 'forward:M', 'pivot:DEG', or 'waypoint:DX,DY', got '{spec}'")
+        })?;
         match kind.trim().to_ascii_lowercase().as_str() {
+            "waypoint" | "wp" => {
+                let (dx_s, dy_s) = val_str
+                    .trim()
+                    .split_once(',')
+                    .ok_or_else(|| format!("expected 'waypoint:DX,DY', got '{spec}'"))?;
+                let dx_m: f64 = dx_s
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid dx_m in '{spec}'"))?;
+                let dy_m: f64 = dy_s
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid dy_m in '{spec}'"))?;
+                Self::waypoint(dx_m, dy_m)
+            }
             "forward" | "fwd" => {
+                let val: f64 = val_str
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid numeric value in '{spec}'"))?;
+                if !val.is_finite() {
+                    return Err(format!("non-finite value in '{spec}'"));
+                }
                 if !(MIN_FORWARD_M..=MAX_FORWARD_M).contains(&val) {
                     return Err(format!(
                         "forward distance {val} m outside [{MIN_FORWARD_M}, {MAX_FORWARD_M}]"
@@ -137,6 +193,13 @@ impl StepMove {
                 Ok(Self::Forward { distance_m: val })
             }
             "pivot" | "turn" => {
+                let val: f64 = val_str
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid numeric value in '{spec}'"))?;
+                if !val.is_finite() {
+                    return Err(format!("non-finite value in '{spec}'"));
+                }
                 if !(MIN_PIVOT_DEG..=MAX_PIVOT_DEG).contains(&val.abs()) {
                     return Err(format!(
                         "pivot angle {val}° outside ±[{MIN_PIVOT_DEG}, {MAX_PIVOT_DEG}]"
@@ -152,11 +215,18 @@ impl StepMove {
         match self {
             Self::Forward { distance_m } => format!("forward:{distance_m:.2}"),
             Self::Pivot { angle_deg } => format!("pivot:{angle_deg:.0}"),
+            Self::Waypoint { dx_m, dy_m } => format!("waypoint:{dx_m:+.2},{dy_m:+.2}"),
         }
     }
 
     pub fn requires_forward_clearance(self) -> bool {
-        matches!(self, Self::Forward { .. })
+        match self {
+            Self::Forward { .. } => true,
+            Self::Pivot { .. } => false,
+            Self::Waypoint { dx_m, dy_m } => {
+                dy_m.atan2(dx_m).to_degrees().abs() <= WAYPOINT_PIVOT_ENTER_DEG
+            }
+        }
     }
 
     fn target_arc_cm(self) -> f64 {
@@ -165,22 +235,36 @@ impl StepMove {
             Self::Pivot { angle_deg } => {
                 angle_deg.abs().to_radians() * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5) * 100.0
             }
+            Self::Waypoint { dx_m, dy_m } => dx_m.hypot(dy_m) * 100.0,
         }
     }
 
     fn duration_cap_ms(self) -> u64 {
-        let nominal_ms = match self {
+        match self {
             Self::Forward { distance_m } => {
                 ((distance_m / STEP_LINEAR_CRUISE_MPS) * 1000.0).ceil() as u64
+                    + STEP_DURATION_MARGIN_MS
             }
             Self::Pivot { angle_deg } => {
                 let arc_m = angle_deg.abs().to_radians() * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5);
-                ((arc_m / STEP_PIVOT_CRUISE_MPS) * 1000.0).ceil() as u64
+                (((arc_m / STEP_PIVOT_CRUISE_MPS) * 1000.0).ceil() as u64)
+                    .saturating_add(STEP_DURATION_MARGIN_MS)
+                    .min(MAX_STEP_DURATION_MS)
             }
-        };
-        nominal_ms
-            .saturating_add(STEP_DURATION_MARGIN_MS)
-            .min(MAX_STEP_DURATION_MS)
+            Self::Waypoint { dx_m, dy_m } => {
+                let dist = dx_m.hypot(dy_m);
+                let bearing_rad = dy_m.atan2(dx_m).abs();
+                let turn_ms = ((bearing_rad * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5)
+                    / STEP_PIVOT_CRUISE_MPS)
+                    * 1000.0)
+                    .ceil() as u64;
+                let roll_ms = ((dist / WAYPOINT_MIN_MPS) * 1000.0).ceil() as u64;
+                roll_ms
+                    .saturating_add(turn_ms)
+                    .saturating_add(1_400)
+                    .min(MAX_WAYPOINT_DURATION_MS)
+            }
+        }
     }
 }
 
@@ -434,13 +518,20 @@ struct ActiveStep {
     started_ms: u64,
     last_cmd_ms: Option<u64>,
     start_pos_cm: (f64, f64),
+    prev_pos_cm: (f64, f64),
     last_tel_ms: Option<u64>,
     last_gz_raw: Option<i64>,
     gz_bias: f64,
     integrated_yaw_deg: f64,
     last_yaw_rate_dps: f64,
+    local_x_m: f64,
+    local_y_m: f64,
     progress_cm: f64,
     cur_linear_mps: f64,
+    cur_pivot_mps: f64,
+    cur_trim_mps: f64,
+    cur_omega_rps: f64,
+    waypoint_aligning: bool,
     drive_writes: usize,
     pre_scan_hex: Option<String>,
     trace_events: Vec<Value>,
@@ -469,7 +560,7 @@ struct ActiveDrive {
 
 enum Mode {
     Idle,
-    Step(ActiveStep),
+    Step(Box<ActiveStep>),
     Drive(ActiveDrive),
 }
 
@@ -641,6 +732,7 @@ impl MotionSupervisor {
                 }));
 
                 // Integrate calibrated gyro Z using clean non-buffered arrival timestamps.
+                let prev_yaw_deg = st.integrated_yaw_deg;
                 if let (Some(prev_ms), Some(prev_gz)) = (st.last_tel_ms, st.last_gz_raw) {
                     let dt_s = now_ms.saturating_sub(prev_ms) as f64 / 1000.0;
                     if dt_s > 0.0 && dt_s < 0.25 {
@@ -656,6 +748,12 @@ impl MotionSupervisor {
                 let (pos_l, pos_r) = tel.wheel_pos_cm();
                 let dl = pos_l - st.start_pos_cm.0;
                 let dr = pos_r - st.start_pos_cm.1;
+                let step_ds_m =
+                    0.5 * ((pos_l - st.prev_pos_cm.0) + (pos_r - st.prev_pos_cm.1)) / 100.0;
+                st.prev_pos_cm = (pos_l, pos_r);
+                let mid_rad = (0.5 * (prev_yaw_deg + st.integrated_yaw_deg)).to_radians();
+                st.local_x_m += step_ds_m * mid_rad.cos();
+                st.local_y_m += step_ds_m * mid_rad.sin();
 
                 match &mut st.phase {
                     StepPhase::Driving => {
@@ -686,6 +784,19 @@ impl MotionSupervisor {
                                         >= st.mv.target_arc_cm() * PIVOT_ENCODER_LIMIT_FACTOR
                                     {
                                         action = TelAction::BeginSettle(StopReason::EncoderLimit);
+                                    }
+                                }
+                                StepMove::Waypoint { dx_m, dy_m } => {
+                                    st.progress_cm = st.local_x_m.hypot(st.local_y_m) * 100.0;
+                                    let gx = dx_m - st.local_x_m;
+                                    let gy = dy_m - st.local_y_m;
+                                    let rem_m = gx.hypot(gy);
+                                    let err_deg =
+                                        wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
+                                    let passed_goal = rem_m <= WAYPOINT_PASS_RADIUS_M
+                                        && err_deg.to_radians().cos() < 0.0;
+                                    if rem_m <= WAYPOINT_ARRIVE_RADIUS_M || passed_goal {
+                                        action = TelAction::BeginSettle(StopReason::TargetReached);
                                     }
                                 }
                             }
@@ -817,25 +928,43 @@ impl MotionSupervisor {
         } else {
             tel.gz_raw as f64
         };
+        let start_pos = tel.wheel_pos_cm();
+        let waypoint_aligning = match mv {
+            StepMove::Waypoint { dx_m, dy_m } => {
+                dy_m.atan2(dx_m).to_degrees().abs() > WAYPOINT_PIVOT_ENTER_DEG
+            }
+            _ => false,
+        };
         let active = ActiveStep {
             step_id,
             mv,
             started_ms: now_ms,
             last_cmd_ms: None,
-            start_pos_cm: tel.wheel_pos_cm(),
+            start_pos_cm: start_pos,
+            prev_pos_cm: start_pos,
             last_tel_ms: Some(tel.mono_ms),
             last_gz_raw: Some(tel.gz_raw),
             gz_bias,
             integrated_yaw_deg: 0.0,
             last_yaw_rate_dps: 0.0,
+            local_x_m: 0.0,
+            local_y_m: 0.0,
             progress_cm: 0.0,
-            cur_linear_mps: STEP_LINEAR_LAUNCH_MPS,
+            cur_linear_mps: if waypoint_aligning {
+                0.0
+            } else {
+                STEP_LINEAR_LAUNCH_MPS
+            },
+            cur_pivot_mps: STEP_PIVOT_LAUNCH_MPS,
+            cur_trim_mps: 0.0,
+            cur_omega_rps: 0.0,
+            waypoint_aligning,
             drive_writes: 0,
             pre_scan_hex,
             trace_events,
             phase: StepPhase::Driving,
         };
-        self.mode = Mode::Step(active);
+        self.mode = Mode::Step(Box::new(active));
         let out = self.tick(now_ms);
         Ok((step_id, out))
     }
@@ -1078,10 +1207,14 @@ impl MotionSupervisor {
                         TickPreAction::BeginSettle(StopReason::StaleTelemetry)
                     } else if now_ms.saturating_sub(st.started_ms) >= st.mv.duration_cap_ms() {
                         TickPreAction::BeginSettle(StopReason::DurationLimit)
-                    } else if st.mv.requires_forward_clearance()
-                        && let Some(reason) = self.check_forward_lidar(now_ms, st.cur_linear_mps)
+                    } else if matches!(st.mv, StepMove::Forward { .. })
+                        || (matches!(st.mv, StepMove::Waypoint { .. }) && !st.waypoint_aligning)
                     {
-                        TickPreAction::BeginSettle(reason)
+                        if let Some(reason) = self.check_forward_lidar(now_ms, st.cur_linear_mps) {
+                            TickPreAction::BeginSettle(reason)
+                        } else {
+                            TickPreAction::Continue
+                        }
                     } else {
                         TickPreAction::Continue
                     }
@@ -1290,6 +1423,16 @@ impl MotionSupervisor {
     }
 }
 
+fn wrap_deg(mut deg: f64) -> f64 {
+    while deg > 180.0 {
+        deg -= 360.0;
+    }
+    while deg < -180.0 {
+        deg += 360.0;
+    }
+    deg
+}
+
 fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
     let (left, right) = match st.mv {
         StepMove::Forward { .. } => {
@@ -1303,25 +1446,83 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
             } else {
                 target_base
             };
-            let trim = (-FORWARD_YAW_KP * st.integrated_yaw_deg
+            let raw_trim = (-FORWARD_YAW_KP * st.integrated_yaw_deg
                 - FORWARD_YAW_KD * st.last_yaw_rate_dps)
                 .clamp(-FORWARD_YAW_TRIM_MAX_MPS, FORWARD_YAW_TRIM_MAX_MPS);
+            st.cur_trim_mps = ramp_toward(st.cur_trim_mps, raw_trim, MAX_TRIM_SLEW_MPS2 * dt_s);
             (
-                (st.cur_linear_mps + trim).clamp(0.01, MAX_WHEEL_MPS),
-                (st.cur_linear_mps - trim).clamp(0.01, MAX_WHEEL_MPS),
+                (st.cur_linear_mps + st.cur_trim_mps).clamp(0.01, MAX_WHEEL_MPS),
+                (st.cur_linear_mps - st.cur_trim_mps).clamp(0.01, MAX_WHEEL_MPS),
             )
         }
         StepMove::Pivot { angle_deg } => {
             let sign = if angle_deg >= 0.0 { 1.0 } else { -1.0 };
             let turned_deg = sign * st.integrated_yaw_deg;
             let rem_deg = (angle_deg.abs() - turned_deg).max(0.0);
-            let mag = if turned_deg < 2.0 {
+            let target_mag = if turned_deg < 2.0 {
                 STEP_PIVOT_CRUISE_MPS
             } else {
                 let decel = (rem_deg / 24.0).clamp(0.0, 1.0);
                 STEP_PIVOT_MIN_MPS + (STEP_PIVOT_CRUISE_MPS - STEP_PIVOT_MIN_MPS) * decel
             };
-            (sign * mag, -sign * mag)
+            st.cur_pivot_mps = if target_mag > st.cur_pivot_mps {
+                ramp_toward(st.cur_pivot_mps, target_mag, MAX_PIVOT_ACCEL_MPS2 * dt_s)
+            } else {
+                target_mag
+            };
+            (sign * st.cur_pivot_mps, -sign * st.cur_pivot_mps)
+        }
+        StepMove::Waypoint { dx_m, dy_m } => {
+            let gx = dx_m - st.local_x_m;
+            let gy = dy_m - st.local_y_m;
+            let rem_m = gx.hypot(gy);
+            let err_deg = wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
+
+            // Hysteresis between in-place alignment (for targets behind Mouse) and rolling arc.
+            if st.waypoint_aligning {
+                if err_deg.abs() <= WAYPOINT_PIVOT_EXIT_DEG {
+                    st.waypoint_aligning = false;
+                }
+            } else if err_deg.abs() > WAYPOINT_PIVOT_ENTER_DEG && rem_m > WAYPOINT_PASS_RADIUS_M {
+                st.waypoint_aligning = true;
+            }
+
+            if st.waypoint_aligning {
+                st.cur_linear_mps =
+                    ramp_toward(st.cur_linear_mps, 0.0, MAX_LINEAR_ACCEL_MPS2 * 1.5 * dt_s);
+                let sign = if err_deg >= 0.0 { 1.0 } else { -1.0 };
+                let decel = (err_deg.abs() / 35.0).clamp(0.0, 1.0);
+                let target_mag =
+                    STEP_PIVOT_MIN_MPS + (STEP_PIVOT_CRUISE_MPS - STEP_PIVOT_MIN_MPS) * decel;
+                st.cur_pivot_mps =
+                    ramp_toward(st.cur_pivot_mps, target_mag, MAX_PIVOT_ACCEL_MPS2 * dt_s);
+                (sign * st.cur_pivot_mps, -sign * st.cur_pivot_mps)
+            } else {
+                // Smooth pure-pursuit rolling arc: decelerate near goal and curve gently by sin(err)/L.
+                let decel = (rem_m / WAYPOINT_DECEL_DIST_M).clamp(0.0, 1.0);
+                let align = err_deg.to_radians().cos().clamp(0.30, 1.0);
+                let target_v =
+                    (WAYPOINT_MIN_MPS + (WAYPOINT_CRUISE_MPS - WAYPOINT_MIN_MPS) * decel) * align;
+                let target_v = target_v.clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS);
+                st.cur_linear_mps = if target_v > st.cur_linear_mps {
+                    ramp_toward(st.cur_linear_mps, target_v, MAX_LINEAR_ACCEL_MPS2 * dt_s)
+                } else {
+                    target_v
+                };
+                let lookahead = rem_m.max(0.18);
+                let curvature = 2.0 * err_deg.to_radians().sin() / lookahead;
+                let target_omega = (st.cur_linear_mps * curvature)
+                    .clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
+                st.cur_omega_rps = ramp_toward(
+                    st.cur_omega_rps,
+                    target_omega,
+                    WAYPOINT_OMEGA_ACCEL_RPS2 * dt_s,
+                );
+                let diff = st.cur_omega_rps * (EFFECTIVE_ARC_TRACK_WIDTH_M * 0.5);
+                let left = (st.cur_linear_mps + diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
+                let right = (st.cur_linear_mps - diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
+                (left, right)
+            }
         }
     };
     (round_5mmps(left), round_5mmps(right))
@@ -1600,5 +1801,71 @@ mod tests {
         assert!(cmd.contains("\"T\":133"));
         assert!(cmd.contains("\"SPD\":1200"));
         assert!(cmd.contains("\"ACC\":100"));
+    }
+
+    #[test]
+    fn curved_waypoint_rolls_smooth_arc_and_settles_at_goal() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1500);
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        // Target 25 cm forward, 10 cm right: bearing ~+21.8° -> starts rolling smoothly right away.
+        let mv = StepMove::parse_spec("waypoint:0.25,0.10").unwrap();
+        let (_id, out) = sup.start_step(110, mv).expect("curved waypoint starts");
+        assert_eq!(out.uart_lines.len(), 1);
+        assert!(
+            sup.cmd_left_mps > sup.cmd_right_mps && sup.cmd_right_mps > 0.0,
+            "expected smooth rolling right arc, got L={} R={}",
+            sup.cmd_left_mps,
+            sup.cmd_right_mps
+        );
+
+        // Simulate closed-loop curved motion along the commanded wheel velocities until arrival.
+        let mut t = 110u64;
+        let mut el = 0.0f64;
+        let mut er = 0.0f64;
+        let mut finished = None;
+        for _ in 0..80 {
+            t += 50;
+            let _ = sup.observe_lidar(t, &clear);
+            let l_mps = sup.cmd_left_mps;
+            let r_mps = sup.cmd_right_mps;
+            el += (l_mps * 0.05 * 100.0) / CM_PER_TICK;
+            er += (r_mps * 0.05 * 100.0) / CM_PER_TICK;
+            let omega_dps = ((l_mps - r_mps) / EFFECTIVE_ARC_TRACK_WIDTH_M).to_degrees();
+            let gz = (omega_dps * GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+            let out_tel = sup.observe_telemetry(tel(
+                t,
+                11.80,
+                l_mps,
+                r_mps,
+                el.round() as i64,
+                er.round() as i64,
+                gz,
+            ));
+            if let Some(done) = out_tel.completed_step {
+                finished = Some(done);
+                break;
+            }
+            let out_tick = sup.tick(t);
+            if let Some(done) = out_tick.completed_step {
+                finished = Some(done);
+                break;
+            }
+        }
+        let done = finished.expect("curved waypoint should reach target and settle");
+        assert_eq!(done.stop_reason, StopReason::TargetReached);
+        assert!(done.settled_at_rest);
+        assert!(
+            (done.travel_cm - 26.9).abs() < 4.5,
+            "expected ~26.9 cm curved displacement, got {} cm",
+            done.travel_cm
+        );
+        assert!(
+            done.gyro_deg > 10.0,
+            "expected positive clockwise arc yaw, got {} deg",
+            done.gyro_deg
+        );
     }
 }
