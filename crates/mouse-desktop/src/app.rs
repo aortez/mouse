@@ -137,6 +137,7 @@ pub struct MouseApp {
     show_mask_wedge: bool,
     show_truth: bool,
     show_trail: bool,
+    show_landmarks: bool,
 
     policy: ExplorePolicy,
     selected_candidate: usize,
@@ -256,6 +257,7 @@ impl MouseApp {
             show_mask_wedge: true,
             show_truth: true,
             show_trail: true,
+            show_landmarks: true,
             policy: ExplorePolicy::Geometry,
             selected_candidate: 0,
             cached_candidates: Vec::new(),
@@ -1916,6 +1918,53 @@ impl MouseApp {
                         }
                     });
             }
+            if !self.live.landmarks.is_empty() {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(15, 22, 30))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 68)))
+                    .corner_radius(6.0_f32)
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("Pi Landmarks ({})", self.live.landmarks.len()))
+                                .size(12.0)
+                                .strong()
+                                .color(Color32::from_rgb(255, 206, 92)),
+                        );
+                        for lm in &self.live.landmarks {
+                            let (brg, range) = self.live.landmark_relative_polar(lm);
+                            let (badge, col) = if lm.low_obstacle {
+                                ("! LOW", Color32::from_rgb(255, 112, 112))
+                            } else {
+                                ("★", Color32::from_rgb(255, 206, 92))
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{badge} {}", lm.name))
+                                        .font(FontId::monospace(11.0))
+                                        .strong()
+                                        .color(col),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "[{}] {:.2}m ({:+.0}°)",
+                                        lm.kind, range, brg
+                                    ))
+                                    .font(FontId::monospace(10.5))
+                                    .color(Color32::from_rgb(156, 176, 194)),
+                                );
+                            });
+                            if !lm.note.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("   {}", lm.note))
+                                        .size(10.5_f32)
+                                        .color(Color32::from_rgb(132, 152, 170)),
+                                );
+                            }
+                        }
+                    });
+            }
             if let Some(note) = &self.live.saved_notice {
                 ui.label(
                     RichText::new(note)
@@ -2064,6 +2113,15 @@ impl MouseApp {
         ui.checkbox(&mut self.show_rays, "Laser ray fan");
         ui.checkbox(&mut self.show_mask_wedge, "Rear gimbal blind wedge");
         ui.checkbox(&mut self.show_trail, "Rover trajectory trail");
+        if self.mode == WorkbenchMode::Live {
+            ui.checkbox(
+                &mut self.show_landmarks,
+                format!(
+                    "Pi landmarks & low obstacles ({})",
+                    self.live.landmarks.len()
+                ),
+            );
+        }
         if !matches!(self.mode, WorkbenchMode::Recorded | WorkbenchMode::Live) {
             ui.checkbox(&mut self.show_truth, "True world walls & boxes");
         }
@@ -2624,6 +2682,86 @@ impl MouseApp {
                 Stroke::new(2.0_f32, Color32::from_rgb(92, 240, 188)),
             );
             painter.circle_filled(target_pt, 3.0_f32, Color32::from_rgb(235, 255, 248));
+        }
+
+        if self.mode == WorkbenchMode::Live
+            && self.show_landmarks
+            && !self.live.landmarks.is_empty()
+        {
+            for lm in &self.live.landmarks {
+                let (wx, wy) = self.live.landmark_desktop_xy(lm);
+                let pt = to_screen(wx, wy);
+                if !map_rect.expand(24.0).contains(pt) {
+                    continue;
+                }
+                let r_px = (lm.radius_m as f32 * px_per_m).max(7.0);
+                if lm.low_obstacle {
+                    painter.circle_filled(
+                        pt,
+                        r_px,
+                        Color32::from_rgba_unmultiplied(245, 76, 76, 48),
+                    );
+                    painter.circle_stroke(
+                        pt,
+                        r_px,
+                        Stroke::new(2.0_f32, Color32::from_rgb(255, 96, 96)),
+                    );
+                    let x_arm = (r_px * 0.45).clamp(3.5, 9.0);
+                    let x_stroke = Stroke::new(1.8_f32, Color32::from_rgb(255, 132, 132));
+                    painter.line_segment(
+                        [
+                            pos2(pt.x - x_arm, pt.y - x_arm),
+                            pos2(pt.x + x_arm, pt.y + x_arm),
+                        ],
+                        x_stroke,
+                    );
+                    painter.line_segment(
+                        [
+                            pos2(pt.x - x_arm, pt.y + x_arm),
+                            pos2(pt.x + x_arm, pt.y - x_arm),
+                        ],
+                        x_stroke,
+                    );
+                } else {
+                    painter.circle_filled(
+                        pt,
+                        r_px,
+                        Color32::from_rgba_unmultiplied(255, 206, 92, 34),
+                    );
+                    painter.circle_stroke(
+                        pt,
+                        r_px,
+                        Stroke::new(1.8_f32, Color32::from_rgb(255, 206, 92)),
+                    );
+                    painter.circle_filled(pt, 3.0_f32, Color32::from_rgb(255, 236, 170));
+                }
+                let label = if lm.low_obstacle {
+                    format!("! {} (low)", lm.name)
+                } else {
+                    format!("★ {}", lm.name)
+                };
+                let label_color = if lm.low_obstacle {
+                    Color32::from_rgb(255, 148, 148)
+                } else {
+                    Color32::from_rgb(255, 224, 132)
+                };
+                let galley = painter.layout_no_wrap(label, FontId::monospace(10.5), label_color);
+                let text_pos = pos2(pt.x + r_px + 4.0, pt.y - galley.size().y * 0.5);
+                let pill =
+                    Rect::from_min_size(text_pos - vec2(4.0, 2.0), galley.size() + vec2(8.0, 4.0));
+                painter.rect_filled(
+                    pill,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(10, 17, 24, 215),
+                );
+                painter.rect_stroke(
+                    pill,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0_f32, label_color.gamma_multiply(0.45)),
+                    StrokeKind::Outside,
+                );
+                painter.galley(text_pos, galley, label_color);
+            }
         }
 
         draw_rover(

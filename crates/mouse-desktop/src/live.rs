@@ -56,6 +56,18 @@ pub struct LivePowerStatus {
 }
 
 #[derive(Clone, Debug)]
+pub struct LiveLandmark {
+    pub id: u64,
+    pub name: String,
+    pub x_m: f64,
+    pub y_m: f64,
+    pub kind: String,
+    pub note: String,
+    pub radius_m: f64,
+    pub low_obstacle: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct LiveCameraFrame {
     pub seq: u64,
     pub width: usize,
@@ -126,6 +138,7 @@ enum Stage2Cmd {
     FetchLastTrace {
         label: String,
     },
+    FetchLandmarks,
 }
 
 enum Stage2Reply {
@@ -147,6 +160,10 @@ enum Stage2Reply {
     LastTrace {
         label: String,
         json: String,
+    },
+    Landmarks {
+        pi_pose: Option<Pose>,
+        landmarks: Vec<LiveLandmark>,
     },
 }
 
@@ -330,6 +347,55 @@ impl Stage2Client {
                             stage2_http_request(&addr_bg, "GET", "/motion/last-trace", None)
                         {
                             let _ = rep_tx.send(Stage2Reply::LastTrace { label, json: body });
+                        }
+                    }
+                    Stage2Cmd::FetchLandmarks => {
+                        if let Ok((200, body)) =
+                            stage2_http_request(&addr_bg, "GET", "/landmarks", None)
+                            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+                        {
+                            let pi_pose = v.get("pose").and_then(|p| {
+                                Some(Pose {
+                                    x_m: p.get("x_m")?.as_f64()?,
+                                    y_m: p.get("y_m")?.as_f64()?,
+                                    heading_deg: p.get("heading_deg")?.as_f64()?,
+                                })
+                            });
+                            let landmarks = v
+                                .get("landmarks")
+                                .and_then(serde_json::Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|item| {
+                                            Some(LiveLandmark {
+                                                id: item.get("id")?.as_u64()?,
+                                                name: item.get("name")?.as_str()?.to_owned(),
+                                                x_m: item.get("x_m")?.as_f64()?,
+                                                y_m: item.get("y_m")?.as_f64()?,
+                                                kind: item
+                                                    .get("kind")
+                                                    .and_then(serde_json::Value::as_str)
+                                                    .unwrap_or("landmark")
+                                                    .to_owned(),
+                                                note: item
+                                                    .get("note")
+                                                    .and_then(serde_json::Value::as_str)
+                                                    .unwrap_or("")
+                                                    .to_owned(),
+                                                radius_m: item
+                                                    .get("radius_m")
+                                                    .and_then(serde_json::Value::as_f64)
+                                                    .unwrap_or(0.08),
+                                                low_obstacle: item
+                                                    .get("low_obstacle")
+                                                    .and_then(serde_json::Value::as_bool)
+                                                    .unwrap_or(false),
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let _ = rep_tx.send(Stage2Reply::Landmarks { pi_pose, landmarks });
                         }
                     }
                 }
@@ -558,6 +624,8 @@ const IDLE_STATIONARY_FUSE_INTERVAL: Duration = Duration::from_secs(1);
 const STATIONARY_SEED_SCANS: u32 = 5;
 /// When more than this many scans queued while the window was paused, fuse only the newest scan.
 const SCAN_BACKLOG_COALESCE_THRESHOLD: usize = 2;
+/// Background polling cadence for Pi-side pinned landmarks and virtual low-obstacle rings.
+const LIVE_LANDMARKS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 struct ActiveGlide {
     follower: ArcFollower,
@@ -742,6 +810,8 @@ pub struct LiveRoverState {
     pub camera_fps: f32,
     pub camera_error: Option<String>,
     pub last_lidar_clearance: Option<LidarClearance>,
+    pub pi_pose: Option<Pose>,
+    pub landmarks: Vec<LiveLandmark>,
     pub auto_step_budget: usize,
     /// True once connected `moused` responds to `GET /motion` with `motion_enabled: true`.
     pub stage2_motion_enabled: bool,
@@ -777,6 +847,7 @@ pub struct LiveRoverState {
     last_scan_received_at: Option<Instant>,
     last_stationary_fuse_at: Option<Instant>,
     stationary_scans_fused: u32,
+    last_landmarks_poll: Option<Instant>,
     last_recorded_pose: Pose,
     last_recorded_integrate: bool,
     last_recorded_mount: Option<Mount>,
@@ -820,6 +891,8 @@ impl LiveRoverState {
             camera_fps: 0.0,
             camera_error: None,
             last_lidar_clearance: None,
+            pi_pose: None,
+            landmarks: Vec::new(),
             auto_step_budget: 5,
             stage2_motion_enabled: false,
             gimbal_pan_deg: 0.0,
@@ -852,6 +925,7 @@ impl LiveRoverState {
             last_scan_received_at: None,
             last_stationary_fuse_at: None,
             stationary_scans_fused: 0,
+            last_landmarks_poll: None,
             last_recorded_pose: Pose::default(),
             last_recorded_integrate: true,
             last_recorded_mount: None,
@@ -1591,6 +1665,9 @@ impl LiveRoverState {
         self.click_waypoint_world = None;
         self.active_glide = None;
         self.camera_error = None;
+        self.pi_pose = None;
+        self.landmarks.clear();
+        self.last_landmarks_poll = None;
         self.stationary_scans_fused = 0;
         self.last_stationary_fuse_at = None;
         if let Some(http_addr) = http_target {
@@ -1608,6 +1685,9 @@ impl LiveRoverState {
         self.stage2_motion_enabled = false;
         self.stage2_active_step = None;
         self.click_waypoint_world = None;
+        self.pi_pose = None;
+        self.landmarks.clear();
+        self.last_landmarks_poll = None;
         self.camera_fps = 0.0;
         if matches!(
             self.status,
@@ -1615,6 +1695,36 @@ impl LiveRoverState {
         ) {
             self.status = LiveStatus::Disconnected;
         }
+    }
+
+    /// Project a Pi-side landmark into desktop map world coordinates by converting
+    /// through Mouse's rover-local frame so landmarks align accurately even when the
+    /// desktop connected mid-session or cleared its local map.
+    pub fn landmark_desktop_xy(&self, lm: &LiveLandmark) -> (f64, f64) {
+        let Some(pi) = self.pi_pose else {
+            return (lm.x_m, lm.y_m);
+        };
+        let dwx = lm.x_m - pi.x_m;
+        let dwy = lm.y_m - pi.y_m;
+        let (sin_p, cos_p) = pi.heading_deg.to_radians().sin_cos();
+        let dx_fwd = dwx * sin_p + dwy * cos_p;
+        let dy_right = dwx * cos_p - dwy * sin_p;
+
+        let (sin_d, cos_d) = self.pose.heading_deg.to_radians().sin_cos();
+        (
+            self.pose.x_m + dx_fwd * sin_d + dy_right * cos_d,
+            self.pose.y_m + dx_fwd * cos_d - dy_right * sin_d,
+        )
+    }
+
+    /// Relative `(bearing_deg clockwise, range_m)` from Mouse to a Pi-side landmark.
+    pub fn landmark_relative_polar(&self, lm: &LiveLandmark) -> (f64, f64) {
+        let (wx, wy) = self.landmark_desktop_xy(lm);
+        let dwx = wx - self.pose.x_m;
+        let dwy = wy - self.pose.y_m;
+        let range_m = dwx.hypot(dwy);
+        let world_deg = dwx.atan2(dwy).to_degrees();
+        (bearing_deg(world_deg, self.pose.heading_deg), range_m)
     }
 
     pub fn clear_map(&mut self) {
@@ -1773,6 +1883,10 @@ impl LiveRoverState {
                     self.stage2_motion_enabled = motion_enabled;
                     self.gimbal_pan_deg = pan_deg;
                     self.gimbal_tilt_deg = tilt_deg;
+                    if let Some(client) = &self.stage2_client {
+                        let _ = client.tx.send(Stage2Cmd::FetchLandmarks);
+                        self.last_landmarks_poll = Some(Instant::now());
+                    }
                     if motion_enabled {
                         self.live_slam_enabled = true;
                         self.saved_notice =
@@ -1797,7 +1911,22 @@ impl LiveRoverState {
                 Stage2Reply::LastTrace { label, json } => {
                     self.captured_step_reports.push((label, json));
                 }
+                Stage2Reply::Landmarks { pi_pose, landmarks } => {
+                    if pi_pose.is_some() {
+                        self.pi_pose = pi_pose;
+                    }
+                    self.landmarks = landmarks;
+                }
             }
+        }
+        if self.is_connected()
+            && let Some(client) = &self.stage2_client
+            && self
+                .last_landmarks_poll
+                .is_none_or(|t| t.elapsed() >= LIVE_LANDMARKS_POLL_INTERVAL)
+        {
+            self.last_landmarks_poll = Some(Instant::now());
+            let _ = client.tx.send(Stage2Cmd::FetchLandmarks);
         }
 
         let mut pending = Vec::new();
@@ -3164,5 +3293,38 @@ mod tests {
             "stationary SLAM should fuse initial seed scans at full rate and then throttle"
         );
         assert!(live.last_lidar_clearance.is_some());
+    }
+
+    #[test]
+    fn landmark_desktop_xy_aligns_across_different_pi_and_desktop_origins() {
+        let mut live = LiveRoverState::new(3.5, DEFAULT_CELL_M, None);
+        // Pi map has Mouse at (-0.66, -0.06) facing 90° (east, +x), with a pylon 0.40 m directly ahead.
+        live.pi_pose = Some(Pose {
+            x_m: -0.66,
+            y_m: -0.06,
+            heading_deg: 90.0,
+        });
+        // Desktop connected fresh at (0, 0) facing 0° (north, +y).
+        live.pose = Pose {
+            x_m: 0.0,
+            y_m: 0.0,
+            heading_deg: 0.0,
+        };
+        let lm = LiveLandmark {
+            id: 1,
+            name: "pylon".to_owned(),
+            x_m: -0.26,
+            y_m: -0.06,
+            kind: "pylon".to_owned(),
+            note: String::new(),
+            radius_m: 0.05,
+            low_obstacle: false,
+        };
+        let (dx, dy) = live.landmark_desktop_xy(&lm);
+        assert!(dx.abs() < 1e-6, "expected x ~ 0, got {dx}");
+        assert!((dy - 0.40).abs() < 1e-6, "expected y ~ 0.40, got {dy}");
+        let (brg, range) = live.landmark_relative_polar(&lm);
+        assert!(brg.abs() < 1e-4, "expected bearing ~ 0°, got {brg}");
+        assert!((range - 0.40).abs() < 1e-6);
     }
 }

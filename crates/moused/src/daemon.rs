@@ -2701,6 +2701,7 @@ fn handle_http_conn(
                 .map(|g| {
                     serde_json::to_vec_pretty(&json!({
                         "ok": true,
+                        "pose": crate::world::PoseDto::from(g.world.pose()),
                         "landmarks": g.world.landmarks(),
                     }))
                     .unwrap_or_default()

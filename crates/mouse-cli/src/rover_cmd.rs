@@ -264,26 +264,35 @@ pub fn format_viewpoints_report(v: &Value) -> String {
         let turn = vp["turn_deg"].as_f64().unwrap_or(0.0);
         let gain = vp["predicted_unknown_m2"].as_f64().unwrap_or(0.0);
         let score = vp["score"].as_f64().unwrap_or(0.0);
-        let hint = if let Some(local) = vp["path_local"].as_array()
+        let hint = if let Some(rec) = vp["recommended_move"].as_str().filter(|s| !s.is_empty()) {
+            rec.to_owned()
+        } else if let Some(local) = vp["path_local"].as_array()
             && !local.is_empty()
         {
-            let segs: Vec<String> = local
-                .iter()
-                .filter_map(|p| {
-                    Some(format!(
-                        "{:+.2},{:+.2}",
-                        p["dx_m"].as_f64()?,
-                        p["dy_m"].as_f64()?
-                    ))
-                })
-                .collect();
-            if segs.len() == 1 {
-                format!("waypoint:{}", segs[0])
+            let first_dx = local[0]["dx_m"].as_f64().unwrap_or(0.0);
+            let first_dy = local[0]["dy_m"].as_f64().unwrap_or(0.0);
+            let first_brg = first_dy.atan2(first_dx).to_degrees();
+            if first_brg.abs() > 75.0 {
+                format!("pivot:{:+.0}", first_brg.clamp(-90.0, 90.0))
             } else {
-                format!("path:{}", segs.join(";"))
+                let segs: Vec<String> = local
+                    .iter()
+                    .filter_map(|p| {
+                        Some(format!(
+                            "{:+.2},{:+.2}",
+                            p["dx_m"].as_f64()?,
+                            p["dy_m"].as_f64()?
+                        ))
+                    })
+                    .collect();
+                if segs.len() == 1 {
+                    format!("waypoint:{}", segs[0])
+                } else {
+                    format!("path:{}", segs.join(";"))
+                }
             }
         } else {
-            format!("pivot:{turn:+.0}")
+            format!("pivot:{:+.0}", turn.clamp(-90.0, 90.0))
         };
         out.push_str(&format!(
             "  [{id}] {kind:14} brg={brg:+5.1}°  travel={travel:.2}m  turn={turn:+5.1}°  new={gain:.2}m²  score={score:.2}  -> {hint}\n"

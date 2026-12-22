@@ -9,6 +9,10 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 
+use crate::motion::{
+    MAX_PATH_RADIUS_M, MAX_PATH_TOTAL_M, MAX_PATH_WAYPOINTS, MAX_PIVOT_DEG, MAX_WAYPOINT_M,
+    MIN_PIVOT_DEG, MIN_WAYPOINT_M,
+};
 use mouse_sim::{
     comparison::bearing_deg,
     frontier::{ExplorePolicy, recommend_views},
@@ -131,6 +135,94 @@ pub struct ViewpointDto {
     pub score: f64,
     pub path_world: Vec<[f64; 2]>,
     pub path_local: Vec<LocalWaypointDto>,
+    /// Safe, directly executable `POST /step` / `mouse go` move spec (`pivot:`, `waypoint:`, or `path:`).
+    /// Never recommends driving backward into the rear LiDAR blind wedge.
+    pub recommended_move: String,
+}
+
+/// Bearing beyond which a viewpoint's first leg should pivot in place before driving forward.
+const VIEWPOINT_REAR_PIVOT_DEG: f64 = 75.0;
+
+/// Convert a candidate viewpoint's local path and turn angle into a safe, bounded,
+/// directly executable `StepMove` spec.
+pub fn recommended_move_for_viewpoint(path_local: &[LocalWaypointDto], turn_deg: f64) -> String {
+    if path_local.is_empty() {
+        let mut deg = turn_deg.clamp(-MAX_PIVOT_DEG, MAX_PIVOT_DEG);
+        if deg.abs() < MIN_PIVOT_DEG {
+            deg = if deg >= 0.0 {
+                MIN_PIVOT_DEG
+            } else {
+                -MIN_PIVOT_DEG
+            };
+        }
+        return format!("pivot:{deg:+.0}");
+    }
+
+    let first = &path_local[0];
+    let first_brg_deg = first.dy_m.atan2(first.dx_m).to_degrees();
+    if first_brg_deg.abs() > VIEWPOINT_REAR_PIVOT_DEG {
+        let deg = first_brg_deg.clamp(-MAX_PIVOT_DEG, MAX_PIVOT_DEG);
+        return format!("pivot:{deg:+.0}");
+    }
+
+    // Leave a small margin below hard StepMove limits so `{:+.2}` rounding never overflows.
+    let safe_wp_max = MAX_WAYPOINT_M - 0.015;
+    let safe_radius_max = MAX_PATH_RADIUS_M - 0.015;
+    let safe_total_max = MAX_PATH_TOTAL_M - 0.05;
+
+    let mut valid: Vec<(f64, f64)> = Vec::new();
+    let mut prev = (0.0_f64, 0.0_f64);
+    let mut total = 0.0_f64;
+    for wp in path_local {
+        if valid.len() >= MAX_PATH_WAYPOINTS {
+            break;
+        }
+        let rad = wp.dx_m.hypot(wp.dy_m);
+        let seg = (wp.dx_m - prev.0).hypot(wp.dy_m - prev.1);
+        if seg < MIN_WAYPOINT_M + 0.01 {
+            continue;
+        }
+        if rad > safe_radius_max || total + seg > safe_total_max {
+            if valid.is_empty() && rad > 1e-6 {
+                let scale = safe_wp_max / rad;
+                valid.push((wp.dx_m * scale, wp.dy_m * scale));
+            }
+            break;
+        }
+        valid.push((wp.dx_m, wp.dy_m));
+        total += seg;
+        prev = (wp.dx_m, wp.dy_m);
+    }
+
+    if valid.is_empty() {
+        let deg = first_brg_deg.clamp(-MAX_PIVOT_DEG, MAX_PIVOT_DEG);
+        let deg = if deg.abs() < MIN_PIVOT_DEG {
+            if turn_deg >= 0.0 {
+                MIN_PIVOT_DEG
+            } else {
+                -MIN_PIVOT_DEG
+            }
+        } else {
+            deg
+        };
+        return format!("pivot:{deg:+.0}");
+    }
+
+    if valid.len() == 1 {
+        let (dx, dy) = valid[0];
+        let dist = dx.hypot(dy);
+        if dist > safe_wp_max {
+            let scale = safe_wp_max / dist;
+            return format!("waypoint:{:+.2},{:+.2}", dx * scale, dy * scale);
+        }
+        return format!("waypoint:{dx:+.2},{dy:+.2}");
+    }
+
+    let segs: Vec<String> = valid
+        .into_iter()
+        .map(|(dx, dy)| format!("{dx:+.2},{dy:+.2}"))
+        .collect();
+    format!("path:{}", segs.join(";"))
 }
 
 /// Compute 24 rover-centric 15° clearance sectors from one raw LD19 revolution.
@@ -576,6 +668,7 @@ impl LiveWorldState {
                         }
                     })
                     .collect();
+                let recommended_move = recommended_move_for_viewpoint(&path_local, c.turn_deg);
                 ViewpointDto {
                     id: c.id.to_string(),
                     kind: c.kind.to_owned(),
@@ -587,6 +680,7 @@ impl LiveWorldState {
                     score: (c.geometry_score * 1000.0).round() / 1000.0,
                     path_world,
                     path_local,
+                    recommended_move,
                 }
             })
             .collect()
@@ -801,5 +895,68 @@ mod tests {
         assert_eq!(cells.len(), 160 * 160);
         assert!(cells.contains('.'));
         assert!(cells.contains('#'));
+    }
+
+    #[test]
+    fn recommended_move_for_viewpoint_avoids_blind_reverse_and_parses() {
+        use crate::motion::StepMove;
+
+        // Directly behind Mouse (brg = +180°, dx = -0.39): must emit a bounded pivot first!
+        let rear = recommended_move_for_viewpoint(
+            &[LocalWaypointDto {
+                dx_m: -0.39,
+                dy_m: 0.0,
+            }],
+            55.6,
+        );
+        assert!(rear.starts_with("pivot:"), "expected pivot, got {rear}");
+        assert!(StepMove::parse_spec(&rear).is_ok(), "unparseable: {rear}");
+
+        // Rear-left (brg = -120°): must pivot left (negative), not drive backward.
+        let rear_left = recommended_move_for_viewpoint(
+            &[LocalWaypointDto {
+                dx_m: -0.20,
+                dy_m: -0.35,
+            }],
+            -120.0,
+        );
+        assert_eq!(rear_left, "pivot:-90");
+        assert!(StepMove::parse_spec(&rear_left).is_ok());
+
+        // Forward single waypoint beyond 0.60 m gets clamped cleanly to <= MAX_WAYPOINT_M.
+        let long_fwd = recommended_move_for_viewpoint(
+            &[LocalWaypointDto {
+                dx_m: 0.90,
+                dy_m: 0.20,
+            }],
+            12.0,
+        );
+        assert!(long_fwd.starts_with("waypoint:"), "got {long_fwd}");
+        assert!(
+            StepMove::parse_spec(&long_fwd).is_ok(),
+            "unparseable: {long_fwd}"
+        );
+
+        // Multi-waypoint forward curve emits a valid `path:` spec.
+        let curve = recommended_move_for_viewpoint(
+            &[
+                LocalWaypointDto {
+                    dx_m: 0.25,
+                    dy_m: 0.10,
+                },
+                LocalWaypointDto {
+                    dx_m: 0.50,
+                    dy_m: 0.02,
+                },
+            ],
+            5.0,
+        );
+        assert!(curve.starts_with("path:"), "got {curve}");
+        assert!(StepMove::parse_spec(&curve).is_ok(), "unparseable: {curve}");
+
+        // Turn-in-place viewpoint emits bounded pivot.
+        let turn_only = recommended_move_for_viewpoint(&[], 135.0);
+        assert_eq!(turn_only, "pivot:+90");
+        assert!(StepMove::parse_spec(&turn_only).is_ok());
     }
 }
