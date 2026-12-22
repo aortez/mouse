@@ -62,7 +62,7 @@ and resuming a stock background service on every connection.
   - `GET /metrics` — Prometheus exposition format (`mouse_battery_*`, `mouse_host_cpu_*`,
     `mouse_host_memory_*`, `mouse_host_net_*`, `mouse_host_wifi_*`, `mouse_esp32_*`,
     `mouse_motion_*`, `mouse_forward_clearance_meters`, `mouse_lidar_scans_total`, etc.)
-  - `GET /snapshot.jpg` — on-demand 640×480 JPEG frame from `--camera /dev/video0`
+  - `GET /snapshot.jpg` — on-demand 640×480 hardware-MJPEG stream cache (`X-Frame-Seq` header, ~2 ms cached response, releases `--camera /dev/video0` automatically after 10 s idle)
 
 ## Deploy & Rollback
 

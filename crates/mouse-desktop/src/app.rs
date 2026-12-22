@@ -127,6 +127,8 @@ pub struct MouseApp {
     zoom: f32,
     pan_px: Vec2,
     texture: Option<TextureHandle>,
+    live_camera_texture: Option<TextureHandle>,
+    live_camera_texture_gen: u64,
     theme_applied: bool,
 
     screenshot_path: Option<PathBuf>,
@@ -239,6 +241,8 @@ impl MouseApp {
             zoom: 1.0,
             pan_px: Vec2::ZERO,
             texture: None,
+            live_camera_texture: None,
+            live_camera_texture_gen: 0,
             theme_applied: false,
             screenshot_path: config.screenshot_path,
             screenshot_requested: false,
@@ -420,8 +424,22 @@ impl MouseApp {
             || self.live.is_stepping()
             || self.live.is_auto_stepping()
             || self.live.is_live_driving()
+            || self.live.is_gliding()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
+        if self.live.camera_frame_gen != self.live_camera_texture_gen
+            && let Some(frame) = &self.live.camera_latest
+        {
+            let img = ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+            match &mut self.live_camera_texture {
+                Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                None => {
+                    self.live_camera_texture =
+                        Some(ctx.load_texture("live_camera", img, TextureOptions::LINEAR));
+                }
+            }
+            self.live_camera_texture_gen = self.live.camera_frame_gen;
         }
         if self.mode == WorkbenchMode::MotionLab {
             return;
@@ -445,6 +463,7 @@ impl MouseApp {
                 && self.live.step_armed
                 && !self.live.is_stepping()
                 && !self.live.is_auto_stepping()
+                && !self.live.is_gliding()
             {
                 let (fwd, back, left, right) = ctx.input(|i| {
                     (
@@ -1107,7 +1126,9 @@ impl MouseApp {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 // Always-visible global immediate STOP button.
-                let stop_label = if self.live.is_auto_stepping() {
+                let stop_label = if let Some(glide) = self.live.active_glide_label() {
+                    format!("STOP ({glide})")
+                } else if self.live.is_auto_stepping() {
                     format!(
                         "STOP ({} left · {})",
                         self.live.auto_steps_remaining(),
@@ -1140,22 +1161,29 @@ impl MouseApp {
                 }
 
                 let arm_label = if self.live.stage2_motion_enabled {
-                    "Arm motion (WASD + steps)"
+                    "Arm motion (WASD + glide)"
                 } else {
                     "Arm single-step moves"
                 };
                 ui.checkbox(&mut self.live.step_armed, arm_label)
                     .on_hover_text(
-                        "Enable Pi-supervised moves (0.16 m/s fwd, gyro pivot, 10 Hz LiDAR Reflex, 300 ms ESP32 watchdog; Stage 2 also unlocks smooth WASD/Arrow arc driving)",
+                        "Enable Pi-supervised moves (0.16 m/s fwd, gyro pivot, 10 Hz LiDAR Reflex, 300 ms ESP32 watchdog; Stage 2 also unlocks smooth WASD/Arrow driving & waypoint gliding)",
                     );
                 if self.live.stage2_motion_enabled {
+                    ui.checkbox(&mut self.live.live_slam_enabled, "Live SLAM")
+                        .on_hover_text(
+                            "Track pose at 20 Hz via 0.12 mm wheel ticks + gyro and fuse 10 Hz scan-matched sweeps while driving",
+                        );
                     ui.checkbox(&mut self.live.allow_reverse_drive, "Allow reverse")
                         .on_hover_text(
                             "Explicitly enable slow S/Down reverse driving (rear gimbal blind sector)",
                         );
                 }
 
-                if !self.live.is_stepping() && !self.live.is_auto_stepping() {
+                if !self.live.is_stepping()
+                    && !self.live.is_auto_stepping()
+                    && !self.live.is_gliding()
+                {
                     let can_step = self.live.step_armed && !self.live.is_stepping();
                     let mut requested: Option<String> = None;
                     for (label, spec) in [
@@ -1171,19 +1199,50 @@ impl MouseApp {
                             requested = Some(spec.to_owned());
                         }
                     }
-                    if let Some(cand) = self.cached_candidates.get(self.selected_candidate)
-                        && let Some(spec) = next_step_spec_for_candidate(self.live.pose, cand)
-                        && ui
-                            .add_enabled(
-                                can_step,
-                                egui::Button::new(format!("Step -> {} ({spec})", cand.id)),
-                            )
-                            .on_hover_text(
-                                "Execute one bounded supervised step toward the selected viewpoint",
-                            )
-                            .clicked()
+                    if let Some(cand) = self.cached_candidates.get(self.selected_candidate).cloned()
                     {
-                        requested = Some(spec);
+                        if self.live.stage2_motion_enabled
+                            && !cand.path.is_empty()
+                            && ui
+                                .add_enabled(
+                                    can_step,
+                                    egui::Button::new(
+                                        RichText::new(format!("Glide -> {}", cand.id))
+                                            .color(Color32::from_rgb(18, 28, 34))
+                                            .strong(),
+                                    )
+                                    .fill(Color32::from_rgb(92, 224, 198)),
+                                )
+                                .on_hover_text(
+                                    "Smoothly follow the planned curved path to the selected viewpoint using live SLAM & Stage 2 arcs",
+                                )
+                                .clicked()
+                        {
+                            match self.live.start_glide_to_candidate(&cand) {
+                                Ok(()) => {
+                                    self.logger.record(
+                                        "live_glide_start",
+                                        json!({"candidate": cand.id, "travel_m": cand.travel_m}),
+                                    );
+                                }
+                                Err(err) => {
+                                    self.live.saved_notice = Some(format!("Glide error: {err}"));
+                                }
+                            }
+                        }
+                        if let Some(spec) = next_step_spec_for_candidate(self.live.pose, &cand)
+                            && ui
+                                .add_enabled(
+                                    can_step,
+                                    egui::Button::new(format!("Step -> {} ({spec})", cand.id)),
+                                )
+                                .on_hover_text(
+                                    "Execute one bounded supervised step toward the selected viewpoint",
+                                )
+                                .clicked()
+                        {
+                            requested = Some(spec);
+                        }
                     }
                     ui.separator();
                     for budget in [3usize, 5, 8] {
@@ -1192,20 +1251,45 @@ impl MouseApp {
                                 self.live.auto_step_budget == budget,
                                 format!("{budget}"),
                             )
-                            .on_hover_text("Number of consecutive supervised Auto-Steps")
+                            .on_hover_text("Number of consecutive viewpoints to explore")
                             .clicked()
                         {
                             self.live.auto_step_budget = budget;
                         }
                     }
                     let budget = self.live.auto_step_budget;
+                    if self.live.stage2_motion_enabled
+                        && ui
+                            .add_enabled(
+                                can_step && !self.cached_candidates.is_empty(),
+                                egui::Button::new(format!("Smooth Explore ({budget})")),
+                            )
+                            .on_hover_text(
+                                "Glide smoothly through up to N consecutive frontier viewpoints using curved arcs and continuous live mapping (Space/Esc stops immediately)",
+                            )
+                            .clicked()
+                    {
+                        let mount = self.mount.clone();
+                        match self.live.start_smooth_explore(budget, self.policy, &mount) {
+                            Ok(label) => {
+                                self.logger.record(
+                                    "live_smooth_explore_start",
+                                    json!({"budget": budget, "label": label}),
+                                );
+                            }
+                            Err(err) => {
+                                self.live.saved_notice =
+                                    Some(format!("Smooth Explore error: {err}"));
+                            }
+                        }
+                    }
                     if ui
                         .add_enabled(
                             can_step && !self.cached_candidates.is_empty(),
                             egui::Button::new(format!("Auto-Step ({budget})")),
                         )
                         .on_hover_text(
-                            "Run up to N consecutive scan-aligned supervised steps toward top frontier viewpoints (Space/Esc stops immediately)",
+                            "Run up to N consecutive scan-aligned discrete supervised steps toward top frontier viewpoints (Space/Esc stops immediately)",
                         )
                         .clicked()
                     {
@@ -1455,6 +1539,12 @@ impl MouseApp {
                         (Some(pan), Some(tilt)) => {
                             format!("· Gimbal pan {pan:+.1}° tilt {tilt:+.1}°")
                         }
+                        _ if self.live.stage2_motion_enabled => {
+                            format!(
+                                "· Gimbal {:+.0}° / {:+.0}°",
+                                self.live.gimbal_pan_deg, self.live.gimbal_tilt_deg
+                            )
+                        }
                         _ => "· Gimbal angles unavailable".to_owned(),
                     };
                     ui.label(
@@ -1475,14 +1565,88 @@ impl MouseApp {
                             .color(Color32::from_rgb(142, 162, 180)),
                     );
                 }
+                let clr_str = match self.live.last_lidar_clearance {
+                    Some(c) if c.reflex_veto => {
+                        format!(" · VETO ({:.2}m)", c.forward_clearance_m.unwrap_or(0.0))
+                    }
+                    Some(c) => c
+                        .forward_clearance_m
+                        .map_or_else(String::new, |m| format!(" · clr {m:.2}m")),
+                    None => String::new(),
+                };
                 ui.label(
                     RichText::new(format!(
-                        "Odom L {:.0} cm R {:.0} cm · gyro gz {} · CRC err {}",
-                        tel.odl_cm, tel.odr_cm, tel.gz_raw, self.live.crc_errors
+                        "Odom L {:.0} R {:.0} cm · yaw {:+.0}°/s{clr_str} · CRC {}",
+                        tel.odl_cm,
+                        tel.odr_cm,
+                        self.live.yaw_rate_dps(),
+                        self.live.crc_errors
                     ))
                     .font(FontId::monospace(11.0))
                     .color(Color32::from_rgb(142, 162, 180)),
                 );
+            }
+
+            // Live Camera Preview Card (640x480 hardware MJPEG over Stage 2 HTTP /snapshot.jpg).
+            if self.live.stage2_http_addr().is_some() {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(15, 22, 30))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 68)))
+                    .corner_radius(6.0_f32)
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.live.camera_enabled, "Live Camera");
+                            if self.live.camera_enabled && self.live.camera_fps > 0.1 {
+                                ui.label(
+                                    RichText::new(format!("{:.1} fps", self.live.camera_fps))
+                                        .font(FontId::monospace(10.5))
+                                        .color(Color32::from_rgb(71, 240, 166)),
+                                );
+                            }
+                            if self.live.stage2_motion_enabled {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "P {:+.0}° T {:+.0}°",
+                                                self.live.gimbal_pan_deg, self.live.gimbal_tilt_deg
+                                            ))
+                                            .font(FontId::monospace(10.5))
+                                            .color(Color32::from_rgb(142, 162, 180)),
+                                        );
+                                    },
+                                );
+                            }
+                        });
+                        if self.live.camera_enabled {
+                            if let Some(tex) = &self.live_camera_texture {
+                                let w = ui.available_width().max(120.0_f32);
+                                let h = (w * 0.75_f32).min(230.0_f32);
+                                ui.image(egui::load::SizedTexture::new(tex.id(), vec2(w, h)));
+                            } else if let Some(err) = &self.live.camera_error {
+                                ui.label(
+                                    RichText::new(err)
+                                        .font(FontId::monospace(10.5))
+                                        .color(Color32::from_rgb(255, 168, 112)),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Warming up rover camera...")
+                                        .font(FontId::monospace(10.5))
+                                        .color(Color32::from_rgb(142, 162, 180)),
+                                );
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("Camera paused (rover shuts /dev/video0 after 10 s)")
+                                    .font(FontId::monospace(10.5))
+                                    .color(Color32::from_rgb(122, 140, 156)),
+                            );
+                        }
+                    });
             }
             if let Some(note) = &self.live.saved_notice {
                 ui.label(
@@ -2125,6 +2289,17 @@ impl MouseApp {
                     self.dispatch_playground_candidate(clicked_idx);
                 }
             }
+        }
+
+        if self.mode == WorkbenchMode::Live
+            && let Some(glide_path) = self.live.active_glide_path()
+            && glide_path.len() >= 2
+        {
+            let pts: Vec<Pos2> = glide_path.iter().map(|&(x, y)| to_screen(x, y)).collect();
+            painter.add(egui::Shape::line(
+                pts,
+                Stroke::new(2.5_f32, Color32::from_rgb(92, 240, 188)),
+            ));
         }
 
         draw_rover(

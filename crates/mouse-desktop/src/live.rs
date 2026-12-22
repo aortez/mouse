@@ -17,12 +17,13 @@ use mouse_sim::{
     ld19::{self, Sample},
     occupancy::{DEFAULT_CELL_M, Mount, OccupancyGrid, Pose},
     scan_match::{ScanMatchResult, SearchWindow, match_scan_to_grid},
+    tracking::{ArcCommand, ArcFollower, OdometryTracker},
 };
 use moused::{
     StreamEvent, hex_decode,
     motion::{
         CompletedStep as Stage2CompletedStep, GIMBAL_PAN_MAX_DEG, GIMBAL_PAN_MIN_DEG,
-        GIMBAL_TILT_MAX_DEG, GIMBAL_TILT_MIN_DEG,
+        GIMBAL_TILT_MAX_DEG, GIMBAL_TILT_MIN_DEG, LidarClearance, evaluate_ld19_clearance,
     },
     power::{BatteryLevel, PowerState},
     session::{SESSION_VERSION, SessionEvent, SessionRecord, SessionTelemetry},
@@ -41,6 +42,15 @@ pub struct LivePowerStatus {
     pub recent_event: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct LiveCameraFrame {
+    pub seq: u64,
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+    pub received_at: Instant,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LiveTelemetry {
     pub mono_ms: u64,
@@ -49,6 +59,8 @@ pub struct LiveTelemetry {
     pub tilt_deg: Option<f64>,
     pub odl_cm: f64,
     pub odr_cm: f64,
+    pub el_ticks: Option<i64>,
+    pub er_ticks: Option<i64>,
     pub l_mps: f64,
     pub r_mps: f64,
     pub gz_raw: i64,
@@ -332,6 +344,148 @@ fn stage2_http_request(
     Ok((status_code, resp_body))
 }
 
+enum CameraMsg {
+    Frame(LiveCameraFrame),
+    Error(String),
+}
+
+struct CameraWorker {
+    stop: Arc<AtomicBool>,
+    enabled: Arc<AtomicBool>,
+    rx: Receiver<CameraMsg>,
+    _handle: JoinHandle<()>,
+}
+
+impl CameraWorker {
+    fn spawn(http_addr: String, initial_enabled: bool) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let enabled = Arc::new(AtomicBool::new(initial_enabled));
+        let enabled_bg = Arc::clone(&enabled);
+        let (tx, rx) = mpsc::sync_channel::<CameraMsg>(2);
+        let handle = thread::spawn(move || {
+            let mut last_seq: Option<u64> = None;
+            let mut had_error = false;
+            while !stop_bg.load(Ordering::Relaxed) {
+                if !enabled_bg.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(120));
+                    continue;
+                }
+                let t0 = Instant::now();
+                match stage2_http_get_bytes(&http_addr, "/snapshot.jpg") {
+                    Ok((200, seq_opt, bytes)) => {
+                        had_error = false;
+                        if seq_opt.is_some() && seq_opt == last_seq {
+                            thread::sleep(Duration::from_millis(60));
+                            continue;
+                        }
+                        if let Ok(img) =
+                            image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+                        {
+                            let rgba_img = img.to_rgba8();
+                            let width = rgba_img.width() as usize;
+                            let height = rgba_img.height() as usize;
+                            let seq = seq_opt.unwrap_or_else(|| last_seq.unwrap_or(0) + 1);
+                            last_seq = Some(seq);
+                            let _ = tx.try_send(CameraMsg::Frame(LiveCameraFrame {
+                                seq,
+                                width,
+                                height,
+                                rgba: rgba_img.into_raw(),
+                                received_at: Instant::now(),
+                            }));
+                        }
+                    }
+                    Ok((code, _, _)) => {
+                        if !had_error {
+                            had_error = true;
+                            let _ = tx.try_send(CameraMsg::Error(format!(
+                                "camera unavailable (HTTP {code})"
+                            )));
+                        }
+                        thread::sleep(Duration::from_millis(1200));
+                        continue;
+                    }
+                    Err(err) => {
+                        if !had_error {
+                            had_error = true;
+                            let _ = tx.try_send(CameraMsg::Error(format!("camera fetch: {err}")));
+                        }
+                        thread::sleep(Duration::from_millis(1200));
+                        continue;
+                    }
+                }
+                let elapsed = t0.elapsed();
+                let target_period = Duration::from_millis(115);
+                if elapsed < target_period {
+                    thread::sleep(target_period - elapsed);
+                }
+            }
+        });
+        Self {
+            stop,
+            enabled,
+            rx,
+            _handle: handle,
+        }
+    }
+}
+
+impl Drop for CameraWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn stage2_http_get_bytes(addr: &str, path: &str) -> Result<(u16, Option<u64>, Vec<u8>), String> {
+    let sock = addr
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next())
+        .ok_or_else(|| format!("cannot resolve {addr}"))?;
+    let mut stream =
+        TcpStream::connect_timeout(&sock, Duration::from_millis(500)).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let _ = stream.flush();
+    let mut raw = Vec::with_capacity(32 * 1024);
+    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let hdr_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response".to_owned())?;
+    let header_str = String::from_utf8_lossy(&raw[..hdr_end]);
+    let status_code = header_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| "missing HTTP status code".to_owned())?;
+    let mut frame_seq = None;
+    for line in header_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("x-frame-seq")
+            && let Ok(parsed) = v.trim().parse::<u64>()
+        {
+            frame_seq = Some(parsed);
+        }
+    }
+    Ok((status_code, frame_seq, raw[hdr_end + 4..].to_vec()))
+}
+
+struct ActiveGlide {
+    follower: ArcFollower,
+    label: String,
+    explore_remaining: usize,
+    policy: ExplorePolicy,
+    last_drive_sent: Option<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
 struct StepOutcomeMsg {
     move_spec: String,
     result: Result<CompletedStep, String>,
@@ -491,6 +645,13 @@ pub struct LiveRoverState {
     pub saved_notice: Option<String>,
     pub step_armed: bool,
     pub allow_reverse_drive: bool,
+    pub live_slam_enabled: bool,
+    pub camera_enabled: bool,
+    pub camera_latest: Option<LiveCameraFrame>,
+    pub camera_frame_gen: u64,
+    pub camera_fps: f32,
+    pub camera_error: Option<String>,
+    pub last_lidar_clearance: Option<LidarClearance>,
     pub auto_step_budget: usize,
     /// True once connected `moused` responds to `GET /motion` with `motion_enabled: true`.
     pub stage2_motion_enabled: bool,
@@ -498,6 +659,10 @@ pub struct LiveRoverState {
     pub gimbal_tilt_deg: f32,
     /// Full step JSON reports captured during live supervised steps (for Motion Lab).
     pub captured_step_reports: Vec<(String, String)>,
+    odometry: OdometryTracker,
+    active_glide: Option<ActiveGlide>,
+    camera_worker: Option<CameraWorker>,
+    last_cam_frame_at: Option<Instant>,
     auto_steps_remaining: usize,
     auto_step_policy: ExplorePolicy,
     auto_step_reconnect_at_end: bool,
@@ -541,11 +706,22 @@ impl LiveRoverState {
             saved_notice: None,
             step_armed: false,
             allow_reverse_drive: false,
+            live_slam_enabled: false,
+            camera_enabled: true,
+            camera_latest: None,
+            camera_frame_gen: 0,
+            camera_fps: 0.0,
+            camera_error: None,
+            last_lidar_clearance: None,
             auto_step_budget: 5,
             stage2_motion_enabled: false,
             gimbal_pan_deg: 0.0,
             gimbal_tilt_deg: 0.0,
             captured_step_reports: Vec::new(),
+            odometry: OdometryTracker::new(Pose::default()),
+            active_glide: None,
+            camera_worker: None,
+            last_cam_frame_at: None,
             auto_steps_remaining: 0,
             auto_step_policy: ExplorePolicy::Geometry,
             auto_step_reconnect_at_end: false,
@@ -601,6 +777,22 @@ impl LiveRoverState {
         self.live_drive_active
     }
 
+    pub fn is_gliding(&self) -> bool {
+        self.active_glide.is_some()
+    }
+
+    pub fn active_glide_label(&self) -> Option<&str> {
+        self.active_glide.as_ref().map(|g| g.label.as_str())
+    }
+
+    pub fn active_glide_path(&self) -> Option<&[(f64, f64)]> {
+        self.active_glide.as_ref().map(|g| g.follower.path())
+    }
+
+    pub fn yaw_rate_dps(&self) -> f64 {
+        self.odometry.yaw_rate_dps()
+    }
+
     pub fn auto_steps_remaining(&self) -> usize {
         self.auto_steps_remaining
     }
@@ -613,19 +805,95 @@ impl LiveRoverState {
     }
 
     /// Global immediate STOP: halts Stage 2 motion (`POST /stop`), cancels any Auto-Step tour,
-    /// clears live WASD driving, and releases any legacy SSH step.
+    /// smooth glide, or live WASD driving, and releases any legacy SSH step.
     pub fn emergency_stop(&mut self) {
         self.live_drive_active = false;
         self.last_drive_cmd = (0.0, 0.0);
         self.last_drive_sent = None;
+        let had_glide = self.active_glide.take().is_some();
         if let Some(client) = &self.stage2_client {
             let _ = client.tx.send(Stage2Cmd::Stop);
         }
         let had_stage2_step = self.stage2_active_step.is_some();
         self.release_step();
-        if had_stage2_step || self.stage2_motion_enabled {
+        if had_glide || had_stage2_step || self.stage2_motion_enabled {
             self.saved_notice = Some("STOP sent to Mouse".into());
         }
+    }
+
+    /// Smoothly glide along a candidate's planned path using Stage 2 `POST /drive` curved arcs
+    /// with continuous 20 Hz odometry + 10 Hz scan-to-map localization and Pi-local Reflex.
+    pub fn start_glide_to_candidate(&mut self, cand: &CandidateView) -> Result<(), String> {
+        if !self.stage2_motion_enabled {
+            return Err("smooth glide requires Stage 2 moused (--enable-motion)".into());
+        }
+        if !self.step_armed {
+            return Err("arm motion controls before starting smooth glide".into());
+        }
+        if self.is_stepping() || self.is_auto_stepping() || self.is_gliding() {
+            return Err("motion is already active".into());
+        }
+        if cand.path.is_empty() {
+            return Err("candidate has no planned path".into());
+        }
+        self.stop_manual_drive();
+        self.live_slam_enabled = true;
+        self.integrate_map = true;
+        let label = format!("Glide -> {}", cand.id);
+        self.saved_notice = Some(format!(
+            "{label} ({:.2} m path, continuous arcs)...",
+            cand.travel_m
+        ));
+        self.active_glide = Some(ActiveGlide {
+            follower: ArcFollower::new(cand.path.clone(), Some(cand.pose.heading_deg)),
+            label,
+            explore_remaining: 1,
+            policy: ExplorePolicy::Geometry,
+            last_drive_sent: None,
+            cooldown_until: None,
+        });
+        Ok(())
+    }
+
+    /// Smooth continuous exploration: glides seamlessly through up to `count` consecutive
+    /// frontier viewpoints using curved arcs while updating the occupancy map live.
+    pub fn start_smooth_explore(
+        &mut self,
+        count: usize,
+        policy: ExplorePolicy,
+        mount: &Mount,
+    ) -> Result<String, String> {
+        if !self.stage2_motion_enabled {
+            return Err("smooth explore requires Stage 2 moused (--enable-motion)".into());
+        }
+        if !self.step_armed {
+            return Err("arm motion controls before starting Smooth Explore".into());
+        }
+        if self.is_stepping() || self.is_auto_stepping() || self.is_gliding() {
+            return Err("motion is already active".into());
+        }
+        if count == 0 {
+            return Err("explore budget must be at least 1".into());
+        }
+        let views = recommend_views(&self.grid, self.pose, mount, policy);
+        let cand = views
+            .first()
+            .filter(|c| !c.path.is_empty())
+            .ok_or_else(|| "no reachable frontier viewpoint yet (scan first)".to_owned())?;
+        self.stop_manual_drive();
+        self.live_slam_enabled = true;
+        self.integrate_map = true;
+        let label = format!("Smooth Explore -> {} ({count} left)", cand.id);
+        self.saved_notice = Some(format!("{label} ({:.2} m curved path)...", cand.travel_m));
+        self.active_glide = Some(ActiveGlide {
+            follower: ArcFollower::new(cand.path.clone(), Some(cand.pose.heading_deg)),
+            label: label.clone(),
+            explore_remaining: count,
+            policy,
+            last_drive_sent: None,
+            cooldown_until: None,
+        });
+        Ok(label)
     }
 
     /// Update continuous WASD / Arrow smooth arc driving over Stage 2 `POST /drive`.
@@ -635,6 +903,7 @@ impl LiveRoverState {
             || !self.step_armed
             || self.is_stepping()
             || self.is_auto_stepping()
+            || self.is_gliding()
         {
             if self.live_drive_active {
                 self.stop_manual_drive();
@@ -675,7 +944,9 @@ impl LiveRoverState {
                 });
             }
             self.live_drive_active = true;
-            self.integrate_map = false;
+            if !self.live_slam_enabled {
+                self.integrate_map = false;
+            }
             self.last_drive_cmd = (v_clamped, omega_rps);
             self.last_drive_sent = Some(Instant::now());
         }
@@ -899,6 +1170,7 @@ impl LiveRoverState {
 
     pub fn set_pose_with_label(&mut self, pose: Pose, label: impl Into<String>) {
         self.pose = pose;
+        self.odometry.set_pose(pose);
         self.pending_pose_label = Some(label.into());
     }
 
@@ -1031,17 +1303,23 @@ impl LiveRoverState {
 
         self.stage2_motion_enabled = false;
         self.stage2_active_step = None;
+        self.active_glide = None;
+        self.camera_error = None;
         if let Some(http_addr) = http_target {
+            self.camera_worker = Some(CameraWorker::spawn(http_addr.clone(), self.camera_enabled));
             self.stage2_client = Some(Stage2Client::spawn(http_addr));
         }
     }
 
     pub fn disconnect(&mut self) {
         self.stop_manual_drive();
+        self.active_glide = None;
         self.worker = None;
+        self.camera_worker = None;
         self.stage2_client = None;
         self.stage2_motion_enabled = false;
         self.stage2_active_step = None;
+        self.camera_fps = 0.0;
         if matches!(
             self.status,
             LiveStatus::Connecting | LiveStatus::Streaming(_)
@@ -1056,6 +1334,7 @@ impl LiveRoverState {
         self.trail.clear();
         self.trail.push(self.pose);
         self.series.clear();
+        self.odometry.reset(self.pose);
         if !self.session_events.is_empty() {
             self.session_events.push(SessionEvent::ClearMap {
                 mono_ms: self.last_stream_mono_ms,
@@ -1098,6 +1377,42 @@ impl LiveRoverState {
         self.sync_session_controls(mount);
         let mut updated = false;
 
+        // Sync live camera toggle and drain latest decoded JPEG frame from background thread.
+        if let Some(cam) = &self.camera_worker {
+            cam.enabled.store(self.camera_enabled, Ordering::Relaxed);
+            while let Ok(msg) = cam.rx.try_recv() {
+                updated = true;
+                match msg {
+                    CameraMsg::Frame(frame) => {
+                        if let Some(prev) = self.last_cam_frame_at {
+                            let dt = frame
+                                .received_at
+                                .saturating_duration_since(prev)
+                                .as_secs_f32();
+                            if dt > 0.005 {
+                                let inst = 1.0 / dt;
+                                self.camera_fps = if self.camera_fps <= 0.1 {
+                                    inst
+                                } else {
+                                    0.8 * self.camera_fps + 0.2 * inst
+                                };
+                            }
+                        }
+                        self.last_cam_frame_at = Some(frame.received_at);
+                        self.camera_latest = Some(frame);
+                        self.camera_frame_gen += 1;
+                        self.camera_error = None;
+                    }
+                    CameraMsg::Error(err) => {
+                        self.camera_error = Some(err);
+                    }
+                }
+            }
+        }
+        if !self.camera_enabled {
+            self.camera_fps = 0.0;
+        }
+
         if let Some(step_done) = self.active_step.as_ref().and_then(|s| s.rx.try_recv().ok()) {
             updated = true;
             let reconnect = self.active_step.take().is_some_and(|s| s.reconnect_after);
@@ -1123,6 +1438,7 @@ impl LiveRoverState {
                     self.gimbal_pan_deg = pan_deg;
                     self.gimbal_tilt_deg = tilt_deg;
                     if motion_enabled {
+                        self.live_slam_enabled = true;
                         self.saved_notice =
                             Some(format!("Stage 2 motion supervisor online ({http_addr})"));
                     }
@@ -1178,6 +1494,19 @@ impl LiveRoverState {
                     self.sync_session_controls(mount);
                     self.last_stream_mono_ms = self.last_stream_mono_ms.max(tel.mono_ms);
                     self.telemetry = Some(tel);
+                    let predicted = self.odometry.observe_telemetry(
+                        tel.mono_ms,
+                        tel.l_mps,
+                        tel.r_mps,
+                        tel.odl_cm,
+                        tel.odr_cm,
+                        tel.el_ticks,
+                        tel.er_ticks,
+                        tel.gz_raw,
+                    );
+                    if self.live_slam_enabled && self.active_step.is_none() {
+                        self.pose = predicted;
+                    }
                     self.session_events
                         .push(SessionEvent::Telemetry(SessionTelemetry {
                             mono_ms: tel.mono_ms,
@@ -1200,22 +1529,46 @@ impl LiveRoverState {
                     samples,
                 } => {
                     self.ensure_session_meta(mount);
-                    self.sync_session_controls(mount);
                     self.last_stream_mono_ms = self.last_stream_mono_ms.max(mono_ms);
                     self.scans_received = seq;
                     self.crc_errors = crc_errors;
-                    self.session_events
-                        .push(SessionRecord::scan_event(seq, mono_ms, crc_errors, &raw));
+                    self.last_lidar_clearance = Some(evaluate_ld19_clearance(&raw));
                     self.last_samples = samples;
 
-                    if self.integrate_map {
-                        let last_scan =
-                            self.grid
-                                .integrate_scan(self.pose, mount, &self.last_samples);
+                    let fused_update =
+                        if self.live_slam_enabled && self.stage2_active_step.is_none() {
+                            self.odometry.set_pose(self.pose);
+                            let res = self.odometry.localize_and_fuse_scan(
+                                &mut self.grid,
+                                mount,
+                                &self.last_samples,
+                                self.integrate_map,
+                            );
+                            self.pose = res.pose;
+                            res.fused
+                        } else if self.integrate_map {
+                            Some(
+                                self.grid
+                                    .integrate_scan(self.pose, mount, &self.last_samples),
+                            )
+                        } else {
+                            None
+                        };
+
+                    // Record exact pose, mount, and actual fusion decision BEFORE the scan event
+                    // so replaying the saved `.ndjson` reproduces the live map bit-for-bit.
+                    let saved_integrate = self.integrate_map;
+                    self.integrate_map = fused_update.is_some();
+                    self.sync_session_controls(mount);
+                    self.integrate_map = saved_integrate;
+                    self.session_events
+                        .push(SessionRecord::scan_event(seq, mono_ms, crc_errors, &raw));
+
+                    if let Some(last_scan) = fused_update {
                         self.frontiers = self.grid.frontiers();
                         if self.trail.last().is_none_or(|p| {
                             (p.x_m - self.pose.x_m).hypot(p.y_m - self.pose.y_m) > 0.02
-                                || (p.heading_deg - self.pose.heading_deg).abs() > 2.0
+                                || bearing_deg(self.pose.heading_deg, p.heading_deg).abs() > 2.0
                         }) {
                             self.trail.push(self.pose);
                         }
@@ -1300,7 +1653,130 @@ impl LiveRoverState {
                 }
             }
         }
+        // Step active smooth pure-pursuit waypoint arc glide at ~12.5 Hz (renewing 200 ms Stage 2 lease).
+        if self.active_glide.is_some() {
+            updated |= self.tick_active_glide(mount);
+        }
         updated
+    }
+
+    fn tick_active_glide(&mut self, mount: &Mount) -> bool {
+        if !self.step_armed || !self.stage2_motion_enabled {
+            self.active_glide = None;
+            if let Some(client) = &self.stage2_client {
+                let _ = client.tx.send(Stage2Cmd::Stop);
+            }
+            return true;
+        }
+        let now = Instant::now();
+        let in_cooldown = self
+            .active_glide
+            .as_ref()
+            .and_then(|g| g.cooldown_until)
+            .is_some_and(|until| now < until);
+        if in_cooldown {
+            return false;
+        }
+        let waiting_for_next = self
+            .active_glide
+            .as_ref()
+            .is_some_and(|g| g.cooldown_until.is_some());
+        if waiting_for_next {
+            let (remaining, policy) = {
+                let g = self.active_glide.as_ref().unwrap();
+                (g.explore_remaining, g.policy)
+            };
+            let views = recommend_views(&self.grid, self.pose, mount, policy);
+            if let Some(cand) = views.first().filter(|c| !c.path.is_empty()) {
+                let label = format!("Smooth Explore -> {} ({remaining} left)", cand.id);
+                self.saved_notice =
+                    Some(format!("{label} ({:.2} m curved path)...", cand.travel_m));
+                self.active_glide = Some(ActiveGlide {
+                    follower: ArcFollower::new(cand.path.clone(), Some(cand.pose.heading_deg)),
+                    label,
+                    explore_remaining: remaining,
+                    policy,
+                    last_drive_sent: None,
+                    cooldown_until: None,
+                });
+            } else {
+                self.active_glide = None;
+                self.saved_notice =
+                    Some("Smooth Explore complete: no reachable frontier viewpoints left".into());
+            }
+            return true;
+        }
+
+        let due = self
+            .active_glide
+            .as_ref()
+            .and_then(|g| g.last_drive_sent)
+            .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(80));
+        if !due {
+            return false;
+        }
+
+        let clr = self
+            .last_lidar_clearance
+            .and_then(|c| c.forward_clearance_m);
+        let veto = self.last_lidar_clearance.is_some_and(|c| c.reflex_veto);
+        let pose = self.pose;
+        let mono_ms = self.last_stream_mono_ms;
+        let cmd = self
+            .active_glide
+            .as_mut()
+            .unwrap()
+            .follower
+            .step(mono_ms, pose, clr, veto);
+
+        match cmd {
+            ArcCommand::Drive { v_mps, omega_rps } => {
+                if let Some(g) = &mut self.active_glide {
+                    g.last_drive_sent = Some(now);
+                }
+                if let Some(client) = &self.stage2_client {
+                    let _ = client.tx.send(Stage2Cmd::Drive {
+                        v_mps,
+                        omega_rps,
+                        lease_ms: 200,
+                        allow_reverse: false,
+                    });
+                }
+                true
+            }
+            ArcCommand::Arrived => {
+                if let Some(client) = &self.stage2_client {
+                    let _ = client.tx.send(Stage2Cmd::Stop);
+                }
+                let mut done_notice = "Glide arrived".to_owned();
+                if let Some(g) = &mut self.active_glide {
+                    if g.explore_remaining > 1 {
+                        g.explore_remaining -= 1;
+                        g.cooldown_until = Some(now + Duration::from_millis(450));
+                        done_notice = format!(
+                            "Waypoint arrived · Smooth Explore ({} left)...",
+                            g.explore_remaining
+                        );
+                    } else {
+                        done_notice = format!("{} complete", g.label);
+                        self.active_glide = None;
+                    }
+                }
+                self.saved_notice = Some(done_notice);
+                true
+            }
+            ArcCommand::Blocked(reason) => {
+                if let Some(client) = &self.stage2_client {
+                    let _ = client.tx.send(Stage2Cmd::Stop);
+                }
+                let label = self
+                    .active_glide
+                    .take()
+                    .map_or_else(|| "Glide".to_owned(), |g| g.label);
+                self.saved_notice = Some(format!("{label} halted: {reason}"));
+                true
+            }
+        }
     }
 
     fn finish_supervised_step(&mut self, msg: StepOutcomeMsg, mount: &Mount, reconnect: bool) {
@@ -1550,11 +2026,12 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
             tilt_deg,
             odl_cm,
             odr_cm,
+            el_ticks,
+            er_ticks,
             l_mps,
             r_mps,
             gz_raw,
             raw_esp32,
-            ..
         } => {
             let _ = tx.send(WorkerMsg::Telemetry {
                 tel: LiveTelemetry {
@@ -1564,6 +2041,8 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
                     tilt_deg,
                     odl_cm,
                     odr_cm,
+                    el_ticks,
+                    er_ticks,
                     l_mps,
                     r_mps,
                     gz_raw,
@@ -1878,6 +2357,8 @@ fn run_ssh_step_worker(
             tilt_deg: None,
             odl_cm: last.get("odl")?.as_f64()?,
             odr_cm: last.get("odr")?.as_f64()?,
+            el_ticks: last.get("el").and_then(serde_json::Value::as_i64),
+            er_ticks: last.get("er").and_then(serde_json::Value::as_i64),
             l_mps: last.get("L")?.as_f64()?,
             r_mps: last.get("R")?.as_f64()?,
             gz_raw: last.get("gz")?.as_i64()?,
@@ -2022,5 +2503,52 @@ mod tests {
         live.disconnect();
         stop.store(true, Ordering::Relaxed);
         daemon.join().unwrap();
+    }
+
+    #[test]
+    fn camera_worker_fetches_and_decodes_mjpeg_snapshot_with_frame_seq() {
+        let mut jpeg_buf = std::io::Cursor::new(Vec::new());
+        let img = image::RgbImage::from_pixel(16, 12, image::Rgb([30, 180, 140]));
+        img.write_to(&mut jpeg_buf, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = jpeg_buf.into_inner();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut req = [0u8; 512];
+                    let _ = s.read(&mut req);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Frame-Seq: 42\r\nConnection: close\r\n\r\n",
+                        jpeg.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&jpeg);
+                    let _ = s.flush();
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let worker = CameraWorker::spawn(addr.to_string(), true);
+        let msg = worker.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        drop(worker);
+        let _ = server.join();
+
+        match msg {
+            CameraMsg::Frame(f) => {
+                assert_eq!(f.seq, 42);
+                assert_eq!((f.width, f.height), (16, 12));
+                assert_eq!(f.rgba.len(), 16 * 12 * 4);
+            }
+            CameraMsg::Error(e) => panic!("expected camera frame, got error: {e}"),
+        }
     }
 }

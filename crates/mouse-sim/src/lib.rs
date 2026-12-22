@@ -14,5 +14,6 @@ pub mod room;
 pub mod runtime;
 pub mod scan_match;
 pub mod stress;
+pub mod tracking;
 pub mod two_boxes;
 pub mod wall;

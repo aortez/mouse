@@ -32,6 +32,15 @@ pub struct SearchWindow {
 }
 
 impl SearchWindow {
+    /// Ultra-tight window for 10 Hz continuous scan-to-map tracking while driving (`±0.14 m`, `±12°`).
+    pub const fn continuous_track() -> Self {
+        Self {
+            xy_radius_m: 0.14,
+            yaw_radius_deg: 12.0,
+            prior_weight: 0.025,
+        }
+    }
+
     /// Tight window for continuous motion or single supervised steps (`±0.28 m`, `±25°`).
     pub const fn local_step() -> Self {
         Self {

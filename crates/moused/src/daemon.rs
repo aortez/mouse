@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1091,7 +1091,7 @@ pub fn run_daemon_with_listeners(
         config.enable_motion,
         uart_tx,
     )));
-    let camera_lock = Arc::new(Mutex::new(()));
+    let camera = Arc::new(CameraStream::new(config.camera_dev.clone()));
 
     // 1. Sensor reader & motion writer thread (continuous even when 0 TCP clients are attached).
     let hub_sensor = Arc::clone(&hub);
@@ -1151,10 +1151,9 @@ pub fn run_daemon_with_listeners(
     let http_handle = http_listener.map(|listener| {
         let hub_http = Arc::clone(&hub);
         let stop_http = Arc::clone(&stop);
-        let cam_dev = config.camera_dev.clone();
-        let cam_lock = Arc::clone(&camera_lock);
+        let cam_http = Arc::clone(&camera);
         thread::spawn(move || {
-            let _ = serve_http(listener, hub_http, cam_dev, cam_lock, stop_http);
+            let _ = serve_http(listener, hub_http, cam_http, stop_http);
         })
     });
 
@@ -1561,8 +1560,7 @@ fn run_live_serial_feed(
 fn serve_http(
     listener: TcpListener,
     hub: Arc<Mutex<HubState>>,
-    camera_dev: Option<String>,
-    camera_lock: Arc<Mutex<()>>,
+    camera: Arc<CameraStream>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
@@ -1570,9 +1568,9 @@ fn serve_http(
         match listener.accept() {
             Ok((stream, _peer)) => {
                 let hub_h = Arc::clone(&hub);
-                let cam_h = camera_dev.clone();
-                let lock_h = Arc::clone(&camera_lock);
-                thread::spawn(move || handle_http_conn(stream, &hub_h, cam_h.as_deref(), &lock_h));
+                let cam_h = Arc::clone(&camera);
+                let stop_h = Arc::clone(&stop);
+                thread::spawn(move || handle_http_conn(stream, &hub_h, &cam_h, &stop_h));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -1694,8 +1692,8 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)
 fn handle_http_conn(
     mut stream: TcpStream,
     hub: &Arc<Mutex<HubState>>,
-    camera_dev: Option<&str>,
-    camera_lock: &Arc<Mutex<()>>,
+    camera: &CameraStream,
+    stop: &Arc<AtomicBool>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
@@ -1974,9 +1972,16 @@ fn handle_http_conn(
                 head_only,
             );
         }
-        "/snapshot.jpg" => match capture_jpeg_snapshot(camera_dev, camera_lock) {
-            Ok(jpeg) => {
-                let _ = write_http(&mut stream, "200 OK", "image/jpeg", &jpeg, head_only);
+        "/snapshot.jpg" => match camera.grab(stop) {
+            Ok((seq, jpeg)) => {
+                let _ = write_http_with_extra(
+                    &mut stream,
+                    "200 OK",
+                    "image/jpeg",
+                    &jpeg,
+                    head_only,
+                    &format!("X-Frame-Seq: {seq}\r\n"),
+                );
             }
             Err(err) => {
                 let body = json!({"error": err}).to_string().into_bytes();
@@ -2008,8 +2013,19 @@ fn write_http(
     body: &[u8],
     head_only: bool,
 ) -> io::Result<()> {
+    write_http_with_extra(stream, status, content_type, body, head_only, "")
+}
+
+fn write_http_with_extra(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+    extra_headers: &str,
+) -> io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{extra_headers}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -2019,21 +2035,130 @@ fn write_http(
     stream.flush()
 }
 
-/// Capture one 640x480 hardware-MJPEG frame on demand from a V4L2 camera device.
-fn capture_jpeg_snapshot(
-    camera_dev: Option<&str>,
-    camera_lock: &Arc<Mutex<()>>,
-) -> Result<Vec<u8>, String> {
-    let dev = camera_dev.ok_or_else(|| "camera disabled (--camera none)".to_owned())?;
-    if !std::path::Path::new(dev).exists() {
-        return Err(format!("camera device not found: {dev}"));
-    }
-    let _guard = camera_lock
-        .lock()
-        .map_err(|_| "camera lock poisoned".to_owned())?;
+const CAMERA_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const CAMERA_FRESH_WINDOW: Duration = Duration::from_millis(1500);
+const CAMERA_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_MJPEG_BUF_BYTES: usize = 512 * 1024;
 
-    // Fast path: ffmpeg single-frame MJPEG stream copy (zero software re-encoding, ~120 ms).
-    let output = Command::new("ffmpeg")
+#[derive(Default)]
+struct CameraState {
+    latest: Option<(u64, Instant, Arc<Vec<u8>>)>,
+    next_seq: u64,
+    last_demand: Option<Instant>,
+    last_error: Option<String>,
+    worker_active: bool,
+}
+
+/// On-demand V4L2 hardware-MJPEG frame cache: spawns one lightweight `ffmpeg`
+/// stream-copy worker while `/snapshot.jpg` is actively polled (returning
+/// subsequent frames in ~2 ms with steady auto-exposure) and automatically
+/// releases `/dev/video0` after 10 s of idle so idle power & CPU stay zero.
+struct CameraStream {
+    device: Option<String>,
+    inner: Arc<(Mutex<CameraState>, Condvar)>,
+}
+
+impl CameraStream {
+    fn new(device: Option<String>) -> Self {
+        Self {
+            device,
+            inner: Arc::new((Mutex::new(CameraState::default()), Condvar::new())),
+        }
+    }
+
+    fn grab(&self, stop: &Arc<AtomicBool>) -> Result<(u64, Arc<Vec<u8>>), String> {
+        let dev = self
+            .device
+            .as_deref()
+            .ok_or_else(|| "camera disabled (--camera none)".to_owned())?;
+        if !std::path::Path::new(dev).exists() {
+            return Err(format!("camera device not found: {dev}"));
+        }
+
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock
+            .lock()
+            .map_err(|_| "camera state lock poisoned".to_owned())?;
+        st.last_demand = Some(Instant::now());
+
+        if let Some((seq, ts, ref bytes)) = st.latest
+            && ts.elapsed() <= CAMERA_FRESH_WINDOW
+            && st.worker_active
+        {
+            return Ok((seq, Arc::clone(bytes)));
+        }
+
+        if !st.worker_active {
+            st.worker_active = true;
+            st.last_error = None;
+            let dev_owned = dev.to_owned();
+            let inner_bg = Arc::clone(&self.inner);
+            let stop_bg = Arc::clone(stop);
+            thread::spawn(move || run_camera_worker(dev_owned, inner_bg, stop_bg));
+        }
+
+        let start_seq = st.next_seq;
+        let deadline = Instant::now() + CAMERA_FIRST_FRAME_TIMEOUT;
+        loop {
+            if let Some((seq, ts, ref bytes)) = st.latest
+                && (seq > start_seq || ts.elapsed() <= CAMERA_FRESH_WINDOW)
+            {
+                return Ok((seq, Arc::clone(bytes)));
+            }
+            if let Some(ref err) = st.last_error {
+                return Err(err.clone());
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Err("daemon stopping".to_owned());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("timed out waiting for camera frame".to_owned());
+            }
+            let wait_for = (deadline - now).min(Duration::from_millis(200));
+            let (guard, _) = cvar
+                .wait_timeout(st, wait_for)
+                .map_err(|_| "camera condvar poisoned".to_owned())?;
+            st = guard;
+        }
+    }
+}
+
+/// Extract complete JPEG frames (`FF D8 FF ... FF D9`) from a concatenated MJPEG pipe buffer.
+fn extract_jpeg_frames(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    loop {
+        let Some(soi) = buf.windows(3).position(|w| w == [0xff, 0xd8, 0xff]) else {
+            // Preserve at most 2 trailing bytes in case SOI straddles a read boundary.
+            if buf.len() > 2 {
+                let keep = buf.len() - 2;
+                buf.drain(..keep);
+            }
+            break;
+        };
+        if soi > 0 {
+            buf.drain(..soi);
+        }
+        let Some(eoi_rel) = buf[3..].windows(2).position(|w| w == [0xff, 0xd9]) else {
+            if buf.len() > MAX_MJPEG_BUF_BYTES {
+                buf.clear();
+            }
+            break;
+        };
+        let end = 3 + eoi_rel + 2;
+        frames.push(buf[..end].to_vec());
+        buf.drain(..end);
+    }
+    frames
+}
+
+fn run_camera_worker(
+    dev: String,
+    inner: Arc<(Mutex<CameraState>, Condvar)>,
+    stop: Arc<AtomicBool>,
+) {
+    let (lock, cvar) = &*inner;
+    let spawn_res = Command::new("ffmpeg")
         .args([
             "-hide_banner",
             "-loglevel",
@@ -2044,10 +2169,10 @@ fn capture_jpeg_snapshot(
             "mjpeg",
             "-video_size",
             "640x480",
+            "-framerate",
+            "10",
             "-i",
-            dev,
-            "-frames:v",
-            "1",
+            &dev,
             "-f",
             "image2pipe",
             "-vcodec",
@@ -2057,21 +2182,86 @@ fn capture_jpeg_snapshot(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to run ffmpeg: {e}"))?;
+        .spawn();
 
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if err.is_empty() {
-            format!("ffmpeg exited with {}", output.status)
-        } else {
-            err
-        });
+    let mut child = match spawn_res {
+        Ok(c) => c,
+        Err(e) => {
+            if let Ok(mut st) = lock.lock() {
+                st.last_error = Some(format!("failed to run ffmpeg: {e}"));
+                st.worker_active = false;
+                cvar.notify_all();
+            }
+            return;
+        }
+    };
+    log::info(
+        "camera",
+        &format!("started on-demand MJPEG stream on {dev}"),
+    );
+
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Ok(mut st) = lock.lock() {
+            st.last_error = Some("camera stdout unavailable".to_owned());
+            st.worker_active = false;
+            cvar.notify_all();
+        }
+        return;
+    };
+
+    let mut buf = Vec::with_capacity(64 * 1024);
+    let mut chunk = [0u8; 8192];
+    let mut err_msg: Option<String> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        let idle_expired = lock
+            .lock()
+            .ok()
+            .and_then(|st| st.last_demand)
+            .is_some_and(|t| t.elapsed() >= CAMERA_IDLE_TIMEOUT);
+        if idle_expired {
+            break;
+        }
+        match stdout.read(&mut chunk) {
+            Ok(0) => {
+                err_msg = Some("camera stream ended unexpectedly".to_owned());
+                break;
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                let frames = extract_jpeg_frames(&mut buf);
+                if let Some(last) = frames.into_iter().last()
+                    && let Ok(mut st) = lock.lock()
+                {
+                    st.next_seq += 1;
+                    let seq = st.next_seq;
+                    st.latest = Some((seq, Instant::now(), Arc::new(last)));
+                    st.last_error = None;
+                    cvar.notify_all();
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                err_msg = Some(format!("camera read error: {e}"));
+                break;
+            }
+        }
     }
-    if output.stdout.len() < 2 || output.stdout[0] != 0xff || output.stdout[1] != 0xd8 {
-        return Err("camera capture did not produce a valid JPEG frame".into());
+
+    let _ = child.kill();
+    let _ = child.wait();
+    log::info("camera", &format!("stopped idle MJPEG stream on {dev}"));
+    if let Ok(mut st) = lock.lock() {
+        st.worker_active = false;
+        if let Some(msg) = err_msg
+            && st.latest.is_none()
+        {
+            st.last_error = Some(msg);
+        }
+        cvar.notify_all();
     }
-    Ok(output.stdout)
 }
 
 #[cfg(test)]
@@ -2300,6 +2490,24 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         drop(client);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn extracts_mjpeg_frames_across_arbitrary_chunk_boundaries() {
+        let f1 = vec![0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0xff, 0xd9];
+        let f2 = vec![0xff, 0xd8, 0xff, 0xdb, 0xaa, 0xbb, 0xcc, 0xff, 0xd9];
+        let mut wire = vec![0x00, 0x11, 0xff]; // leading junk ending in 0xff
+        wire.extend_from_slice(&f1);
+        wire.extend_from_slice(&f2);
+
+        let mut buf = Vec::new();
+        let mut got = Vec::new();
+        for ch in wire.chunks(3) {
+            buf.extend_from_slice(ch);
+            got.extend(extract_jpeg_frames(&mut buf));
+        }
+        assert_eq!(got, vec![f1, f2]);
+        assert!(buf.is_empty());
     }
 
     #[test]
