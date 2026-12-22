@@ -93,6 +93,60 @@ const HISTORY_SAMPLE_MS: u64 = 1_000;
 /// Cap `power.jsonl` at 1 MiB per file with 3 rotated backups (<= 4 MiB total).
 const POWER_LOG_MAX_BYTES: u64 = 1024 * 1024;
 const POWER_LOG_BACKUPS: usize = 3;
+/// Persist hybrid fuel-gauge state at most once per minute (plus on transitions & shutdown).
+const STATE_SAVE_INTERVAL_MS: u64 = 60_000;
+/// Restore persisted SoC across restarts up to 6 h if terminal voltage still matches within 0.35 V.
+const PERSIST_SOC_MAX_AGE_S: u64 = 6 * 3_600;
+const PERSIST_SOC_MAX_V_DIFF: f64 = 0.35;
+/// Restore active cycle Ah/Wh/duration across quick daemon deploys/restarts (<= 10 min).
+const PERSIST_CYCLE_MAX_AGE_S: u64 = 600;
+/// Minimum full-start voltage and discharged Wh required before auto-calibrating usable pack Wh.
+const CALIBRATION_START_MIN_V: f64 = 12.15;
+const CALIBRATION_MIN_DISCHARGE_WH: f64 = 6.0;
+const CALIBRATION_LOW_DOD_FRAC: f64 = 0.95;
+const MIN_USABLE_PACK_WH: f64 = 8.0;
+const MAX_USABLE_PACK_WH: f64 = 40.0;
+
+fn default_usable_pack_wh() -> f64 {
+    USABLE_PACK_WH
+}
+
+/// Persisted battery fuel-gauge snapshot saved atomically across `moused` restarts.
+/// Deliberately excludes `tether_state` so wheel arming always stays safe-by-default on boot.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PersistedPowerState {
+    pub version: u32,
+    pub saved_unix_s: u64,
+    pub soc_pct: f64,
+    pub usable_wh: f64,
+    pub soc_calibrated: bool,
+    pub last_v_volts: f64,
+    pub last_state: PowerState,
+    pub cycle_wh: f64,
+    pub cycle_ah: f64,
+    pub cycle_duration_s: u64,
+    pub cycle_start_v: f64,
+    #[serde(default)]
+    pub full_start_anchor: bool,
+}
+
+/// Read an optional physical barrel-jack / GPIO tether detection switch value (`"0"` or `"1"`).
+/// By default active-high means `"1" => Connected, "0" => Disconnected`; set `active_low = true`
+/// when a closed switch pulls the GPIO pin to ground.
+pub fn read_tether_gpio(path: &Path, active_low: bool) -> Option<TetherState> {
+    let raw = fs::read_to_string(path).ok()?;
+    let active = match raw.trim() {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let connected = if active_low { !active } else { active };
+    Some(if connected {
+        TetherState::Connected
+    } else {
+        TetherState::Disconnected
+    })
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -188,6 +242,8 @@ pub enum PowerEventKind {
     BatteryCritical,
     BatteryRecovered,
     TetherChanged,
+    PackCalibrated,
+    SafeShutdown,
 }
 
 impl PowerEventKind {
@@ -201,6 +257,8 @@ impl PowerEventKind {
             Self::BatteryCritical => "battery_critical",
             Self::BatteryRecovered => "battery_recovered",
             Self::TetherChanged => "tether_changed",
+            Self::PackCalibrated => "pack_calibrated",
+            Self::SafeShutdown => "safe_shutdown",
         }
     }
 }
@@ -263,6 +321,12 @@ pub struct PowerSnapshot {
     /// False while using the initial uncalibrated 3S 18650 curve; flips true after full-pack calibration.
     #[serde(default)]
     pub soc_calibrated: bool,
+    /// Usable pack energy capacity in watt-hours (defaults to `USABLE_PACK_WH`, refined on calibration).
+    #[serde(default = "default_usable_pack_wh")]
+    pub usable_wh: f64,
+    /// Countdown in seconds until automatic safe shutdown while sustained at `BatteryLevel::Critical`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critical_shutdown_in_s: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -276,6 +340,16 @@ enum PendingStateKind {
 
 pub struct PowerTracker {
     snapshot: PowerSnapshot,
+    /// Unrounded hybrid coulomb + OCV state-of-charge percentage `[0, 100]`.
+    soc_exact_pct: f64,
+    /// Learned or default usable battery energy (`Wh`) from full float to cutoff.
+    usable_wh: f64,
+    /// True once `usable_wh` has been fitted to a full-to-low discharge cycle.
+    soc_calibrated: bool,
+    /// True when the current discharge cycle began near full charge (`Full` or `>= 12.15 V`).
+    full_start_anchor: bool,
+    /// Carried-over cycle duration across a quick daemon restart (`<= 10 min`).
+    cycle_duration_offset_s: u64,
     /// Smoothed voltage updated strictly during settled idle periods (immune to motor load sag).
     idle_ema_v: f64,
     /// Peak settled idle voltage observed during the current cycle (used to reject tiny ripples).
@@ -299,8 +373,13 @@ pub struct PowerTracker {
     cycle_started_ms: u64,
     prev_sample_ms: Option<u64>,
     events: VecDeque<PowerEvent>,
-    event_counts: [u64; 8],
+    event_counts: [u64; 10],
     log_path: Option<PathBuf>,
+    state_path: Option<PathBuf>,
+    last_state_save_ms: Option<u64>,
+    critical_shutdown_secs: u64,
+    critical_since_ms: Option<u64>,
+    shutdown_triggered: bool,
 }
 
 impl Default for PowerTracker {
@@ -311,12 +390,26 @@ impl Default for PowerTracker {
 
 impl PowerTracker {
     pub fn new(log_path: Option<PathBuf>) -> Self {
+        Self::with_config(log_path, None, 0)
+    }
+
+    pub fn with_config(
+        log_path: Option<PathBuf>,
+        state_path: Option<PathBuf>,
+        critical_shutdown_secs: u64,
+    ) -> Self {
         Self {
             snapshot: PowerSnapshot {
                 tether_state: TetherState::Unknown,
                 tether_source: "boot_unknown".to_owned(),
+                usable_wh: USABLE_PACK_WH,
                 ..PowerSnapshot::default()
             },
+            soc_exact_pct: 0.0,
+            usable_wh: USABLE_PACK_WH,
+            soc_calibrated: false,
+            full_start_anchor: false,
+            cycle_duration_offset_s: 0,
             idle_ema_v: 0.0,
             cycle_peak_v: 0.0,
             load_baseline_w: None,
@@ -332,8 +425,13 @@ impl PowerTracker {
             cycle_started_ms: 0,
             prev_sample_ms: None,
             events: VecDeque::with_capacity(MAX_EVENTS),
-            event_counts: [0; 8],
+            event_counts: [0; 10],
             log_path,
+            state_path,
+            last_state_save_ms: None,
+            critical_shutdown_secs,
+            critical_since_ms: None,
+            shutdown_triggered: false,
         }
     }
 
@@ -345,7 +443,7 @@ impl PowerTracker {
         self.events.iter().cloned().collect()
     }
 
-    pub fn event_counts(&self) -> [(PowerEventKind, u64); 8] {
+    pub fn event_counts(&self) -> [(PowerEventKind, u64); 10] {
         [
             (PowerEventKind::Boot, self.event_counts[0]),
             (PowerEventKind::ChargerAttached, self.event_counts[1]),
@@ -355,7 +453,70 @@ impl PowerTracker {
             (PowerEventKind::BatteryCritical, self.event_counts[5]),
             (PowerEventKind::BatteryRecovered, self.event_counts[6]),
             (PowerEventKind::TetherChanged, self.event_counts[7]),
+            (PowerEventKind::PackCalibrated, self.event_counts[8]),
+            (PowerEventKind::SafeShutdown, self.event_counts[9]),
         ]
+    }
+
+    /// Persist the current hybrid fuel-gauge state atomically to `state_path` (if configured).
+    pub fn save_state(&mut self) {
+        let Some(path) = self.state_path.clone() else {
+            return;
+        };
+        if self.snapshot.samples == 0 {
+            return;
+        }
+        let state = PersistedPowerState {
+            version: 1,
+            saved_unix_s: self.snapshot.last_unix_s,
+            soc_pct: (self.soc_exact_pct * 100.0).round() / 100.0,
+            usable_wh: (self.usable_wh * 100.0).round() / 100.0,
+            soc_calibrated: self.soc_calibrated,
+            last_v_volts: self.snapshot.ema_v,
+            last_state: self.snapshot.state,
+            cycle_wh: self.snapshot.cycle_wh,
+            cycle_ah: self.snapshot.cycle_ah,
+            cycle_duration_s: self.snapshot.cycle_duration_s,
+            cycle_start_v: self.snapshot.cycle_start_v,
+            full_start_anchor: self.full_start_anchor,
+        };
+        if write_json_atomic(&path, &state).is_ok() {
+            self.last_state_save_ms = Some(self.snapshot.last_mono_ms);
+        }
+    }
+
+    /// Check whether sustained `BatteryLevel::Critical` off-charger has reached
+    /// `critical_shutdown_secs`. Fires at most once, persists fuel-gauge state, and emits
+    /// `PowerEventKind::SafeShutdown` so the daemon can safely power off the host.
+    pub fn poll_safe_shutdown(&mut self, mono_ms: u64, unix_s: u64) -> Option<PowerEvent> {
+        if self.critical_shutdown_secs == 0 || self.shutdown_triggered {
+            return None;
+        }
+        let since = self.critical_since_ms?;
+        let elapsed_s = mono_ms.saturating_sub(since) / 1000;
+        let rem_s = self.critical_shutdown_secs.saturating_sub(elapsed_s);
+        self.snapshot.critical_shutdown_in_s = Some(rem_s);
+        if elapsed_s < self.critical_shutdown_secs {
+            return None;
+        }
+        self.shutdown_triggered = true;
+        self.save_state();
+        let mut emitted = Vec::new();
+        self.push_event(
+            &mut emitted,
+            PowerEvent {
+                unix_s,
+                mono_ms,
+                kind: PowerEventKind::SafeShutdown,
+                v_volts: self.snapshot.ema_v,
+                prev_v_volts: None,
+                detail: format!(
+                    "sustained critical {:.2} V ({:.0}%) for {}s -> initiating safe shutdown",
+                    self.snapshot.ema_v, self.snapshot.soc_pct, elapsed_s
+                ),
+            },
+        );
+        emitted.into_iter().next()
     }
 
     pub fn latest_event(&self) -> Option<&PowerEvent> {
@@ -423,6 +584,14 @@ impl PowerTracker {
         if self.snapshot.samples == 0 {
             self.cycle_started_ms = mono_ms;
             self.prev_sample_ms = Some(mono_ms);
+            let persisted = self.state_path.as_deref().and_then(load_persisted_state);
+            if let Some(ref ps) = persisted
+                && ps.usable_wh.is_finite()
+                && (MIN_USABLE_PACK_WH..=MAX_USABLE_PACK_WH).contains(&ps.usable_wh)
+            {
+                self.usable_wh = ps.usable_wh;
+                self.soc_calibrated = ps.soc_calibrated;
+            }
             let high_v_boot = v_volts >= CHARGER_HIGH_V;
             let (tether_state, tether_source) = if high_v_boot {
                 (TetherState::Connected, "inferred_charging".to_owned())
@@ -432,13 +601,47 @@ impl PowerTracker {
                     self.snapshot.tether_source.clone(),
                 )
             };
+            let mut cycle_ah = 0.0;
+            let mut cycle_wh = 0.0;
+            let mut cycle_start_v = v_volts;
+            let mut cycle_duration_s = 0u64;
+            let mut restored_soc: Option<f64> = None;
+            self.full_start_anchor = v_volts >= CALIBRATION_START_MIN_V;
+            self.cycle_duration_offset_s = 0;
+            if let Some(ref ps) = persisted {
+                let age_s = unix_s.saturating_sub(ps.saved_unix_s);
+                let v_close = (v_volts - ps.last_v_volts).abs() <= PERSIST_SOC_MAX_V_DIFF;
+                if age_s <= PERSIST_SOC_MAX_AGE_S && v_close && ps.soc_pct.is_finite() {
+                    restored_soc = Some(ps.soc_pct.clamp(0.0, 100.0));
+                }
+                if age_s <= PERSIST_CYCLE_MAX_AGE_S
+                    && v_close
+                    && (high_v_boot == ps.last_state.is_on_charger())
+                {
+                    cycle_ah = ps.cycle_ah.max(0.0);
+                    cycle_wh = ps.cycle_wh.max(0.0);
+                    cycle_start_v = if ps.cycle_start_v > 5.0 {
+                        ps.cycle_start_v
+                    } else {
+                        v_volts
+                    };
+                    cycle_duration_s = ps.cycle_duration_s;
+                    self.cycle_duration_offset_s = ps.cycle_duration_s;
+                    self.full_start_anchor = ps.full_start_anchor;
+                }
+            }
+            let level = initial_level(v_volts);
+            let boot_state = if high_v_boot {
+                PowerState::Charging
+            } else {
+                PowerState::Unknown
+            };
+            if level == BatteryLevel::Critical && !boot_state.is_on_charger() {
+                self.critical_since_ms = Some(mono_ms);
+            }
             self.snapshot = PowerSnapshot {
-                state: if high_v_boot {
-                    PowerState::Charging
-                } else {
-                    PowerState::Unknown
-                },
-                level: initial_level(v_volts),
+                state: boot_state,
+                level,
                 v_volts,
                 ema_v: v_volts,
                 min_v: v_volts,
@@ -447,17 +650,26 @@ impl PowerTracker {
                 samples: 1,
                 last_mono_ms: mono_ms,
                 last_unix_s: unix_s,
-                cycle_duration_s: 0,
-                cycle_start_v: v_volts,
-                cycle_ah: 0.0,
-                cycle_wh: 0.0,
+                cycle_duration_s,
+                cycle_start_v,
+                cycle_ah,
+                cycle_wh,
                 tether_state,
                 tether_source,
                 soc_pct: 0.0,
                 remaining_wh: 0.0,
                 remaining_minutes: None,
                 ema_load_w: None,
-                soc_calibrated: false,
+                soc_calibrated: self.soc_calibrated,
+                usable_wh: self.usable_wh,
+                critical_shutdown_in_s: if level == BatteryLevel::Critical
+                    && !boot_state.is_on_charger()
+                    && self.critical_shutdown_secs > 0
+                {
+                    Some(self.critical_shutdown_secs)
+                } else {
+                    None
+                },
             };
             self.idle_ema_v = v_volts;
             self.cycle_peak_v = v_volts;
@@ -474,12 +686,17 @@ impl PowerTracker {
             {
                 self.ema_current_a = Some(a);
             }
-            self.update_soc_estimate(true, current_a, power_w, true);
+            self.update_soc_estimate(true, current_a, power_w, 0.0, true, restored_soc);
             if motors_idle {
                 self.idle_since_ms = Some(mono_ms);
                 self.idle_history.push_back((mono_ms, v_volts));
                 self.last_history_ms = Some(mono_ms);
             }
+            let persist_note = if restored_soc.is_some() {
+                format!(", restored soc={:.1}%", self.snapshot.soc_pct)
+            } else {
+                String::new()
+            };
             self.push_event(
                 &mut emitted,
                 PowerEvent {
@@ -489,18 +706,21 @@ impl PowerTracker {
                     v_volts,
                     prev_v_volts: None,
                     detail: format!(
-                        "initial {:.2} V (charging_estimate={}, level={}, tether={})",
+                        "initial {:.2} V (charging_estimate={}, level={}, tether={}{})",
                         v_volts,
                         self.snapshot.state.as_str(),
                         self.snapshot.level.as_str(),
-                        self.snapshot.tether_state.as_str()
+                        self.snapshot.tether_state.as_str(),
+                        persist_note
                     ),
                 },
             );
+            self.save_state();
             return emitted;
         }
 
         // Integrate DC bus Ah / Wh over clean sample intervals (<= 5 s gap).
+        let mut delta_wh = 0.0;
         if let Some(prev_ms) = self.prev_sample_ms {
             let dt_ms = mono_ms.saturating_sub(prev_ms);
             if dt_ms > 0 && dt_ms <= 5_000 {
@@ -515,7 +735,8 @@ impl PowerTracker {
                     && w.is_finite()
                     && w > 0.0
                 {
-                    self.snapshot.cycle_wh += w * dt_h;
+                    delta_wh = w * dt_h;
+                    self.snapshot.cycle_wh += delta_wh;
                 }
             }
         }
@@ -529,7 +750,8 @@ impl PowerTracker {
         self.snapshot.max_v = self.snapshot.max_v.max(v_volts);
         self.snapshot.last_mono_ms = mono_ms;
         self.snapshot.last_unix_s = unix_s;
-        self.snapshot.cycle_duration_s = mono_ms.saturating_sub(self.cycle_started_ms) / 1000;
+        self.snapshot.cycle_duration_s =
+            self.cycle_duration_offset_s + mono_ms.saturating_sub(self.cycle_started_ms) / 1000;
 
         if !motors_idle {
             // Motors drawing load sag the battery pack; pause charger attach/detach detection
@@ -579,8 +801,33 @@ impl PowerTracker {
         }
 
         self.update_battery_level(mono_ms, unix_s, &mut emitted);
-        self.update_soc_estimate(motors_idle, current_a, power_w, false);
+        self.update_critical_countdown(mono_ms);
+        self.update_soc_estimate(motors_idle, current_a, power_w, delta_wh, false, None);
+        if !emitted.is_empty()
+            || self
+                .last_state_save_ms
+                .is_none_or(|prev| mono_ms.saturating_sub(prev) >= STATE_SAVE_INTERVAL_MS)
+        {
+            self.save_state();
+        }
         emitted
+    }
+
+    fn update_critical_countdown(&mut self, mono_ms: u64) {
+        if self.snapshot.level == BatteryLevel::Critical && !self.snapshot.state.is_on_charger() {
+            let since = *self.critical_since_ms.get_or_insert(mono_ms);
+            if self.critical_shutdown_secs > 0 {
+                let elapsed_s = mono_ms.saturating_sub(since) / 1000;
+                self.snapshot.critical_shutdown_in_s =
+                    Some(self.critical_shutdown_secs.saturating_sub(elapsed_s));
+            } else {
+                self.snapshot.critical_shutdown_in_s = None;
+            }
+        } else {
+            self.critical_since_ms = None;
+            self.shutdown_triggered = false;
+            self.snapshot.critical_shutdown_in_s = None;
+        }
     }
 
     fn update_soc_estimate(
@@ -588,7 +835,9 @@ impl PowerTracker {
         motors_idle: bool,
         current_a: Option<f64>,
         power_w: Option<f64>,
+        delta_wh: f64,
         initial: bool,
+        restored_soc: Option<f64>,
     ) {
         if let Some(w) = power_w
             && w.is_finite()
@@ -621,16 +870,35 @@ impl PowerTracker {
         };
         let raw_soc = estimate_soc_from_ocv(v_ref + i_comp * PACK_R_INT_OHM);
         let smoothed_soc = if initial {
-            raw_soc
-        } else if motors_idle {
-            0.985 * self.snapshot.soc_pct + 0.015 * raw_soc
+            match restored_soc {
+                Some(prev) => 0.75 * prev + 0.25 * raw_soc,
+                None => raw_soc,
+            }
+        } else if self.snapshot.state.is_on_charger() {
+            // INA219 measures load rather than charger input current, so track upward via OCV.
+            if self.snapshot.state == PowerState::Full {
+                (0.95 * self.soc_exact_pct + 0.05 * 100.0).min(100.0)
+            } else {
+                0.985 * self.soc_exact_pct + 0.015 * raw_soc
+            }
         } else {
-            // Hold very gently during brief motor current spikes.
-            0.997 * self.snapshot.soc_pct + 0.003 * raw_soc
+            // Hybrid coulomb-counting + gentle OCV anchor while discharging.
+            let coulomb_soc = if delta_wh > 0.0 && self.usable_wh > 1.0 {
+                (self.soc_exact_pct - (delta_wh / self.usable_wh) * 100.0).clamp(0.0, 100.0)
+            } else {
+                self.soc_exact_pct
+            };
+            if motors_idle {
+                0.992 * coulomb_soc + 0.008 * raw_soc
+            } else {
+                // Trust coulomb integration during active motor bursts to eliminate sag bounce.
+                0.9985 * coulomb_soc + 0.0015 * raw_soc
+            }
         }
         .clamp(0.0, 100.0);
 
-        let remaining_wh = (smoothed_soc / 100.0) * USABLE_PACK_WH;
+        self.soc_exact_pct = smoothed_soc;
+        let remaining_wh = (smoothed_soc / 100.0) * self.usable_wh;
         let load_w = self
             .ema_load_w
             .unwrap_or(DEFAULT_LOAD_W)
@@ -645,7 +913,8 @@ impl PowerTracker {
         self.snapshot.remaining_wh = (remaining_wh * 100.0).round() / 100.0;
         self.snapshot.remaining_minutes = remaining_minutes.map(|m| (m * 10.0).round() / 10.0);
         self.snapshot.ema_load_w = self.ema_load_w.map(|w| (w * 100.0).round() / 100.0);
-        self.snapshot.soc_calibrated = false;
+        self.snapshot.soc_calibrated = self.soc_calibrated;
+        self.snapshot.usable_wh = (self.usable_wh * 100.0).round() / 100.0;
     }
 
     fn update_slope_and_charger_state(
@@ -825,6 +1094,7 @@ impl PowerTracker {
                     if confirm_hold(&mut self.pending_transition, kind, hold_ms) {
                         self.pending_transition = None;
                         let summary = self.format_cycle_summary("on charger", prev_v);
+                        let was_full = self.snapshot.state == PowerState::Full;
                         self.snapshot.state = PowerState::Discharging;
                         // Voltage dropping never proves the cable is physically unplugged (an
                         // unpowered cord can remain attached), so downgrade an inferred tether to
@@ -834,6 +1104,7 @@ impl PowerTracker {
                             self.snapshot.tether_source = "detach_unverified".to_owned();
                         }
                         self.reset_cycle(mono_ms, ema);
+                        self.full_start_anchor = was_full || ema >= CALIBRATION_START_MIN_V;
                         self.full_since_ms = None;
                         self.idle_history.clear();
                         self.idle_history.push_back((mono_ms, ema));
@@ -881,7 +1152,9 @@ impl PowerTracker {
 
     fn reset_cycle(&mut self, mono_ms: u64, start_v: f64) {
         self.cycle_started_ms = mono_ms;
+        self.cycle_duration_offset_s = 0;
         self.cycle_peak_v = start_v;
+        self.full_start_anchor = false;
         self.snapshot.cycle_duration_s = 0;
         self.snapshot.cycle_start_v = start_v;
         self.snapshot.cycle_ah = 0.0;
@@ -972,6 +1245,42 @@ impl PowerTracker {
                 )
             }
             BatteryLevel::Low if prev == BatteryLevel::Ok => {
+                // Auto-calibrate usable pack capacity when completing a clean full-to-low run.
+                if self.full_start_anchor
+                    && !self.snapshot.state.is_on_charger()
+                    && self.snapshot.cycle_wh >= CALIBRATION_MIN_DISCHARGE_WH
+                {
+                    let measured = (self.snapshot.cycle_wh / CALIBRATION_LOW_DOD_FRAC)
+                        .clamp(MIN_USABLE_PACK_WH, MAX_USABLE_PACK_WH);
+                    let prev_wh = self.usable_wh;
+                    self.usable_wh = if self.soc_calibrated {
+                        0.5 * prev_wh + 0.5 * measured
+                    } else {
+                        measured
+                    };
+                    self.soc_calibrated = true;
+                    self.full_start_anchor = false;
+                    self.snapshot.soc_calibrated = true;
+                    self.snapshot.usable_wh = (self.usable_wh * 100.0).round() / 100.0;
+                    self.push_event(
+                        emitted,
+                        PowerEvent {
+                            unix_s,
+                            mono_ms,
+                            kind: PowerEventKind::PackCalibrated,
+                            v_volts: ema,
+                            prev_v_volts: Some(self.snapshot.cycle_start_v),
+                            detail: format!(
+                                "usable_wh {:.2} -> {:.2} Wh from {:.2} Wh discharge ({:.2}V -> {:.2}V)",
+                                prev_wh,
+                                self.usable_wh,
+                                self.snapshot.cycle_wh,
+                                self.snapshot.cycle_start_v,
+                                ema
+                            ),
+                        },
+                    );
+                }
                 let summary = self.format_cycle_summary("after", ema);
                 (
                     PowerEventKind::BatteryLow,
@@ -1010,6 +1319,8 @@ impl PowerTracker {
             PowerEventKind::BatteryCritical => 5,
             PowerEventKind::BatteryRecovered => 6,
             PowerEventKind::TetherChanged => 7,
+            PowerEventKind::PackCalibrated => 8,
+            PowerEventKind::SafeShutdown => 9,
         };
         self.event_counts[idx] += 1;
         if self.events.len() >= MAX_EVENTS {
@@ -1044,6 +1355,23 @@ fn format_duration_compact(secs: u64) -> String {
     } else {
         format!("{rem}s")
     }
+}
+
+fn load_persisted_state(path: &Path) -> Option<PersistedPowerState> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, path)
 }
 
 fn append_jsonl(path: &Path, ev: &PowerEvent) -> std::io::Result<()> {
@@ -1457,5 +1785,146 @@ mod tests {
         chg.observe_with_bus(0, 1_700_000_000, 12.40, true, Some(0.45), Some(5.5));
         assert_eq!(chg.snapshot().state, PowerState::Charging);
         assert!(chg.snapshot().remaining_minutes.is_none());
+    }
+
+    #[test]
+    fn persists_hybrid_fuel_gauge_across_restarts_and_calibrates_on_full_discharge() {
+        let dir = std::env::temp_dir().join(format!("mouse-power-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let state_path = dir.join("power_state.json");
+
+        // 1. Start near full charge (12.24 V) and discharge ~18.0 Wh down to Low (10.55 V).
+        let mut tracker = PowerTracker::with_config(None, Some(state_path.clone()), 0);
+        let mut t_ms = 0u64;
+        let unix0 = 1_700_100_000u64;
+        tracker.observe_with_bus(t_ms, unix0, 12.24, true, Some(0.50), Some(6.1));
+        tracker.set_tether_state(TetherState::Disconnected, "operator", t_ms, unix0);
+        assert!(tracker.snapshot().soc_pct > 95.0);
+
+        // Simulate 1800 ticks * 4 s = 2.0 hours at 9.0 W = 18.0 Wh discharged while sagging to 10.75 V.
+        for i in 1..=1800u64 {
+            t_ms += 4_000;
+            let frac = i as f64 / 1800.0;
+            let v = 12.24 - (12.24 - 10.75) * frac;
+            tracker.observe_with_bus(t_ms, unix0 + t_ms / 1000, v, true, Some(0.80), Some(9.0));
+        }
+        let pre_restart = tracker.snapshot();
+        assert!((pre_restart.cycle_wh - 18.0).abs() < 0.2, "{pre_restart:?}");
+        tracker.save_state();
+        assert!(state_path.exists());
+
+        // 2. Quick daemon restart 30 s later: restores cycle_wh & SoC, but NEVER restores Disconnected tether.
+        let mut restarted = PowerTracker::with_config(None, Some(state_path.clone()), 0);
+        let restart_unix = unix0 + t_ms / 1000 + 30;
+        restarted.observe_with_bus(0, restart_unix, 10.75, true, Some(0.80), Some(9.0));
+        let post_restart = restarted.snapshot();
+        assert_eq!(post_restart.tether_state, TetherState::Unknown);
+        assert_eq!(post_restart.tether_source, "boot_unknown");
+        assert!(
+            (post_restart.cycle_wh - 18.0).abs() < 0.25,
+            "quick restart must preserve active discharge cycle_wh: got {}",
+            post_restart.cycle_wh
+        );
+        assert!(post_restart.cycle_duration_s >= 7_000);
+
+        // 3. Cross below LOW_ENTER_V (10.60 V) for > 3 s -> auto-calibrates usable_wh (~18.0 / 0.95 = 18.95 Wh).
+        let mut saw_cal = false;
+        let mut rt_ms = 0u64;
+        for _ in 0..12 {
+            rt_ms += 500;
+            let evs = restarted.observe_with_bus(
+                rt_ms,
+                restart_unix + rt_ms / 1000,
+                10.50,
+                true,
+                Some(0.80),
+                Some(8.4),
+            );
+            saw_cal |= evs.iter().any(|e| e.kind == PowerEventKind::PackCalibrated);
+        }
+        assert!(saw_cal, "full-to-low run must auto-calibrate pack capacity");
+        let cal_snap = restarted.snapshot();
+        assert!(cal_snap.soc_calibrated);
+        assert!(
+            (18.5..=19.6).contains(&cal_snap.usable_wh),
+            "expected ~19 Wh calibrated pack capacity, got {}",
+            cal_snap.usable_wh
+        );
+
+        // 4. Long power-off (24 h later, recharged to 12.20 V): learned usable_wh persists, stale cycle does NOT.
+        let mut next_day = PowerTracker::with_config(None, Some(state_path.clone()), 0);
+        next_day.observe_with_bus(0, restart_unix + 86_400, 12.20, true, Some(0.45), Some(5.5));
+        let nd = next_day.snapshot();
+        assert!(nd.soc_calibrated);
+        assert!((nd.usable_wh - cal_snap.usable_wh).abs() < 0.05);
+        assert!(nd.cycle_wh < 0.01);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sustained_critical_battery_counts_down_cancels_on_charger_and_triggers_safe_shutdown() {
+        let mut tracker = PowerTracker::with_config(None, None, 60);
+        let unix0 = 1_700_200_000u64;
+        // Boot into Critical at 9.95 V off-charger.
+        tracker.observe(0, unix0, 9.95, true);
+        assert_eq!(tracker.snapshot().level, BatteryLevel::Critical);
+        assert_eq!(tracker.snapshot().critical_shutdown_in_s, Some(60));
+        assert!(tracker.poll_safe_shutdown(10_000, unix0 + 10).is_none());
+        assert_eq!(tracker.snapshot().critical_shutdown_in_s, Some(50));
+
+        // Plugging charger in cancels countdown immediately once voltage recovers.
+        let mut t = 10_000u64;
+        for _ in 0..24 {
+            t += 500;
+            tracker.observe(t, unix0 + t / 1000, 11.40, true);
+        }
+        assert_eq!(tracker.snapshot().level, BatteryLevel::Ok);
+        assert_eq!(tracker.snapshot().critical_shutdown_in_s, None);
+
+        // Drop back into Critical for > 1 s hold, then sustain for 60 s -> fires SafeShutdown exactly once.
+        for _ in 0..24 {
+            t += 500;
+            tracker.observe(t, unix0 + t / 1000, 9.90, true);
+        }
+        assert_eq!(tracker.snapshot().level, BatteryLevel::Critical);
+        let trigger_t = t + 60_000;
+        let ev = tracker
+            .poll_safe_shutdown(trigger_t, unix0 + trigger_t / 1000)
+            .expect("sustained critical battery must emit SafeShutdown");
+        assert_eq!(ev.kind, PowerEventKind::SafeShutdown);
+        assert!(
+            tracker
+                .poll_safe_shutdown(trigger_t + 5_000, unix0 + (trigger_t + 5_000) / 1000)
+                .is_none(),
+            "SafeShutdown must fire at most once per critical episode"
+        );
+    }
+
+    #[test]
+    fn reads_physical_tether_gpio_active_high_and_active_low() {
+        let dir = std::env::temp_dir().join(format!("mouse-tether-gpio-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pin = dir.join("value");
+
+        fs::write(&pin, "1\n").unwrap();
+        assert_eq!(read_tether_gpio(&pin, false), Some(TetherState::Connected));
+        assert_eq!(
+            read_tether_gpio(&pin, true),
+            Some(TetherState::Disconnected)
+        );
+
+        fs::write(&pin, "0\n").unwrap();
+        assert_eq!(
+            read_tether_gpio(&pin, false),
+            Some(TetherState::Disconnected)
+        );
+        assert_eq!(read_tether_gpio(&pin, true), Some(TetherState::Connected));
+
+        fs::write(&pin, "bogus\n").unwrap();
+        assert_eq!(read_tether_gpio(&pin, false), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

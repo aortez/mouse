@@ -4,6 +4,7 @@
 //! host resource metrics directly on its existing `/metrics` endpoint without extra daemons.
 
 use std::fs;
+use std::net::{IpAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -82,6 +83,8 @@ pub struct HostSnapshot {
     pub net: Vec<NetIfaceStats>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wifi: Vec<WifiIfaceStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<String>,
 }
 
 pub struct HostMetricsTracker {
@@ -138,6 +141,7 @@ impl HostMetricsTracker {
                 };
             }
         }
+        snap.ipv4 = detect_primary_ipv4();
         Some(snap)
     }
 
@@ -207,7 +211,18 @@ impl HostMetricsTracker {
             cpu_temp_c,
             net,
             wifi,
+            ipv4: None,
         })
+    }
+}
+
+/// Discover the primary non-loopback LAN IPv4 address without sending network traffic.
+fn detect_primary_ipv4() -> Option<String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.0.2.1:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip.to_string()),
+        _ => None,
     }
 }
 

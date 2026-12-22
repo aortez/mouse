@@ -1823,27 +1823,96 @@ impl MotionSupervisor {
             format!("{{\"T\":133,\"X\":{pan:.1},\"Y\":{tilt:.1},\"SPD\":{spd},\"ACC\":{acc}}}\n");
         Ok((self.gimbal, cmd, estimated_settle_ms))
     }
+}
 
-    /// Format compact 4-line OLED status (`T=3`) — only intended when `is_idle()`.
-    pub fn format_oled_lines(
-        v_volts: Option<f64>,
-        power_state: &str,
-        power_w: Option<f64>,
-        wifi_summary: Option<&str>,
-        fw_ver: Option<u64>,
-    ) -> Vec<String> {
-        let l0 = "Mouse moused v2".to_owned();
-        let l1 = match (v_volts, power_w) {
-            (Some(v), Some(w)) => format!("{v:.2}V {power_state} {w:.1}W"),
-            (Some(v), None) => format!("{v:.2}V {power_state}"),
-            _ => "Waiting ESP32...".to_owned(),
+/// Compact telemetry snapshot rendered onto the onboard 128x32 (4x20-char) SSD1306 OLED.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OledStatus<'a> {
+    pub v_volts: Option<f64>,
+    pub soc_pct: Option<f64>,
+    pub remaining_minutes: Option<f64>,
+    pub power_state: &'a str,
+    pub battery_level: &'a str,
+    pub tether_state: &'a str,
+    pub power_w: Option<f64>,
+    pub ipv4: Option<&'a str>,
+    pub wifi_rssi_dbm: Option<f64>,
+    pub cpu_temp_c: Option<f64>,
+    pub fw_ver: Option<u64>,
+    pub critical_shutdown_in_s: Option<u64>,
+}
+
+impl MotionSupervisor {
+    /// Format compact 4-line OLED status (`T=3`) — only intended when `is_idle()` or during
+    /// urgent critical-battery shutdown warnings.
+    pub fn format_oled_lines(status: &OledStatus<'_>) -> Vec<String> {
+        let lines = if status.battery_level == "critical" || status.critical_shutdown_in_s.is_some()
+        {
+            let l0 = "!! CRITICAL BATT !!".to_owned();
+            let l1 = match (status.v_volts, status.soc_pct) {
+                (Some(v), Some(soc)) => format!("{v:.2}V ({soc:.0}%)"),
+                (Some(v), None) => format!("{v:.2}V CRITICAL"),
+                _ => "LOW VOLTAGE".to_owned(),
+            };
+            let l2 = match status.critical_shutdown_in_s {
+                Some(0) => "SHUTTING DOWN PI...".to_owned(),
+                Some(rem) => format!("POWEROFF IN {rem}s"),
+                None => "PLUG IN CHARGER!".to_owned(),
+            };
+            let l3 = status.ipv4.unwrap_or("SAFE STOP ACTIVE").to_owned();
+            [l0, l1, l2, l3]
+        } else {
+            let l0 = match (status.v_volts, status.soc_pct) {
+                (Some(v), Some(soc)) => {
+                    let tail = if status.power_state == "full" {
+                        "FULL".to_owned()
+                    } else if status.power_state == "charging" {
+                        "CHG".to_owned()
+                    } else if let Some(mins) = status.remaining_minutes {
+                        let m = mins.round().max(0.0) as u64;
+                        if m >= 60 {
+                            format!("{}h{:02}m", m / 60, m % 60)
+                        } else {
+                            format!("~{m}m")
+                        }
+                    } else {
+                        status.power_state.to_owned()
+                    };
+                    format!("{soc:>3.0}% {v:.2}V {tail}")
+                }
+                (Some(v), None) => format!("{v:.2}V {}", status.power_state),
+                _ => "Waiting ESP32...".to_owned(),
+            };
+            let tether_tag = match status.tether_state {
+                "disconnected" => "ARMED",
+                "connected" => "CORD-IN",
+                _ => "TETHER?",
+            };
+            let l1 = match status.power_w {
+                Some(w) => format!("{w:.1}W {tether_tag}"),
+                None => tether_tag.to_owned(),
+            };
+            let l2 = match (status.ipv4, status.wifi_rssi_dbm) {
+                (Some(ip), Some(rssi)) => format!("{ip} {rssi:.0}"),
+                (Some(ip), None) => ip.to_owned(),
+                (None, Some(rssi)) => format!("wifi {rssi:.0}dBm"),
+                (None, None) => "net: offline".to_owned(),
+            };
+            let fw_tag = match status.fw_ver {
+                Some(fw) => format!("fw:v{fw}"),
+                None => "fw:stk".to_owned(),
+            };
+            let l3 = if status.battery_level == "low" {
+                format!("{fw_tag} LOW BATT!")
+            } else if let Some(tc) = status.cpu_temp_c {
+                format!("{fw_tag} {tc:.0}C READY")
+            } else {
+                format!("{fw_tag} READY")
+            };
+            [l0, l1, l2, l3]
         };
-        let l2 = wifi_summary.unwrap_or("net: offline").to_owned();
-        let l3 = match fw_ver {
-            Some(fw) => format!("fw:v{fw} READY"),
-            None => "fw:stock READY".to_owned(),
-        };
-        [l0, l1, l2, l3]
+
+        lines
             .into_iter()
             .enumerate()
             .map(|(idx, text)| {
@@ -1852,7 +1921,9 @@ impl MotionSupervisor {
             })
             .collect()
     }
+}
 
+impl MotionSupervisor {
     /// Periodic 20 ms supervisor tick (enforces leases, timeouts, stale sensors, and 20 Hz drive cadence).
     pub fn tick(&mut self, now_ms: u64) -> SupervisorOutputs {
         let mut out = SupervisorOutputs::default();

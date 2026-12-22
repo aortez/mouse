@@ -3062,11 +3062,10 @@ mod tests {
             lidar_dev: String::new(),
             uart_dev: None,
             camera_dev: None,
-            power_log: None,
-            chat_log: None,
             replay_bytes: Some(raw),
             status_interval_secs: 0,
             enable_motion: true,
+            ..moused::daemon::DaemonConfig::default()
         };
         let daemon = thread::spawn(move || {
             moused::daemon::run_daemon_with_listeners(cfg, tcp_l, Some(http_l), stop_bg).unwrap();

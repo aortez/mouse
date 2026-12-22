@@ -34,6 +34,10 @@ Options:
   --uart DEV                   ESP32 UART device or 'none' (default: /dev/ttyAMA0)
   --camera DEV                 V4L2 camera device or 'none' (default: /dev/video0)
   --power-log FILE.jsonl       Append power/charger events to JSONL log (daemon mode)
+  --power-state FILE.json      Persist hybrid battery fuel-gauge state across restarts
+  --critical-shutdown-secs N   Safely power off host after N seconds at critical battery (0=off)
+  --tether-gpio-file PATH      Optional physical barrel-jack GPIO value file ('0'/'1')
+  --tether-gpio-active-low     Treat GPIO '0' as cord connected instead of '1'
   --chat-log FILE.jsonl        Append VLM chat turns to rotating JSONL log (daemon mode)
   --log-level LEVEL            Log level: error, warn, info, debug (env: MOUSE_LOG, default: info)
   --status-interval-secs N     Periodic status heartbeat interval in seconds (default: 900, 0=off)
@@ -88,6 +92,10 @@ fn main() -> ExitCode {
     let mut uart = String::from("/dev/ttyAMA0");
     let mut camera = String::from("/dev/video0");
     let mut power_log: Option<PathBuf> = None;
+    let mut power_state: Option<PathBuf> = None;
+    let mut critical_shutdown_secs: u64 = 0;
+    let mut tether_gpio_file: Option<PathBuf> = None;
+    let mut tether_gpio_active_low = false;
     let mut chat_log: Option<PathBuf> = None;
     let mut log_level: Option<LogLevel> = None;
     let mut status_interval_secs: u64 = std::env::var("MOUSE_STATUS_INTERVAL_SECS")
@@ -123,6 +131,14 @@ fn main() -> ExitCode {
                 "--uart" => uart = val()?.to_owned(),
                 "--camera" => camera = val()?.to_owned(),
                 "--power-log" => power_log = Some(PathBuf::from(val()?)),
+                "--power-state" => power_state = Some(PathBuf::from(val()?)),
+                "--critical-shutdown-secs" => {
+                    critical_shutdown_secs = val()?
+                        .parse::<u64>()
+                        .map_err(|_| "--critical-shutdown-secs requires a non-negative integer")?;
+                }
+                "--tether-gpio-file" => tether_gpio_file = Some(PathBuf::from(val()?)),
+                "--tether-gpio-active-low" => tether_gpio_active_low = true,
                 "--chat-log" => chat_log = Some(PathBuf::from(val()?)),
                 "--log-level" => {
                     let raw = val()?;
@@ -193,9 +209,13 @@ fn main() -> ExitCode {
             uart_dev: (uart != "none").then_some(uart),
             camera_dev: (camera != "none").then_some(camera),
             power_log,
+            power_state,
             chat_log,
             replay_bytes,
             status_interval_secs,
+            critical_shutdown_secs,
+            tether_gpio_file,
+            tether_gpio_active_low,
             enable_motion,
         };
         if let Err(e) = run_daemon(cfg, stop) {
