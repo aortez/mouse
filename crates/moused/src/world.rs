@@ -29,6 +29,8 @@ const MAX_LANDMARKS: usize = 128;
 const SECTOR_WIDTH_DEG: f64 = 15.0;
 const SECTOR_COUNT: usize = 24;
 const VIRTUAL_RING_POINTS: usize = 12;
+pub const MIN_LANDMARK_RADIUS_M: f64 = 0.025;
+pub const MAX_LANDMARK_RADIUS_M: f64 = 0.50;
 
 fn default_landmark_kind() -> String {
     "landmark".to_owned()
@@ -443,7 +445,9 @@ impl LiveWorldState {
             if bx.hypot(by) > 1.8 {
                 continue;
             }
-            let r = lm.radius_m.clamp(0.04, 0.50);
+            let r = lm
+                .radius_m
+                .clamp(MIN_LANDMARK_RADIUS_M, MAX_LANDMARK_RADIUS_M);
             pts.push((bx as f32, by as f32));
             for i in 0..VIRTUAL_RING_POINTS {
                 let ang = (i as f64 / VIRTUAL_RING_POINTS as f64) * std::f64::consts::TAU;
@@ -502,7 +506,9 @@ impl LiveWorldState {
         if name.is_empty() || name.len() > 80 {
             return Err("landmark name must be 1..=80 characters".to_owned());
         }
-        let radius_m = req.radius_m.clamp(0.04, 0.50);
+        let radius_m = req
+            .radius_m
+            .clamp(MIN_LANDMARK_RADIUS_M, MAX_LANDMARK_RADIUS_M);
         if !radius_m.is_finite() {
             return Err("landmark radius_m must be finite".to_owned());
         }
@@ -958,5 +964,59 @@ mod tests {
         let turn_only = recommended_move_for_viewpoint(&[], 135.0);
         assert_eq!(turn_only, "pivot:+90");
         assert!(StepMove::parse_spec(&turn_only).is_ok());
+    }
+
+    #[test]
+    fn narrow_pylon_virtual_radius_preserves_32mm_bottle_and_clamps_at_25mm_floor() {
+        let mut world = LiveWorldState::new(None);
+        let bottle = world
+            .upsert_landmark(
+                LandmarkUpsert {
+                    name: "bottle_pylon".to_owned(),
+                    x_m: Some(0.20),
+                    y_m: Some(0.0),
+                    dx_m: None,
+                    dy_m: None,
+                    bearing_deg: None,
+                    range_m: None,
+                    kind: "pylon".to_owned(),
+                    note: "6.2 cm glass bottle".to_owned(),
+                    radius_m: 0.032,
+                    low_obstacle: true,
+                },
+                1_700_000_000,
+            )
+            .expect("upsert narrow pylon");
+        assert!((bottle.radius_m - 0.032).abs() < 1e-6);
+
+        let pts = world.low_obstacle_body_points();
+        let max_offset = pts
+            .iter()
+            .map(|&(bx, by)| (f64::from(bx) - 0.20).hypot(f64::from(by)))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            (max_offset - 0.032).abs() < 0.001,
+            "virtual ring should preserve 0.032 m radius, got {max_offset:.4} m"
+        );
+
+        let tiny = world
+            .upsert_landmark(
+                LandmarkUpsert {
+                    name: "tiny_pin".to_owned(),
+                    x_m: Some(0.40),
+                    y_m: Some(0.0),
+                    dx_m: None,
+                    dy_m: None,
+                    bearing_deg: None,
+                    range_m: None,
+                    kind: "pylon".to_owned(),
+                    note: "tiny".to_owned(),
+                    radius_m: 0.01,
+                    low_obstacle: true,
+                },
+                1_700_000_001,
+            )
+            .expect("upsert tiny pin");
+        assert!((tiny.radius_m - MIN_LANDMARK_RADIUS_M).abs() < 1e-6);
     }
 }

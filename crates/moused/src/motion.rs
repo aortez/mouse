@@ -140,6 +140,10 @@ const FORWARD_DEG: f64 = 270.0;
 /// Verified rest settle parameters after zero-stop.
 const SETTLE_QUIET_SAMPLES: usize = 5;
 const SETTLE_MAX_MS: u64 = 1_400;
+/// Maximum single-scan SLAM correction accepted during `Waypoint`/`Path` steps (rejects scan-match outliers).
+const SLAM_MAX_CORRECTION_M: f64 = 0.30;
+const SLAM_MAX_YAW_CORRECTION_DEG: f64 = 25.0;
+const SLAM_MAX_YAW_STEP_DEG: f64 = 12.0;
 
 /// Safe pan/tilt gimbal angle & speed bounds (degrees / servo units).
 /// Pan is capped to `±90°` to stay gentle on the camera cable harness.
@@ -737,6 +741,20 @@ impl Default for GimbalState {
     }
 }
 
+/// Snapshot of `LiveWorldState`'s LiDAR-corrected 2D SLAM pose used to close
+/// `Waypoint` and `Path` tracking on real ground position instead of wheel dead-reckoning.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldPoseSample {
+    pub x_m: f64,
+    pub y_m: f64,
+    pub heading_deg: f64,
+    pub map_revision: u64,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompletedStep {
     pub step_id: u64,
@@ -747,6 +765,8 @@ pub struct CompletedStep {
     pub duration_ms: u64,
     pub travel_cm: f64,
     pub gyro_deg: f64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub slam_corrections: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub veto_detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -919,6 +939,9 @@ struct ActiveStep {
     last_yaw_rate_dps: f64,
     local_x_m: f64,
     local_y_m: f64,
+    start_world_pose: Option<WorldPoseSample>,
+    last_slam_revision: u64,
+    slam_corrections: usize,
     progress_cm: f64,
     cur_linear_mps: f64,
     cur_pivot_mps: f64,
@@ -977,6 +1000,8 @@ pub struct MotionSupervisor {
     last_lidar: Option<LastLidarScan>,
     /// Synthetic body-frame keep-out points projected from visual-only `low_obstacle` landmarks.
     virtual_obstacles: Vec<(f32, f32)>,
+    /// Latest 2D SLAM world pose from `LiveWorldState` (`map_revision > 0` once seeded).
+    last_world_pose: Option<WorldPoseSample>,
     last_telemetry: Option<TelemetryInput>,
     idle_gz_ema: f64,
     idle_gz_initialized: bool,
@@ -998,6 +1023,7 @@ impl MotionSupervisor {
             cmd_right_mps: 0.0,
             last_lidar: None,
             virtual_obstacles: Vec::new(),
+            last_world_pose: None,
             last_telemetry: None,
             idle_gz_ema: 0.0,
             idle_gz_initialized: false,
@@ -1022,6 +1048,52 @@ impl MotionSupervisor {
     /// pinned via `POST /landmarks` with `low_obstacle: true`).
     pub fn set_virtual_obstacles(&mut self, pts: Vec<(f32, f32)>) {
         self.virtual_obstacles = pts;
+    }
+
+    /// Supply the latest LiDAR-corrected 2D SLAM pose from `LiveWorldState`.
+    /// Whenever a fresh 5 Hz scan-match advances `map_revision` during a `Waypoint` or `Path`
+    /// step, projects the world pose back into the step-start local `(fwd, right, unwrapped yaw)`
+    /// frame so carpet wheel scrub never accumulates across curved orbits.
+    pub fn set_world_pose(&mut self, pose: Option<WorldPoseSample>) {
+        self.last_world_pose = pose;
+        let Some(cur) = pose else {
+            return;
+        };
+        let Mode::Step(st) = &mut self.mode else {
+            return;
+        };
+        if !matches!(st.phase, StepPhase::Driving)
+            || !matches!(st.mv, StepMove::Waypoint { .. } | StepMove::Path { .. })
+        {
+            return;
+        }
+        let Some(start) = st.start_world_pose else {
+            return;
+        };
+        if cur.map_revision < st.last_slam_revision {
+            // Map was reset mid-step; detach cleanly and continue on encoder + gyro.
+            st.start_world_pose = None;
+            return;
+        }
+        if cur.map_revision <= st.last_slam_revision {
+            return;
+        }
+        st.last_slam_revision = cur.map_revision;
+        let (sin_s, cos_s) = start.heading_deg.to_radians().sin_cos();
+        let wx = cur.x_m - start.x_m;
+        let wy = cur.y_m - start.y_m;
+        // World (+x right, +y north/fwd@0°) -> step-start local (+x fwd, +y right).
+        let slam_x = wx * sin_s + wy * cos_s;
+        let slam_y = wx * cos_s - wy * sin_s;
+        let pos_err = (slam_x - st.local_x_m).hypot(slam_y - st.local_y_m);
+        let rel_yaw = wrap_deg(cur.heading_deg - start.heading_deg);
+        let yaw_err = wrap_deg(rel_yaw - st.integrated_yaw_deg);
+        if pos_err <= SLAM_MAX_CORRECTION_M && yaw_err.abs() <= SLAM_MAX_YAW_CORRECTION_DEG {
+            st.local_x_m = slam_x;
+            st.local_y_m = slam_y;
+            st.integrated_yaw_deg += yaw_err.clamp(-SLAM_MAX_YAW_STEP_DEG, SLAM_MAX_YAW_STEP_DEG);
+            st.slam_corrections += 1;
+        }
     }
 
     fn combined_arc_margin_detail(
@@ -1508,6 +1580,12 @@ impl MotionSupervisor {
             _ => false,
         };
         let init_imu = parse_imu_meta(tel.raw_line.as_deref());
+        let start_world_pose = if matches!(mv, StepMove::Waypoint { .. } | StepMove::Path { .. }) {
+            self.last_world_pose.filter(|p| p.map_revision > 0)
+        } else {
+            None
+        };
+        let last_slam_revision = start_world_pose.map_or(0, |p| p.map_revision);
         let active = ActiveStep {
             step_id,
             mv,
@@ -1525,6 +1603,9 @@ impl MotionSupervisor {
             last_yaw_rate_dps: 0.0,
             local_x_m: 0.0,
             local_y_m: 0.0,
+            start_world_pose,
+            last_slam_revision,
+            slam_corrections: 0,
             progress_cm: 0.0,
             cur_linear_mps: if waypoint_aligning {
                 0.0
@@ -2113,6 +2194,7 @@ impl MotionSupervisor {
             duration_ms: now_ms.saturating_sub(st.started_ms),
             travel_cm: (st.progress_cm * 100.0).round() / 100.0,
             gyro_deg: (st.integrated_yaw_deg * 100.0).round() / 100.0,
+            slam_corrections: st.slam_corrections,
             veto_detail: st.veto_detail.clone(),
             pre_scan_hex: st.pre_scan_hex.clone(),
             post_scan_hex: post_scan_hex.clone(),
@@ -2121,6 +2203,7 @@ impl MotionSupervisor {
             "move": completed.move_spec,
             "enabled": true,
             "stop_reason": reason.as_str(),
+            "slam_corrections": completed.slam_corrections,
             "veto_detail": completed.veto_detail,
             "settled_at_rest": settled_at_rest,
             "paused_service": "none",
@@ -3163,6 +3246,127 @@ mod tests {
         assert!(
             near.is_empty(),
             "conf=5 glint must be stripped from near_points: {near:?}"
+        );
+    }
+
+    #[test]
+    fn slam_closed_360_orbit_eliminates_carpet_slip_and_unwraps_full_rotation() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1500);
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        // Seed an arbitrary non-zero SLAM pose (heading 135° tests world->local rotation + 360° wrap).
+        let start_x = 0.45_f64;
+        let start_y = -0.25_f64;
+        let start_h = 135.0_f64;
+        let mut slam_rev = 10_u64;
+        sup.set_world_pose(Some(WorldPoseSample {
+            x_m: start_x,
+            y_m: start_y,
+            heading_deg: start_h,
+            map_revision: slam_rev,
+        }));
+
+        // 10-waypoint CW closed circle of ground radius R = 0.23 m centered at local (0, +0.23).
+        let r = 0.23_f64;
+        let mut wps = Vec::new();
+        for k in 1..=10 {
+            if k < 10 {
+                let th = (k as f64 / 10.0) * std::f64::consts::TAU;
+                wps.push((r * th.sin(), r * (1.0 - th.cos())));
+            } else {
+                wps.push((0.0, 0.0));
+            }
+        }
+        let _ = sup
+            .start_step(110, StepMove::Path { waypoints: wps })
+            .expect("SLAM-closed 360° CW orbit starts");
+
+        // Simulate 20% carpet wheel scrub: real ground displacement is 0.80 * wheel displacement,
+        // while 5 Hz LiDAR SLAM provides true ground pose corrections every 200 ms.
+        const CARPET_SLIP: f64 = 0.80;
+        let mut el = 0.0_f64;
+        let mut er = 0.0_f64;
+        let mut true_x = start_x;
+        let mut true_y = start_y;
+        let mut true_h = start_h;
+        let mut finished = None;
+        for step_i in 1..=520_u64 {
+            let t = 110 + step_i * 50;
+            let l_mps = sup.cmd_left_mps;
+            let r_mps = sup.cmd_right_mps;
+            let ds_enc = 0.5 * (l_mps + r_mps) * 0.05;
+            let omega_dps = ((l_mps - r_mps) / EFFECTIVE_ARC_TRACK_WIDTH_M).to_degrees();
+            let mid_h = (true_h + 0.5 * omega_dps * 0.05).to_radians();
+            true_x += (ds_enc * CARPET_SLIP) * mid_h.sin();
+            true_y += (ds_enc * CARPET_SLIP) * mid_h.cos();
+            true_h = (true_h + omega_dps * 0.05).rem_euclid(360.0);
+
+            // Inject a 5 Hz SLAM update (every 4 ticks = 200 ms); once inject a bogus 0.90 m outlier
+            // to verify the sanity gate ignores wild scan-match spikes.
+            if step_i.is_multiple_of(4) {
+                slam_rev += 1;
+                if step_i == 40 {
+                    sup.set_world_pose(Some(WorldPoseSample {
+                        x_m: true_x + 0.90,
+                        y_m: true_y,
+                        heading_deg: true_h,
+                        map_revision: slam_rev,
+                    }));
+                } else {
+                    sup.set_world_pose(Some(WorldPoseSample {
+                        x_m: true_x,
+                        y_m: true_y,
+                        heading_deg: true_h,
+                        map_revision: slam_rev,
+                    }));
+                }
+            }
+            if step_i.is_multiple_of(2) {
+                let _ = sup.observe_lidar(t, &clear);
+            }
+            el += (l_mps * 0.05 * 100.0) / CM_PER_TICK;
+            er += (r_mps * 0.05 * 100.0) / CM_PER_TICK;
+            let gz = (omega_dps * GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+            if let Some(done) = sup
+                .observe_telemetry(tel(
+                    t,
+                    11.80,
+                    l_mps,
+                    r_mps,
+                    el.round() as i64,
+                    er.round() as i64,
+                    gz,
+                ))
+                .completed_step
+            {
+                finished = Some(done);
+                break;
+            }
+            if let Some(done) = sup.tick(t).completed_step {
+                finished = Some(done);
+                break;
+            }
+        }
+
+        let done = finished.expect("SLAM-closed 360° orbit should complete");
+        assert_eq!(done.stop_reason, StopReason::TargetReached);
+        assert!(done.settled_at_rest);
+        assert!(
+            done.slam_corrections >= 20,
+            "expected >= 20 5 Hz SLAM fixes across full loop, got {}",
+            done.slam_corrections
+        );
+        assert!(
+            done.gyro_deg > 315.0,
+            "expected unwrapped full CW loop yaw > +315°, got {:.1}°",
+            done.gyro_deg
+        );
+        let closure_err_m = (true_x - start_x).hypot(true_y - start_y);
+        assert!(
+            closure_err_m <= 0.045,
+            "real ground pose should return within 4.5 cm of start despite 20% carpet scrub (err={closure_err_m:.3} m)"
         );
     }
 }

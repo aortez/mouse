@@ -26,7 +26,7 @@ use crate::host::HostMetricsTracker;
 use crate::log::{self, LogLevel, RateLimitedCounter};
 use crate::motion::{
     DEFAULT_DRIVE_LEASE_MS, DriveRequest, GimbalRequest, MotionSupervisor, StepMove, StopReason,
-    SupervisorOutputs, TelemetryInput,
+    SupervisorOutputs, TelemetryInput, WorldPoseSample,
 };
 #[cfg(unix)]
 use crate::motion::{ESP32_INIT_COMMANDS, ESP32_RESTORE_WATCHDOG_CMD, ESP32_ZERO_CMD};
@@ -272,6 +272,13 @@ impl HubState {
         let world = LiveWorldState::new(landmarks_path);
         let mut motion = MotionSupervisor::new(enable_motion);
         motion.set_virtual_obstacles(world.low_obstacle_body_points());
+        let p = world.pose();
+        motion.set_world_pose(Some(WorldPoseSample {
+            x_m: p.x_m,
+            y_m: p.y_m,
+            heading_deg: p.heading_deg,
+            map_revision: world.map_revision(),
+        }));
         Self {
             source,
             started_at,
@@ -407,6 +414,11 @@ impl HubState {
             self.queue_uart_line(line);
         }
         if let Some(step) = out.completed_step {
+            let slam_suffix = if step.slam_corrections > 0 {
+                format!(" slam_fixes={}", step.slam_corrections)
+            } else {
+                String::new()
+            };
             let detail_suffix = step
                 .veto_detail
                 .as_deref()
@@ -414,7 +426,7 @@ impl HubState {
             log::info(
                 "motion",
                 &format!(
-                    "step #{} {} done reason={} settled={} travel={:.2}cm gyro={:+.1}deg writes={} ({}ms){}",
+                    "step #{} {} done reason={} settled={} travel={:.2}cm gyro={:+.1}deg writes={} ({}ms){}{}",
                     step.step_id,
                     step.move_spec,
                     step.stop_reason.as_str(),
@@ -423,6 +435,7 @@ impl HubState {
                     step.gyro_deg,
                     step.drive_writes,
                     step.duration_ms,
+                    slam_suffix,
                     detail_suffix,
                 ),
             );
@@ -465,10 +478,21 @@ impl HubState {
         }
     }
 
-    fn observe_scan_raw(&mut self, seq: u64, mono_ms: u64, crc_errors: u64, raw: &[u8]) {
-        self.world.observe_lidar(mono_ms, raw);
+    fn sync_world_to_motion(&mut self) {
         self.motion
             .set_virtual_obstacles(self.world.low_obstacle_body_points());
+        let p = self.world.pose();
+        self.motion.set_world_pose(Some(WorldPoseSample {
+            x_m: p.x_m,
+            y_m: p.y_m,
+            heading_deg: p.heading_deg,
+            map_revision: self.world.map_revision(),
+        }));
+    }
+
+    fn observe_scan_raw(&mut self, seq: u64, mono_ms: u64, crc_errors: u64, raw: &[u8]) {
+        self.world.observe_lidar(mono_ms, raw);
+        self.sync_world_to_motion();
         let out = self.motion.observe_lidar(mono_ms, raw);
         self.apply_motion_outputs(mono_ms, out);
         self.scans_total += 1;
@@ -515,8 +539,7 @@ impl HubState {
             } => {
                 if let Some(raw) = hex_decode(raw_hex) {
                     self.world.observe_lidar(*mono_ms, &raw);
-                    self.motion
-                        .set_virtual_obstacles(self.world.low_obstacle_body_points());
+                    self.sync_world_to_motion();
                     let out = self.motion.observe_lidar(*mono_ms, &raw);
                     motion_out = Some((*mono_ms, out));
                 }
@@ -549,8 +572,7 @@ impl HubState {
                 self.world.observe_telemetry(
                     *mono_ms, *l_mps, *r_mps, *odl_cm, *odr_cm, *el_ticks, *er_ticks, *gz_raw,
                 );
-                self.motion
-                    .set_virtual_obstacles(self.world.low_obstacle_body_points());
+                self.sync_world_to_motion();
                 let out = self.motion.observe_telemetry(TelemetryInput {
                     mono_ms: *mono_ms,
                     v_volts: *v_volts,
@@ -2436,8 +2458,7 @@ fn handle_http_conn(
                 let (code, body) = match hub.lock() {
                     Ok(mut g) => {
                         g.world.reset_map(keep_landmarks);
-                        let pts = g.world.low_obstacle_body_points();
-                        g.motion.set_virtual_obstacles(pts);
+                        g.sync_world_to_motion();
                         log::info(
                             "world",
                             &format!("POST /map/reset (keep_landmarks={keep_landmarks})"),
