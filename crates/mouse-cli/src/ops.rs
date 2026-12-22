@@ -180,9 +180,9 @@ pub fn format_status_report(rover: &str, v: &Value) -> String {
 
     let host = &v["host"];
     if host.is_object() {
-        let cpu = host["cpu_usage_pct"].as_f64().unwrap_or(0.0);
-        let mem_used = host["mem_used_mib"].as_f64().unwrap_or(0.0);
-        let mem_tot = host["mem_total_mib"].as_f64().unwrap_or(0.0);
+        let cpu = host["cpu_usage_ratio"].as_f64().unwrap_or(0.0) * 100.0;
+        let mem_used = host["mem_used_bytes"].as_f64().unwrap_or(0.0) / (1024.0 * 1024.0);
+        let mem_tot = host["mem_total_bytes"].as_f64().unwrap_or(0.0) / (1024.0 * 1024.0);
         let temp = host["cpu_temp_c"]
             .as_f64()
             .map_or("n/a".to_owned(), |t| format!("{t:.1}C"));
