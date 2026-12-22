@@ -79,6 +79,10 @@ const WAYPOINT_PASS_RADIUS_M: f64 = 0.085;
 const WAYPOINT_DECEL_DIST_M: f64 = 0.14;
 const WAYPOINT_PIVOT_ENTER_DEG: f64 = 78.0;
 const WAYPOINT_PIVOT_EXIT_DEG: f64 = 48.0;
+/// When an obstacle directly ahead vetoes immediate forward rolling but the first waypoint
+/// departs off-axis (`>= 20°`), align in place first to within `8°` before rolling forward.
+const OBSTACLE_ALIGN_ENTER_DEG: f64 = 20.0;
+const OBSTACLE_ALIGN_EXIT_DEG: f64 = 8.0;
 const WAYPOINT_MAX_OMEGA_RPS: f64 = 1.35;
 const WAYPOINT_OMEGA_ACCEL_RPS2: f64 = 3.6;
 /// Blended multi-waypoint transition & adaptive polyline lookahead radii.
@@ -133,6 +137,26 @@ const SWEPT_SHOULDER_FRONT_M: f64 = ROVER_HALF_LENGTH_M + SWEPT_FORWARD_MARGIN_M
 const CURVED_ARC_LOOKAHEAD_S: f64 = 0.50;
 /// Minimum outer body clearance along a curved swept arc (covers rectangular corners + braking).
 const CURVED_ARC_MIN_MARGIN_M: f64 = 0.035;
+/// Proactive arc-length horizon (`m`) used by the arc-fan nudger so Mouse starts bending
+/// smoothly around protruding obstacles ~30 cm ahead instead of waiting for emergency Reflex.
+const ARC_NUDGE_HORIZON_M: f64 = 0.32;
+/// Swept-OBB margin below which reactive arc-fan curvature nudging engages proactively so Mouse
+/// bends smoothly around protruding corners/pylons instead of halting on a 2-3 cm squeeze.
+const ARC_NUDGE_COMFORT_MARGIN_M: f64 = 0.085;
+/// Saturating clearance cap rewarded in arc-fan scoring (centers Mouse in tight corridors).
+const ARC_NUDGE_REWARD_CAP_M: f64 = 0.11;
+/// Slew-rate limit for smooth curvature nudge changes (`rad/s^2`) when current arc stays feasible.
+const ARC_NUDGE_SLEW_RPS2: f64 = 4.5;
+/// Decay rate back toward zero nudge (`rad/s^2`) once the nominal arc is comfortably clear.
+const ARC_NUDGE_DECAY_RPS2: f64 = 3.5;
+/// Candidate angular-velocity offsets (`rad/s`) evaluated around nominal pure-pursuit omega,
+/// supplemented by a full absolute steering fan so opposite-sign escape arcs are always tested.
+const ARC_NUDGE_OFFSETS_RPS: [f64; 11] = [
+    0.0, 0.20, -0.20, 0.40, -0.40, 0.65, -0.65, 0.95, -0.95, 1.25, -1.25,
+];
+const ARC_NUDGE_ABS_OMEGAS_RPS: [f64; 11] = [
+    -1.35, -1.05, -0.75, -0.50, -0.30, 0.0, 0.30, 0.50, 0.75, 1.05, 1.35,
+];
 /// Angular-rate threshold above which curved-arc OBB clearance supersedes the straight corridor box.
 const CURVED_ARC_OMEGA_THRESHOLD_RPS: f64 = 0.25;
 /// Emergency front-bumper LiDAR floor enforced even while actively curving away from an outer wall.
@@ -626,12 +650,22 @@ fn curved_arc_margin_detail(
     scan_age_s: f64,
     min_corroborating: usize,
 ) -> Option<(f64, f32, f32)> {
+    let lookahead_s = (scan_age_s.max(0.0) + CURVED_ARC_LOOKAHEAD_S).clamp(0.25, 0.70);
+    let arc_len_m = (v_mps * lookahead_s + BRAKING_MARGIN_M).clamp(0.08, 0.22);
+    curved_arc_margin_horizon(near_points, v_mps, omega_rps, arc_len_m, min_corroborating)
+}
+
+fn curved_arc_margin_horizon(
+    near_points: &[(f32, f32)],
+    v_mps: f64,
+    omega_rps: f64,
+    arc_len_m: f64,
+    min_corroborating: usize,
+) -> Option<(f64, f32, f32)> {
     if v_mps <= 0.01 || near_points.is_empty() {
         return None;
     }
-    let lookahead_s = (scan_age_s.max(0.0) + CURVED_ARC_LOOKAHEAD_S).clamp(0.25, 0.70);
-    let arc_len_m = (v_mps * lookahead_s + BRAKING_MARGIN_M).clamp(0.08, 0.22);
-    const SAMPLES: usize = 6;
+    const SAMPLES: usize = 8;
     let mut stations = [(0.0_f64, 0.0_f64, 1.0_f64, 0.0_f64); SAMPLES];
     for (idx, slot) in stations.iter_mut().enumerate() {
         let s = arc_len_m * ((idx + 1) as f64 / SAMPLES as f64);
@@ -780,8 +814,14 @@ pub struct CompletedStep {
     pub gyro_deg: f64,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub slam_corrections: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub nudge_ticks: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub veto_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by_step_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by_move: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pre_scan_hex: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -934,6 +974,42 @@ impl YawRateController {
             (left, right)
         }
     }
+
+    /// Exact unslewed wheel speeds for a verified safety-avoidance arc `(v_mps, omega_target_rps)`,
+    /// bypassing differential slew and inner-wheel rolling floor when safety requires an immediate
+    /// steering jump.
+    fn compute_immediate(&mut self, v_mps: f64, omega_target_rps: f64) -> (f64, f64) {
+        let diff = (omega_target_rps * (EFFECTIVE_ARC_TRACK_WIDTH_M * 0.5))
+            .clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
+        self.integral_mps = 0.0;
+        self.prev_diff_mps = diff;
+        self.prev_omega_sign = if omega_target_rps.abs() < 0.02 {
+            0.0
+        } else {
+            omega_target_rps.signum()
+        };
+        let max_v = (MAX_WHEEL_MPS - diff.abs()).max(0.0);
+        let v_eff = v_mps.clamp(-max_v, max_v);
+        (
+            round_5mmps((v_eff + diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS)),
+            round_5mmps((v_eff - diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS)),
+        )
+    }
+}
+
+/// Realizable `(v_mps, omega_rps)` produced after clamping `(v_mps, omega_rps)` to `±MAX_WHEEL_MPS`
+/// and rounding each wheel speed to `5 mm/s`.
+fn realizable_arc_for_wheels(v_mps: f64, omega_rps: f64) -> (f64, f64) {
+    let diff =
+        (omega_rps * (EFFECTIVE_ARC_TRACK_WIDTH_M * 0.5)).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS);
+    let max_v = (MAX_WHEEL_MPS - diff.abs()).max(0.0);
+    let v_eff = v_mps.clamp(-max_v, max_v);
+    let left = round_5mmps((v_eff + diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS));
+    let right = round_5mmps((v_eff - diff).clamp(-MAX_WHEEL_MPS, MAX_WHEEL_MPS));
+    (
+        0.5 * (left + right),
+        (left - right) / EFFECTIVE_ARC_TRACK_WIDTH_M,
+    )
 }
 
 struct ActiveStep {
@@ -961,8 +1037,13 @@ struct ActiveStep {
     cur_pivot_mps: f64,
     cur_trim_mps: f64,
     cur_omega_rps: f64,
+    nudge_omega_rps: f64,
+    nudge_speed_cap_mps: Option<f64>,
+    nudge_ticks: usize,
+    last_nudge_trace_ms: Option<u64>,
     yaw_ctrl: YawRateController,
     waypoint_aligning: bool,
+    align_exit_deg: f64,
     path_idx: usize,
     drive_writes: usize,
     pre_scan_hex: Option<String>,
@@ -976,6 +1057,13 @@ struct LastLidarScan {
     clearance: LidarClearance,
     raw: Vec<u8>,
     near_points: Vec<(f32, f32)>,
+}
+
+struct ArcAvoidanceDecision {
+    nudge_omega_rps: f64,
+    speed_cap_mps: Option<f64>,
+    safe_target: Option<(f64, f64)>,
+    active_trace: Option<(f64, f64, f64)>,
 }
 
 enum StepPhase {
@@ -1061,6 +1149,14 @@ impl MotionSupervisor {
         matches!(self.mode, Mode::Idle)
     }
 
+    /// Annotate the most recently completed step as handed off to an automatic 1-shot replan step.
+    pub fn mark_last_step_replaced(&mut self, next_step_id: u64, next_move: &str) {
+        if let Some(step) = self.last_step.as_mut() {
+            step.replaced_by_step_id = Some(next_step_id);
+            step.replaced_by_move = Some(next_move.to_owned());
+        }
+    }
+
     /// True while a wheel drive lease or driving step phase is actively issuing wheel commands
     /// (false when idle or already settling at zero speed).
     pub fn is_actively_driving(&self) -> bool {
@@ -1120,6 +1216,25 @@ impl MotionSupervisor {
             st.local_y_m = slam_y;
             st.integrated_yaw_deg += yaw_err.clamp(-SLAM_MAX_YAW_STEP_DEG, SLAM_MAX_YAW_STEP_DEG);
             st.slam_corrections += 1;
+        }
+    }
+
+    fn combined_arc_margin_horizon(
+        &self,
+        near_points: &[(f32, f32)],
+        v_mps: f64,
+        omega_rps: f64,
+        arc_len_m: f64,
+    ) -> Option<(f64, &'static str, f32, f32)> {
+        let a = curved_arc_margin_horizon(near_points, v_mps, omega_rps, arc_len_m, 2)
+            .map(|(m, x, y)| (m, "lidar", x, y));
+        let b = curved_arc_margin_horizon(&self.virtual_obstacles, v_mps, omega_rps, arc_len_m, 1)
+            .map(|(m, x, y)| (m, "virtual", x, y));
+        match (a, b) {
+            (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
         }
     }
 
@@ -1190,13 +1305,17 @@ impl MotionSupervisor {
         let step_arc_check = match &self.mode {
             Mode::Step(st)
                 if matches!(st.phase, StepPhase::Driving)
-                    && (matches!(st.mv, StepMove::Forward { .. })
-                        || (matches!(
-                            st.mv,
-                            StepMove::Waypoint { .. } | StepMove::Path { .. }
-                        ) && !st.waypoint_aligning)) =>
+                    && matches!(st.mv, StepMove::Forward { .. }) =>
             {
-                Some((st.cur_linear_mps, st.cur_omega_rps))
+                Some((st.cur_linear_mps, st.cur_omega_rps, false, 0.0, 0.0))
+            }
+            Mode::Step(st)
+                if matches!(st.phase, StepPhase::Driving)
+                    && matches!(st.mv, StepMove::Waypoint { .. } | StepMove::Path { .. })
+                    && !st.waypoint_aligning =>
+            {
+                let (nom_v, nom_w) = nominal_curved_targets(st);
+                Some((st.cur_linear_mps, st.cur_omega_rps, true, nom_v, nom_w))
             }
             _ => None,
         };
@@ -1215,7 +1334,8 @@ impl MotionSupervisor {
             raw: rev_bytes.to_vec(),
             near_points,
         };
-        if let Some((v, w)) = step_arc_check
+        let mut pending_nudge: Option<(f64, Option<f64>)> = None;
+        if let Some((v, w, can_nudge, nom_v, nom_w)) = step_arc_check
             && let Err((_, msg)) = self.check_arc_clearance(
                 &scan_snapshot,
                 0.0,
@@ -1224,7 +1344,20 @@ impl MotionSupervisor {
                 STOP_CLEARANCE_M + BRAKING_MARGIN_M,
             )
         {
-            veto_step_detail = Some(msg);
+            if can_nudge
+                && let Some((best_v, best_w, _margin)) = self.find_best_arc_nudge(
+                    &scan_snapshot,
+                    0.0,
+                    nom_v,
+                    nom_w,
+                    w,
+                    STOP_CLEARANCE_M + BRAKING_MARGIN_M,
+                )
+            {
+                pending_nudge = Some((best_w - nom_w, (best_v < nom_v - 1e-3).then_some(best_v)));
+            } else {
+                veto_step_detail = Some(msg);
+            }
         }
         if let Some((cv, cw, tv, tw)) = drive_arc_check {
             let cur_err = self
@@ -1250,6 +1383,10 @@ impl MotionSupervisor {
             }
         }
         if let Mode::Step(st) = &mut self.mode {
+            if let Some((nudge_w, speed_cap)) = pending_nudge {
+                st.nudge_omega_rps = nudge_w;
+                st.nudge_speed_cap_mps = speed_cap;
+            }
             st.trace_events.push(json!({
                 "us": now_ms * 1000,
                 "kind": "lidar",
@@ -1448,6 +1585,7 @@ impl MotionSupervisor {
                                         waypoints,
                                         st.local_x_m,
                                         st.local_y_m,
+                                        st.nudge_ticks > 0,
                                         &mut st.path_idx,
                                     );
                                     if st.path_idx + 1 >= waypoints.len()
@@ -1546,6 +1684,17 @@ impl MotionSupervisor {
             return Err((409, "rover is not stationary".to_owned()));
         }
 
+        let init_bearing_deg = match &mv {
+            StepMove::Waypoint { dx_m, dy_m } => dy_m.atan2(*dx_m).to_degrees().abs(),
+            StepMove::Path { waypoints } => waypoints
+                .first()
+                .map_or(0.0, |&(dx_m, dy_m)| dy_m.atan2(dx_m).to_degrees().abs()),
+            _ => 0.0,
+        };
+        let mut waypoint_aligning = init_bearing_deg > WAYPOINT_PIVOT_ENTER_DEG;
+        let mut align_exit_deg = WAYPOINT_PIVOT_EXIT_DEG;
+        let mut init_nudge_omega = 0.0;
+        let mut init_speed_cap: Option<f64> = None;
         let pre_scan_hex = match &self.last_lidar {
             Some(scan) => {
                 if mv.requires_forward_clearance() {
@@ -1553,6 +1702,10 @@ impl MotionSupervisor {
                     if age_ms > MAX_LIDAR_AGE_MS {
                         self.last_stop_reason = Some(StopReason::StaleLidar);
                         return Err((503, "LiDAR scan is stale".to_owned()));
+                    }
+                    if !scan.clearance.forward_coverage_ok {
+                        self.last_stop_reason = Some(StopReason::ObstacleVeto);
+                        return Err((409, "forward LiDAR coverage incomplete".to_owned()));
                     }
                     let age_s = age_ms as f64 / 1000.0;
                     let (init_v, init_omega) = mv
@@ -1565,8 +1718,33 @@ impl MotionSupervisor {
                         init_omega,
                         MIN_FORWARD_CLEARANCE_M,
                     ) {
-                        self.last_stop_reason = Some(reason);
-                        return Err((409, msg));
+                        let can_nudge =
+                            matches!(mv, StepMove::Waypoint { .. } | StepMove::Path { .. });
+                        if can_nudge
+                            && let Some((cand_v, cand_omega, _margin)) = self.find_best_arc_nudge(
+                                scan,
+                                age_s,
+                                init_v,
+                                init_omega,
+                                init_omega,
+                                MIN_FORWARD_CLEARANCE_M,
+                            )
+                        {
+                            init_nudge_omega = cand_omega - init_omega;
+                            init_speed_cap = (cand_v < init_v - 1e-3).then_some(cand_v);
+                        } else if can_nudge
+                            && scan.clearance.forward_coverage_ok
+                            && init_bearing_deg >= OBSTACLE_ALIGN_ENTER_DEG
+                        {
+                            // A confirmed geometric obstruction right ahead blocks rolling out
+                            // immediately; pivot in place toward the planned off-axis departure
+                            // bearing first, then re-verify full Reflex clearance before rolling.
+                            waypoint_aligning = true;
+                            align_exit_deg = OBSTACLE_ALIGN_EXIT_DEG;
+                        } else {
+                            self.last_stop_reason = Some(reason);
+                            return Err((409, msg));
+                        }
                     }
                 }
                 Some(hex_encode(&scan.raw))
@@ -1604,15 +1782,6 @@ impl MotionSupervisor {
             tel.gz_raw as f64
         };
         let start_pos = tel.wheel_pos_cm();
-        let waypoint_aligning = match &mv {
-            StepMove::Waypoint { dx_m, dy_m } => {
-                dy_m.atan2(*dx_m).to_degrees().abs() > WAYPOINT_PIVOT_ENTER_DEG
-            }
-            StepMove::Path { waypoints } => waypoints.first().is_some_and(|&(dx_m, dy_m)| {
-                dy_m.atan2(dx_m).to_degrees().abs() > WAYPOINT_PIVOT_ENTER_DEG
-            }),
-            _ => false,
-        };
         let init_imu = parse_imu_meta(tel.raw_line.as_deref());
         let start_world_pose = if matches!(mv, StepMove::Waypoint { .. } | StepMove::Path { .. }) {
             self.last_world_pose.filter(|p| p.map_revision > 0)
@@ -1648,9 +1817,14 @@ impl MotionSupervisor {
             },
             cur_pivot_mps: STEP_PIVOT_LAUNCH_MPS,
             cur_trim_mps: 0.0,
-            cur_omega_rps: 0.0,
+            cur_omega_rps: init_nudge_omega,
+            nudge_omega_rps: init_nudge_omega,
+            nudge_speed_cap_mps: init_speed_cap,
+            nudge_ticks: usize::from(init_nudge_omega.abs() >= 0.03),
+            last_nudge_trace_ms: None,
             yaw_ctrl: YawRateController::default(),
             waypoint_aligning,
+            align_exit_deg,
             path_idx: 0,
             drive_writes: 0,
             pre_scan_hex,
@@ -2016,6 +2190,12 @@ impl MotionSupervisor {
         enum TickPreAction {
             Return,
             Continue,
+            ContinueWithNudge {
+                nudge_omega_rps: f64,
+                speed_cap_mps: Option<f64>,
+                safe_target: Option<(f64, f64)>,
+                active_trace: Option<(f64, f64, f64)>,
+            },
             HaltDrive(StopReason),
             BeginSettle(StopReason, Option<String>),
             FinishStep(bool),
@@ -2055,10 +2235,7 @@ impl MotionSupervisor {
                         TickPreAction::BeginSettle(StopReason::StaleTelemetry, None)
                     } else if now_ms.saturating_sub(st.started_ms) >= st.mv.duration_cap_ms() {
                         TickPreAction::BeginSettle(StopReason::DurationLimit, None)
-                    } else if matches!(st.mv, StepMove::Forward { .. })
-                        || (matches!(st.mv, StepMove::Waypoint { .. } | StepMove::Path { .. })
-                            && !st.waypoint_aligning)
-                    {
+                    } else if matches!(st.mv, StepMove::Forward { .. }) {
                         if let Some((reason, msg)) = self.check_lidar_for_arc_detail(
                             now_ms,
                             st.cur_linear_mps,
@@ -2067,6 +2244,33 @@ impl MotionSupervisor {
                             TickPreAction::BeginSettle(reason, Some(msg))
                         } else {
                             TickPreAction::Continue
+                        }
+                    } else if matches!(st.mv, StepMove::Waypoint { .. } | StepMove::Path { .. })
+                        && (!st.waypoint_aligning
+                            || curved_step_align_err_deg(st)
+                                .is_some_and(|err| err.abs() <= st.align_exit_deg))
+                    {
+                        let dt_s = st
+                            .last_cmd_ms
+                            .map_or(CMD_PERIOD_MS as f64 / 1000.0, |prev| {
+                                (now_ms.saturating_sub(prev) as f64 / 1000.0).clamp(0.01, 0.15)
+                            });
+                        let (nom_v, nom_omega) = nominal_curved_targets(st);
+                        match self.evaluate_curved_step_avoidance(
+                            now_ms,
+                            nom_v,
+                            nom_omega,
+                            st.cur_omega_rps,
+                            st.nudge_omega_rps,
+                            dt_s,
+                        ) {
+                            Ok(decision) => TickPreAction::ContinueWithNudge {
+                                nudge_omega_rps: decision.nudge_omega_rps,
+                                speed_cap_mps: decision.speed_cap_mps,
+                                safe_target: decision.safe_target,
+                                active_trace: decision.active_trace,
+                            },
+                            Err((reason, msg)) => TickPreAction::BeginSettle(reason, Some(msg)),
                         }
                     } else {
                         TickPreAction::Continue
@@ -2090,6 +2294,7 @@ impl MotionSupervisor {
             },
         };
 
+        let mut verified_safe_target: Option<(f64, f64)> = None;
         match pre {
             TickPreAction::Return => return out,
             TickPreAction::HaltDrive(reason) => {
@@ -2121,9 +2326,52 @@ impl MotionSupervisor {
                 return out;
             }
             TickPreAction::Continue => {}
+            TickPreAction::ContinueWithNudge {
+                nudge_omega_rps,
+                speed_cap_mps,
+                safe_target,
+                active_trace,
+            } => {
+                verified_safe_target = safe_target;
+                if let Mode::Step(st_mut) = &mut self.mode {
+                    st_mut.nudge_omega_rps = nudge_omega_rps;
+                    st_mut.nudge_speed_cap_mps = speed_cap_mps;
+                    if let Some((nom_w, applied_v, margin_m)) = active_trace
+                        && (nudge_omega_rps.abs() >= 0.03 || speed_cap_mps.is_some())
+                    {
+                        let due_cmd = st_mut
+                            .last_cmd_ms
+                            .is_none_or(|prev| now_ms.saturating_sub(prev) >= CMD_PERIOD_MS);
+                        if due_cmd {
+                            st_mut.nudge_ticks += 1;
+                        }
+                        let should_trace = st_mut
+                            .last_nudge_trace_ms
+                            .is_none_or(|prev| now_ms.saturating_sub(prev) >= 200);
+                        if should_trace {
+                            st_mut.last_nudge_trace_ms = Some(now_ms);
+                            st_mut.trace_events.push(json!({
+                                "us": now_ms * 1000,
+                                "kind": "nudge",
+                                "raw": format!(
+                                    "nom_w={nom_w:+.2} nudge_w={nudge_omega_rps:+.2} v={applied_v:.2} margin={margin_m:.3}"
+                                ),
+                            }));
+                        }
+                    }
+                }
+            }
         }
 
-        // Emit next 20 Hz wheel velocity command with smooth S-curve acceleration limiting.
+        // Emit next 20 Hz wheel velocity command with smooth S-curve acceleration limiting,
+        // then re-verify the ACTUAL final wheel command against Reflex clearance before TX.
+        enum PostCmdVeto {
+            None,
+            HaltDrive(StopReason),
+            BeginSettle(StopReason, String),
+        }
+        let mut post_veto = PostCmdVeto::None;
+
         match &mut self.mode {
             Mode::Drive(drv) => {
                 let due = drv
@@ -2150,19 +2398,38 @@ impl MotionSupervisor {
                     omega_goal,
                     MAX_DRIVE_OMEGA_ACCEL_RPS2 * dt_s,
                 );
-                drv.last_cmd_ms = Some(now_ms);
-                // Pi-local closed-loop yaw-rate PI controller: tracks requested omega_rps even
-                // under heavy carpet scrub or inner-wheel drag.
                 let (left, right) = drv.yaw_ctrl.compute(
                     drv.cur_v_mps,
                     drv.cur_omega_rps,
                     self.last_yaw_rate_rps,
                     dt_s,
                 );
-                self.cmd_left_mps = round_5mmps(left);
-                self.cmd_right_mps = round_5mmps(right);
-                out.uart_lines
-                    .push(format_drive_cmd(self.cmd_left_mps, self.cmd_right_mps));
+                let left = round_5mmps(left);
+                let right = round_5mmps(right);
+                let cur_v = drv.cur_v_mps;
+                let cur_w = drv.cur_omega_rps;
+                let check_res = if cur_v > 0.0 || 0.5 * (left + right) > 1e-4 {
+                    check_final_wheel_cmd_clearance(
+                        self.last_lidar.as_ref(),
+                        &self.virtual_obstacles,
+                        now_ms,
+                        cur_v.max(0.0),
+                        cur_w,
+                        left,
+                        right,
+                    )
+                } else {
+                    Ok(())
+                };
+                if let Err((reason, _)) = check_res {
+                    post_veto = PostCmdVeto::HaltDrive(reason);
+                } else {
+                    drv.last_cmd_ms = Some(now_ms);
+                    self.cmd_left_mps = left;
+                    self.cmd_right_mps = right;
+                    out.uart_lines
+                        .push(format_drive_cmd(self.cmd_left_mps, self.cmd_right_mps));
+                }
             }
             Mode::Step(st) => {
                 let due = st
@@ -2176,23 +2443,269 @@ impl MotionSupervisor {
                     .map_or(CMD_PERIOD_MS as f64 / 1000.0, |prev| {
                         (now_ms.saturating_sub(prev) as f64 / 1000.0).clamp(0.01, 0.15)
                     });
-                let (left, right) = compute_step_speeds(st, dt_s);
-                st.last_cmd_ms = Some(now_ms);
-                st.drive_writes += 1;
-                self.cmd_left_mps = left;
-                self.cmd_right_mps = right;
-                let cmd = format_drive_cmd(left, right);
-                st.trace_events.push(json!({
-                    "us": now_ms * 1000,
-                    "kind": "tx",
-                    "raw": cmd,
-                }));
-                out.uart_lines.push(cmd);
+                let (mut left, mut right) = compute_step_speeds(st, dt_s);
+                let needs_final_check = match &st.mv {
+                    StepMove::Forward { .. } => true,
+                    StepMove::Waypoint { .. } | StepMove::Path { .. } => !st.waypoint_aligning,
+                    StepMove::Pivot { .. } => false,
+                };
+                if needs_final_check {
+                    let check_v = st.cur_linear_mps.max(0.0);
+                    let check_w = if matches!(st.mv, StepMove::Forward { .. }) {
+                        0.0
+                    } else {
+                        st.cur_omega_rps
+                    };
+                    if let Err((reason, msg)) = check_final_wheel_cmd_clearance(
+                        self.last_lidar.as_ref(),
+                        &self.virtual_obstacles,
+                        now_ms,
+                        check_v,
+                        check_w,
+                        left,
+                        right,
+                    ) {
+                        // Safety overrides steering/acceleration slew: if we have a verified safe
+                        // avoidance arc, snap directly to its exact realizable wheel speeds and
+                        // recheck before deciding whether to transmit or veto.
+                        let mut rescued = false;
+                        if matches!(st.mv, StepMove::Waypoint { .. } | StepMove::Path { .. })
+                            && let Some((safe_v, safe_w)) = verified_safe_target
+                        {
+                            let (imm_l, imm_r) = st.yaw_ctrl.compute_immediate(safe_v, safe_w);
+                            let (imm_v, imm_w) = (
+                                0.5 * (imm_l + imm_r),
+                                (imm_l - imm_r) / EFFECTIVE_ARC_TRACK_WIDTH_M,
+                            );
+                            if check_final_wheel_cmd_clearance(
+                                self.last_lidar.as_ref(),
+                                &self.virtual_obstacles,
+                                now_ms,
+                                imm_v.max(0.0),
+                                imm_w,
+                                imm_l,
+                                imm_r,
+                            )
+                            .is_ok()
+                            {
+                                st.cur_linear_mps = imm_v.max(0.0);
+                                st.cur_omega_rps = imm_w;
+                                left = imm_l;
+                                right = imm_r;
+                                rescued = true;
+                            }
+                        }
+                        if !rescued {
+                            post_veto = PostCmdVeto::BeginSettle(reason, msg);
+                        }
+                    }
+                }
+                if matches!(post_veto, PostCmdVeto::None) {
+                    st.last_cmd_ms = Some(now_ms);
+                    st.drive_writes += 1;
+                    self.cmd_left_mps = left;
+                    self.cmd_right_mps = right;
+                    let cmd = format_drive_cmd(left, right);
+                    st.trace_events.push(json!({
+                        "us": now_ms * 1000,
+                        "kind": "tx",
+                        "raw": cmd,
+                    }));
+                    out.uart_lines.push(cmd);
+                }
             }
             Mode::Idle => {}
         }
 
+        match post_veto {
+            PostCmdVeto::None => {}
+            PostCmdVeto::HaltDrive(reason) => self.halt_drive(reason, &mut out),
+            PostCmdVeto::BeginSettle(reason, msg) => {
+                self.begin_step_settle_with_detail(now_ms, reason, Some(msg), &mut out);
+            }
+        }
+
         out
+    }
+
+    /// Search a compact arc-fan around `(nom_v, nom_omega)` for a collision-free steering curve
+    /// that maintains >= `CURVED_ARC_MIN_MARGIN_M` clearance against both real LiDAR hits and
+    /// pinned virtual `low_obstacle` keep-out points.
+    fn find_best_arc_nudge(
+        &self,
+        scan: &LastLidarScan,
+        age_s: f64,
+        nom_v: f64,
+        nom_omega: f64,
+        prev_applied_omega: f64,
+        min_fwd_m: f64,
+    ) -> Option<(f64, f64, f64)> {
+        if !scan.clearance.forward_coverage_ok {
+            return None;
+        }
+        let speed_levels: [f64; 2] = [nom_v, WAYPOINT_MIN_MPS];
+        let mut best: Option<(f64, f64, f64, f64)> = None; // (score, v, omega, margin)
+
+        for (si, &cand_v) in speed_levels.iter().enumerate() {
+            if si == 1 && (cand_v - nom_v).abs() < 0.01 {
+                continue;
+            }
+            let candidates = ARC_NUDGE_OFFSETS_RPS
+                .iter()
+                .map(|&off| {
+                    (nom_omega + off).clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS)
+                })
+                .chain(ARC_NUDGE_ABS_OMEGAS_RPS.iter().copied());
+            for cand_omega in candidates {
+                let (v_real, omega_real) = realizable_arc_for_wheels(cand_v, cand_omega);
+                if v_real <= 1e-4
+                    || self
+                        .check_arc_clearance(scan, age_s, cand_v, cand_omega, min_fwd_m)
+                        .is_err()
+                    || self
+                        .check_arc_clearance(scan, age_s, v_real, omega_real, min_fwd_m)
+                        .is_err()
+                {
+                    continue;
+                }
+                let look_margin = self
+                    .combined_arc_margin_horizon(
+                        &scan.near_points,
+                        v_real,
+                        omega_real,
+                        ARC_NUDGE_HORIZON_M,
+                    )
+                    .map_or(ARC_NUDGE_REWARD_CAP_M, |(m, ..)| m);
+                let reflex_margin = self
+                    .combined_arc_margin_detail(&scan.near_points, v_real, omega_real, age_s)
+                    .map_or(ARC_NUDGE_REWARD_CAP_M, |(m, ..)| m);
+                let effective_margin = look_margin.min(reflex_margin);
+                let clearance_score = effective_margin.min(ARC_NUDGE_REWARD_CAP_M) * 35.0;
+                let horizon_penalty = if look_margin < CURVED_ARC_MIN_MARGIN_M {
+                    12.0
+                } else {
+                    0.0
+                };
+                let dev_penalty = 0.8 * (omega_real - nom_omega).abs();
+                let smooth_penalty = 0.4 * (omega_real - prev_applied_omega).abs();
+                let slow_penalty = 0.5 * (nom_v - v_real).max(0.0);
+                let score =
+                    clearance_score - horizon_penalty - dev_penalty - smooth_penalty - slow_penalty;
+                if best.is_none_or(|(bs, ..)| score > bs) {
+                    best = Some((score, v_real, omega_real, effective_margin));
+                }
+            }
+        }
+        best.map(|(_, v, omega, margin)| (v, omega, margin))
+    }
+
+    /// Evaluate reactive curvature nudging for an active `Waypoint` / `Path` step.
+    ///
+    /// On open floor (`margin >= ARC_NUDGE_COMFORT_MARGIN_M` across the proactive horizon),
+    /// returns zero nudge with zero deviation from pure-pursuit tracking. When an obstacle
+    /// encroaches, smoothly steers onto the best feasible arc in the fan; if no feasible arc
+    /// exists, returns `ObstacleVeto`.
+    fn evaluate_curved_step_avoidance(
+        &self,
+        now_ms: u64,
+        nom_v: f64,
+        nom_omega: f64,
+        cur_omega_rps: f64,
+        prev_nudge_rps: f64,
+        dt_s: f64,
+    ) -> Result<ArcAvoidanceDecision, (StopReason, String)> {
+        let Some(scan) = &self.last_lidar else {
+            return Err((StopReason::StaleLidar, "no LiDAR scan yet".to_owned()));
+        };
+        let age_ms = now_ms.saturating_sub(scan.mono_ms);
+        if age_ms > MAX_LIDAR_AGE_MS {
+            return Err((
+                StopReason::StaleLidar,
+                format!("LiDAR scan stale ({age_ms} ms > {MAX_LIDAR_AGE_MS} ms)"),
+            ));
+        }
+        let age_s = age_ms as f64 / 1000.0;
+        let min_fwd = STOP_CLEARANCE_M + BRAKING_MARGIN_M;
+
+        let nom_check = self.check_arc_clearance(scan, age_s, nom_v, nom_omega, min_fwd);
+        let nom_margin = self.combined_arc_margin_horizon(
+            &scan.near_points,
+            nom_v,
+            nom_omega,
+            ARC_NUDGE_HORIZON_M,
+        );
+        let nom_comfortable =
+            nom_check.is_ok() && nom_margin.is_none_or(|(m, ..)| m >= ARC_NUDGE_COMFORT_MARGIN_M);
+
+        if nom_comfortable {
+            if prev_nudge_rps.abs() < 1e-4 {
+                return Ok(ArcAvoidanceDecision {
+                    nudge_omega_rps: 0.0,
+                    speed_cap_mps: None,
+                    safe_target: Some((nom_v, nom_omega)),
+                    active_trace: None,
+                });
+            }
+            let decayed = ramp_toward(prev_nudge_rps, 0.0, ARC_NUDGE_DECAY_RPS2 * dt_s);
+            let decayed_omega =
+                (nom_omega + decayed).clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
+            if self
+                .check_arc_clearance(scan, age_s, nom_v, decayed_omega, min_fwd)
+                .is_ok()
+            {
+                return Ok(ArcAvoidanceDecision {
+                    nudge_omega_rps: decayed,
+                    speed_cap_mps: None,
+                    safe_target: Some((nom_v, decayed_omega)),
+                    active_trace: None,
+                });
+            }
+        }
+
+        if let Some((best_v, best_omega, best_margin)) =
+            self.find_best_arc_nudge(scan, age_s, nom_v, nom_omega, cur_omega_rps, min_fwd)
+        {
+            let desired_nudge = best_omega - nom_omega;
+            let slewed_nudge =
+                ramp_toward(prev_nudge_rps, desired_nudge, ARC_NUDGE_SLEW_RPS2 * dt_s);
+            let slewed_omega =
+                (nom_omega + slewed_nudge).clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
+            let (slewed_v_real, slewed_w_real) = realizable_arc_for_wheels(best_v, slewed_omega);
+            let (applied_nudge, safe_omega) = if slewed_v_real > 1e-4
+                && self
+                    .check_arc_clearance(scan, age_s, best_v, slewed_omega, min_fwd)
+                    .is_ok()
+                && self
+                    .check_arc_clearance(scan, age_s, slewed_v_real, slewed_w_real, min_fwd)
+                    .is_ok()
+            {
+                (slewed_nudge, slewed_omega)
+            } else {
+                // Safety overrides slew: jump directly to the feasible avoidance arc.
+                (desired_nudge, best_omega)
+            };
+            let speed_cap = (best_v < nom_v - 1e-3).then_some(best_v);
+            let trace = (applied_nudge.abs() >= 0.03 || speed_cap.is_some()).then_some((
+                nom_omega,
+                best_v,
+                best_margin,
+            ));
+            return Ok(ArcAvoidanceDecision {
+                nudge_omega_rps: applied_nudge,
+                speed_cap_mps: speed_cap,
+                safe_target: Some((best_v, safe_omega)),
+                active_trace: trace,
+            });
+        }
+
+        // No feasible arc in the fan: fail safe immediately with exact nominal obstacle detail.
+        match nom_check {
+            Err(err) => Err(err),
+            Ok(()) => Err((
+                StopReason::ObstacleVeto,
+                "no feasible avoidance arc in fan".to_owned(),
+            )),
+        }
     }
 
     fn check_arc_clearance(
@@ -2203,53 +2716,14 @@ impl MotionSupervisor {
         omega_rps: f64,
         min_fwd_m: f64,
     ) -> Result<(), (StopReason, String)> {
-        if !scan.clearance.forward_coverage_ok {
-            return Err((
-                StopReason::ObstacleVeto,
-                "forward LiDAR coverage incomplete".to_owned(),
-            ));
-        }
-        let traveled = speed_mps.max(0.0) * age_s;
-        if omega_rps.abs() < CURVED_ARC_OMEGA_THRESHOLD_RPS {
-            if scan.clearance.reflex_veto
-                || scan
-                    .clearance
-                    .forward_clearance_m
-                    .is_none_or(|c| c - traveled < min_fwd_m)
-            {
-                return Err((
-                    StopReason::ObstacleVeto,
-                    format!(
-                        "forward obstacle veto (clearance={:?} m)",
-                        scan.clearance.forward_clearance_m
-                    ),
-                ));
-            }
-        } else if scan
-            .clearance
-            .forward_clearance_m
-            .is_none_or(|c| c - traveled < CURVED_EMERGENCY_FRONT_M)
-        {
-            return Err((
-                StopReason::ObstacleVeto,
-                format!(
-                    "emergency front obstacle veto while curving (clearance={:?} m)",
-                    scan.clearance.forward_clearance_m
-                ),
-            ));
-        }
-        if let Some((margin, source, ox, oy)) =
-            self.combined_arc_margin_detail(&scan.near_points, speed_mps, omega_rps, age_s)
-            && margin < CURVED_ARC_MIN_MARGIN_M
-        {
-            return Err((
-                StopReason::ObstacleVeto,
-                format!(
-                    "curved arc obstacle veto ({source} margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m at R={ox:+.3},F={oy:+.3} v={speed_mps:.2} w={omega_rps:+.2})"
-                ),
-            ));
-        }
-        Ok(())
+        check_arc_clearance_for(
+            scan,
+            &self.virtual_obstacles,
+            age_s,
+            speed_mps,
+            omega_rps,
+            min_fwd_m,
+        )
     }
 
     fn check_lidar_for_arc_detail(
@@ -2349,7 +2823,10 @@ impl MotionSupervisor {
             travel_cm: (st.progress_cm * 100.0).round() / 100.0,
             gyro_deg: (st.integrated_yaw_deg * 100.0).round() / 100.0,
             slam_corrections: st.slam_corrections,
+            nudge_ticks: st.nudge_ticks,
             veto_detail: st.veto_detail.clone(),
+            replaced_by_step_id: None,
+            replaced_by_move: None,
             pre_scan_hex: st.pre_scan_hex.clone(),
             post_scan_hex: post_scan_hex.clone(),
         };
@@ -2358,6 +2835,7 @@ impl MotionSupervisor {
             "enabled": true,
             "stop_reason": reason.as_str(),
             "slam_corrections": completed.slam_corrections,
+            "nudge_ticks": completed.nudge_ticks,
             "veto_detail": completed.veto_detail,
             "settled_at_rest": settled_at_rest,
             "paused_service": "none",
@@ -2369,6 +2847,120 @@ impl MotionSupervisor {
         self.last_step = Some(completed.clone());
         out.completed_step = Some(completed);
     }
+}
+
+fn combined_arc_margin_detail_for(
+    near_points: &[(f32, f32)],
+    virtual_obstacles: &[(f32, f32)],
+    v_mps: f64,
+    omega_rps: f64,
+    age_s: f64,
+) -> Option<(f64, &'static str, f32, f32)> {
+    let a = curved_arc_margin_detail(near_points, v_mps, omega_rps, age_s, 2)
+        .map(|(m, x, y)| (m, "lidar", x, y));
+    let b = curved_arc_margin_detail(virtual_obstacles, v_mps, omega_rps, age_s, 1)
+        .map(|(m, x, y)| (m, "virtual", x, y));
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn check_arc_clearance_for(
+    scan: &LastLidarScan,
+    virtual_obstacles: &[(f32, f32)],
+    age_s: f64,
+    speed_mps: f64,
+    omega_rps: f64,
+    min_fwd_m: f64,
+) -> Result<(), (StopReason, String)> {
+    if !scan.clearance.forward_coverage_ok {
+        return Err((
+            StopReason::ObstacleVeto,
+            "forward LiDAR coverage incomplete".to_owned(),
+        ));
+    }
+    let traveled = speed_mps.max(0.0) * age_s;
+    if omega_rps.abs() < CURVED_ARC_OMEGA_THRESHOLD_RPS {
+        if scan.clearance.reflex_veto
+            || scan
+                .clearance
+                .forward_clearance_m
+                .is_none_or(|c| c - traveled < min_fwd_m)
+        {
+            return Err((
+                StopReason::ObstacleVeto,
+                format!(
+                    "forward obstacle veto (clearance={:?} m)",
+                    scan.clearance.forward_clearance_m
+                ),
+            ));
+        }
+    } else if scan
+        .clearance
+        .forward_clearance_m
+        .is_none_or(|c| c - traveled < CURVED_EMERGENCY_FRONT_M)
+    {
+        return Err((
+            StopReason::ObstacleVeto,
+            format!(
+                "emergency front obstacle veto while curving (clearance={:?} m)",
+                scan.clearance.forward_clearance_m
+            ),
+        ));
+    }
+    if let Some((margin, source, ox, oy)) = combined_arc_margin_detail_for(
+        &scan.near_points,
+        virtual_obstacles,
+        speed_mps,
+        omega_rps,
+        age_s,
+    ) && margin < CURVED_ARC_MIN_MARGIN_M
+    {
+        return Err((
+            StopReason::ObstacleVeto,
+            format!(
+                "curved arc obstacle veto ({source} margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m at R={ox:+.3},F={oy:+.3} v={speed_mps:.2} w={omega_rps:+.2})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Final pre-transmission safety gate: verifies BOTH the post-slew `(v_cmd, omega_cmd)` AND the
+/// exact kinematic `(v_kin, omega_kin)` implied by the final rounded wheel speeds `(left, right)`.
+fn check_final_wheel_cmd_clearance(
+    last_lidar: Option<&LastLidarScan>,
+    virtual_obstacles: &[(f32, f32)],
+    now_ms: u64,
+    v_cmd: f64,
+    omega_cmd: f64,
+    left: f64,
+    right: f64,
+) -> Result<(), (StopReason, String)> {
+    let Some(scan) = last_lidar else {
+        return Err((StopReason::StaleLidar, "no LiDAR scan yet".to_owned()));
+    };
+    let age_ms = now_ms.saturating_sub(scan.mono_ms);
+    if age_ms > MAX_LIDAR_AGE_MS {
+        return Err((
+            StopReason::StaleLidar,
+            format!("LiDAR scan stale ({age_ms} ms > {MAX_LIDAR_AGE_MS} ms)"),
+        ));
+    }
+    let age_s = age_ms as f64 / 1000.0;
+    let min_fwd = STOP_CLEARANCE_M + BRAKING_MARGIN_M;
+    if v_cmd > 0.0 {
+        check_arc_clearance_for(scan, virtual_obstacles, age_s, v_cmd, omega_cmd, min_fwd)?;
+    }
+    let v_kin = 0.5 * (left + right);
+    let omega_kin = (left - right) / EFFECTIVE_ARC_TRACK_WIDTH_M;
+    if v_kin > 1e-4 {
+        check_arc_clearance_for(scan, virtual_obstacles, age_s, v_kin, omega_kin, min_fwd)?;
+    }
+    Ok(())
 }
 
 fn wrap_deg(mut deg: f64) -> f64 {
@@ -2385,8 +2977,10 @@ fn advance_blended_path_index(
     waypoints: &[(f64, f64)],
     local_x_m: f64,
     local_y_m: f64,
+    allow_nudge_bypass: bool,
     path_idx: &mut usize,
 ) {
+    let max_pass_lat_m = if allow_nudge_bypass { 0.28 } else { 0.12 };
     while *path_idx + 1 < waypoints.len() {
         let wp = waypoints[*path_idx];
         let prev = if *path_idx == 0 {
@@ -2399,7 +2993,7 @@ fn advance_blended_path_index(
         let seg_y = wp.1 - prev.1;
         let seg_len = seg_x.hypot(seg_y).max(1e-4);
         let along = ((local_x_m - wp.0) * seg_x + (local_y_m - wp.1) * seg_y) / seg_len;
-        let passed = along >= -0.01 && dist_wp <= 0.12;
+        let passed = along >= -0.01 && dist_wp <= max_pass_lat_m;
         if dist_wp <= PATH_BLEND_RADIUS_M || passed {
             *path_idx += 1;
         } else {
@@ -2533,8 +3127,9 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
 
             // Hysteresis between in-place alignment (for targets behind Mouse) and rolling arc.
             if st.waypoint_aligning {
-                if err_deg.abs() <= WAYPOINT_PIVOT_EXIT_DEG {
+                if err_deg.abs() <= st.align_exit_deg {
                     st.waypoint_aligning = false;
+                    st.align_exit_deg = WAYPOINT_PIVOT_EXIT_DEG;
                 }
             } else if err_deg.abs() > WAYPOINT_PIVOT_ENTER_DEG && rem_m > WAYPOINT_PASS_RADIUS_M {
                 st.waypoint_aligning = true;
@@ -2557,7 +3152,10 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
                 let align = err_deg.to_radians().cos().clamp(0.30, 1.0);
                 let target_v =
                     (WAYPOINT_MIN_MPS + (WAYPOINT_CRUISE_MPS - WAYPOINT_MIN_MPS) * decel) * align;
-                let target_v = target_v.clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS);
+                let target_v = st
+                    .nudge_speed_cap_mps
+                    .map_or(target_v, |cap| target_v.min(cap))
+                    .clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS);
                 st.cur_linear_mps = if target_v > st.cur_linear_mps {
                     ramp_toward(st.cur_linear_mps, target_v, MAX_LINEAR_ACCEL_MPS2 * dt_s)
                 } else {
@@ -2565,20 +3163,29 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
                 };
                 let lookahead = rem_m.max(0.18);
                 let curvature = 2.0 * err_deg.to_radians().sin() / lookahead;
-                let target_omega = (st.cur_linear_mps * curvature)
+                let nom_omega = (st.cur_linear_mps * curvature)
                     .clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
-                st.cur_omega_rps = ramp_toward(
-                    st.cur_omega_rps,
-                    target_omega,
-                    WAYPOINT_OMEGA_ACCEL_RPS2 * dt_s,
-                );
+                let target_omega = (nom_omega + st.nudge_omega_rps)
+                    .clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
+                let omega_slew = if st.nudge_omega_rps.abs() >= 0.03 {
+                    WAYPOINT_OMEGA_ACCEL_RPS2.max(6.0)
+                } else {
+                    WAYPOINT_OMEGA_ACCEL_RPS2
+                };
+                st.cur_omega_rps = ramp_toward(st.cur_omega_rps, target_omega, omega_slew * dt_s);
                 let meas_omega_rps = st.last_yaw_rate_dps.to_radians();
                 st.yaw_ctrl
                     .compute(st.cur_linear_mps, st.cur_omega_rps, meas_omega_rps, dt_s)
             }
         }
         StepMove::Path { waypoints } => {
-            advance_blended_path_index(waypoints, st.local_x_m, st.local_y_m, &mut st.path_idx);
+            advance_blended_path_index(
+                waypoints,
+                st.local_x_m,
+                st.local_y_m,
+                st.nudge_ticks > 0,
+                &mut st.path_idx,
+            );
             let final_leg = st.path_idx + 1 >= waypoints.len();
             let kappa_preview =
                 path_upcoming_curvature(waypoints, st.path_idx, st.local_x_m, st.local_y_m);
@@ -2597,8 +3204,9 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
             let err_deg = wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
 
             if st.waypoint_aligning {
-                if err_deg.abs() <= WAYPOINT_PIVOT_EXIT_DEG {
+                if err_deg.abs() <= st.align_exit_deg {
                     st.waypoint_aligning = false;
+                    st.align_exit_deg = WAYPOINT_PIVOT_EXIT_DEG;
                 }
             } else if err_deg.abs() > PATH_PIVOT_ENTER_DEG && look_dist > WAYPOINT_PASS_RADIUS_M {
                 st.waypoint_aligning = true;
@@ -2642,19 +3250,25 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
                 } else {
                     curve_v * align
                 };
-                let target_v = target_v.clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS);
+                let target_v = st
+                    .nudge_speed_cap_mps
+                    .map_or(target_v, |cap| target_v.min(cap))
+                    .clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS);
                 st.cur_linear_mps = if target_v > st.cur_linear_mps {
                     ramp_toward(st.cur_linear_mps, target_v, MAX_LINEAR_ACCEL_MPS2 * dt_s)
                 } else {
                     target_v
                 };
-                let target_omega = (st.cur_linear_mps * curvature)
+                let nom_omega = (st.cur_linear_mps * curvature)
                     .clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
-                st.cur_omega_rps = ramp_toward(
-                    st.cur_omega_rps,
-                    target_omega,
-                    WAYPOINT_OMEGA_ACCEL_RPS2 * dt_s,
-                );
+                let target_omega = (nom_omega + st.nudge_omega_rps)
+                    .clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
+                let omega_slew = if st.nudge_omega_rps.abs() >= 0.03 {
+                    WAYPOINT_OMEGA_ACCEL_RPS2.max(6.0)
+                } else {
+                    WAYPOINT_OMEGA_ACCEL_RPS2
+                };
+                st.cur_omega_rps = ramp_toward(st.cur_omega_rps, target_omega, omega_slew * dt_s);
                 let meas_omega_rps = st.last_yaw_rate_dps.to_radians();
                 st.yaw_ctrl
                     .compute(st.cur_linear_mps, st.cur_omega_rps, meas_omega_rps, dt_s)
@@ -2662,6 +3276,101 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
         }
     };
     (round_5mmps(left), round_5mmps(right))
+}
+
+/// Heading error (`deg`) toward the active target/lookahead point for `Waypoint`/`Path` steps.
+fn curved_step_align_err_deg(st: &ActiveStep) -> Option<f64> {
+    match &st.mv {
+        StepMove::Waypoint { dx_m, dy_m } => {
+            let gx = dx_m - st.local_x_m;
+            let gy = dy_m - st.local_y_m;
+            Some(wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg))
+        }
+        StepMove::Path { waypoints } => {
+            let mut idx = st.path_idx;
+            advance_blended_path_index(
+                waypoints,
+                st.local_x_m,
+                st.local_y_m,
+                st.nudge_ticks > 0,
+                &mut idx,
+            );
+            let kappa_preview = path_upcoming_curvature(waypoints, idx, st.local_x_m, st.local_y_m);
+            let lookahead_m = (PATH_LOOKAHEAD_MAX_M / (1.0 + 0.09 * kappa_preview))
+                .clamp(PATH_LOOKAHEAD_MIN_M, PATH_LOOKAHEAD_MAX_M);
+            let (tx, ty) =
+                path_lookahead_point(waypoints, idx, st.local_x_m, st.local_y_m, lookahead_m);
+            let gx = tx - st.local_x_m;
+            let gy = ty - st.local_y_m;
+            Some(wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg))
+        }
+        _ => None,
+    }
+}
+
+/// Pure read-only nominal `(v_mps, omega_rps)` target for an active `Waypoint` or `Path` step,
+/// used by the arc-fan obstacle nudger before emitting each 20 Hz command.
+fn nominal_curved_targets(st: &ActiveStep) -> (f64, f64) {
+    match &st.mv {
+        StepMove::Waypoint { dx_m, dy_m } => {
+            let gx = dx_m - st.local_x_m;
+            let gy = dy_m - st.local_y_m;
+            let rem_m = gx.hypot(gy);
+            let err_deg = wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
+            let decel = (rem_m / WAYPOINT_DECEL_DIST_M).clamp(0.0, 1.0);
+            let align = err_deg.to_radians().cos().clamp(0.30, 1.0);
+            let v = ((WAYPOINT_MIN_MPS + (WAYPOINT_CRUISE_MPS - WAYPOINT_MIN_MPS) * decel) * align)
+                .clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS);
+            let lookahead = rem_m.max(0.18);
+            let curvature = 2.0 * err_deg.to_radians().sin() / lookahead;
+            let omega = (v * curvature).clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
+            (v, omega)
+        }
+        StepMove::Path { waypoints } => {
+            let mut idx = st.path_idx;
+            advance_blended_path_index(
+                waypoints,
+                st.local_x_m,
+                st.local_y_m,
+                st.nudge_ticks > 0,
+                &mut idx,
+            );
+            let final_leg = idx + 1 >= waypoints.len();
+            let kappa_preview = path_upcoming_curvature(waypoints, idx, st.local_x_m, st.local_y_m);
+            let lookahead_m = (PATH_LOOKAHEAD_MAX_M / (1.0 + 0.09 * kappa_preview))
+                .clamp(PATH_LOOKAHEAD_MIN_M, PATH_LOOKAHEAD_MAX_M);
+            let (tx, ty) =
+                path_lookahead_point(waypoints, idx, st.local_x_m, st.local_y_m, lookahead_m);
+            let gx = tx - st.local_x_m;
+            let gy = ty - st.local_y_m;
+            let look_dist = gx.hypot(gy);
+            let err_deg = wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
+            let lookahead = look_dist.max(0.11);
+            let curvature = 2.0 * err_deg.to_radians().sin() / lookahead;
+            let kappa_eff = curvature.abs().max(kappa_preview);
+            let curve_v = if kappa_eff > 0.25 {
+                (PATH_CURVE_OMEGA_BUDGET_RPS / kappa_eff)
+                    .clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS)
+            } else {
+                WAYPOINT_CRUISE_MPS
+            };
+            let excess_err_rad = (err_deg.abs() - 25.0).max(0.0).to_radians();
+            let align = excess_err_rad.cos().clamp(0.45, 1.0);
+            let v = if final_leg {
+                let &(fx, fy) = waypoints.last().unwrap();
+                let rem_final = (fx - st.local_x_m).hypot(fy - st.local_y_m);
+                let decel = (rem_final / WAYPOINT_DECEL_DIST_M).clamp(0.0, 1.0);
+                let goal_cap = WAYPOINT_MIN_MPS + (WAYPOINT_CRUISE_MPS - WAYPOINT_MIN_MPS) * decel;
+                curve_v.min(goal_cap) * align
+            } else {
+                curve_v * align
+            };
+            let v = v.clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS);
+            let omega = (v * curvature).clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
+            (v, omega)
+        }
+        _ => (st.cur_linear_mps, st.cur_omega_rps),
+    }
 }
 
 fn ramp_toward(cur: f64, target: f64, max_step: f64) -> f64 {
@@ -3797,5 +4506,454 @@ mod tests {
         let aborted = aborted.expect("mid-path abort must settle at verified rest");
         assert_eq!(aborted.stop_reason, StopReason::OperatorStop);
         assert!(aborted.settled_at_rest);
+    }
+
+    /// Synthesize a 360° LD19 revolution as observed from `(rx_fwd, ry_right, yaw_deg)` against
+    /// a set of world-frame circular obstacles `(ox_fwd, oy_right, radius_m)` inside an open room.
+    fn synth_ld19_world_obstacles(
+        rx_fwd: f64,
+        ry_right: f64,
+        yaw_deg: f64,
+        obstacles: &[(f64, f64, f64)],
+        room_r_m: f64,
+    ) -> Vec<u8> {
+        let yaw_rad = yaw_deg.to_radians();
+        let (sin_y, cos_y) = yaw_rad.sin_cos();
+        // Scanner sits SCANNER_FORWARD_OFFSET_M ahead of chassis center.
+        let sx = rx_fwd + SCANNER_FORWARD_OFFSET_M * cos_y;
+        let sy = ry_right + SCANNER_FORWARD_OFFSET_M * sin_y;
+
+        let mut out = Vec::new();
+        for step in 0..36usize {
+            let start_deg = (step * 10) as f64;
+            let end_deg = start_deg + 9.1667;
+            let mut pkt = [0u8; 47];
+            pkt[0] = 0x54;
+            pkt[1] = 0x2c;
+            pkt[2..4].copy_from_slice(&3600u16.to_le_bytes());
+            pkt[4..6].copy_from_slice(&((start_deg * 100.0).round() as u16).to_le_bytes());
+            for i in 0..12usize {
+                let raw_deg = (start_deg + (i as f64 / 11.0) * (end_deg - start_deg)) % 360.0;
+                // Bearing clockwise from rover forward (FORWARD_DEG = 270°).
+                let brg_rad = (raw_deg - FORWARD_DEG).to_radians();
+                let world_ang = yaw_rad + brg_rad;
+                let dir_x = world_ang.cos();
+                let dir_y = world_ang.sin();
+                let mut best_d = room_r_m;
+                for &(ox, oy, r) in obstacles {
+                    let vx = ox - sx;
+                    let vy = oy - sy;
+                    let proj = vx * dir_x + vy * dir_y;
+                    if proj <= 0.0 {
+                        continue;
+                    }
+                    let perp2 = vx * vx + vy * vy - proj * proj;
+                    if perp2 < r * r {
+                        let hit = proj - (r * r - perp2).sqrt();
+                        if hit > 0.05 && hit < best_d {
+                            best_d = hit;
+                        }
+                    }
+                }
+                let mm = (best_d * 1000.0).round().clamp(50.0, 12_000.0) as u16;
+                let pos = 6 + i * 3;
+                pkt[pos..pos + 2].copy_from_slice(&mm.to_le_bytes());
+                pkt[pos + 2] = 210;
+            }
+            pkt[42..44].copy_from_slice(&((end_deg * 100.0).round() as u16).to_le_bytes());
+            pkt[44..46].copy_from_slice(&(step as u16).to_le_bytes());
+            pkt[46] = crc8(&pkt[..46]);
+            out.extend_from_slice(&pkt);
+        }
+        out
+    }
+
+    #[test]
+    fn arc_fan_nudge_bends_around_protruding_lidar_pylon_and_reaches_goal() {
+        // Protruding 4 cm pylon sitting 8 cm right of centerline at x_fwd = 0.34 m: a straight
+        // line to (0.72, 0.0) would collide, while reactive arc-fan nudging bends left around it.
+        let pylon = (0.34_f64, 0.08_f64, 0.04_f64);
+        let mut sup = MotionSupervisor::new(true);
+        let init_scan = synth_ld19_world_obstacles(0.0, 0.0, 0.0, &[pylon], 2.0);
+        let _ = sup.observe_lidar(100, &init_scan);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        let mv = StepMove::path(vec![(0.36, 0.0), (0.72, 0.0)]).unwrap();
+        let _ = sup.start_step(110, mv).unwrap();
+
+        let (mut rx, mut ry, mut yaw_deg) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut el, mut er) = (0.0_f64, 0.0_f64);
+        let mut min_center_dist = f64::INFINITY;
+        let mut finished = None;
+
+        for tick_i in 1..=260_u64 {
+            let t = 110 + tick_i * 50;
+            let (l, r) = (sup.cmd_left_mps, sup.cmd_right_mps);
+            let v = 0.5 * (l + r);
+            let omega_rps = (l - r) / EFFECTIVE_ARC_TRACK_WIDTH_M;
+            let mid_yaw = (yaw_deg + 0.5 * omega_rps.to_degrees() * 0.05).to_radians();
+            rx += v * 0.05 * mid_yaw.cos();
+            ry += v * 0.05 * mid_yaw.sin();
+            yaw_deg += omega_rps.to_degrees() * 0.05;
+            el += (l * 0.05 * 100.0) / CM_PER_TICK;
+            er += (r * 0.05 * 100.0) / CM_PER_TICK;
+            min_center_dist = min_center_dist.min((rx - pylon.0).hypot(ry - pylon.1));
+
+            if tick_i % 2 == 0 {
+                let scan = synth_ld19_world_obstacles(rx, ry, yaw_deg, &[pylon], 2.0);
+                let _ = sup.observe_lidar(t, &scan);
+            }
+            let gz_raw = (omega_rps.to_degrees() * GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+            let out_tel = sup.observe_telemetry(tel(
+                t,
+                11.80,
+                l,
+                r,
+                el.round() as i64,
+                er.round() as i64,
+                gz_raw,
+            ));
+            let out_tick = sup.tick(t);
+            if let Some(done) = out_tel.completed_step.or(out_tick.completed_step) {
+                finished = Some(done);
+                break;
+            }
+        }
+
+        let done = finished.expect("nudged waypoint should complete and settle");
+        assert_eq!(
+            done.stop_reason,
+            StopReason::TargetReached,
+            "protruding pylon should be smoothly avoided, not vetoed: {:?}",
+            done.veto_detail
+        );
+        assert!(done.settled_at_rest);
+        assert!(
+            done.nudge_ticks > 0,
+            "expected reactive arc-fan nudge ticks > 0"
+        );
+        assert!(
+            min_center_dist >= ROVER_HALF_WIDTH_M + pylon.2 - 0.005,
+            "rover clipped pylon: min center dist = {min_center_dist:.3} m"
+        );
+        let trace = sup.last_trace().expect("trace recorded");
+        assert!(
+            trace["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == "nudge"),
+            "trace should record nudge avoidance events for Motion Lab"
+        );
+    }
+
+    #[test]
+    fn arc_fan_nudge_avoids_virtual_low_obstacle_identically_to_lidar() {
+        // Completely open LiDAR room (2.0 m), with an invisible below-LiDAR floor box at
+        // (x_fwd = 0.34, y_right = -0.07) radius 0.04 m -> must nudge right and reach goal.
+        let box_world = (0.34_f64, -0.07_f64, 0.04_f64);
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(2000);
+        let project_box = |rx: f64, ry: f64, yaw_deg: f64| -> Vec<(f32, f32)> {
+            let (sin_y, cos_y) = yaw_deg.to_radians().sin_cos();
+            let mut pts = Vec::new();
+            for i in 0..12 {
+                let ang = (i as f64 / 12.0) * std::f64::consts::TAU;
+                let wx = box_world.0 + box_world.2 * ang.cos();
+                let wy = box_world.1 + box_world.2 * ang.sin();
+                let df = wx - rx;
+                let dr = wy - ry;
+                // Body frame: (x_right, y_fwd).
+                let b_fwd = df * cos_y + dr * sin_y;
+                let b_right = -df * sin_y + dr * cos_y;
+                pts.push((b_right as f32, b_fwd as f32));
+            }
+            pts
+        };
+        sup.set_virtual_obstacles(project_box(0.0, 0.0, 0.0));
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        let _ = sup
+            .start_step(110, StepMove::path(vec![(0.36, 0.0), (0.72, 0.0)]).unwrap())
+            .unwrap();
+
+        let (mut rx, mut ry, mut yaw_deg) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut el, mut er) = (0.0_f64, 0.0_f64);
+        let mut min_center_dist = f64::INFINITY;
+        let mut finished = None;
+
+        for tick_i in 1..=260_u64 {
+            let t = 110 + tick_i * 50;
+            let (l, r) = (sup.cmd_left_mps, sup.cmd_right_mps);
+            let v = 0.5 * (l + r);
+            let omega_rps = (l - r) / EFFECTIVE_ARC_TRACK_WIDTH_M;
+            let mid_yaw = (yaw_deg + 0.5 * omega_rps.to_degrees() * 0.05).to_radians();
+            rx += v * 0.05 * mid_yaw.cos();
+            ry += v * 0.05 * mid_yaw.sin();
+            yaw_deg += omega_rps.to_degrees() * 0.05;
+            el += (l * 0.05 * 100.0) / CM_PER_TICK;
+            er += (r * 0.05 * 100.0) / CM_PER_TICK;
+            min_center_dist = min_center_dist.min((rx - box_world.0).hypot(ry - box_world.1));
+
+            sup.set_virtual_obstacles(project_box(rx, ry, yaw_deg));
+            if tick_i % 2 == 0 {
+                let _ = sup.observe_lidar(t, &clear);
+            }
+            let gz_raw = (omega_rps.to_degrees() * GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+            let out_tel = sup.observe_telemetry(tel(
+                t,
+                11.80,
+                l,
+                r,
+                el.round() as i64,
+                er.round() as i64,
+                gz_raw,
+            ));
+            let out_tick = sup.tick(t);
+            if let Some(done) = out_tel.completed_step.or(out_tick.completed_step) {
+                finished = Some(done);
+                break;
+            }
+        }
+
+        let done = finished.expect("virtual-obstacle nudged waypoint should complete");
+        assert_eq!(done.stop_reason, StopReason::TargetReached);
+        assert!(done.nudge_ticks > 0);
+        assert!(
+            min_center_dist >= ROVER_HALF_WIDTH_M + box_world.2 - 0.005,
+            "rover clipped virtual low obstacle: min dist = {min_center_dist:.3} m"
+        );
+    }
+
+    #[test]
+    fn arc_fan_immediately_vetoes_genuinely_blocked_corridor() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1500);
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+        let _ = sup
+            .start_step(110, StepMove::waypoint(0.55, 0.0).unwrap())
+            .unwrap();
+
+        // Suddenly drop a continuous wall right across the corridor 19 cm ahead (no feasible arc).
+        let wall = synth_ld19_rev(190);
+        let out_lidar = sup.observe_lidar(160, &wall);
+        let out_tick = sup.tick(160);
+        assert!(
+            out_lidar
+                .uart_lines
+                .iter()
+                .chain(out_tick.uart_lines.iter())
+                .any(|l| l == ESP32_ZERO_CMD),
+            "blocked corridor must immediately emit ESP32_ZERO_CMD"
+        );
+        assert_eq!(
+            sup.status(160).last_stop_reason,
+            Some(StopReason::ObstacleVeto)
+        );
+    }
+
+    #[test]
+    fn nose_blocked_off_axis_path_pivots_clear_before_rolling_around_box() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1500);
+        // Box directly in front of Mouse's nose (28 cm ahead, 8 cm radius -> 20 cm surface).
+        let box_world = (0.28_f64, 0.0_f64, 0.08_f64);
+        let project_box = |rx: f64, ry: f64, yaw_deg: f64| -> Vec<(f32, f32)> {
+            let (s, c) = yaw_deg.to_radians().sin_cos();
+            let dx = box_world.0 - rx;
+            let dy = box_world.1 - ry;
+            let fwd = dx * c + dy * s;
+            let right = -dx * s + dy * c;
+            let mut pts = vec![(right as f32, fwd as f32)];
+            for i in 0..8 {
+                let ang = (i as f64 / 8.0) * std::f64::consts::TAU;
+                pts.push((
+                    (right + box_world.2 * ang.cos()) as f32,
+                    (fwd + box_world.2 * ang.sin()) as f32,
+                ));
+            }
+            pts
+        };
+        sup.set_virtual_obstacles(project_box(0.0, 0.0, 0.0));
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        // Straight ahead into the box must still be rejected immediately with 409.
+        let straight_err = sup
+            .start_step(105, StepMove::waypoint(0.55, 0.0).unwrap())
+            .expect_err("straight waypoint into nose obstacle must be rejected");
+        assert_eq!(straight_err.0, 409);
+
+        // An off-axis planned bypass route (~61 deg right around the box, matching the
+        // chamfer-distance clearance planner) pivots in place first until clear, then rolls
+        // cleanly around the box to the destination.
+        let _ = sup
+            .start_step(
+                110,
+                StepMove::path(vec![
+                    (0.12, 0.22),
+                    (0.30, 0.36),
+                    (0.50, 0.34),
+                    (0.68, 0.18),
+                    (0.78, 0.02),
+                ])
+                .unwrap(),
+            )
+            .expect("off-axis bypass path should align in place and launch");
+
+        let (mut rx, mut ry, mut yaw_deg) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut el, mut er) = (0.0_f64, 0.0_f64);
+        let mut saw_in_place_pivot = false;
+        let mut min_center_dist = f64::INFINITY;
+        let mut finished = None;
+
+        for tick_i in 1..=360_u64 {
+            let t = 110 + tick_i * 50;
+            let (l, r) = (sup.cmd_left_mps, sup.cmd_right_mps);
+            if l > 0.02 && r < -0.02 {
+                saw_in_place_pivot = true;
+            }
+            let v = 0.5 * (l + r);
+            let track = if l * r < 0.0 {
+                EFFECTIVE_PIVOT_TRACK_WIDTH_M
+            } else {
+                EFFECTIVE_ARC_TRACK_WIDTH_M
+            };
+            let omega_rps = (l - r) / track;
+            let mid_yaw = (yaw_deg + 0.5 * omega_rps.to_degrees() * 0.05).to_radians();
+            rx += v * 0.05 * mid_yaw.cos();
+            ry += v * 0.05 * mid_yaw.sin();
+            yaw_deg += omega_rps.to_degrees() * 0.05;
+            el += (l * 0.05 * 100.0) / CM_PER_TICK;
+            er += (r * 0.05 * 100.0) / CM_PER_TICK;
+            min_center_dist = min_center_dist.min((rx - box_world.0).hypot(ry - box_world.1));
+
+            sup.set_virtual_obstacles(project_box(rx, ry, yaw_deg));
+            if tick_i % 2 == 0 {
+                let _ = sup.observe_lidar(t, &clear);
+            }
+            let gz_raw = (omega_rps.to_degrees() * GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+            let out_tel = sup.observe_telemetry(tel(
+                t,
+                11.80,
+                l,
+                r,
+                el.round() as i64,
+                er.round() as i64,
+                gz_raw,
+            ));
+            let out_tick = sup.tick(t);
+            if let Some(done) = out_tel.completed_step.or(out_tick.completed_step) {
+                finished = Some(done);
+                break;
+            }
+        }
+
+        let done = finished.expect("nose-blocked off-axis bypass path should complete");
+        assert!(
+            saw_in_place_pivot,
+            "expected initial in-place alignment pivot away from nose obstacle"
+        );
+        assert_eq!(done.stop_reason, StopReason::TargetReached);
+        assert!(
+            min_center_dist >= ROVER_HALF_WIDTH_M + box_world.2,
+            "rover clipped nose box during bypass: min dist = {min_center_dist:.3} m"
+        );
+    }
+
+    #[test]
+    fn final_transmitted_wheel_cmd_never_violates_min_clearance_under_slew() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1500);
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        // Cruise straight ahead so cur_omega_rps = 0.0 and prev_diff_mps = 0.0.
+        let _ = sup
+            .start_step(110, StepMove::waypoint(0.55, 0.0).unwrap())
+            .unwrap();
+        for tick_i in 1..=6_u64 {
+            let t = 110 + tick_i * 50;
+            let _ = sup.observe_lidar(t, &clear);
+            let _ = sup.observe_telemetry(tel(
+                t,
+                11.80,
+                sup.cmd_left_mps,
+                sup.cmd_right_mps,
+                (tick_i as i64) * 60,
+                (tick_i as i64) * 60,
+                0,
+            ));
+            let _ = sup.tick(t);
+        }
+
+        // Suddenly place a tight protruding obstacle along the straight centerline that requires
+        // an immediate steering jump (intermediate slewed omega values fall below 3.5 cm margin).
+        let obs_pts: Vec<(f32, f32)> = vec![
+            (0.06, 0.22),
+            (0.08, 0.22),
+            (0.06, 0.26),
+            (0.08, 0.26),
+            (0.03, 0.24),
+        ];
+        sup.set_virtual_obstacles(obs_pts.clone());
+        let t_obs = 460;
+        let _ = sup.observe_lidar(t_obs, &clear);
+        let out_tel = sup.observe_telemetry(tel(t_obs, 11.80, 0.16, 0.16, 400, 400, 0));
+        let out_tick = sup.tick(t_obs);
+
+        // Parse EVERY emitted T=1 wheel command and verify its actual kinematic (v, omega)
+        // satisfies CURVED_ARC_MIN_MARGIN_M (3.5 cm) whenever moving forward.
+        let mut checked_nonzero = false;
+        for line in out_tel.uart_lines.iter().chain(out_tick.uart_lines.iter()) {
+            let v: Value = serde_json::from_str(line.trim()).unwrap();
+            if v["T"].as_i64() == Some(1) {
+                let l = v["L"].as_f64().unwrap();
+                let r = v["R"].as_f64().unwrap();
+                let v_kin = 0.5 * (l + r);
+                let omega_kin = (l - r) / EFFECTIVE_ARC_TRACK_WIDTH_M;
+                if v_kin > 1e-4 {
+                    checked_nonzero = true;
+                    let margin = curved_arc_min_margin_m(&obs_pts, v_kin, omega_kin, 0.0)
+                        .unwrap_or(f64::INFINITY);
+                    assert!(
+                        margin >= CURVED_ARC_MIN_MARGIN_M - 1e-6,
+                        "slewed wheel command L={l:.3} R={r:.3} (v={v_kin:.3}, w={omega_kin:+.3}) violated 3.5 cm clearance: margin={margin:.4} m"
+                    );
+                }
+            }
+        }
+        assert!(
+            checked_nonzero || sup.status(t_obs).last_stop_reason == Some(StopReason::ObstacleVeto),
+            "expected either a verified safe avoidance command or immediate ObstacleVeto"
+        );
+    }
+
+    #[test]
+    fn missing_lidar_coverage_rejects_off_axis_waypoint_without_pivoting() {
+        let mut sup = MotionSupervisor::new(true);
+        // Empty / all-zero LD19 scan -> zero valid laser returns (forward_coverage_ok == false).
+        let empty_scan: Vec<u8> = Vec::new();
+        let _ = sup.observe_lidar(100, &empty_scan);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        // 45-deg off-axis waypoint must be rejected with 409 and MUST NOT trigger blind pivot.
+        let err = sup
+            .start_step(110, StepMove::waypoint(0.30, 0.30).unwrap())
+            .expect_err("missing LiDAR coverage must refuse 45-deg waypoint");
+        assert_eq!(err.0, 409);
+        assert!(
+            err.1.contains("coverage"),
+            "expected coverage error, got: {}",
+            err.1
+        );
+        assert!(
+            sup.is_idle(),
+            "supervisor must stay idle, not start pivoting"
+        );
+        assert_eq!(sup.cmd_left_mps, 0.0);
+        assert_eq!(sup.cmd_right_mps, 0.0);
     }
 }

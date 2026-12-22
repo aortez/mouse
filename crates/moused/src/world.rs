@@ -13,6 +13,7 @@ use crate::motion::{
     MAX_PATH_RADIUS_M, MAX_PATH_TOTAL_M, MAX_PATH_WAYPOINTS, MAX_PIVOT_DEG, MAX_WAYPOINT_M,
     MIN_PIVOT_DEG, MIN_WAYPOINT_M,
 };
+use crate::planner::{PlannedRoute, plan_clearance_path, plan_landmark_orbit};
 use mouse_sim::{
     comparison::bearing_deg,
     frontier::{ExplorePolicy, recommend_views},
@@ -633,6 +634,97 @@ impl LiveWorldState {
         }
     }
 
+    pub fn find_landmark(&self, name: &str) -> Option<&Landmark> {
+        let needle = name.trim();
+        self.landmarks
+            .iter()
+            .find(|l| l.name.eq_ignore_ascii_case(needle))
+    }
+
+    /// Plan a clearance-centered route to a world-frame `(goal_x_m, goal_y_m)` destination
+    /// using the live occupancy grid plus pinned `low_obstacle` landmarks.
+    pub fn plan_goto(
+        &self,
+        goal_x_m: f64,
+        goal_y_m: f64,
+        standoff_m: f64,
+    ) -> Result<PlannedRoute, String> {
+        let grid = self.grid_with_low_obstacles();
+        plan_clearance_path(&grid, self.tracker.pose(), goal_x_m, goal_y_m, standoff_m)
+    }
+
+    /// Convert a rover-local `(dx_fwd_m, dy_right_m)` offset into world coordinates.
+    pub fn local_to_world(&self, dx_fwd_m: f64, dy_right_m: f64) -> Option<[f64; 2]> {
+        if !dx_fwd_m.is_finite() || !dy_right_m.is_finite() {
+            return None;
+        }
+        let pose = self.tracker.pose();
+        let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
+        Some([
+            pose.x_m + dx_fwd_m * sin_h + dy_right_m * cos_h,
+            pose.y_m + dx_fwd_m * cos_h - dy_right_m * sin_h,
+        ])
+    }
+
+    /// Plan a clearance-centered route to a rover-local `(dx_m forward, dy_m right)` offset.
+    pub fn plan_goto_local(
+        &self,
+        dx_fwd_m: f64,
+        dy_right_m: f64,
+        standoff_m: f64,
+    ) -> Result<PlannedRoute, String> {
+        let [gx, gy] = self
+            .local_to_world(dx_fwd_m, dy_right_m)
+            .ok_or_else(|| "local coordinates dx_m and dy_m must be finite".to_owned())?;
+        self.plan_goto(gx, gy, standoff_m)
+    }
+
+    /// Plan a clearance-centered route to a pinned landmark by name (using `standoff_m` or
+    /// `lm.radius_m + 0.25 m` by default so Mouse parks cleanly facing it without colliding).
+    pub fn plan_goto_landmark(
+        &self,
+        landmark_name: &str,
+        standoff_m: Option<f64>,
+    ) -> Result<PlannedRoute, String> {
+        let lm = self
+            .find_landmark(landmark_name)
+            .ok_or_else(|| format!("unknown landmark '{landmark_name}'"))?;
+        let standoff = standoff_m
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .unwrap_or((lm.radius_m + 0.25).clamp(0.22, 0.70));
+        self.plan_goto(lm.x_m, lm.y_m, standoff)
+    }
+
+    /// Plan a continuous clearance-balanced 360° orbit around a pinned landmark or world center.
+    pub fn plan_orbit(
+        &self,
+        landmark_name: Option<&str>,
+        center_world: Option<(f64, f64)>,
+        requested_radius_m: Option<f64>,
+        clockwise: bool,
+    ) -> Result<PlannedRoute, String> {
+        let (cx, cy, obj_r) = if let Some(name) = landmark_name {
+            let lm = self
+                .find_landmark(name)
+                .ok_or_else(|| format!("unknown landmark '{name}'"))?;
+            (lm.x_m, lm.y_m, lm.radius_m)
+        } else if let Some((x, y)) = center_world {
+            (x, y, 0.04)
+        } else {
+            return Err("provide landmark name or (x_m, y_m) orbit center".to_owned());
+        };
+        let grid = self.grid_with_low_obstacles();
+        plan_landmark_orbit(
+            &grid,
+            self.tracker.pose(),
+            cx,
+            cy,
+            obj_r,
+            requested_radius_m,
+            clockwise,
+        )
+    }
+
     pub fn viewpoints(&self, policy: ExplorePolicy) -> Vec<ViewpointDto> {
         let pose = self.tracker.pose();
         let grid = self.grid_with_low_obstacles();
@@ -1018,5 +1110,116 @@ mod tests {
             )
             .expect("upsert tiny pin");
         assert!((tiny.radius_m - MIN_LANDMARK_RADIUS_M).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clearance_planner_routes_around_low_obstacle_rejects_unreachable_and_plans_orbit() {
+        let mut world = LiveWorldState::new(None);
+        // Seed a wide open 2.0 m radius free room around origin.
+        let open = synth_ld19_rev(2000);
+        world.observe_lidar(100, &open);
+        world.observe_lidar(200, &open);
+
+        // Pin a below-LiDAR low_obstacle box dead ahead at (0.0, 0.55) with 12 cm radius.
+        world
+            .upsert_landmark(
+                LandmarkUpsert {
+                    name: "ldrobot_box".to_owned(),
+                    x_m: Some(0.0),
+                    y_m: Some(0.55),
+                    dx_m: None,
+                    dy_m: None,
+                    bearing_deg: None,
+                    range_m: None,
+                    kind: "low_obstacle".to_owned(),
+                    note: "Below LiDAR box".to_owned(),
+                    radius_m: 0.12,
+                    low_obstacle: true,
+                },
+                1_700_000_000,
+            )
+            .unwrap();
+
+        // 1. Plan to (0.0, 1.15) directly behind the box -> must curve cleanly around it!
+        let route = world.plan_goto(0.0, 1.15, 0.0).expect("route around box");
+        assert!(
+            route.local_waypoints.len() >= 2,
+            "route around obstacle should bend via intermediate waypoints: {:?}",
+            route.local_waypoints
+        );
+        assert!(
+            route.min_clearance_m >= 0.149,
+            "route must keep >= 15 cm clearance, got {}",
+            route.min_clearance_m
+        );
+        // Verify at least one waypoint steps laterally around the box (|x| >= 0.20 m).
+        assert!(
+            route.world_waypoints.iter().any(|p| p[0].abs() >= 0.20),
+            "expected lateral bypass around box at (0, 0.55): {:?}",
+            route.world_waypoints
+        );
+        assert!(
+            crate::motion::StepMove::parse_spec(&route.move_spec).is_ok(),
+            "move_spec must parse cleanly: {}",
+            route.move_spec
+        );
+
+        // 2. Goal outside mapped free space (walled off at 3.5 m) must be safely rejected.
+        assert!(
+            world.plan_goto(0.0, 3.5, 0.0).is_err(),
+            "unreachable goal behind mapped room wall must be rejected"
+        );
+
+        // 3. Plan a continuous 360° orbit around a pinned glass bottle pylon at (0.45, 0.0)!
+        world
+            .upsert_landmark(
+                LandmarkUpsert {
+                    name: "nuka_cola".to_owned(),
+                    x_m: Some(0.45),
+                    y_m: Some(0.0),
+                    dx_m: None,
+                    dy_m: None,
+                    bearing_deg: None,
+                    range_m: None,
+                    kind: "pylon".to_owned(),
+                    note: "Orbit pylon".to_owned(),
+                    radius_m: 0.032,
+                    low_obstacle: true,
+                },
+                1_700_000_001,
+            )
+            .unwrap();
+        let orbit = world
+            .plan_orbit(Some("nuka_cola"), None, Some(0.32), true)
+            .expect("360 deg orbit around nuka_cola");
+        assert!(
+            !orbit.truncated,
+            "completed 360 deg orbit must never be truncated"
+        );
+        assert!(
+            orbit.local_waypoints.len() >= 6,
+            "orbit should contain a smooth closed ring of waypoints: {:?}",
+            orbit.local_waypoints
+        );
+        assert!(orbit.total_length_m >= 1.5);
+        // Confirm full 360-deg coverage across all 4 quadrants around (0.45, 0.0).
+        assert!(orbit.world_waypoints.iter().any(|p| p[0] < 0.25));
+        assert!(orbit.world_waypoints.iter().any(|p| p[0] > 0.65));
+        assert!(orbit.world_waypoints.iter().any(|p| p[1] > 0.20));
+        assert!(orbit.world_waypoints.iter().any(|p| p[1] < -0.20));
+        assert!(
+            crate::motion::StepMove::parse_spec(&orbit.move_spec).is_ok(),
+            "orbit move_spec must parse cleanly: {}",
+            orbit.move_spec
+        );
+
+        // 4. Oversized 45 cm radius orbit exceeds single-step 2.40 m limit -> must be rejected
+        // explicitly rather than silently returning a truncated ~270 deg partial orbit.
+        let oversized = world.plan_orbit(Some("nuka_cola"), None, Some(0.45), true);
+        assert!(
+            oversized.is_err(),
+            "45 cm radius orbit exceeding single-step path length must be rejected, got: {:?}",
+            oversized
+        );
     }
 }
