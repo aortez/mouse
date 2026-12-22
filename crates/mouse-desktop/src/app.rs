@@ -101,6 +101,30 @@ struct CandidatesKey {
     pose_deg_cdeg: i64,
 }
 
+/// Logical inspector cards that can be arranged across the workbench inspector columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InspectorCard {
+    RoverStatus,
+    LiveCamera,
+    VlmAdvisor,
+    PiLandmarks,
+    Viewpoints,
+    MapMetrics,
+    PolarBrain,
+    BeliefHistory,
+    Layers,
+    Calibration,
+}
+
+#[derive(Clone)]
+struct InspectorSnapshot {
+    pose: Pose,
+    phase: String,
+    metrics: crate::timeline::StepMetrics,
+    cell_m: f64,
+    total_cells: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GridTextureKey {
     mode: WorkbenchMode,
@@ -138,6 +162,10 @@ pub struct MouseApp {
     show_truth: bool,
     show_trail: bool,
     show_landmarks: bool,
+
+    secondary_column_open: bool,
+    primary_cards: Vec<InspectorCard>,
+    secondary_cards: Vec<InspectorCard>,
 
     policy: ExplorePolicy,
     selected_candidate: usize,
@@ -258,6 +286,21 @@ impl MouseApp {
             show_truth: true,
             show_trail: true,
             show_landmarks: true,
+            secondary_column_open: true,
+            primary_cards: vec![
+                InspectorCard::RoverStatus,
+                InspectorCard::LiveCamera,
+                InspectorCard::VlmAdvisor,
+                InspectorCard::Viewpoints,
+            ],
+            secondary_cards: vec![
+                InspectorCard::MapMetrics,
+                InspectorCard::PiLandmarks,
+                InspectorCard::PolarBrain,
+                InspectorCard::BeliefHistory,
+                InspectorCard::Layers,
+                InspectorCard::Calibration,
+            ],
             policy: ExplorePolicy::Geometry,
             selected_candidate: 0,
             cached_candidates: Vec::new(),
@@ -281,6 +324,18 @@ impl MouseApp {
 
     pub fn mode(&self) -> WorkbenchMode {
         self.mode
+    }
+
+    pub fn secondary_column_open(&self) -> bool {
+        self.secondary_column_open
+    }
+
+    pub fn primary_cards(&self) -> &[InspectorCard] {
+        &self.primary_cards
+    }
+
+    pub fn secondary_cards(&self) -> &[InspectorCard] {
+        &self.secondary_cards
     }
 
     pub fn current_step(&self) -> usize {
@@ -683,24 +738,127 @@ impl MouseApp {
                 self.render_top_bar(ui);
             });
 
-        egui::Panel::right("inspector")
-            .resizable(false)
-            .exact_size(380.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(14, 24, 35))
-                    .inner_margin(Margin::symmetric(16, 14))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
-            )
-            .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if self.mode == WorkbenchMode::MotionLab {
+        if self.mode == WorkbenchMode::MotionLab {
+            egui::Panel::right("inspector")
+                .resizable(false)
+                .exact_size(380.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(14, 24, 35))
+                        .inner_margin(Margin::symmetric(16, 14))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
+                )
+                .show_inside(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
                         self.motion_lab.render_inspector(ui);
-                    } else {
-                        self.render_inspector(ui);
-                    }
+                    });
                 });
-            });
+        } else {
+            let snap = self.inspector_snapshot();
+
+            egui::Panel::right("inspector_primary")
+                .resizable(true)
+                .default_size(340.0)
+                .size_range(270.0..=520.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(14, 24, 35))
+                        .inner_margin(Margin::symmetric(12, 12))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
+                )
+                .show_inside(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("ROVER & CONTROLS")
+                                .font(FontId::monospace(11.0))
+                                .color(Color32::from_rgb(105, 227, 206))
+                                .strong(),
+                        );
+                        if !self.secondary_column_open {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .small_button("<< Map & Analytics")
+                                    .on_hover_text("Expand the second inspector column")
+                                    .clicked()
+                                {
+                                    self.secondary_column_open = true;
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let cards = self.primary_cards.clone();
+                    egui::ScrollArea::vertical()
+                        .id_salt("inspector_primary_scroll")
+                        .show(ui, |ui| {
+                            self.render_inspector_column(ui, &cards, &snap);
+                        });
+                });
+
+            if self.secondary_column_open {
+                egui::Panel::right("inspector_secondary")
+                    .resizable(true)
+                    .default_size(315.0)
+                    .size_range(250.0..=480.0)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(13, 22, 32))
+                            .inner_margin(Margin::symmetric(12, 12))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
+                    )
+                    .show_inside(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("MAP & ANALYTICS")
+                                    .font(FontId::monospace(11.0))
+                                    .color(Color32::from_rgb(105, 227, 206))
+                                    .strong(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .small_button("Collapse >>")
+                                    .on_hover_text(
+                                        "Collapse Map & Analytics column to widen the map",
+                                    )
+                                    .clicked()
+                                {
+                                    self.secondary_column_open = false;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        let cards = self.secondary_cards.clone();
+                        egui::ScrollArea::vertical()
+                            .id_salt("inspector_secondary_scroll")
+                            .show(ui, |ui| {
+                                self.render_inspector_column(ui, &cards, &snap);
+                            });
+                    });
+            } else {
+                egui::Panel::right("inspector_secondary_collapsed")
+                    .resizable(false)
+                    .exact_size(28.0)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(13, 22, 32))
+                            .inner_margin(Margin::symmetric(3, 12))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
+                    )
+                    .show_inside(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            if ui
+                                .add(egui::Button::new(
+                                    RichText::new("<<").font(FontId::monospace(11.0)).strong(),
+                                ))
+                                .on_hover_text("Expand Map & Analytics column")
+                                .clicked()
+                            {
+                                self.secondary_column_open = true;
+                            }
+                        });
+                    });
+            }
+        }
 
         egui::CentralPanel::default()
             .frame(
@@ -778,9 +936,18 @@ impl MouseApp {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.mode != WorkbenchMode::MotionLab && ui.button("Fit view").clicked() {
-                    self.zoom = 1.0;
-                    self.pan_px = Vec2::ZERO;
+                if self.mode != WorkbenchMode::MotionLab {
+                    if ui.button("Fit view").clicked() {
+                        self.zoom = 1.0;
+                        self.pan_px = Vec2::ZERO;
+                    }
+                    if ui
+                        .selectable_label(self.secondary_column_open, "2nd Column")
+                        .on_hover_text("Show or collapse the Map & Analytics inspector column")
+                        .clicked()
+                    {
+                        self.secondary_column_open = !self.secondary_column_open;
+                    }
                 }
             });
         });
@@ -1431,7 +1598,7 @@ impl MouseApp {
         }
     }
 
-    fn render_inspector(&mut self, ui: &mut Ui) {
+    fn inspector_snapshot(&self) -> InspectorSnapshot {
         let (pose, phase, metrics, cell_m, total_cells) = match self.mode {
             WorkbenchMode::Live => {
                 let m = self.live.series.last().copied().unwrap_or_default();
@@ -1480,40 +1647,99 @@ impl MouseApp {
                 )
             }
         };
+        InspectorSnapshot {
+            pose,
+            phase,
+            metrics,
+            cell_m,
+            total_cells,
+        }
+    }
 
-        let free_m2 = metrics.counts.free as f64 * cell_m * cell_m;
-        let known_pct = 100.0 * (metrics.counts.free + metrics.counts.occupied) as f64
-            / total_cells.max(1) as f64;
+    fn card_is_visible(&self, card: InspectorCard) -> bool {
+        match card {
+            InspectorCard::LiveCamera | InspectorCard::VlmAdvisor => {
+                self.mode == WorkbenchMode::Live && self.live.stage2_http_addr().is_some()
+            }
+            InspectorCard::PiLandmarks => {
+                self.mode == WorkbenchMode::Live && !self.live.landmarks.is_empty()
+            }
+            _ => true,
+        }
+    }
 
+    fn render_inspector_column(
+        &mut self,
+        ui: &mut Ui,
+        cards: &[InspectorCard],
+        snap: &InspectorSnapshot,
+    ) {
+        let mut rendered_any = false;
+        for &card in cards {
+            if !self.card_is_visible(card) {
+                continue;
+            }
+            if rendered_any {
+                ui.add_space(8.0);
+            }
+            rendered_any = true;
+            inspector_card_frame().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                self.render_inspector_card(ui, card, snap);
+            });
+        }
+    }
+
+    fn render_inspector_card(
+        &mut self,
+        ui: &mut Ui,
+        card: InspectorCard,
+        snap: &InspectorSnapshot,
+    ) {
+        match card {
+            InspectorCard::RoverStatus => self.render_card_rover_status(ui, snap),
+            InspectorCard::LiveCamera => self.render_card_live_camera(ui),
+            InspectorCard::VlmAdvisor => self.render_card_vlm_advisor(ui),
+            InspectorCard::PiLandmarks => self.render_card_pi_landmarks(ui),
+            InspectorCard::MapMetrics => self.render_card_map_metrics(ui, snap),
+            InspectorCard::Viewpoints => self.render_card_viewpoints(ui),
+            InspectorCard::PolarBrain => self.render_card_polar_brain(ui, snap),
+            InspectorCard::BeliefHistory => self.render_card_belief_history(ui),
+            InspectorCard::Layers => self.render_card_layers(ui),
+            InspectorCard::Calibration => self.render_card_calibration(ui),
+        }
+    }
+
+    fn render_card_rover_status(&mut self, ui: &mut Ui, snap: &InspectorSnapshot) {
         ui.label(
-            RichText::new(&phase)
+            RichText::new(&snap.phase)
                 .font(FontId::monospace(12.5))
                 .color(Color32::from_rgb(105, 227, 206)),
         );
         ui.label(
             RichText::new(format!(
                 "Chassis ({:+.2} m, {:+.2} m, {:+.1}°)",
-                pose.x_m, pose.y_m, pose.heading_deg
+                snap.pose.x_m, snap.pose.y_m, snap.pose.heading_deg
             ))
             .size(13.0)
             .color(Color32::from_rgb(162, 182, 199)),
         );
         if self.mode == WorkbenchMode::Playground {
-            let snap = self.runtime.snapshot();
+            let rsnap = self.runtime.snapshot();
             let score = self.runtime.score();
             ui.label(
                 RichText::new(format!(
                     "t = {:.1} s · driven {:.2} m · turned {:.0}° · true floor {:.1}% ({} false-free)",
-                    snap.sim_time_s,
-                    snap.actual_travel_m,
-                    snap.actual_turn_deg,
+                    rsnap.sim_time_s,
+                    rsnap.actual_travel_m,
+                    rsnap.actual_turn_deg,
                     score.free_coverage_ratio * 100.0,
                     score.false_free_obstacles,
                 ))
                 .font(FontId::monospace(11.0))
                 .color(Color32::from_rgb(142, 162, 180)),
             );
-            if let Some(outcome) = snap.last_goal_outcome
+            if let Some(outcome) = rsnap.last_goal_outcome
                 && outcome != GoalOutcome::InProgress
             {
                 ui.label(
@@ -1522,7 +1748,7 @@ impl MouseApp {
                         .color(Color32::from_rgb(162, 182, 199)),
                 );
             }
-            if let Some(veto) = snap.last_veto {
+            if let Some(veto) = rsnap.last_veto {
                 ui.label(
                     RichText::new(format!("Reflex veto: {veto:?}"))
                         .font(FontId::monospace(11.5))
@@ -1660,311 +1886,6 @@ impl MouseApp {
                     .color(Color32::from_rgb(142, 162, 180)),
                 );
             }
-
-            // Live Camera Preview Card (640x480 hardware MJPEG over Stage 2 HTTP /snapshot.jpg).
-            if self.live.stage2_http_addr().is_some() {
-                ui.add_space(6.0);
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(15, 22, 30))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 68)))
-                    .corner_radius(6.0_f32)
-                    .inner_margin(egui::Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.live.camera_enabled, "Live Camera");
-                            if self.live.camera_enabled && self.live.camera_fps > 0.1 {
-                                ui.label(
-                                    RichText::new(format!("{:.1} fps", self.live.camera_fps))
-                                        .font(FontId::monospace(10.5))
-                                        .color(Color32::from_rgb(71, 240, 166)),
-                                );
-                            }
-                            if self.live.stage2_motion_enabled {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "P {:+.0}° T {:+.0}°",
-                                                self.live.gimbal_pan_deg, self.live.gimbal_tilt_deg
-                                            ))
-                                            .font(FontId::monospace(10.5))
-                                            .color(Color32::from_rgb(142, 162, 180)),
-                                        );
-                                    },
-                                );
-                            }
-                        });
-                        if self.live.camera_enabled {
-                            if let Some(tex) = &self.live_camera_texture {
-                                let w = ui.available_width().max(120.0_f32);
-                                let h = (w * 0.75_f32).min(230.0_f32);
-                                ui.image(egui::load::SizedTexture::new(tex.id(), vec2(w, h)));
-                            } else if let Some(err) = &self.live.camera_error {
-                                ui.label(
-                                    RichText::new(err)
-                                        .font(FontId::monospace(10.5))
-                                        .color(Color32::from_rgb(255, 168, 112)),
-                                );
-                            } else {
-                                ui.label(
-                                    RichText::new("Warming up rover camera...")
-                                        .font(FontId::monospace(10.5))
-                                        .color(Color32::from_rgb(142, 162, 180)),
-                                );
-                            }
-                        } else {
-                            ui.label(
-                                RichText::new("Camera paused (rover shuts /dev/video0 after 10 s)")
-                                    .font(FontId::monospace(10.5))
-                                    .color(Color32::from_rgb(122, 140, 156)),
-                            );
-                        }
-                    });
-
-                // VLM Vision & Exploration Advisor Card.
-                ui.add_space(6.0);
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(15, 22, 30))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 68)))
-                    .corner_radius(6.0_f32)
-                    .inner_margin(egui::Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("VLM Vision Advisor")
-                                    .size(12.0_f32)
-                                    .strong()
-                                    .color(Color32::from_rgb(206, 224, 238)),
-                            );
-                            if self.live.vlm_busy {
-                                ui.spinner();
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.live.vlm_url)
-                                    .hint_text("http://127.0.0.1:8080")
-                                    .desired_width(155.0_f32),
-                            );
-                            if ui
-                                .add_enabled(!self.live.vlm_busy, egui::Button::new("Detect"))
-                                .on_hover_text("Query GET /v1/models on the VLM endpoint")
-                                .clicked()
-                            {
-                                self.live.probe_vlm_models();
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.live.vlm_model)
-                                    .hint_text("model ID (auto if blank)")
-                                    .desired_width(ui.available_width().max(120.0_f32)),
-                            );
-                        });
-                        if !self.live.vlm_models.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                for m in self.live.vlm_models.clone() {
-                                    let active = self.live.vlm_model == m;
-                                    let short = m.chars().take(28).collect::<String>();
-                                    if ui.selectable_label(active, short).clicked() {
-                                        self.live.vlm_model = m;
-                                    }
-                                }
-                            });
-                        }
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.live.vlm_mission)
-                                .hint_text("Mission goal...")
-                                .desired_width(ui.available_width().max(120.0_f32)),
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            let can_ask = !self.live.vlm_busy && !self.live.vlm_url.trim().is_empty();
-                            if ui
-                                .add_enabled(can_ask, egui::Button::new("Ask View"))
-                                .on_hover_text(
-                                    "Send current camera view + candidate viewpoints to the VLM",
-                                )
-                                .clicked()
-                            {
-                                let cands = self.cached_candidates.clone();
-                                self.live.ask_vlm(false, &cands);
-                            }
-                            if ui
-                                .add_enabled(
-                                    can_ask && self.live.stage2_motion_enabled,
-                                    egui::Button::new("Panorama Sweep"),
-                                )
-                                .on_hover_text(
-                                    "Pan gimbal (-60°, 0°, +60°), recenter, and ask VLM across all 3 views",
-                                )
-                                .clicked()
-                            {
-                                let cands = self.cached_candidates.clone();
-                                self.live.ask_vlm(true, &cands);
-                            }
-                        });
-                        if let Some(st) = &self.live.vlm_status {
-                            ui.label(
-                                RichText::new(st)
-                                    .font(FontId::monospace(10.5))
-                                    .color(Color32::from_rgb(142, 162, 180)),
-                            );
-                        }
-                        if let Some(dec) = self.live.vlm_decision.clone() {
-                            ui.separator();
-                            let stale = dec.map_revision != self.live.scans_received;
-                            if stale {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Map updated since advice (rev {} -> {})",
-                                        dec.map_revision, self.live.scans_received
-                                    ))
-                                    .font(FontId::monospace(10.0))
-                                    .color(Color32::from_rgb(255, 187, 105)),
-                                );
-                            }
-                            if let Some(ans) = &dec.answer {
-                                ui.label(
-                                    RichText::new(ans)
-                                        .size(12.0_f32)
-                                        .strong()
-                                        .color(Color32::from_rgb(122, 245, 206)),
-                                );
-                            }
-                            ui.label(
-                                RichText::new(&dec.scene_summary)
-                                    .size(11.5_f32)
-                                    .color(Color32::from_rgb(218, 232, 242)),
-                            );
-                            if !dec.landmarks.is_empty() {
-                                ui.label(
-                                    RichText::new(format!("Seen: {}", dec.landmarks.join(" · ")))
-                                        .font(FontId::monospace(10.5))
-                                        .color(Color32::from_rgb(105, 227, 206)),
-                                );
-                            }
-                            if !dec.reason.is_empty() {
-                                ui.label(
-                                    RichText::new(&dec.reason)
-                                        .size(11.0_f32)
-                                        .color(Color32::from_rgb(156, 176, 194)),
-                                );
-                            }
-                            if self.live.vlm_history.len() > 1 {
-                                ui.add_space(4.0_f32);
-                                egui::CollapsingHeader::new(format!(
-                                    "Recent VLM turns ({})",
-                                    self.live.vlm_history.len()
-                                ))
-                                .default_open(false)
-                                .show(ui, |ui| {
-                                    for (q, d) in self.live.vlm_history.iter().rev().skip(1).take(6) {
-                                        ui.label(
-                                            RichText::new(format!("Q: {q}"))
-                                                .font(FontId::monospace(10.0))
-                                                .color(Color32::from_rgb(162, 182, 199)),
-                                        );
-                                        let a = d.answer.as_deref().unwrap_or(&d.scene_summary);
-                                        ui.label(
-                                            RichText::new(format!("A: {a}"))
-                                                .size(10.5_f32)
-                                                .color(Color32::from_rgb(198, 218, 232)),
-                                        );
-                                        ui.separator();
-                                    }
-                                });
-                            }
-                            if let Some(ref pick_id) = dec.chosen_candidate
-                                && let Some((idx, cand)) = self
-                                    .cached_candidates
-                                    .iter()
-                                    .enumerate()
-                                    .find(|(_, c)| c.id.to_string().eq_ignore_ascii_case(pick_id))
-                                    .map(|(i, c)| (i, c.clone()))
-                            {
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .button(format!("Select {pick_id}"))
-                                        .clicked()
-                                    {
-                                        self.selected_candidate = idx;
-                                    }
-                                    let can_glide = self.live.stage2_motion_enabled
-                                        && self.live.step_armed
-                                        && !self.live.is_stepping()
-                                        && !self.live.is_gliding()
-                                        && !cand.path.is_empty();
-                                    if ui
-                                        .add_enabled(
-                                            can_glide,
-                                            egui::Button::new(
-                                                RichText::new(format!("Glide -> {pick_id}"))
-                                                    .color(Color32::from_rgb(18, 28, 34))
-                                                    .strong(),
-                                            )
-                                            .fill(Color32::from_rgb(92, 224, 198)),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.selected_candidate = idx;
-                                        if let Err(err) = self.live.start_glide_to_candidate(&cand) {
-                                            self.live.saved_notice =
-                                                Some(format!("Glide error: {err}"));
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                    });
-            }
-            if !self.live.landmarks.is_empty() {
-                ui.add_space(6.0);
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(15, 22, 30))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 68)))
-                    .corner_radius(6.0_f32)
-                    .inner_margin(egui::Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("Pi Landmarks ({})", self.live.landmarks.len()))
-                                .size(12.0)
-                                .strong()
-                                .color(Color32::from_rgb(255, 206, 92)),
-                        );
-                        for lm in &self.live.landmarks {
-                            let (brg, range) = self.live.landmark_relative_polar(lm);
-                            let (badge, col) = if lm.low_obstacle {
-                                ("! LOW", Color32::from_rgb(255, 112, 112))
-                            } else {
-                                ("★", Color32::from_rgb(255, 206, 92))
-                            };
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(format!("{badge} {}", lm.name))
-                                        .font(FontId::monospace(11.0))
-                                        .strong()
-                                        .color(col),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "[{}] {:.2}m ({:+.0}°)",
-                                        lm.kind, range, brg
-                                    ))
-                                    .font(FontId::monospace(10.5))
-                                    .color(Color32::from_rgb(156, 176, 194)),
-                                );
-                            });
-                            if !lm.note.is_empty() {
-                                ui.label(
-                                    RichText::new(format!("   {}", lm.note))
-                                        .size(10.5_f32)
-                                        .color(Color32::from_rgb(132, 152, 170)),
-                                );
-                            }
-                        }
-                    });
-            }
             if let Some(note) = &self.live.saved_notice {
                 ui.label(
                     RichText::new(note)
@@ -1973,61 +1894,336 @@ impl MouseApp {
                 );
             }
         }
-        ui.add_space(8.0);
+    }
 
-        egui::Grid::new("metrics_cards")
-            .num_columns(2)
-            .spacing([14.0, 10.0])
-            .show(ui, |ui| {
-                metric_card(
-                    ui,
-                    "Known free",
-                    &format!("{free_m2:.2} m²"),
-                    &format!("{} cells ({known_pct:.0}% grid)", metrics.counts.free),
-                    Color32::from_rgb(105, 227, 206),
+    fn render_card_live_camera(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.live.camera_enabled, "Live Camera");
+            if self.live.camera_enabled && self.live.camera_fps > 0.1 {
+                ui.label(
+                    RichText::new(format!("{:.1} fps", self.live.camera_fps))
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(71, 240, 166)),
                 );
-                metric_card(
-                    ui,
-                    "Occupied walls",
-                    &format!("{} cells", metrics.counts.occupied),
-                    &format!("{} unknown", metrics.counts.unknown),
-                    Color32::from_rgb(237, 245, 252),
+            }
+            if self.live.stage2_motion_enabled {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "P {:+.0}° T {:+.0}°",
+                            self.live.gimbal_pan_deg, self.live.gimbal_tilt_deg
+                        ))
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(142, 162, 180)),
+                    );
+                });
+            }
+        });
+        if self.live.camera_enabled {
+            if let Some(tex) = &self.live_camera_texture {
+                let w = ui.available_width().max(120.0_f32);
+                let h = (w * 0.75_f32).min(230.0_f32);
+                ui.image(egui::load::SizedTexture::new(tex.id(), vec2(w, h)));
+            } else if let Some(err) = &self.live.camera_error {
+                ui.label(
+                    RichText::new(err)
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(255, 168, 112)),
                 );
-                ui.end_row();
+            } else {
+                ui.label(
+                    RichText::new("Warming up rover camera...")
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(142, 162, 180)),
+                );
+            }
+        } else {
+            ui.label(
+                RichText::new("Camera paused (rover shuts /dev/video0 after 10 s)")
+                    .font(FontId::monospace(10.5))
+                    .color(Color32::from_rgb(122, 140, 156)),
+            );
+        }
+    }
 
-                metric_card(
-                    ui,
-                    "Frontiers",
-                    &format!("{}", metrics.frontiers),
-                    "Free bordering unknown",
-                    Color32::from_rgb(255, 187, 105),
-                );
-                metric_card(
-                    ui,
-                    "Cleared obstacles",
-                    &format!("{} cells", metrics.cleared_obstacles),
-                    "Occupied -> Free updates",
-                    Color32::from_rgb(71, 240, 166),
-                );
-                ui.end_row();
+    fn render_card_vlm_advisor(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("VLM Vision Advisor")
+                    .size(12.5_f32)
+                    .strong()
+                    .color(Color32::from_rgb(206, 224, 238)),
+            );
+            if self.live.vlm_busy {
+                ui.spinner();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.live.vlm_url)
+                    .hint_text("http://127.0.0.1:8080")
+                    .desired_width((ui.available_width() - 68.0).max(120.0_f32)),
+            );
+            if ui
+                .add_enabled(!self.live.vlm_busy, egui::Button::new("Detect"))
+                .on_hover_text("Query GET /v1/models on the VLM endpoint")
+                .clicked()
+            {
+                self.live.probe_vlm_models();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.live.vlm_model)
+                    .hint_text("model ID (auto if blank)")
+                    .desired_width(ui.available_width().max(120.0_f32)),
+            );
+        });
+        if !self.live.vlm_models.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for m in self.live.vlm_models.clone() {
+                    let active = self.live.vlm_model == m;
+                    let short = m.chars().take(28).collect::<String>();
+                    if ui.selectable_label(active, short).clicked() {
+                        self.live.vlm_model = m;
+                    }
+                }
             });
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut self.live.vlm_mission)
+                .hint_text("Mission goal...")
+                .desired_width(ui.available_width().max(120.0_f32)),
+        );
+        ui.horizontal_wrapped(|ui| {
+            let can_ask = !self.live.vlm_busy && !self.live.vlm_url.trim().is_empty();
+            if ui
+                .add_enabled(can_ask, egui::Button::new("Ask View"))
+                .on_hover_text("Send current camera view + candidate viewpoints to the VLM")
+                .clicked()
+            {
+                let cands = self.cached_candidates.clone();
+                self.live.ask_vlm(false, &cands);
+            }
+            if ui
+                .add_enabled(
+                    can_ask && self.live.stage2_motion_enabled,
+                    egui::Button::new("Panorama Sweep"),
+                )
+                .on_hover_text(
+                    "Pan gimbal (-60°, 0°, +60°), recenter, and ask VLM across all 3 views",
+                )
+                .clicked()
+            {
+                let cands = self.cached_candidates.clone();
+                self.live.ask_vlm(true, &cands);
+            }
+        });
+        if let Some(st) = &self.live.vlm_status {
+            ui.label(
+                RichText::new(st)
+                    .font(FontId::monospace(10.5))
+                    .color(Color32::from_rgb(142, 162, 180)),
+            );
+        }
+        if let Some(dec) = self.live.vlm_decision.clone() {
+            ui.separator();
+            let stale = dec.map_revision != self.live.scans_received;
+            if stale {
+                ui.label(
+                    RichText::new(format!(
+                        "Map updated since advice (rev {} -> {})",
+                        dec.map_revision, self.live.scans_received
+                    ))
+                    .font(FontId::monospace(10.0))
+                    .color(Color32::from_rgb(255, 187, 105)),
+                );
+            }
+            if let Some(ans) = &dec.answer {
+                ui.label(
+                    RichText::new(ans)
+                        .size(12.0_f32)
+                        .strong()
+                        .color(Color32::from_rgb(122, 245, 206)),
+                );
+            }
+            ui.label(
+                RichText::new(&dec.scene_summary)
+                    .size(11.5_f32)
+                    .color(Color32::from_rgb(218, 232, 242)),
+            );
+            if !dec.landmarks.is_empty() {
+                ui.label(
+                    RichText::new(format!("Seen: {}", dec.landmarks.join(" · ")))
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(105, 227, 206)),
+                );
+            }
+            if !dec.reason.is_empty() {
+                ui.label(
+                    RichText::new(&dec.reason)
+                        .size(11.0_f32)
+                        .color(Color32::from_rgb(156, 176, 194)),
+                );
+            }
+            if self.live.vlm_history.len() > 1 {
+                ui.add_space(4.0_f32);
+                egui::CollapsingHeader::new(format!(
+                    "Recent VLM turns ({})",
+                    self.live.vlm_history.len()
+                ))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for (q, d) in self.live.vlm_history.iter().rev().skip(1).take(6) {
+                        ui.label(
+                            RichText::new(format!("Q: {q}"))
+                                .font(FontId::monospace(10.0))
+                                .color(Color32::from_rgb(162, 182, 199)),
+                        );
+                        let a = d.answer.as_deref().unwrap_or(&d.scene_summary);
+                        ui.label(
+                            RichText::new(format!("A: {a}"))
+                                .size(10.5_f32)
+                                .color(Color32::from_rgb(198, 218, 232)),
+                        );
+                        ui.separator();
+                    }
+                });
+            }
+            if let Some(ref pick_id) = dec.chosen_candidate
+                && let Some((idx, cand)) = self
+                    .cached_candidates
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.id.to_string().eq_ignore_ascii_case(pick_id))
+                    .map(|(i, c)| (i, c.clone()))
+            {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(format!("Select {pick_id}")).clicked() {
+                        self.selected_candidate = idx;
+                    }
+                    let can_glide = self.live.stage2_motion_enabled
+                        && self.live.step_armed
+                        && !self.live.is_stepping()
+                        && !self.live.is_gliding()
+                        && !cand.path.is_empty();
+                    if ui
+                        .add_enabled(
+                            can_glide,
+                            egui::Button::new(
+                                RichText::new(format!("Glide -> {pick_id}"))
+                                    .color(Color32::from_rgb(18, 28, 34))
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(92, 224, 198)),
+                        )
+                        .clicked()
+                    {
+                        self.selected_candidate = idx;
+                        if let Err(err) = self.live.start_glide_to_candidate(&cand) {
+                            self.live.saved_notice = Some(format!("Glide error: {err}"));
+                        }
+                    }
+                });
+            }
+        }
+    }
 
-        ui.add_space(8.0);
+    fn render_card_pi_landmarks(&self, ui: &mut Ui) {
+        ui.label(
+            RichText::new(format!("Pi Landmarks ({})", self.live.landmarks.len()))
+                .size(12.5)
+                .strong()
+                .color(Color32::from_rgb(255, 206, 92)),
+        );
+        for lm in &self.live.landmarks {
+            let (brg, range) = self.live.landmark_relative_polar(lm);
+            let (badge, col) = if lm.low_obstacle {
+                ("! LOW", Color32::from_rgb(255, 112, 112))
+            } else {
+                ("★", Color32::from_rgb(255, 206, 92))
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("{badge} {}", lm.name))
+                        .font(FontId::monospace(11.0))
+                        .strong()
+                        .color(col),
+                );
+                ui.label(
+                    RichText::new(format!("[{}] {:.2}m ({:+.0}°)", lm.kind, range, brg))
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(156, 176, 194)),
+                );
+            });
+            if !lm.note.is_empty() {
+                ui.label(
+                    RichText::new(format!("   {}", lm.note))
+                        .size(10.5_f32)
+                        .color(Color32::from_rgb(132, 152, 170)),
+                );
+            }
+        }
+    }
+
+    fn render_card_map_metrics(&self, ui: &mut Ui, snap: &InspectorSnapshot) {
+        let free_m2 = snap.metrics.counts.free as f64 * snap.cell_m * snap.cell_m;
+        let known_pct = 100.0 * (snap.metrics.counts.free + snap.metrics.counts.occupied) as f64
+            / snap.total_cells.max(1) as f64;
+
+        ui.label(RichText::new("Map metrics").size(13.5).strong());
+        ui.add_space(4.0);
+        ui.columns(2, |cols| {
+            metric_card(
+                &mut cols[0],
+                "Known free",
+                &format!("{free_m2:.2} m²"),
+                &format!("{} cells ({known_pct:.0}% grid)", snap.metrics.counts.free),
+                Color32::from_rgb(105, 227, 206),
+            );
+            cols[0].add_space(8.0);
+            metric_card(
+                &mut cols[0],
+                "Frontiers",
+                &format!("{}", snap.metrics.frontiers),
+                "Free bordering unknown",
+                Color32::from_rgb(255, 187, 105),
+            );
+
+            metric_card(
+                &mut cols[1],
+                "Occupied walls",
+                &format!("{} cells", snap.metrics.counts.occupied),
+                &format!("{} unknown", snap.metrics.counts.unknown),
+                Color32::from_rgb(237, 245, 252),
+            );
+            cols[1].add_space(8.0);
+            metric_card(
+                &mut cols[1],
+                "Cleared obstacles",
+                &format!("{} cells", snap.metrics.cleared_obstacles),
+                "Occupied -> Free updates",
+                Color32::from_rgb(71, 240, 166),
+            );
+        });
+
+        ui.add_space(6.0);
         ui.label(
             RichText::new(format!(
                 "Last scan: {} hits · {} masked · {} missing",
-                metrics.last_scan.hits, metrics.last_scan.masked, metrics.last_scan.missing
+                snap.metrics.last_scan.hits,
+                snap.metrics.last_scan.masked,
+                snap.metrics.last_scan.missing
             ))
-            .font(FontId::monospace(11.5))
+            .font(FontId::monospace(11.0))
             .color(Color32::from_rgb(162, 182, 199)),
         );
+    }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
+    fn render_card_viewpoints(&mut self, ui: &mut Ui) {
         ui.label(
             RichText::new("Next-best viewpoints (A / B / C)")
-                .size(14.5)
+                .size(13.5)
                 .strong(),
         );
         let cand_out = render_candidates_panel(
@@ -2049,13 +2245,12 @@ impl MouseApp {
         if let Some(go_idx) = cand_out.dispatch_idx {
             self.dispatch_playground_candidate(go_idx);
         }
+    }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
+    fn render_card_polar_brain(&self, ui: &mut Ui, snap: &InspectorSnapshot) {
         ui.label(
             RichText::new("Ego-centric polar brain input")
-                .size(14.5)
+                .size(13.5)
                 .strong(),
         );
         if self.mode == WorkbenchMode::Playground {
@@ -2089,23 +2284,22 @@ impl MouseApp {
                 .map_or(&[], |f| f.samples.as_slice()),
         };
         let active_mount = self.active_mount().clone();
-        let polar_obs = PolarObservation::from_scan(pose, &active_mount, active_samples, goal_xy);
+        let polar_obs =
+            PolarObservation::from_scan(snap.pose, &active_mount, active_samples, goal_xy);
         render_polar_ring(ui, &polar_obs);
+    }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
+    fn render_card_belief_history(&self, ui: &mut Ui) {
         ui.label(
             RichText::new("Belief evolution over time")
-                .size(14.5)
+                .size(13.5)
                 .strong(),
         );
         self.render_history_chart(ui);
+    }
 
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.label(RichText::new("Layers").size(14.5).strong());
+    fn render_card_layers(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Layers").size(13.5).strong());
         ui.checkbox(&mut self.show_candidates, "Candidate viewpoints (A/B/C)");
         ui.checkbox(&mut self.show_changes, "Highlight recent & cleared changes");
         ui.checkbox(&mut self.show_frontiers, "Frontier cells (amber)");
@@ -2125,13 +2319,12 @@ impl MouseApp {
         if !matches!(self.mode, WorkbenchMode::Recorded | WorkbenchMode::Live) {
             ui.checkbox(&mut self.show_truth, "True world walls & boxes");
         }
+    }
 
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(6.0);
+    fn render_card_calibration(&mut self, ui: &mut Ui) {
         ui.label(
             RichText::new("Sensor mount calibration")
-                .size(14.5)
+                .size(13.5)
                 .strong(),
         );
         let mut cal_changed = false;
@@ -2881,24 +3074,32 @@ impl eframe::App for MouseApp {
     }
 }
 
+fn inspector_card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(15, 22, 30))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 68)))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::symmetric(10, 8))
+}
+
 fn metric_card(ui: &mut Ui, title: &str, value: &str, subtitle: &str, accent: Color32) {
     egui::Frame::NONE
         .fill(Color32::from_rgb(18, 30, 42))
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 55, 70)))
         .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(10, 8))
+        .inner_margin(Margin::symmetric(8, 7))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.vertical(|ui| {
-                ui.set_width(134.0);
                 ui.label(
                     RichText::new(title)
-                        .size(12.0)
+                        .size(11.5)
                         .color(Color32::from_rgb(162, 182, 199)),
                 );
-                ui.label(RichText::new(value).size(19.0).strong().color(accent));
+                ui.label(RichText::new(value).size(17.5).strong().color(accent));
                 ui.label(
                     RichText::new(subtitle)
-                        .size(11.0)
+                        .size(10.5)
                         .color(Color32::from_rgb(142, 162, 180)),
                 );
             });

@@ -602,3 +602,42 @@ fn motion_lab_renders_synchronized_step_traces_and_metrics() {
     harness.step();
     harness.get_by_label("Reload traces");
 }
+
+#[test]
+fn inspector_second_column_collapses_and_expands_cleanly() {
+    let app = MouseApp::new(DesktopConfig::default()).unwrap();
+    let mut harness = Harness::builder()
+        .with_size([1360.0, 900.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+
+    // Starts expanded with cards distributed across both columns.
+    assert!(harness.state().secondary_column_open());
+    assert!(!harness.state().primary_cards().is_empty());
+    assert!(!harness.state().secondary_cards().is_empty());
+    harness.get_by_label("Next-best viewpoints (A / B / C)");
+    harness.get_by_label("Map metrics");
+    harness.get_by_label("Layers");
+
+    // Collapse via the second column's own header button.
+    harness.get_by_label("Collapse >>").click();
+    harness.run();
+    assert!(!harness.state().secondary_column_open());
+    assert!(harness.query_by_label("Map metrics").is_none());
+    // Primary column remains active and offers a quick reopen button.
+    harness.get_by_label("Next-best viewpoints (A / B / C)");
+
+    // Re-expand via the slim collapsed reopen strip.
+    harness.get_by_label("<<").click();
+    harness.run();
+    assert!(harness.state().secondary_column_open());
+    harness.get_by_label("Map metrics");
+
+    // Toggle collapse and re-expand via the top-bar "2nd Column" control.
+    harness.get_by_label("2nd Column").click();
+    harness.run();
+    assert!(!harness.state().secondary_column_open());
+    harness.get_by_label("2nd Column").click();
+    harness.run();
+    assert!(harness.state().secondary_column_open());
+    harness.get_by_label("Map metrics");
+}
