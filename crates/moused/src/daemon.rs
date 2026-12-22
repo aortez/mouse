@@ -1881,6 +1881,11 @@ struct WaypointHttpBody {
 }
 
 #[derive(Deserialize)]
+struct PathHttpBody {
+    waypoints: Vec<WaypointHttpBody>,
+}
+
+#[derive(Deserialize)]
 struct DriveHttpBody {
     #[serde(default)]
     v_mps: f64,
@@ -2023,20 +2028,18 @@ fn start_step_http(hub: &Arc<Mutex<HubState>>, mv: StepMove) -> (u16, Vec<u8>) {
                     .into_bytes(),
                 )
             } else {
+                let spec = mv.spec_string();
                 match g.motion.start_step(now_ms, mv) {
                     Ok((step_id, out)) => {
                         g.apply_motion_outputs(now_ms, out);
                         let status = g.motion.status(now_ms);
-                        log::info(
-                            "motion",
-                            &format!("step #{step_id} started: {}", mv.spec_string()),
-                        );
+                        log::info("motion", &format!("step #{step_id} started: {spec}"));
                         (
                             202u16,
                             serde_json::to_vec(&json!({
                                 "ok": true,
                                 "step_id": step_id,
-                                "move": mv.spec_string(),
+                                "move": spec,
                                 "status": status,
                             }))
                             .unwrap_or_default(),
@@ -2165,6 +2168,35 @@ fn handle_http_conn(
                         Err(msg) => (400u16, json!({"error": msg}).to_string().into_bytes()),
                         Ok(mv) => start_step_http(hub, mv),
                     },
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
+            "/path" => {
+                let parsed: Result<PathHttpBody, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) => {
+                        let pts: Vec<(f64, f64)> = req
+                            .waypoints
+                            .into_iter()
+                            .map(|w| (w.dx_m, w.dy_m))
+                            .collect();
+                        match StepMove::path(pts) {
+                            Err(msg) => (400u16, json!({"error": msg}).to_string().into_bytes()),
+                            Ok(mv) => start_step_http(hub, mv),
+                        }
+                    }
                 };
                 let _ = write_http(
                     &mut stream,
@@ -3006,6 +3038,21 @@ mod tests {
             trace.contains("\"stop_reason\":\"operator_stop\""),
             "{trace}"
         );
+
+        // Blended multi-waypoint POST /path accepts valid S-curve (202) and stops cleanly.
+        let path_resp = http_post(
+            http_addr,
+            "/path",
+            r#"{"waypoints":[{"dx_m":0.22,"dy_m":0.10},{"dx_m":0.44,"dy_m":0.0}]}"#,
+        );
+        assert!(
+            path_resp.starts_with("HTTP/1.1 202 Accepted"),
+            "{path_resp}"
+        );
+        assert!(path_resp.contains("path:2("), "{path_resp}");
+        thread::sleep(Duration::from_millis(60));
+        let stop_path = http_post(http_addr, "/stop", "");
+        assert!(stop_path.starts_with("HTTP/1.1 200 OK"), "{stop_path}");
         assert!(trace.contains("\"settled_at_rest\":true"), "{trace}");
 
         let metrics = http_get(http_addr, "/metrics");

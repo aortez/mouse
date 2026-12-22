@@ -67,6 +67,7 @@ fn compute_lidar_truth(trace: &StepTrace) -> Option<LidarTruth> {
     grid.integrate_scan(Pose::default(), &mount, &pre_samples);
     let window = if trace.metrics.move_spec.starts_with("pivot:")
         || trace.metrics.move_spec.starts_with("waypoint:")
+        || trace.metrics.move_spec.starts_with("path:")
     {
         SearchWindow::wide_turn()
     } else {

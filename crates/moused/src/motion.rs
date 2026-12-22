@@ -41,8 +41,13 @@ pub const MAX_PIVOT_DEG: f64 = 90.0;
 /// Bounded local-frame curved waypoint limits (`POST /waypoint` or `waypoint:DX,DY`).
 pub const MIN_WAYPOINT_M: f64 = 0.05;
 pub const MAX_WAYPOINT_M: f64 = 0.60;
+/// Bounded local-frame blended multi-waypoint path limits (`POST /path`).
+pub const MAX_PATH_WAYPOINTS: usize = 12;
+pub const MAX_PATH_TOTAL_M: f64 = 2.40;
+pub const MAX_PATH_RADIUS_M: f64 = 1.20;
 pub const MAX_STEP_DURATION_MS: u64 = 3_500;
 pub const MAX_WAYPOINT_DURATION_MS: u64 = 6_500;
+pub const MAX_PATH_DURATION_MS: u64 = 18_000;
 const STEP_DURATION_MARGIN_MS: u64 = 950;
 
 /// Smooth step speeds and S-curve ramp limits.
@@ -76,6 +81,9 @@ const WAYPOINT_PIVOT_ENTER_DEG: f64 = 65.0;
 const WAYPOINT_PIVOT_EXIT_DEG: f64 = 48.0;
 const WAYPOINT_MAX_OMEGA_RPS: f64 = 1.35;
 const WAYPOINT_OMEGA_ACCEL_RPS2: f64 = 2.0;
+/// Blended multi-waypoint transition & polyline lookahead radii.
+const PATH_BLEND_RADIUS_M: f64 = 0.095;
+const PATH_LOOKAHEAD_M: f64 = 0.22;
 /// Effective track width during rolling curved arcs (feedforward prior for yaw-rate PI loop).
 const EFFECTIVE_ARC_TRACK_WIDTH_M: f64 = 0.28;
 /// Pi-local closed-loop yaw-rate PI controller gains (corrects carpet scrub & inner-wheel drag).
@@ -103,10 +111,14 @@ const PIVOT_STOP_LEAD_BASE_DEG: f64 = 1.0;
 const PIVOT_COAST_TIME_S: f64 = 0.045;
 const PIVOT_ENCODER_LIMIT_FACTOR: f64 = 1.35;
 
-/// Swept-shoulder forward LiDAR Reflex geometry (matching `step_guard.py` & `mouse_sim::reflex`).
+/// Swept-shoulder forward & curved-arc LiDAR Reflex geometry (matching `step_guard.py` & `mouse_sim::reflex`).
+const ROVER_RADIUS_M: f64 = 0.145;
 const SCANNER_FORWARD_OFFSET_M: f64 = 0.058;
-const SWEPT_SHOULDER_RADIUS_M: f64 = 0.145 + 0.022;
+const SWEPT_SHOULDER_RADIUS_M: f64 = ROVER_RADIUS_M + 0.022;
 const SWEPT_FORWARD_MARGIN_M: f64 = 0.045;
+const CURVED_ARC_LOOKAHEAD_S: f64 = 0.50;
+/// Minimum outer body clearance along a curved swept arc (covers rectangular corners + braking).
+const CURVED_ARC_MIN_MARGIN_M: f64 = 0.035;
 const MIN_FORWARD_CLEARANCE_M: f64 = 0.26;
 const STOP_CLEARANCE_M: f64 = 0.21;
 const BRAKING_MARGIN_M: f64 = 0.035;
@@ -137,7 +149,7 @@ pub const ESP32_INIT_COMMANDS: [&str; 4] = [
 pub const ESP32_ZERO_CMD: &str = "{\"T\":1,\"L\":0.000,\"R\":0.000}\n";
 pub const ESP32_RESTORE_WATCHDOG_CMD: &str = "{\"T\":136,\"cmd\":3000}\n";
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StepMove {
     Forward {
@@ -150,6 +162,11 @@ pub enum StepMove {
     Waypoint {
         dx_m: f64,
         dy_m: f64,
+    },
+    /// Blended multi-waypoint local-frame path: each `(dx_m, dy_m)` is `(+forward, +right)`
+    /// relative to the starting pose. Intermediate waypoints blend smoothly without stopping.
+    Path {
+        waypoints: Vec<(f64, f64)>,
     },
 }
 
@@ -167,11 +184,75 @@ impl StepMove {
         Ok(Self::Waypoint { dx_m, dy_m })
     }
 
+    pub fn path(waypoints: Vec<(f64, f64)>) -> Result<Self, String> {
+        if waypoints.is_empty() || waypoints.len() > MAX_PATH_WAYPOINTS {
+            return Err(format!(
+                "path requires 1..={MAX_PATH_WAYPOINTS} waypoints, got {}",
+                waypoints.len()
+            ));
+        }
+        let mut prev = (0.0_f64, 0.0_f64);
+        let mut total = 0.0_f64;
+        for (idx, &(dx_m, dy_m)) in waypoints.iter().enumerate() {
+            if !dx_m.is_finite() || !dy_m.is_finite() {
+                return Err(format!("path waypoint #{idx} must be finite"));
+            }
+            let rad = dx_m.hypot(dy_m);
+            if rad > MAX_PATH_RADIUS_M {
+                return Err(format!(
+                    "path waypoint #{idx} radius {rad:.3} m exceeds {MAX_PATH_RADIUS_M:.2} m limit"
+                ));
+            }
+            let seg = (dx_m - prev.0).hypot(dy_m - prev.1);
+            if seg < MIN_WAYPOINT_M {
+                return Err(format!(
+                    "path segment #{idx} length {seg:.3} m below {MIN_WAYPOINT_M:.2} m minimum"
+                ));
+            }
+            total += seg;
+            prev = (dx_m, dy_m);
+        }
+        if total > MAX_PATH_TOTAL_M {
+            return Err(format!(
+                "path total length {total:.3} m exceeds {MAX_PATH_TOTAL_M:.2} m limit"
+            ));
+        }
+        if waypoints.len() == 1 && total <= MAX_WAYPOINT_M {
+            let (dx_m, dy_m) = waypoints[0];
+            return Ok(Self::Waypoint { dx_m, dy_m });
+        }
+        Ok(Self::Path { waypoints })
+    }
+
     pub fn parse_spec(spec: &str) -> Result<Self, String> {
         let (kind, val_str) = spec.trim().split_once(':').ok_or_else(|| {
-            format!("expected 'forward:M', 'pivot:DEG', or 'waypoint:DX,DY', got '{spec}'")
+            format!(
+                "expected 'forward:M', 'pivot:DEG', 'waypoint:DX,DY', or 'path:DX,DY;...', got '{spec}'"
+            )
         })?;
         match kind.trim().to_ascii_lowercase().as_str() {
+            "path" => {
+                let mut wps = Vec::new();
+                for seg in val_str.split(';') {
+                    let s = seg.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let (dx_s, dy_s) = s
+                        .split_once(',')
+                        .ok_or_else(|| format!("expected 'DX,DY' pair in '{spec}'"))?;
+                    let dx_m: f64 = dx_s
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("invalid dx_m in '{spec}'"))?;
+                    let dy_m: f64 = dy_s
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("invalid dy_m in '{spec}'"))?;
+                    wps.push((dx_m, dy_m));
+                }
+                Self::path(wps)
+            }
             "waypoint" | "wp" => {
                 let (dx_s, dy_s) = val_str
                     .trim()
@@ -221,35 +302,88 @@ impl StepMove {
         }
     }
 
-    pub fn spec_string(self) -> String {
+    pub fn spec_string(&self) -> String {
         match self {
             Self::Forward { distance_m } => format!("forward:{distance_m:.2}"),
             Self::Pivot { angle_deg } => format!("pivot:{angle_deg:.0}"),
             Self::Waypoint { dx_m, dy_m } => format!("waypoint:{dx_m:+.2},{dy_m:+.2}"),
-        }
-    }
-
-    pub fn requires_forward_clearance(self) -> bool {
-        match self {
-            Self::Forward { .. } => true,
-            Self::Pivot { .. } => false,
-            Self::Waypoint { dx_m, dy_m } => {
-                dy_m.atan2(dx_m).to_degrees().abs() <= WAYPOINT_PIVOT_ENTER_DEG
+            Self::Path { waypoints } => {
+                let mut s = format!("path:{}(", waypoints.len());
+                for (i, (dx, dy)) in waypoints.iter().enumerate() {
+                    if i > 0 {
+                        s.push(';');
+                    }
+                    let _ = write!(s, "{dx:+.2},{dy:+.2}");
+                }
+                s.push(')');
+                s
             }
         }
     }
 
-    fn target_arc_cm(self) -> f64 {
+    pub fn requires_forward_clearance(&self) -> bool {
+        match self {
+            Self::Forward { .. } => true,
+            Self::Pivot { .. } => false,
+            Self::Waypoint { dx_m, dy_m } => {
+                dy_m.atan2(*dx_m).to_degrees().abs() <= WAYPOINT_PIVOT_ENTER_DEG
+            }
+            Self::Path { waypoints } => waypoints.first().is_some_and(|&(dx_m, dy_m)| {
+                dy_m.atan2(dx_m).to_degrees().abs() <= WAYPOINT_PIVOT_ENTER_DEG
+            }),
+        }
+    }
+
+    fn initial_arc_command(&self) -> Option<(f64, f64)> {
+        match self {
+            Self::Forward { .. } => Some((STEP_LINEAR_CRUISE_MPS, 0.0)),
+            Self::Pivot { .. } => None,
+            Self::Waypoint { dx_m, dy_m } => {
+                let bearing = dy_m.atan2(*dx_m);
+                if bearing.to_degrees().abs() > WAYPOINT_PIVOT_ENTER_DEG {
+                    return None;
+                }
+                let look = dx_m.hypot(*dy_m).max(0.18);
+                let kappa = 2.0 * bearing.sin() / look;
+                let omega = (WAYPOINT_CRUISE_MPS * kappa)
+                    .clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
+                Some((WAYPOINT_CRUISE_MPS, omega))
+            }
+            Self::Path { waypoints } => {
+                let &(dx_m, dy_m) = waypoints.first()?;
+                let bearing = dy_m.atan2(dx_m);
+                if bearing.to_degrees().abs() > WAYPOINT_PIVOT_ENTER_DEG {
+                    return None;
+                }
+                let look = dx_m.hypot(dy_m).max(0.18);
+                let kappa = 2.0 * bearing.sin() / look;
+                let omega = (WAYPOINT_CRUISE_MPS * kappa)
+                    .clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
+                Some((WAYPOINT_CRUISE_MPS, omega))
+            }
+        }
+    }
+
+    fn target_arc_cm(&self) -> f64 {
         match self {
             Self::Forward { distance_m } => distance_m * 100.0,
             Self::Pivot { angle_deg } => {
                 angle_deg.abs().to_radians() * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5) * 100.0
             }
-            Self::Waypoint { dx_m, dy_m } => dx_m.hypot(dy_m) * 100.0,
+            Self::Waypoint { dx_m, dy_m } => dx_m.hypot(*dy_m) * 100.0,
+            Self::Path { waypoints } => {
+                let mut prev = (0.0_f64, 0.0_f64);
+                let mut total = 0.0_f64;
+                for &(x, y) in waypoints {
+                    total += (x - prev.0).hypot(y - prev.1);
+                    prev = (x, y);
+                }
+                total * 100.0
+            }
         }
     }
 
-    fn duration_cap_ms(self) -> u64 {
+    fn duration_cap_ms(&self) -> u64 {
         match self {
             Self::Forward { distance_m } => {
                 ((distance_m / STEP_LINEAR_CRUISE_MPS) * 1000.0).ceil() as u64
@@ -262,8 +396,8 @@ impl StepMove {
                     .min(MAX_STEP_DURATION_MS)
             }
             Self::Waypoint { dx_m, dy_m } => {
-                let dist = dx_m.hypot(dy_m);
-                let bearing_rad = dy_m.atan2(dx_m).abs();
+                let dist = dx_m.hypot(*dy_m);
+                let bearing_rad = dy_m.atan2(*dx_m).abs();
                 let turn_ms = ((bearing_rad * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5)
                     / STEP_PIVOT_CRUISE_MPS)
                     * 1000.0)
@@ -273,6 +407,21 @@ impl StepMove {
                     .saturating_add(turn_ms)
                     .saturating_add(1_400)
                     .min(MAX_WAYPOINT_DURATION_MS)
+            }
+            Self::Path { waypoints } => {
+                let total_m = self.target_arc_cm() / 100.0;
+                let init_bearing = waypoints
+                    .first()
+                    .map_or(0.0, |&(dx_m, dy_m)| dy_m.atan2(dx_m).abs());
+                let turn_ms = ((init_bearing * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5)
+                    / STEP_PIVOT_CRUISE_MPS)
+                    * 1000.0)
+                    .ceil() as u64;
+                let roll_ms = ((total_m / WAYPOINT_MIN_MPS) * 1000.0).ceil() as u64;
+                roll_ms
+                    .saturating_add(turn_ms)
+                    .saturating_add(2_200)
+                    .min(MAX_PATH_DURATION_MS)
             }
         }
     }
@@ -321,13 +470,14 @@ pub struct LidarClearance {
     pub reflex_veto: bool,
 }
 
-/// Evaluate raw LD19 revolution bytes with the exact swept-shoulder clearance corridor
-/// used by `step_guard.py` and `mouse_sim::reflex`.
-pub fn evaluate_ld19_clearance(rev_bytes: &[u8]) -> LidarClearance {
+/// Evaluate raw LD19 revolution bytes with the swept-shoulder clearance corridor AND extract
+/// nearby chassis-frame `(x_right, y_fwd)` hit points for curved-arc swept collision checking.
+pub fn evaluate_ld19_scan(rev_bytes: &[u8]) -> (LidarClearance, Vec<(f32, f32)>) {
     let decoded = ld19::decode(rev_bytes);
     let mut bin_min: [Option<f64>; 36] = [None; 36];
     let mut bin_masked = [false; 36];
     let mut bin_seen = [false; 36];
+    let mut near_points = Vec::with_capacity(192);
 
     for frame in &decoded.frames {
         for sample in &frame.samples {
@@ -347,6 +497,12 @@ pub fn evaluate_ld19_clearance(rev_bytes: &[u8]) -> LidarClearance {
                 Some(cur) => cur.min(r_m),
                 None => r_m,
             });
+            if r_m <= 1.25 {
+                let rad = bearing.to_radians();
+                let ox = r_m * rad.sin();
+                let oy = r_m * rad.cos() + SCANNER_FORWARD_OFFSET_M;
+                near_points.push((ox as f32, oy as f32));
+            }
         }
     }
 
@@ -393,11 +549,67 @@ pub fn evaluate_ld19_clearance(rev_bytes: &[u8]) -> LidarClearance {
         reflex_veto = true;
     }
 
-    LidarClearance {
-        forward_clearance_m,
-        forward_coverage_ok,
-        reflex_veto,
+    (
+        LidarClearance {
+            forward_clearance_m,
+            forward_coverage_ok,
+            reflex_veto,
+        },
+        near_points,
+    )
+}
+
+/// Evaluate raw LD19 revolution bytes with the exact swept-shoulder clearance corridor
+/// used by `step_guard.py` and `mouse_sim::reflex`.
+pub fn evaluate_ld19_clearance(rev_bytes: &[u8]) -> LidarClearance {
+    evaluate_ld19_scan(rev_bytes).0
+}
+
+/// Compute the minimum approaching outer-body margin (`dist - ROVER_RADIUS_M`) along the
+/// commanded circular `(v_mps, omega_rps)` arc over the lookahead + scan-age + braking horizon.
+///
+/// Only counts obstacles the rover is actively approaching (`d < d0 - 2 mm`) so a stationary box
+/// parked beside Mouse never blocks curving *away* from it.
+pub fn curved_arc_min_margin_m(
+    near_points: &[(f32, f32)],
+    v_mps: f64,
+    omega_rps: f64,
+    scan_age_s: f64,
+) -> Option<f64> {
+    if v_mps <= 0.01 || near_points.is_empty() {
+        return None;
     }
+    let lookahead_s = (scan_age_s.max(0.0) + CURVED_ARC_LOOKAHEAD_S).clamp(0.25, 0.70);
+    let arc_len_m = (v_mps * lookahead_s + BRAKING_MARGIN_M).clamp(0.08, 0.22);
+    const SAMPLES: usize = 6;
+    let mut stations = [(0.0_f64, 0.0_f64); SAMPLES];
+    for (idx, slot) in stations.iter_mut().enumerate() {
+        let s = arc_len_m * ((idx + 1) as f64 / SAMPLES as f64);
+        *slot = if omega_rps.abs() < 0.02 {
+            (0.0, s)
+        } else {
+            let r_turn = v_mps / omega_rps;
+            let th = s / r_turn;
+            (r_turn * (1.0 - th.cos()), r_turn * th.sin())
+        };
+    }
+
+    let mut min_margin = f64::INFINITY;
+    for &(ox_f, oy_f) in near_points {
+        let ox = f64::from(ox_f);
+        let oy = f64::from(oy_f);
+        let d0 = ox.hypot(oy);
+        for &(px, py) in &stations {
+            let d = (ox - px).hypot(oy - py);
+            if d < d0 - 0.002 {
+                let margin = d - ROVER_RADIUS_M;
+                if margin < min_margin {
+                    min_margin = margin;
+                }
+            }
+        }
+    }
+    min_margin.is_finite().then_some(min_margin)
 }
 
 #[derive(Clone, Debug)]
@@ -658,10 +870,18 @@ struct ActiveStep {
     cur_omega_rps: f64,
     yaw_ctrl: YawRateController,
     waypoint_aligning: bool,
+    path_idx: usize,
     drive_writes: usize,
     pre_scan_hex: Option<String>,
     trace_events: Vec<Value>,
     phase: StepPhase,
+}
+
+struct LastLidarScan {
+    mono_ms: u64,
+    clearance: LidarClearance,
+    raw: Vec<u8>,
+    near_points: Vec<(f32, f32)>,
 }
 
 enum StepPhase {
@@ -697,7 +917,7 @@ pub struct MotionSupervisor {
     next_step_id: u64,
     cmd_left_mps: f64,
     cmd_right_mps: f64,
-    last_lidar: Option<(u64, LidarClearance, Vec<u8>)>,
+    last_lidar: Option<LastLidarScan>,
     last_telemetry: Option<TelemetryInput>,
     idle_gz_ema: f64,
     idle_gz_initialized: bool,
@@ -765,12 +985,12 @@ impl MotionSupervisor {
             lidar_age_ms: self
                 .last_lidar
                 .as_ref()
-                .map(|(ms, _, _)| now_ms.saturating_sub(*ms)),
+                .map(|scan| now_ms.saturating_sub(scan.mono_ms)),
             telemetry_age_ms: self
                 .last_telemetry
                 .as_ref()
                 .map(|t| now_ms.saturating_sub(t.mono_ms)),
-            lidar: self.last_lidar.as_ref().map(|(_, c, _)| *c),
+            lidar: self.last_lidar.as_ref().map(|scan| scan.clearance),
             gimbal: self.gimbal,
             last_stop_reason: self.last_stop_reason,
             last_step: self.last_step.clone(),
@@ -778,10 +998,7 @@ impl MotionSupervisor {
     }
 
     pub fn observe_lidar(&mut self, now_ms: u64, rev_bytes: &[u8]) -> SupervisorOutputs {
-        let clearance = evaluate_ld19_clearance(rev_bytes);
-        self.last_lidar = Some((now_ms, clearance, rev_bytes.to_vec()));
-
-        let mut out = SupervisorOutputs::default();
+        let (clearance, near_points) = evaluate_ld19_scan(rev_bytes);
         let mut veto_step = false;
         let mut veto_drive = false;
         match &mut self.mode {
@@ -792,17 +1009,51 @@ impl MotionSupervisor {
                     "raw": clearance,
                 }));
                 if matches!(st.phase, StepPhase::Driving)
-                    && st.mv.requires_forward_clearance()
-                    && clearance.reflex_veto
+                    && (matches!(st.mv, StepMove::Forward { .. })
+                        || (matches!(st.mv, StepMove::Waypoint { .. } | StepMove::Path { .. })
+                            && !st.waypoint_aligning))
                 {
-                    veto_step = true;
+                    let arc_veto = curved_arc_min_margin_m(
+                        &near_points,
+                        st.cur_linear_mps,
+                        st.cur_omega_rps,
+                        0.0,
+                    )
+                    .is_some_and(|m| m < CURVED_ARC_MIN_MARGIN_M);
+                    if clearance.reflex_veto || arc_veto {
+                        veto_step = true;
+                    }
                 }
             }
-            Mode::Drive(drv) if drv.target_v_mps > 0.0 && clearance.reflex_veto => {
-                veto_drive = true;
+            Mode::Drive(drv) if drv.target_v_mps > 0.0 => {
+                let cur_arc_veto = curved_arc_min_margin_m(
+                    &near_points,
+                    drv.cur_v_mps.max(drv.target_v_mps * 0.5),
+                    drv.cur_omega_rps,
+                    0.0,
+                )
+                .is_some_and(|m| m < CURVED_ARC_MIN_MARGIN_M);
+                let target_arc_veto = curved_arc_min_margin_m(
+                    &near_points,
+                    drv.target_v_mps,
+                    drv.target_omega_rps,
+                    0.0,
+                )
+                .is_some_and(|m| m < CURVED_ARC_MIN_MARGIN_M);
+                if clearance.reflex_veto || cur_arc_veto || target_arc_veto {
+                    veto_drive = true;
+                }
             }
             _ => {}
         }
+        self.last_lidar = Some(LastLidarScan {
+            mono_ms: now_ms,
+            clearance,
+            raw: rev_bytes.to_vec(),
+            near_points,
+        });
+
+        let mut out = SupervisorOutputs::default();
         if veto_step {
             self.begin_step_settle(now_ms, StopReason::ObstacleVeto, &mut out);
         } else if veto_drive {
@@ -940,7 +1191,7 @@ impl MotionSupervisor {
                         if tel.v_volts < MIN_BATTERY_V {
                             action = TelAction::BeginSettle(StopReason::LowBattery);
                         } else {
-                            match st.mv {
+                            match &st.mv {
                                 StepMove::Forward { .. } => {
                                     st.progress_cm = 0.5 * (dl + dr);
                                     let stop_cm =
@@ -950,6 +1201,7 @@ impl MotionSupervisor {
                                     }
                                 }
                                 StepMove::Pivot { angle_deg } => {
+                                    let angle_deg = *angle_deg;
                                     let sign = if angle_deg >= 0.0 { 1.0 } else { -1.0 };
                                     st.progress_cm = 0.5 * (sign * dl - sign * dr);
                                     let turned_deg = sign * st.integrated_yaw_deg;
@@ -968,8 +1220,8 @@ impl MotionSupervisor {
                                 }
                                 StepMove::Waypoint { dx_m, dy_m } => {
                                     st.progress_cm = st.local_x_m.hypot(st.local_y_m) * 100.0;
-                                    let gx = dx_m - st.local_x_m;
-                                    let gy = dy_m - st.local_y_m;
+                                    let gx = *dx_m - st.local_x_m;
+                                    let gy = *dy_m - st.local_y_m;
                                     let rem_m = gx.hypot(gy);
                                     let err_deg =
                                         wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
@@ -977,6 +1229,31 @@ impl MotionSupervisor {
                                         && err_deg.to_radians().cos() < 0.0;
                                     if rem_m <= WAYPOINT_ARRIVE_RADIUS_M || passed_goal {
                                         action = TelAction::BeginSettle(StopReason::TargetReached);
+                                    }
+                                }
+                                StepMove::Path { waypoints } => {
+                                    st.progress_cm += step_ds_m.abs() * 100.0;
+                                    advance_blended_path_index(
+                                        waypoints,
+                                        st.local_x_m,
+                                        st.local_y_m,
+                                        &mut st.path_idx,
+                                    );
+                                    if st.path_idx + 1 >= waypoints.len()
+                                        && let Some(&(fx, fy)) = waypoints.last()
+                                    {
+                                        let gx = fx - st.local_x_m;
+                                        let gy = fy - st.local_y_m;
+                                        let rem_m = gx.hypot(gy);
+                                        let err_deg = wrap_deg(
+                                            gy.atan2(gx).to_degrees() - st.integrated_yaw_deg,
+                                        );
+                                        let passed_goal = rem_m <= WAYPOINT_PASS_RADIUS_M
+                                            && err_deg.to_radians().cos() < 0.0;
+                                        if rem_m <= WAYPOINT_ARRIVE_RADIUS_M || passed_goal {
+                                            action =
+                                                TelAction::BeginSettle(StopReason::TargetReached);
+                                        }
                                     }
                                 }
                             }
@@ -1053,14 +1330,16 @@ impl MotionSupervisor {
         }
 
         let pre_scan_hex = match &self.last_lidar {
-            Some((ms, clearance, raw)) => {
+            Some(scan) => {
                 if mv.requires_forward_clearance() {
-                    if now_ms.saturating_sub(*ms) > MAX_LIDAR_AGE_MS {
+                    let age_ms = now_ms.saturating_sub(scan.mono_ms);
+                    if age_ms > MAX_LIDAR_AGE_MS {
                         self.last_stop_reason = Some(StopReason::StaleLidar);
                         return Err((503, "LiDAR scan is stale".to_owned()));
                     }
-                    if clearance.reflex_veto
-                        || clearance
+                    if scan.clearance.reflex_veto
+                        || scan
+                            .clearance
                             .forward_clearance_m
                             .is_none_or(|c| c < MIN_FORWARD_CLEARANCE_M)
                     {
@@ -1069,12 +1348,29 @@ impl MotionSupervisor {
                             409,
                             format!(
                                 "forward obstacle veto (clearance={:?} m)",
-                                clearance.forward_clearance_m
+                                scan.clearance.forward_clearance_m
+                            ),
+                        ));
+                    }
+                    if let Some((init_v, init_omega)) = mv.initial_arc_command()
+                        && let Some(margin) = curved_arc_min_margin_m(
+                            &scan.near_points,
+                            init_v,
+                            init_omega,
+                            age_ms as f64 / 1000.0,
+                        )
+                        && margin < CURVED_ARC_MIN_MARGIN_M
+                    {
+                        self.last_stop_reason = Some(StopReason::ObstacleVeto);
+                        return Err((
+                            409,
+                            format!(
+                                "curved arc obstacle veto (swept margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m)"
                             ),
                         ));
                     }
                 }
-                Some(hex_encode(raw))
+                Some(hex_encode(&scan.raw))
             }
             None if mv.requires_forward_clearance() => {
                 self.last_stop_reason = Some(StopReason::StaleLidar);
@@ -1109,10 +1405,13 @@ impl MotionSupervisor {
             tel.gz_raw as f64
         };
         let start_pos = tel.wheel_pos_cm();
-        let waypoint_aligning = match mv {
+        let waypoint_aligning = match &mv {
             StepMove::Waypoint { dx_m, dy_m } => {
-                dy_m.atan2(dx_m).to_degrees().abs() > WAYPOINT_PIVOT_ENTER_DEG
+                dy_m.atan2(*dx_m).to_degrees().abs() > WAYPOINT_PIVOT_ENTER_DEG
             }
+            StepMove::Path { waypoints } => waypoints.first().is_some_and(|&(dx_m, dy_m)| {
+                dy_m.atan2(dx_m).to_degrees().abs() > WAYPOINT_PIVOT_ENTER_DEG
+            }),
             _ => false,
         };
         let init_imu = parse_imu_meta(tel.raw_line.as_deref());
@@ -1144,6 +1443,7 @@ impl MotionSupervisor {
             cur_omega_rps: 0.0,
             yaw_ctrl: YawRateController::default(),
             waypoint_aligning,
+            path_idx: 0,
             drive_writes: 0,
             pre_scan_hex,
             trace_events,
@@ -1215,17 +1515,43 @@ impl MotionSupervisor {
         let lease_ms = req.lease_ms.clamp(MIN_DRIVE_LEASE_MS, MAX_DRIVE_LEASE_MS);
 
         if v_clamped > 0.0 {
-            let Some((ms, clearance, _)) = &self.last_lidar else {
+            let Some(scan) = &self.last_lidar else {
                 self.last_stop_reason = Some(StopReason::StaleLidar);
                 return Err((503, "LiDAR scan not yet received".to_owned()));
             };
-            if now_ms.saturating_sub(*ms) > MAX_LIDAR_AGE_MS {
+            let age_ms = now_ms.saturating_sub(scan.mono_ms);
+            if age_ms > MAX_LIDAR_AGE_MS {
                 self.last_stop_reason = Some(StopReason::StaleLidar);
                 return Err((503, "LiDAR scan is stale".to_owned()));
             }
-            if clearance.reflex_veto {
+            let age_s = age_ms as f64 / 1000.0;
+            let traveled = v_clamped * age_s;
+            if scan.clearance.reflex_veto
+                || scan
+                    .clearance
+                    .forward_clearance_m
+                    .is_none_or(|c| c - traveled < STOP_CLEARANCE_M + BRAKING_MARGIN_M)
+            {
                 self.last_stop_reason = Some(StopReason::ObstacleVeto);
-                return Err((409, "forward obstacle veto".to_owned()));
+                return Err((
+                    409,
+                    format!(
+                        "forward obstacle veto (clearance={:?} m)",
+                        scan.clearance.forward_clearance_m
+                    ),
+                ));
+            }
+            if let Some(margin) =
+                curved_arc_min_margin_m(&scan.near_points, v_clamped, omega_clamped, age_s)
+                && margin < CURVED_ARC_MIN_MARGIN_M
+            {
+                self.last_stop_reason = Some(StopReason::ObstacleVeto);
+                return Err((
+                    409,
+                    format!(
+                        "curved arc obstacle veto (swept margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m)"
+                    ),
+                ));
             }
         }
 
@@ -1385,7 +1711,11 @@ impl MotionSupervisor {
                 } else if now_ms >= drv.lease_expires_ms {
                     TickPreAction::HaltDrive(StopReason::LeaseExpired)
                 } else if drv.target_v_mps > 0.0
-                    && let Some(reason) = self.check_forward_lidar(now_ms, drv.cur_v_mps)
+                    && let Some(reason) = self
+                        .check_lidar_for_arc(now_ms, drv.cur_v_mps, drv.cur_omega_rps)
+                        .or_else(|| {
+                            self.check_lidar_for_arc(now_ms, drv.target_v_mps, drv.target_omega_rps)
+                        })
                 {
                     TickPreAction::HaltDrive(reason)
                 } else {
@@ -1401,9 +1731,12 @@ impl MotionSupervisor {
                     } else if now_ms.saturating_sub(st.started_ms) >= st.mv.duration_cap_ms() {
                         TickPreAction::BeginSettle(StopReason::DurationLimit)
                     } else if matches!(st.mv, StepMove::Forward { .. })
-                        || (matches!(st.mv, StepMove::Waypoint { .. }) && !st.waypoint_aligning)
+                        || (matches!(st.mv, StepMove::Waypoint { .. } | StepMove::Path { .. })
+                            && !st.waypoint_aligning)
                     {
-                        if let Some(reason) = self.check_forward_lidar(now_ms, st.cur_linear_mps) {
+                        if let Some(reason) =
+                            self.check_lidar_for_arc(now_ms, st.cur_linear_mps, st.cur_omega_rps)
+                        {
                             TickPreAction::BeginSettle(reason)
                         } else {
                             TickPreAction::Continue
@@ -1535,21 +1868,34 @@ impl MotionSupervisor {
         out
     }
 
-    fn check_forward_lidar(&self, now_ms: u64, speed_mps: f64) -> Option<StopReason> {
-        let Some((ms, clearance, _)) = &self.last_lidar else {
+    fn check_lidar_for_arc(
+        &self,
+        now_ms: u64,
+        speed_mps: f64,
+        omega_rps: f64,
+    ) -> Option<StopReason> {
+        let Some(scan) = &self.last_lidar else {
             return Some(StopReason::StaleLidar);
         };
-        let age_ms = now_ms.saturating_sub(*ms);
+        let age_ms = now_ms.saturating_sub(scan.mono_ms);
         if age_ms > MAX_LIDAR_AGE_MS {
             return Some(StopReason::StaleLidar);
         }
-        if clearance.reflex_veto {
+        if scan.clearance.reflex_veto {
             return Some(StopReason::ObstacleVeto);
         }
-        let traveled = speed_mps.max(0.0) * (age_ms as f64 / 1000.0);
-        if clearance
+        let age_s = age_ms as f64 / 1000.0;
+        let traveled = speed_mps.max(0.0) * age_s;
+        if scan
+            .clearance
             .forward_clearance_m
             .is_none_or(|c| c - traveled < STOP_CLEARANCE_M + BRAKING_MARGIN_M)
+        {
+            return Some(StopReason::ObstacleVeto);
+        }
+        if let Some(margin) =
+            curved_arc_min_margin_m(&scan.near_points, speed_mps, omega_rps, age_s)
+            && margin < CURVED_ARC_MIN_MARGIN_M
         {
             return Some(StopReason::ObstacleVeto);
         }
@@ -1597,7 +1943,7 @@ impl MotionSupervisor {
             StepPhase::Settling { reason, .. } => reason,
             StepPhase::Driving => StopReason::OperatorStop,
         };
-        let post_scan_hex = self.last_lidar.as_ref().map(|(_, _, raw)| hex_encode(raw));
+        let post_scan_hex = self.last_lidar.as_ref().map(|scan| hex_encode(&scan.raw));
         let completed = CompletedStep {
             step_id: st.step_id,
             move_spec: st.mv.spec_string(),
@@ -1636,8 +1982,56 @@ fn wrap_deg(mut deg: f64) -> f64 {
     deg
 }
 
+fn advance_blended_path_index(
+    waypoints: &[(f64, f64)],
+    local_x_m: f64,
+    local_y_m: f64,
+    path_idx: &mut usize,
+) {
+    while *path_idx + 1 < waypoints.len() {
+        let wp = waypoints[*path_idx];
+        let prev = if *path_idx == 0 {
+            (0.0, 0.0)
+        } else {
+            waypoints[*path_idx - 1]
+        };
+        let dist_wp = (wp.0 - local_x_m).hypot(wp.1 - local_y_m);
+        let seg_x = wp.0 - prev.0;
+        let seg_y = wp.1 - prev.1;
+        let seg_len = seg_x.hypot(seg_y).max(1e-4);
+        let along = ((local_x_m - wp.0) * seg_x + (local_y_m - wp.1) * seg_y) / seg_len;
+        let passed = along >= -0.02 && dist_wp <= 0.16;
+        if dist_wp <= PATH_BLEND_RADIUS_M || passed {
+            *path_idx += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn path_lookahead_point(
+    waypoints: &[(f64, f64)],
+    path_idx: usize,
+    local_x_m: f64,
+    local_y_m: f64,
+) -> (f64, f64) {
+    let cur = waypoints[path_idx.min(waypoints.len() - 1)];
+    let rem_cur = (cur.0 - local_x_m).hypot(cur.1 - local_y_m);
+    if path_idx + 1 < waypoints.len() && rem_cur < PATH_LOOKAHEAD_M {
+        let next = waypoints[path_idx + 1];
+        let seg_x = next.0 - cur.0;
+        let seg_y = next.1 - cur.1;
+        let seg_len = seg_x.hypot(seg_y).max(1e-4);
+        let extra = (PATH_LOOKAHEAD_M - rem_cur).max(0.0);
+        let t = (extra / seg_len).clamp(0.0, 1.0);
+        (cur.0 + t * seg_x, cur.1 + t * seg_y)
+    } else {
+        cur
+    }
+}
+
 fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
-    let (left, right) = match st.mv {
+    let (left, right) = match &st.mv {
         StepMove::Forward { .. } => {
             let rem_cm = (st.mv.target_arc_cm() - st.progress_cm).max(0.0);
             let decel = (rem_cm / 5.5).clamp(0.0, 1.0);
@@ -1659,6 +2053,7 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
             )
         }
         StepMove::Pivot { angle_deg } => {
+            let angle_deg = *angle_deg;
             let sign = if angle_deg >= 0.0 { 1.0 } else { -1.0 };
             let turned_deg = sign * st.integrated_yaw_deg;
             let rem_deg = (angle_deg.abs() - turned_deg).max(0.0);
@@ -1676,8 +2071,8 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
             (sign * st.cur_pivot_mps, -sign * st.cur_pivot_mps)
         }
         StepMove::Waypoint { dx_m, dy_m } => {
-            let gx = dx_m - st.local_x_m;
-            let gy = dy_m - st.local_y_m;
+            let gx = *dx_m - st.local_x_m;
+            let gy = *dy_m - st.local_y_m;
             let rem_m = gx.hypot(gy);
             let err_deg = wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
 
@@ -1715,6 +2110,70 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
                 };
                 let lookahead = rem_m.max(0.18);
                 let curvature = 2.0 * err_deg.to_radians().sin() / lookahead;
+                let target_omega = (st.cur_linear_mps * curvature)
+                    .clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
+                st.cur_omega_rps = ramp_toward(
+                    st.cur_omega_rps,
+                    target_omega,
+                    WAYPOINT_OMEGA_ACCEL_RPS2 * dt_s,
+                );
+                let meas_omega_rps = st.last_yaw_rate_dps.to_radians();
+                st.yaw_ctrl
+                    .compute(st.cur_linear_mps, st.cur_omega_rps, meas_omega_rps, dt_s)
+            }
+        }
+        StepMove::Path { waypoints } => {
+            advance_blended_path_index(waypoints, st.local_x_m, st.local_y_m, &mut st.path_idx);
+            let final_leg = st.path_idx + 1 >= waypoints.len();
+            let (tx, ty) = path_lookahead_point(waypoints, st.path_idx, st.local_x_m, st.local_y_m);
+            let gx = tx - st.local_x_m;
+            let gy = ty - st.local_y_m;
+            let look_dist = gx.hypot(gy);
+            let err_deg = wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
+
+            if st.waypoint_aligning {
+                if err_deg.abs() <= WAYPOINT_PIVOT_EXIT_DEG {
+                    st.waypoint_aligning = false;
+                }
+            } else if err_deg.abs() > WAYPOINT_PIVOT_ENTER_DEG && look_dist > WAYPOINT_PASS_RADIUS_M
+            {
+                st.waypoint_aligning = true;
+            }
+
+            if st.waypoint_aligning {
+                st.yaw_ctrl.reset();
+                st.cur_linear_mps =
+                    ramp_toward(st.cur_linear_mps, 0.0, MAX_LINEAR_ACCEL_MPS2 * 1.5 * dt_s);
+                let sign = if err_deg >= 0.0 { 1.0 } else { -1.0 };
+                let decel = (err_deg.abs() / 35.0).clamp(0.0, 1.0);
+                let target_mag =
+                    STEP_PIVOT_MIN_MPS + (STEP_PIVOT_CRUISE_MPS - STEP_PIVOT_MIN_MPS) * decel;
+                st.cur_pivot_mps =
+                    ramp_toward(st.cur_pivot_mps, target_mag, MAX_PIVOT_ACCEL_MPS2 * dt_s);
+                (sign * st.cur_pivot_mps, -sign * st.cur_pivot_mps)
+            } else {
+                let lookahead = look_dist.max(0.18);
+                let curvature = 2.0 * err_deg.to_radians().sin() / lookahead;
+                let align = err_deg.to_radians().cos().clamp(0.35, 1.0);
+                let curve_scale = 1.0 / (1.0 + 0.55 * curvature.abs());
+                // Blend smoothly through intermediate waypoints without decelerating to zero;
+                // taper speed only when approaching the final goal.
+                let target_v = if final_leg {
+                    let &(fx, fy) = waypoints.last().unwrap();
+                    let rem_final = (fx - st.local_x_m).hypot(fy - st.local_y_m);
+                    let decel = (rem_final / WAYPOINT_DECEL_DIST_M).clamp(0.0, 1.0);
+                    (WAYPOINT_MIN_MPS + (WAYPOINT_CRUISE_MPS - WAYPOINT_MIN_MPS) * decel)
+                        * align
+                        * curve_scale
+                } else {
+                    WAYPOINT_CRUISE_MPS * align * curve_scale
+                };
+                let target_v = target_v.clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS);
+                st.cur_linear_mps = if target_v > st.cur_linear_mps {
+                    ramp_toward(st.cur_linear_mps, target_v, MAX_LINEAR_ACCEL_MPS2 * dt_s)
+                } else {
+                    target_v
+                };
                 let target_omega = (st.cur_linear_mps * curvature)
                     .clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
                 st.cur_omega_rps = ramp_toward(
@@ -2164,6 +2623,201 @@ mod tests {
             (st.integrated_yaw_deg - 1.50).abs() < 0.02,
             "expected exact boxcar yaw +1.50 deg, got {}",
             st.integrated_yaw_deg
+        );
+    }
+
+    fn synth_ld19_with_corner(default_mm: u16, corner_x_right: f64, corner_y_fwd: f64) -> Vec<u8> {
+        let rx = corner_x_right;
+        let ry = corner_y_fwd - SCANNER_FORWARD_OFFSET_M;
+        let corner_r_mm = (rx.hypot(ry) * 1000.0).round() as u16;
+        let corner_bearing_deg = rx.atan2(ry).to_degrees();
+        let corner_raw_deg = (FORWARD_DEG + corner_bearing_deg).rem_euclid(360.0);
+
+        let mut out = Vec::new();
+        for step in 0..36 {
+            let start_deg = (step * 10) as f64;
+            let end_deg = start_deg + 9.1667;
+            let mut pkt = [0u8; 47];
+            pkt[0] = 0x54;
+            pkt[1] = 0x2c;
+            pkt[2..4].copy_from_slice(&3600u16.to_le_bytes());
+            pkt[4..6].copy_from_slice(&((start_deg * 100.0).round() as u16).to_le_bytes());
+            for i in 0..12 {
+                let ang = (start_deg + (end_deg - start_deg) * (i as f64 / 11.0)).rem_euclid(360.0);
+                let diff = ((ang - corner_raw_deg + 180.0).rem_euclid(360.0) - 180.0).abs();
+                let d_mm = if diff <= 3.0 { corner_r_mm } else { default_mm };
+                let pos = 6 + i * 3;
+                pkt[pos..pos + 2].copy_from_slice(&d_mm.to_le_bytes());
+                pkt[pos + 2] = 200;
+            }
+            pkt[42..44].copy_from_slice(&((end_deg * 100.0).round() as u16).to_le_bytes());
+            pkt[44..46].copy_from_slice(&(step as u16).to_le_bytes());
+            pkt[46] = crc8(&pkt[..46]);
+            out.extend_from_slice(&pkt);
+        }
+        out
+    }
+
+    #[test]
+    fn curved_arc_reflex_vetoes_side_corner_on_tight_curve_but_allows_straight_and_escape() {
+        let mut sup = MotionSupervisor::new(true);
+        // Box corner sits at (+0.185 m right, +0.16 m fwd): outside the straight swept shoulder
+        // (|x| < 0.167 m), so straight-ahead clearance is clear, yet curving right sweeps into it!
+        let corner_scan = synth_ld19_with_corner(1500, 0.185, 0.160);
+        let _ = sup.observe_lidar(100, &corner_scan);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        // 1. Curving RIGHT directly toward the side corner is vetoed immediately with 409!
+        let right_err = sup.set_drive(
+            110,
+            DriveRequest {
+                v_mps: 0.14,
+                omega_rps: 0.70,
+                lease_ms: 200,
+                allow_reverse: false,
+            },
+        );
+        assert!(
+            matches!(right_err, Err((409, ref msg)) if msg.contains("curved arc")),
+            "expected curved arc obstacle veto on right curve, got {right_err:?}"
+        );
+
+        // 2. Driving STRAIGHT past the corner is allowed (no false positive!).
+        let straight_ok = sup.set_drive(
+            120,
+            DriveRequest {
+                v_mps: 0.14,
+                omega_rps: 0.0,
+                lease_ms: 200,
+                allow_reverse: false,
+            },
+        );
+        assert!(
+            straight_ok.is_ok(),
+            "straight drive past side corner should pass: {straight_ok:?}"
+        );
+        let _ = sup.stop(130, StopReason::OperatorStop);
+
+        // 3. Curving LEFT away from the corner is allowed!
+        let left_ok = sup.set_drive(
+            140,
+            DriveRequest {
+                v_mps: 0.14,
+                omega_rps: -0.70,
+                lease_ms: 200,
+                allow_reverse: false,
+            },
+        );
+        assert!(
+            left_ok.is_ok(),
+            "curving away from corner should pass: {left_ok:?}"
+        );
+        let _ = sup.stop(150, StopReason::OperatorStop);
+
+        // 4. Starting near a parallel left wall (6 cm margin at x=-0.205, y=0) does NOT block
+        //    driving straight or curving right away from it.
+        let side_wall = synth_ld19_with_corner(1500, -0.205, 0.0);
+        let _ = sup.observe_lidar(200, &side_wall);
+        let _ = sup.observe_telemetry(tel(200, 11.80, 0.0, 0.0, 0, 0, 0));
+        let escape_ok = sup.set_drive(
+            210,
+            DriveRequest {
+                v_mps: 0.14,
+                omega_rps: 0.50,
+                lease_ms: 200,
+                allow_reverse: false,
+            },
+        );
+        assert!(
+            escape_ok.is_ok(),
+            "curving away from side wall must not false-veto: {escape_ok:?}"
+        );
+    }
+
+    #[test]
+    fn blended_multi_waypoint_path_executes_continuous_s_curve_without_mid_stop() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1500);
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        // Smooth S-curve: right bend to (0.28, +0.12), then blend directly into left bend to (0.56, 0.00).
+        let mv = StepMove::path(vec![(0.28, 0.12), (0.56, 0.00)]).expect("valid S-curve path");
+        let (_id, _out) = sup.start_step(110, mv).expect("blended path starts");
+
+        let mut t = 110u64;
+        let mut el = 0.0f64;
+        let mut er = 0.0f64;
+        let mut min_mid_linear = f64::INFINITY;
+        let mut saw_blend_advance = false;
+        let mut saw_positive_omega = false;
+        let mut saw_negative_omega = false;
+        let mut finished = None;
+
+        for _ in 0..160 {
+            t += 50;
+            let _ = sup.observe_lidar(t, &clear);
+            let l_mps = sup.cmd_left_mps;
+            let r_mps = sup.cmd_right_mps;
+            let v_avg = 0.5 * (l_mps + r_mps);
+            if let Mode::Step(st) = &sup.mode
+                && matches!(st.phase, StepPhase::Driving)
+            {
+                if st.path_idx == 1 {
+                    saw_blend_advance = true;
+                }
+                if st.cur_omega_rps > 0.15 {
+                    saw_positive_omega = true;
+                }
+                if st.cur_omega_rps < -0.15 {
+                    saw_negative_omega = true;
+                }
+                if st.progress_cm > 10.0 && st.progress_cm < 45.0 {
+                    min_mid_linear = min_mid_linear.min(v_avg);
+                }
+            }
+            el += (l_mps * 0.05 * 100.0) / CM_PER_TICK;
+            er += (r_mps * 0.05 * 100.0) / CM_PER_TICK;
+            let omega_dps = ((l_mps - r_mps) / EFFECTIVE_ARC_TRACK_WIDTH_M).to_degrees();
+            let gz = (omega_dps * GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+            let out_tel = sup.observe_telemetry(tel(
+                t,
+                11.80,
+                l_mps,
+                r_mps,
+                el.round() as i64,
+                er.round() as i64,
+                gz,
+            ));
+            if let Some(done) = out_tel.completed_step {
+                finished = Some(done);
+                break;
+            }
+            let out_tick = sup.tick(t);
+            if let Some(done) = out_tick.completed_step {
+                finished = Some(done);
+                break;
+            }
+        }
+        let done = finished.expect("blended S-curve path should complete and settle");
+        assert_eq!(done.stop_reason, StopReason::TargetReached);
+        assert!(done.settled_at_rest);
+        assert!(
+            saw_blend_advance,
+            "path should smoothly advance through wp 0 -> wp 1"
+        );
+        assert!(
+            saw_positive_omega && saw_negative_omega,
+            "S-curve must steer right then left"
+        );
+        assert!(
+            min_mid_linear >= 0.06,
+            "blended transition must keep rolling without stopping (min_mid_v={min_mid_linear:.3})"
+        );
+        assert!(
+            done.travel_cm >= 50.0,
+            "expected ~60 cm total S-curve arc travel, got {} cm",
+            done.travel_cm
         );
     }
 }
