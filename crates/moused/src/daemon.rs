@@ -1,7 +1,9 @@
 //! Persistent multi-client `moused` daemon hub with continuous power monitoring,
-//! opt-in Stage 2 supervised motion/gimbal control (`--enable-motion`), and
-//! lightweight built-in HTTP endpoints (`/health`, `/status`, `/events`, `/logs`, `/chat`,
-//! `/metrics`, `/snapshot.jpg`, `/motion`, `/step`, `/drive`, `/stop`, `/gimbal`, `/tether`).
+//! opt-in Stage 2 supervised motion/gimbal control (`--enable-motion`), live Pi-side
+//! 2D SLAM map / landmark / viewpoint endpoints, and built-in HTTP endpoints (`/health`,
+//! `/status`, `/events`, `/logs`, `/chat`, `/metrics`, `/snapshot.jpg`, `/motion`, `/step`,
+//! `/waypoint`, `/path`, `/drive`, `/stop`, `/gimbal`, `/tether`, `/lidar/sectors`, `/map`,
+//! `/map/reset`, `/viewpoints`, `/landmarks`).
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -16,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mouse_sim::{comparison, ld19};
+use mouse_sim::{comparison, frontier::ExplorePolicy, ld19};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -31,6 +33,7 @@ use crate::motion::{ESP32_INIT_COMMANDS, ESP32_RESTORE_WATCHDOG_CMD, ESP32_ZERO_
 use crate::power::{
     PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker, TetherState, append_jsonl_rotating,
 };
+use crate::world::{LandmarkUpsert, LiveWorldState};
 use crate::{PROTOCOL_VERSION, RevolutionFramer, StreamEvent, hex_decode, hex_encode};
 #[cfg(unix)]
 use crate::{ReadOnlySerial, ReadWriteSerial, parse_esp32_telemetry};
@@ -210,6 +213,7 @@ struct HubState {
     next_chat_seq: u64,
     host: HostMetricsTracker,
     motion: MotionSupervisor,
+    world: LiveWorldState,
     uart_tx: Option<SyncSender<String>>,
     last_oled_refresh: Instant,
     last_power_broadcast_ms: Option<u64>,
@@ -261,6 +265,13 @@ impl HubState {
                 chat_history.push_back(entry);
             }
         }
+        let landmarks_path = chat_log
+            .as_ref()
+            .or(power_log.as_ref())
+            .map(|p| p.with_file_name("landmarks.json"));
+        let world = LiveWorldState::new(landmarks_path);
+        let mut motion = MotionSupervisor::new(enable_motion);
+        motion.set_virtual_obstacles(world.low_obstacle_body_points());
         Self {
             source,
             started_at,
@@ -272,7 +283,8 @@ impl HubState {
             chat_history,
             next_chat_seq,
             host: HostMetricsTracker::new(),
-            motion: MotionSupervisor::new(enable_motion),
+            motion,
+            world,
             uart_tx,
             last_oled_refresh: started_at - OLED_REFRESH_INTERVAL,
             last_power_broadcast_ms: None,
@@ -449,6 +461,9 @@ impl HubState {
     }
 
     fn observe_scan_raw(&mut self, seq: u64, mono_ms: u64, crc_errors: u64, raw: &[u8]) {
+        self.world.observe_lidar(mono_ms, raw);
+        self.motion
+            .set_virtual_obstacles(self.world.low_obstacle_body_points());
         let out = self.motion.observe_lidar(mono_ms, raw);
         self.apply_motion_outputs(mono_ms, out);
         self.scans_total += 1;
@@ -494,6 +509,9 @@ impl HubState {
                 ..
             } => {
                 if let Some(raw) = hex_decode(raw_hex) {
+                    self.world.observe_lidar(*mono_ms, &raw);
+                    self.motion
+                        .set_virtual_obstacles(self.world.low_obstacle_body_points());
                     let out = self.motion.observe_lidar(*mono_ms, &raw);
                     motion_out = Some((*mono_ms, out));
                 }
@@ -523,6 +541,11 @@ impl HubState {
                 raw_esp32,
                 ..
             } => {
+                self.world.observe_telemetry(
+                    *mono_ms, *l_mps, *r_mps, *odl_cm, *odr_cm, *el_ticks, *er_ticks, *gz_raw,
+                );
+                self.motion
+                    .set_virtual_obstacles(self.world.low_obstacle_body_points());
                 let out = self.motion.observe_telemetry(TelemetryInput {
                     mono_ms: *mono_ms,
                     v_volts: *v_volts,
@@ -2299,19 +2322,23 @@ fn handle_http_conn(
                                 }
                             };
                             match g.motion.set_gimbal(greq) {
-                                Ok((state, cmd)) => {
+                                Ok((state, cmd, estimated_settle_ms)) => {
                                     g.queue_uart_line(cmd);
                                     log::info(
                                         "gimbal",
                                         &format!(
-                                            "pan={:+.1}deg tilt={:+.1}deg",
-                                            state.pan_deg, state.tilt_deg
+                                            "pan={:+.1}deg tilt={:+.1}deg (est settle {}ms)",
+                                            state.pan_deg, state.tilt_deg, estimated_settle_ms
                                         ),
                                     );
                                     (
                                         200u16,
-                                        serde_json::to_vec(&json!({ "ok": true, "gimbal": state }))
-                                            .unwrap_or_default(),
+                                        serde_json::to_vec(&json!({
+                                            "ok": true,
+                                            "gimbal": state,
+                                            "estimated_settle_ms": estimated_settle_ms,
+                                        }))
+                                        .unwrap_or_default(),
                                     )
                                 }
                                 Err((code, msg)) => {
@@ -2359,6 +2386,72 @@ fn handle_http_conn(
                     false,
                 );
             }
+            "/landmarks" => {
+                let parsed: Result<LandmarkUpsert, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) => match hub.lock() {
+                        Ok(mut g) => match g.world.upsert_landmark(req, now_unix_s()) {
+                            Ok(lm) => {
+                                let pts = g.world.low_obstacle_body_points();
+                                g.motion.set_virtual_obstacles(pts);
+                                log::info(
+                                    "world",
+                                    &format!(
+                                        "landmark '{}' ({}) @ ({:+.2},{:+.2}) low_obstacle={}",
+                                        lm.name, lm.kind, lm.x_m, lm.y_m, lm.low_obstacle
+                                    ),
+                                );
+                                (
+                                    200u16,
+                                    serde_json::to_vec(&json!({ "ok": true, "landmark": lm }))
+                                        .unwrap_or_default(),
+                                )
+                            }
+                            Err(msg) => (400u16, json!({"error": msg}).to_string().into_bytes()),
+                        },
+                        Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                    },
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
+            "/map/reset" => {
+                let keep_landmarks = query_param(&query, "keep_landmarks") != Some("0");
+                let (code, body) = match hub.lock() {
+                    Ok(mut g) => {
+                        g.world.reset_map(keep_landmarks);
+                        let pts = g.world.low_obstacle_body_points();
+                        g.motion.set_virtual_obstacles(pts);
+                        log::info(
+                            "world",
+                            &format!("POST /map/reset (keep_landmarks={keep_landmarks})"),
+                        );
+                        (
+                            200u16,
+                            serde_json::to_vec(&g.world.map_json(false)).unwrap_or_default(),
+                        )
+                    }
+                    Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
             _ => {
                 let _ = write_http(
                     &mut stream,
@@ -2368,6 +2461,46 @@ fn handle_http_conn(
                     false,
                 );
             }
+        }
+        return;
+    }
+
+    if method == "DELETE" {
+        if path == "/landmarks" {
+            let name = query_param(&query, "name");
+            let all = query_param(&query, "all") == Some("1");
+            let (code, body) = match hub.lock() {
+                Ok(mut g) => {
+                    let removed = g.world.delete_landmark(name, all);
+                    let pts = g.world.low_obstacle_body_points();
+                    g.motion.set_virtual_obstacles(pts);
+                    (
+                        200u16,
+                        serde_json::to_vec(&json!({
+                            "ok": true,
+                            "removed": removed,
+                            "landmarks": g.world.landmarks(),
+                        }))
+                        .unwrap_or_default(),
+                    )
+                }
+                Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+            };
+            let _ = write_http(
+                &mut stream,
+                http_status_text(code),
+                "application/json",
+                &body,
+                false,
+            );
+        } else {
+            let _ = write_http(
+                &mut stream,
+                "404 Not Found",
+                "application/json",
+                br#"{"error":"not found"}"#,
+                false,
+            );
         }
         return;
     }
@@ -2505,6 +2638,75 @@ fn handle_http_conn(
                 &body,
                 head_only,
             );
+        }
+        "/lidar/sectors" => {
+            let body = hub
+                .lock()
+                .map(|g| {
+                    let now_ms = g.mono_ms();
+                    let scan_age_ms = g
+                        .world
+                        .last_scan_mono_ms()
+                        .map(|ms| now_ms.saturating_sub(ms));
+                    let fwd = g
+                        .motion
+                        .status(now_ms)
+                        .lidar
+                        .and_then(|l| l.forward_clearance_m);
+                    serde_json::to_vec_pretty(&json!({
+                        "ok": true,
+                        "scan_age_ms": scan_age_ms,
+                        "forward_clearance_m": fwd,
+                        "sectors": g.world.latest_sectors(),
+                    }))
+                    .unwrap_or_default()
+                })
+                .unwrap_or_else(|_| br#"{"ok":false,"sectors":[]}"#.to_vec());
+            let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
+        }
+        "/map" => {
+            let include_cells = query_param(&query, "cells") == Some("1");
+            let body = hub
+                .lock()
+                .map(|g| serde_json::to_vec(&g.world.map_json(include_cells)).unwrap_or_default())
+                .unwrap_or_else(|_| br#"{"ok":false}"#.to_vec());
+            let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
+        }
+        "/viewpoints" => {
+            let policy = match query_param(&query, "policy") {
+                Some("nearest") => ExplorePolicy::Nearest,
+                _ => ExplorePolicy::Geometry,
+            };
+            let body = hub
+                .lock()
+                .map(|g| {
+                    serde_json::to_vec_pretty(&json!({
+                        "ok": true,
+                        "revision": g.world.map_revision(),
+                        "policy": match policy {
+                            ExplorePolicy::Geometry => "geometry",
+                            ExplorePolicy::Nearest => "nearest",
+                        },
+                        "pose": crate::world::PoseDto::from(g.world.pose()),
+                        "viewpoints": g.world.viewpoints(policy),
+                    }))
+                    .unwrap_or_default()
+                })
+                .unwrap_or_else(|_| br#"{"ok":false,"viewpoints":[]}"#.to_vec());
+            let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
+        }
+        "/landmarks" => {
+            let body = hub
+                .lock()
+                .map(|g| {
+                    serde_json::to_vec_pretty(&json!({
+                        "ok": true,
+                        "landmarks": g.world.landmarks(),
+                    }))
+                    .unwrap_or_default()
+                })
+                .unwrap_or_else(|_| br#"{"ok":false,"landmarks":[]}"#.to_vec());
+            let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
         }
         "/snapshot.jpg" => match camera.grab(stop) {
             Ok((seq, jpeg)) => {
@@ -3053,6 +3255,37 @@ mod tests {
         thread::sleep(Duration::from_millis(60));
         let stop_path = http_post(http_addr, "/stop", "");
         assert!(stop_path.starts_with("HTTP/1.1 200 OK"), "{stop_path}");
+
+        // Spatial world endpoints (/lidar/sectors, /map, /viewpoints, /landmarks) work live,
+        // and pinning a below-LiDAR `low_obstacle` landmark blocks forward /drive with 409!
+        let sectors = http_get(http_addr, "/lidar/sectors");
+        assert!(sectors.starts_with("HTTP/1.1 200 OK"), "{sectors}");
+        assert!(sectors.contains("\"bearing_deg\": 0"), "{sectors}");
+
+        let map_json = http_get(http_addr, "/map");
+        assert!(map_json.starts_with("HTTP/1.1 200 OK"), "{map_json}");
+        assert!(map_json.contains("\"known_free_m2\""), "{map_json}");
+
+        let vps = http_get(http_addr, "/viewpoints");
+        assert!(vps.starts_with("HTTP/1.1 200 OK"), "{vps}");
+        assert!(vps.contains("\"viewpoints\""), "{vps}");
+
+        let pin = http_post(
+            http_addr,
+            "/landmarks",
+            r#"{"name":"ldrobot_box","dx_m":0.28,"dy_m":0.0,"kind":"low_obstacle","radius_m":0.08,"low_obstacle":true}"#,
+        );
+        assert!(pin.starts_with("HTTP/1.1 200 OK"), "{pin}");
+        let vetoed = http_post(
+            http_addr,
+            "/drive",
+            r#"{"v_mps":0.14,"omega_rps":0.0,"lease_ms":150}"#,
+        );
+        assert!(
+            vetoed.starts_with("HTTP/1.1 409 Conflict"),
+            "expected visual low-obstacle veto, got {vetoed}"
+        );
+        assert!(g1.contains("\"estimated_settle_ms\":"), "{g1}");
         assert!(trace.contains("\"settled_at_rest\":true"), "{trace}");
 
         let metrics = http_get(http_addr, "/metrics");

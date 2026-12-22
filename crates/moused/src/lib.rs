@@ -6,6 +6,7 @@ pub mod log;
 pub mod motion;
 pub mod power;
 pub mod session;
+pub mod world;
 
 use std::fmt::Write as _;
 use std::fs;

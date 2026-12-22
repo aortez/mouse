@@ -918,6 +918,8 @@ pub struct MotionSupervisor {
     cmd_left_mps: f64,
     cmd_right_mps: f64,
     last_lidar: Option<LastLidarScan>,
+    /// Synthetic body-frame keep-out points projected from visual-only `low_obstacle` landmarks.
+    virtual_obstacles: Vec<(f32, f32)>,
     last_telemetry: Option<TelemetryInput>,
     idle_gz_ema: f64,
     idle_gz_initialized: bool,
@@ -938,6 +940,7 @@ impl MotionSupervisor {
             cmd_left_mps: 0.0,
             cmd_right_mps: 0.0,
             last_lidar: None,
+            virtual_obstacles: Vec::new(),
             last_telemetry: None,
             idle_gz_ema: 0.0,
             idle_gz_initialized: false,
@@ -956,6 +959,29 @@ impl MotionSupervisor {
 
     pub fn is_idle(&self) -> bool {
         matches!(self.mode, Mode::Idle)
+    }
+
+    /// Update synthetic body-frame keep-out obstacle points (e.g. below-LiDAR floor boxes
+    /// pinned via `POST /landmarks` with `low_obstacle: true`).
+    pub fn set_virtual_obstacles(&mut self, pts: Vec<(f32, f32)>) {
+        self.virtual_obstacles = pts;
+    }
+
+    fn combined_arc_margin_m(
+        &self,
+        near_points: &[(f32, f32)],
+        v_mps: f64,
+        omega_rps: f64,
+        scan_age_s: f64,
+    ) -> Option<f64> {
+        let a = curved_arc_min_margin_m(near_points, v_mps, omega_rps, scan_age_s);
+        let b = curved_arc_min_margin_m(&self.virtual_obstacles, v_mps, omega_rps, scan_age_s);
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        }
     }
 
     pub fn last_trace(&self) -> Option<&Value> {
@@ -1001,50 +1027,53 @@ impl MotionSupervisor {
         let (clearance, near_points) = evaluate_ld19_scan(rev_bytes);
         let mut veto_step = false;
         let mut veto_drive = false;
-        match &mut self.mode {
-            Mode::Step(st) => {
-                st.trace_events.push(json!({
-                    "us": now_ms * 1000,
-                    "kind": "lidar",
-                    "raw": clearance,
-                }));
+        let step_arc_check = match &self.mode {
+            Mode::Step(st)
                 if matches!(st.phase, StepPhase::Driving)
                     && (matches!(st.mv, StepMove::Forward { .. })
-                        || (matches!(st.mv, StepMove::Waypoint { .. } | StepMove::Path { .. })
-                            && !st.waypoint_aligning))
-                {
-                    let arc_veto = curved_arc_min_margin_m(
-                        &near_points,
-                        st.cur_linear_mps,
-                        st.cur_omega_rps,
-                        0.0,
-                    )
-                    .is_some_and(|m| m < CURVED_ARC_MIN_MARGIN_M);
-                    if clearance.reflex_veto || arc_veto {
-                        veto_step = true;
-                    }
-                }
+                        || (matches!(
+                            st.mv,
+                            StepMove::Waypoint { .. } | StepMove::Path { .. }
+                        ) && !st.waypoint_aligning)) =>
+            {
+                Some((st.cur_linear_mps, st.cur_omega_rps))
             }
-            Mode::Drive(drv) if drv.target_v_mps > 0.0 => {
-                let cur_arc_veto = curved_arc_min_margin_m(
-                    &near_points,
-                    drv.cur_v_mps.max(drv.target_v_mps * 0.5),
-                    drv.cur_omega_rps,
-                    0.0,
-                )
+            _ => None,
+        };
+        let drive_arc_check = match &self.mode {
+            Mode::Drive(drv) if drv.target_v_mps > 0.0 => Some((
+                drv.cur_v_mps.max(drv.target_v_mps * 0.5),
+                drv.cur_omega_rps,
+                drv.target_v_mps,
+                drv.target_omega_rps,
+            )),
+            _ => None,
+        };
+        if let Some((v, w)) = step_arc_check {
+            let arc_veto = self
+                .combined_arc_margin_m(&near_points, v, w, 0.0)
                 .is_some_and(|m| m < CURVED_ARC_MIN_MARGIN_M);
-                let target_arc_veto = curved_arc_min_margin_m(
-                    &near_points,
-                    drv.target_v_mps,
-                    drv.target_omega_rps,
-                    0.0,
-                )
-                .is_some_and(|m| m < CURVED_ARC_MIN_MARGIN_M);
-                if clearance.reflex_veto || cur_arc_veto || target_arc_veto {
-                    veto_drive = true;
-                }
+            if clearance.reflex_veto || arc_veto {
+                veto_step = true;
             }
-            _ => {}
+        }
+        if let Some((cv, cw, tv, tw)) = drive_arc_check {
+            let cur_arc_veto = self
+                .combined_arc_margin_m(&near_points, cv, cw, 0.0)
+                .is_some_and(|m| m < CURVED_ARC_MIN_MARGIN_M);
+            let target_arc_veto = self
+                .combined_arc_margin_m(&near_points, tv, tw, 0.0)
+                .is_some_and(|m| m < CURVED_ARC_MIN_MARGIN_M);
+            if clearance.reflex_veto || cur_arc_veto || target_arc_veto {
+                veto_drive = true;
+            }
+        }
+        if let Mode::Step(st) = &mut self.mode {
+            st.trace_events.push(json!({
+                "us": now_ms * 1000,
+                "kind": "lidar",
+                "raw": clearance,
+            }));
         }
         self.last_lidar = Some(LastLidarScan {
             mono_ms: now_ms,
@@ -1353,7 +1382,7 @@ impl MotionSupervisor {
                         ));
                     }
                     if let Some((init_v, init_omega)) = mv.initial_arc_command()
-                        && let Some(margin) = curved_arc_min_margin_m(
+                        && let Some(margin) = self.combined_arc_margin_m(
                             &scan.near_points,
                             init_v,
                             init_omega,
@@ -1542,7 +1571,7 @@ impl MotionSupervisor {
                 ));
             }
             if let Some(margin) =
-                curved_arc_min_margin_m(&scan.near_points, v_clamped, omega_clamped, age_s)
+                self.combined_arc_margin_m(&scan.near_points, v_clamped, omega_clamped, age_s)
                 && margin < CURVED_ARC_MIN_MARGIN_M
             {
                 self.last_stop_reason = Some(StopReason::ObstacleVeto);
@@ -1621,10 +1650,12 @@ impl MotionSupervisor {
     }
 
     /// Command safe pan/tilt gimbal orientation (`T=133`, works cleanly in `module 0`).
+    /// Returns `(clamped_state, uart_cmd, estimated_settle_ms)` calibrated against physical
+    /// servo slew + camera mast damping measurements on Mouse (`~1.05 s` for 60°, `~1.42 s` for 120°).
     pub fn set_gimbal(
         &mut self,
         req: GimbalRequest,
-    ) -> Result<(GimbalState, String), (u16, String)> {
+    ) -> Result<(GimbalState, String, u64), (u16, String)> {
         if !self.enabled {
             return Err((
                 403,
@@ -1636,6 +1667,14 @@ impl MotionSupervisor {
         }
         let pan = req.pan_deg.clamp(GIMBAL_PAN_MIN_DEG, GIMBAL_PAN_MAX_DEG);
         let tilt = req.tilt_deg.clamp(GIMBAL_TILT_MIN_DEG, GIMBAL_TILT_MAX_DEG);
+        let delta_deg = (pan - self.gimbal.pan_deg)
+            .abs()
+            .max((tilt - self.gimbal.tilt_deg).abs());
+        let estimated_settle_ms = if delta_deg < 1.0 {
+            150
+        } else {
+            (720.0 + 6.5 * delta_deg).round().clamp(450.0, 1900.0) as u64
+        };
         let spd = req.speed.min(GIMBAL_MAX_SPEED);
         let acc = req.acc.min(GIMBAL_MAX_ACC);
         self.gimbal = GimbalState {
@@ -1644,7 +1683,7 @@ impl MotionSupervisor {
         };
         let cmd =
             format!("{{\"T\":133,\"X\":{pan:.1},\"Y\":{tilt:.1},\"SPD\":{spd},\"ACC\":{acc}}}\n");
-        Ok((self.gimbal, cmd))
+        Ok((self.gimbal, cmd, estimated_settle_ms))
     }
 
     /// Format compact 4-line OLED status (`T=3`) — only intended when `is_idle()`.
@@ -1894,7 +1933,7 @@ impl MotionSupervisor {
             return Some(StopReason::ObstacleVeto);
         }
         if let Some(margin) =
-            curved_arc_min_margin_m(&scan.near_points, speed_mps, omega_rps, age_s)
+            self.combined_arc_margin_m(&scan.near_points, speed_mps, omega_rps, age_s)
             && margin < CURVED_ARC_MIN_MARGIN_M
         {
             return Some(StopReason::ObstacleVeto);
@@ -2450,7 +2489,7 @@ mod tests {
     #[test]
     fn gimbal_clamps_to_safe_bounds() {
         let mut sup = MotionSupervisor::new(true);
-        let (st, cmd) = sup
+        let (st, cmd, settle_ms) = sup
             .set_gimbal(GimbalRequest {
                 pan_deg: 250.0,
                 tilt_deg: -60.0,
@@ -2460,6 +2499,7 @@ mod tests {
             .expect("gimbal clamps cleanly");
         assert_eq!(st.pan_deg, GIMBAL_PAN_MAX_DEG);
         assert_eq!(st.tilt_deg, GIMBAL_TILT_MIN_DEG);
+        assert!((1500..=1900).contains(&settle_ms));
         assert!(cmd.contains("\"T\":133"));
         assert!(cmd.contains("\"SPD\":1200"));
         assert!(cmd.contains("\"ACC\":100"));
