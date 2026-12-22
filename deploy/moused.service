@@ -8,6 +8,7 @@ Conflicts=rasprover.service
 Type=simple
 User=__MOUSE_USER__
 WorkingDirectory=__MOUSE_HOME__
+Environment=MOUSE_LOG=info
 ExecStart=__MOUSE_HOME__/.local/bin/moused \
   --daemon \
   --listen 0.0.0.0:7420 \
@@ -15,6 +16,7 @@ ExecStart=__MOUSE_HOME__/.local/bin/moused \
   --lidar /dev/ttyUSB0 \
   --uart /dev/ttyAMA0 \
   --camera /dev/video0 \
+  --status-interval-secs 900 \
   --power-log __MOUSE_HOME__/.local/state/mouse/power.jsonl
 Restart=on-failure
 RestartSec=2

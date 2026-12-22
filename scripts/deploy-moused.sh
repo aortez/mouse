@@ -34,6 +34,7 @@ scp -q "$MOTION_BIN" "${TARGET}:~/.local/bin/mouse-motion.new"
 scp -q "scripts/step_guard.py" "${TARGET}:~/.local/bin/step_guard.py.new"
 
 UNIT_CONTENT="$(sed -e "s|__MOUSE_USER__|${REMOTE_USER}|g" -e "s|__MOUSE_HOME__|${REMOTE_HOME}|g" deploy/moused.service)"
+JOURNALD_CONTENT="$(cat deploy/mouse-journald.conf)"
 
 ssh -o BatchMode=yes "$TARGET" "ENABLE_SERVICE=${ENABLE_SERVICE} bash -s" <<EOF
 set -euo pipefail
@@ -41,6 +42,17 @@ chmod 755 ~/.local/bin/moused.new ~/.local/bin/mouse-motion.new ~/.local/bin/ste
 mv ~/.local/bin/moused.new ~/.local/bin/moused
 mv ~/.local/bin/mouse-motion.new ~/.local/bin/mouse-motion
 mv ~/.local/bin/step_guard.py.new ~/.local/bin/step_guard.py
+
+sudo mkdir -p /etc/systemd/journald.conf.d
+cat <<'JCONF' | sudo tee /etc/systemd/journald.conf.d/mouse.conf.new >/dev/null
+${JOURNALD_CONTENT}
+JCONF
+if ! sudo cmp -s /etc/systemd/journald.conf.d/mouse.conf /etc/systemd/journald.conf.d/mouse.conf.new 2>/dev/null; then
+  sudo mv /etc/systemd/journald.conf.d/mouse.conf.new /etc/systemd/journald.conf.d/mouse.conf
+  sudo systemctl reload-or-restart systemd-journald
+else
+  sudo rm -f /etc/systemd/journald.conf.d/mouse.conf.new
+fi
 
 sudo tee /etc/systemd/system/moused.service >/dev/null <<'UNIT'
 ${UNIT_CONTENT}

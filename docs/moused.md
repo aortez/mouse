@@ -18,13 +18,25 @@ and resuming a stock background service on every connection.
   ignores voltage bounce immediately following wheel load, detects charger
   attach/detach (`charger_attached`, `charger_detached`, `charge_full`) and
   low/critical bands (`battery_low` `< 10.60 V`, `battery_critical` `< 10.10 V`
-  with `+0.15 V` hysteresis), and appends events to a JSONL log.
+  with `+0.15 V` hysteresis), and appends events to a size-rotated JSONL log
+  (`1 MiB` × 3 backups, capped at `4 MiB`).
+- **Quiet, level-filtered operational logging (`journald`):**
+  Emits systemd priority-prefixed (`<3>`/`<4>`/`<6>`/`<7>`) subsystem lines
+  (`[boot]`, `[power]`, `[serial]`, `[esp32]`, `[lidar]`, `[status]`, `[stream]`),
+  controlled by `--log-level` / `MOUSE_LOG` (`error|warn|info|debug`, default
+  `info`). Logs startup/shutdown, discrete power & serial transitions,
+  rate-limited CRC/deadline warnings, and one compact `[status]` summary line
+  every `--status-interval-secs` (default `900` s = 15 minutes). High-rate
+  sensor frames and `/metrics` scrapes are never logged. `deploy-moused.sh`
+  also installs `deploy/mouse-journald.conf` (`SystemMaxUse=100M`, `30day`
+  retention, burst rate limit) to protect the Pi SD card.
 - **Built-in HTTP endpoints (`--http 0.0.0.0:7421`):**
   - `GET /health` — compact JSON health & sensor freshness summary
-  - `GET /status` — full JSON status (uptime, power snapshot, recent events, latest telemetry)
+  - `GET /status` — full JSON status (uptime, power snapshot, host CPU/RAM/net/Wi-Fi, ESP32 diagnostics, recent events, latest telemetry)
   - `GET /events` — JSON array of recorded power events
-  - `GET /metrics` — Prometheus exposition format (`mouse_battery_volts`,
-    `mouse_battery_charging`, `mouse_battery_level`, `mouse_lidar_scans_total`, etc.)
+  - `GET /metrics` — Prometheus exposition format (`mouse_battery_*`, `mouse_host_cpu_*`,
+    `mouse_host_memory_*`, `mouse_host_net_*`, `mouse_host_wifi_*`, `mouse_esp32_*`,
+    `mouse_lidar_scans_total`, etc.)
   - `GET /snapshot.jpg` — on-demand 640×480 JPEG frame from `--camera /dev/video0`
 
 ## Deploy & Rollback

@@ -18,7 +18,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::host::HostMetricsTracker;
-use crate::power::{PowerEvent, PowerSnapshot, PowerTracker};
+use crate::log::{self, LogLevel, RateLimitedCounter};
+use crate::power::{PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker};
 use crate::{PROTOCOL_VERSION, RevolutionFramer, StreamEvent, hex_encode};
 #[cfg(unix)]
 use crate::{ReadOnlySerial, parse_esp32_telemetry};
@@ -26,6 +27,8 @@ use crate::{ReadOnlySerial, parse_esp32_telemetry};
 const CLIENT_QUEUE_CAP: usize = 128;
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const POWER_HEARTBEAT_MS: u64 = 5_000;
+const FAULT_LOG_COOLDOWN: Duration = Duration::from_secs(60);
+pub const DEFAULT_STATUS_INTERVAL_SECS: u64 = 900;
 
 pub struct DaemonConfig {
     pub listen_addr: String,
@@ -35,6 +38,7 @@ pub struct DaemonConfig {
     pub camera_dev: Option<String>,
     pub power_log: Option<PathBuf>,
     pub replay_bytes: Option<Vec<u8>>,
+    pub status_interval_secs: u64,
 }
 
 struct ClientSink {
@@ -98,6 +102,12 @@ struct HubState {
     servo_errors_total: u64,
     next_client_id: u64,
     clients: Vec<ClientSink>,
+    esp32_seen: bool,
+    crc_warn_limiter: RateLimitedCounter,
+    miss_warn_limiter: RateLimitedCounter,
+    prev_status_scans: u64,
+    prev_status_tel: u64,
+    prev_status_crc: u64,
 }
 
 impl HubState {
@@ -118,6 +128,12 @@ impl HubState {
             servo_errors_total: 0,
             next_client_id: 1,
             clients: Vec::new(),
+            esp32_seen: false,
+            crc_warn_limiter: RateLimitedCounter::new(FAULT_LOG_COOLDOWN),
+            miss_warn_limiter: RateLimitedCounter::new(FAULT_LOG_COOLDOWN),
+            prev_status_scans: 0,
+            prev_status_tel: 0,
+            prev_status_crc: 0,
         }
     }
 
@@ -146,6 +162,12 @@ impl HubState {
                 self.scans_total += 1;
                 self.crc_errors_total = *crc_errors;
                 self.last_scan_mono_ms = Some(*mono_ms);
+                if let Some(delta) = self.crc_warn_limiter.check(Instant::now(), *crc_errors) {
+                    log::warn(
+                        "lidar",
+                        &format!("+{delta} LD19 CRC errors (total={crc_errors})"),
+                    );
+                }
             }
             StreamEvent::ServoError { .. } => {
                 self.servo_errors_total += 1;
@@ -162,6 +184,17 @@ impl HubState {
                 if let Some(raw) = raw_esp32
                     && let Some(diag) = parse_esp32_diag(raw)
                 {
+                    if let Some(miss) = diag.ctrl_missed_deadlines
+                        && let Some(delta) = self.miss_warn_limiter.check(Instant::now(), miss)
+                    {
+                        log::warn(
+                            "esp32",
+                            &format!(
+                                "+{delta} missed 100Hz control deadlines (total={miss}, max_dt={}us)",
+                                diag.ctrl_max_dt_us.unwrap_or(0)
+                            ),
+                        );
+                    }
                     self.esp32_diag = Some(diag);
                 }
                 self.last_telemetry = Some(event.clone());
@@ -169,6 +202,40 @@ impl HubState {
                 let emitted = self
                     .power
                     .observe(*mono_ms, now_unix_s(), *v_volts, motors_idle);
+                if !self.esp32_seen {
+                    self.esp32_seen = true;
+                    let fw_tag = self
+                        .esp32_diag
+                        .as_ref()
+                        .and_then(|d| d.fw)
+                        .map_or_else(|| "stock".to_owned(), |v| format!("v{v}"));
+                    let snap = self.power.snapshot();
+                    log::info(
+                        "esp32",
+                        &format!(
+                            "telemetry online fw={fw_tag} v={:.2}V ({}, {})",
+                            snap.v_volts,
+                            snap.state.as_str(),
+                            snap.level.as_str()
+                        ),
+                    );
+                }
+                for ev in &emitted {
+                    if ev.kind == PowerEventKind::Boot {
+                        continue;
+                    }
+                    let lvl = match ev.kind {
+                        PowerEventKind::BatteryLow | PowerEventKind::BatteryCritical => {
+                            LogLevel::Warn
+                        }
+                        _ => LogLevel::Info,
+                    };
+                    log::log(
+                        lvl,
+                        "power",
+                        &format!("{}: {}", ev.kind.as_str(), ev.detail),
+                    );
+                }
                 let due_heartbeat = self
                     .last_power_broadcast_ms
                     .is_none_or(|prev| mono_ms.saturating_sub(prev) >= POWER_HEARTBEAT_MS);
@@ -212,6 +279,65 @@ impl HubState {
 
     fn remove_client(&mut self, id: u64) {
         self.clients.retain(|c| c.id != id);
+    }
+
+    fn format_status_line(&mut self) -> String {
+        let up_s = self.started_at.elapsed().as_secs();
+        let up_str = format_uptime_compact(up_s);
+        let p = self.power.snapshot();
+        let host = self.host.sample();
+
+        let d_scans = self.scans_total.saturating_sub(self.prev_status_scans);
+        let d_tel = self.telemetry_total.saturating_sub(self.prev_status_tel);
+        let d_crc = self.crc_errors_total.saturating_sub(self.prev_status_crc);
+        self.prev_status_scans = self.scans_total;
+        self.prev_status_tel = self.telemetry_total;
+        self.prev_status_crc = self.crc_errors_total;
+
+        let mut line = String::with_capacity(256);
+        let _ = write!(line, "up={up_str}");
+        if p.samples > 0 {
+            let _ = write!(line, " v={:.2}V ({}", p.v_volts, p.state.as_str());
+            if let Some(d) = &self.esp32_diag
+                && let (Some(a), Some(w)) = (d.current_a, d.power_w)
+            {
+                let _ = write!(line, ", {a:.2}A/{w:.1}W");
+            }
+            let _ = write!(line, ")");
+        } else {
+            let _ = write!(line, " v=n/a");
+        }
+        if let Some(h) = host {
+            let ram_mib = h.mem_used_bytes / (1024 * 1024);
+            let _ = write!(
+                line,
+                " cpu={:.1}% ram={}MiB({:.1}%)",
+                h.cpu_usage_ratio * 100.0,
+                ram_mib,
+                h.mem_used_ratio * 100.0
+            );
+            if let Some(t) = h.cpu_temp_c {
+                let _ = write!(line, " temp={t:.1}C");
+            }
+            if let Some(w) = h.wifi.first() {
+                let _ = write!(line, " {}={:.0}dBm", w.iface, w.signal_dbm);
+            }
+        }
+        let _ = write!(
+            line,
+            " scans=+{d_scans}(+{d_crc}crc) tel=+{d_tel} clients={}",
+            self.clients.len()
+        );
+        if let Some(d) = &self.esp32_diag
+            && let Some(dt) = d.ctrl_max_dt_us
+        {
+            let _ = write!(
+                line,
+                " esp32_dt={dt}us(miss={})",
+                d.ctrl_missed_deadlines.unwrap_or(0)
+            );
+        }
+        line
     }
 
     fn health_json(&self) -> serde_json::Value {
@@ -669,6 +795,21 @@ fn build_power_stream_event(
     }
 }
 
+fn format_uptime_compact(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d{hours}h{mins}m")
+    } else if hours > 0 {
+        format!("{hours}h{mins}m")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+
 fn now_unix_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -736,6 +877,23 @@ pub fn run_daemon_with_listeners(
     } else {
         "live".to_owned()
     };
+    let listen_desc = tcp_listener
+        .local_addr()
+        .map_or_else(|_| config.listen_addr.clone(), |a| a.to_string());
+    let http_desc = http_listener
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .map_or_else(|| "off".to_owned(), |a| a.to_string());
+    log::info(
+        "boot",
+        &format!(
+            "moused v{PROTOCOL_VERSION} starting source={source} tcp={listen_desc} http={http_desc} lidar={} uart={} status_every={}s log={}",
+            config.lidar_dev,
+            config.uart_dev.as_deref().unwrap_or("none"),
+            config.status_interval_secs,
+            log::max_level().as_str()
+        ),
+    );
     let hub = Arc::new(Mutex::new(HubState::new(source, config.power_log)));
     let camera_lock = Arc::new(Mutex::new(()));
 
@@ -758,7 +916,27 @@ pub fn run_daemon_with_listeners(
         }
     });
 
-    // 2. Optional HTTP status/metrics/snapshot server thread.
+    // 2. Optional periodic ship's-log status heartbeat thread (default every 15 minutes).
+    let status_handle = (config.status_interval_secs > 0).then(|| {
+        let hub_status = Arc::clone(&hub);
+        let stop_status = Arc::clone(&stop);
+        let interval = Duration::from_secs(config.status_interval_secs);
+        thread::spawn(move || {
+            let mut last_emit = Instant::now();
+            while !stop_status.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(250));
+                if last_emit.elapsed() >= interval {
+                    last_emit = Instant::now();
+                    if let Ok(mut guard) = hub_status.lock() {
+                        let summary = guard.format_status_line();
+                        log::info("status", &summary);
+                    }
+                }
+            }
+        })
+    });
+
+    // 3. Optional HTTP status/metrics/snapshot server thread.
     let http_handle = http_listener.map(|listener| {
         let hub_http = Arc::clone(&hub);
         let stop_http = Arc::clone(&stop);
@@ -769,7 +947,7 @@ pub fn run_daemon_with_listeners(
         })
     });
 
-    // 3. Multi-client NDJSON TCP accept loop on the current thread.
+    // 4. Multi-client NDJSON TCP accept loop on the current thread.
     tcp_listener.set_nonblocking(true)?;
     while !stop.load(Ordering::Relaxed) {
         match tcp_listener.accept() {
@@ -788,17 +966,31 @@ pub fn run_daemon_with_listeners(
     }
 
     let _ = sensor_handle.join();
+    if let Some(h) = status_handle {
+        let _ = h.join();
+    }
     if let Some(h) = http_handle {
         let _ = h.join();
+    }
+    if let Ok(mut guard) = hub.lock() {
+        let summary = guard.format_status_line();
+        log::info("boot", &format!("moused stopping ({summary})"));
     }
     Ok(())
 }
 
 fn handle_stream_client(mut stream: TcpStream, hub: Arc<Mutex<HubState>>, stop: Arc<AtomicBool>) {
+    let peer_desc = stream
+        .peer_addr()
+        .map_or_else(|_| "unknown".to_owned(), |a| a.to_string());
     let (id, rx, init_events) = match hub.lock() {
         Ok(mut guard) => guard.add_client(),
         Err(_) => return,
     };
+    log::debug(
+        "stream",
+        &format!("client #{id} connected from {peer_desc}"),
+    );
     for ev in init_events {
         let Ok(mut line) = serde_json::to_string(&ev) else {
             continue;
@@ -808,6 +1000,7 @@ fn handle_stream_client(mut stream: TcpStream, hub: Arc<Mutex<HubState>>, stop: 
             if let Ok(mut guard) = hub.lock() {
                 guard.remove_client(id);
             }
+            log::debug("stream", &format!("client #{id} write failed during init"));
             return;
         }
     }
@@ -827,6 +1020,7 @@ fn handle_stream_client(mut stream: TcpStream, hub: Arc<Mutex<HubState>>, stop: 
     if let Ok(mut guard) = hub.lock() {
         guard.remove_client(id);
     }
+    log::debug("stream", &format!("client #{id} disconnected"));
 }
 
 fn run_replay_feed(hub: &Arc<Mutex<HubState>>, raw_bytes: &[u8], stop: &AtomicBool) {
@@ -905,6 +1099,10 @@ fn run_live_serial_feed(
         if lidar.is_none() && last_lidar_retry.elapsed() >= Duration::from_secs(2) {
             last_lidar_retry = Instant::now();
             if let Ok(dev) = ReadOnlySerial::open(lidar_dev, libc::B230400) {
+                log::info(
+                    "serial",
+                    &format!("opened lidar {lidar_dev} @ 230400 (O_RDONLY)"),
+                );
                 lidar = Some(dev);
                 framer = RevolutionFramer::default();
             }
@@ -915,6 +1113,7 @@ fn run_live_serial_feed(
         {
             last_uart_retry = Instant::now();
             if let Ok(dev) = ReadOnlySerial::open(path, libc::B115200) {
+                log::info("serial", &format!("opened uart {path} @ 115200 (O_RDONLY)"));
                 uart = Some(dev);
                 uart_buf.clear();
                 uart_synced = false;
@@ -971,6 +1170,10 @@ fn run_live_serial_feed(
                 }
             }
             if drop_lidar {
+                log::warn(
+                    "serial",
+                    &format!("lidar {lidar_dev} disconnected, will retry"),
+                );
                 lidar = None;
             }
         }
@@ -1007,6 +1210,13 @@ fn run_live_serial_feed(
                 }
             }
             if drop_uart {
+                log::warn(
+                    "serial",
+                    &format!(
+                        "uart {} disconnected, will retry",
+                        uart_dev.unwrap_or("unknown")
+                    ),
+                );
                 uart = None;
             }
         }
@@ -1277,6 +1487,7 @@ mod tests {
             camera_dev: None,
             power_log: None,
             replay_bytes: Some(synthetic_ld19()),
+            status_interval_secs: 0,
         };
         let handle = thread::spawn(move || {
             run_daemon_with_listeners(cfg, tcp_l, Some(http_l), stop_bg).unwrap();

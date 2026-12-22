@@ -13,7 +13,8 @@ use std::time::Duration;
 #[cfg(unix)]
 use moused::{BoundedFdWriter, DEFAULT_WRITE_TIMEOUT};
 use moused::{
-    daemon::{DaemonConfig, run_daemon},
+    daemon::{DEFAULT_STATUS_INTERVAL_SECS, DaemonConfig, run_daemon},
+    log::{self, LogLevel},
     serve_replay_tcp, stream_replay_session,
 };
 
@@ -31,6 +32,8 @@ Options:
   --uart DEV                   ESP32 UART device or 'none' (default: /dev/ttyAMA0)
   --camera DEV                 V4L2 camera device or 'none' (default: /dev/video0)
   --power-log FILE.jsonl       Append power/charger events to JSONL log (daemon mode)
+  --log-level LEVEL            Log level: error, warn, info, debug (env: MOUSE_LOG, default: info)
+  --status-interval-secs N     Periodic status heartbeat interval in seconds (default: 900, 0=off)
   --attach-or-run ADDR:PORT    In --stdio mode, relay from an already-running local moused
                                daemon if reachable, else open serial directly
   --pause-service UNIT         Pause systemd service (SIGSTOP) only during active stream
@@ -81,6 +84,11 @@ fn main() -> ExitCode {
     let mut uart = String::from("/dev/ttyAMA0");
     let mut camera = String::from("/dev/video0");
     let mut power_log: Option<PathBuf> = None;
+    let mut log_level: Option<LogLevel> = None;
+    let mut status_interval_secs: u64 = std::env::var("MOUSE_STATUS_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_STATUS_INTERVAL_SECS);
     let mut attach_or_run: Option<String> = None;
     let mut pause_service: Option<String> = None;
     let mut replay: Option<String> = None;
@@ -106,6 +114,18 @@ fn main() -> ExitCode {
                 "--uart" => uart = val()?.to_owned(),
                 "--camera" => camera = val()?.to_owned(),
                 "--power-log" => power_log = Some(PathBuf::from(val()?)),
+                "--log-level" => {
+                    let raw = val()?;
+                    log_level = Some(
+                        LogLevel::parse(raw)
+                            .ok_or("--log-level requires one of: error, warn, info, debug")?,
+                    );
+                }
+                "--status-interval-secs" => {
+                    status_interval_secs = val()?
+                        .parse::<u64>()
+                        .map_err(|_| "--status-interval-secs requires a non-negative integer")?;
+                }
                 "--attach-or-run" => attach_or_run = Some(val()?.to_owned()),
                 "--pause-service" => pause_service = Some(val()?.to_owned()),
                 "--replay" => replay = Some(val()?.to_owned()),
@@ -128,6 +148,8 @@ fn main() -> ExitCode {
         eprintln!("{err}\n\n{HELP}");
         return ExitCode::from(2);
     }
+
+    log::init(log_level);
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
@@ -162,6 +184,7 @@ fn main() -> ExitCode {
             camera_dev: (camera != "none").then_some(camera),
             power_log,
             replay_bytes,
+            status_interval_secs,
         };
         if let Err(e) = run_daemon(cfg, stop) {
             eprintln!("moused daemon error: {e}");

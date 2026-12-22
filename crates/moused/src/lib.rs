@@ -2,6 +2,7 @@
 
 pub mod daemon;
 pub mod host;
+pub mod log;
 pub mod power;
 pub mod session;
 

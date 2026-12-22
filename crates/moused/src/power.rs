@@ -33,6 +33,9 @@ const SLOPE_MIN_SPAN_MS: u64 = 45_000;
 const MAX_EVENTS: usize = 200;
 const HISTORY_WINDOW_MS: u64 = 120_000;
 const HISTORY_SAMPLE_MS: u64 = 1_000;
+/// Cap `power.jsonl` at 1 MiB per file with 3 rotated backups (<= 4 MiB total).
+const POWER_LOG_MAX_BYTES: u64 = 1024 * 1024;
+const POWER_LOG_BACKUPS: usize = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -510,11 +513,49 @@ fn initial_level(v: f64) -> BatteryLevel {
 }
 
 fn append_jsonl(path: &Path, ev: &PowerEvent) -> std::io::Result<()> {
+    append_jsonl_rotating(path, ev, POWER_LOG_MAX_BYTES, POWER_LOG_BACKUPS)
+}
+
+fn rotated_path(base: &Path, idx: usize) -> PathBuf {
+    let mut name = base.as_os_str().to_os_string();
+    name.push(format!(".{idx}"));
+    PathBuf::from(name)
+}
+
+fn rotate_if_needed(path: &Path, max_bytes: u64, max_backups: usize) -> std::io::Result<()> {
+    if max_bytes == 0 || max_backups == 0 {
+        return Ok(());
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(());
+    };
+    if meta.len() < max_bytes {
+        return Ok(());
+    }
+    for idx in (1..max_backups).rev() {
+        let src = rotated_path(path, idx);
+        let dst = rotated_path(path, idx + 1);
+        if src.exists() {
+            let _ = fs::rename(&src, &dst);
+        }
+    }
+    let first = rotated_path(path, 1);
+    let _ = fs::rename(path, first);
+    Ok(())
+}
+
+fn append_jsonl_rotating(
+    path: &Path,
+    ev: &PowerEvent,
+    max_bytes: u64,
+    max_backups: usize,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
+    rotate_if_needed(path, max_bytes, max_backups)?;
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     let line = serde_json::to_string(ev).map_err(std::io::Error::other)?;
     writeln!(f, "{line}")
@@ -650,5 +691,34 @@ mod tests {
         assert!(lines.contains("\"battery_low\""));
         assert!(lines.contains("\"battery_critical\""));
         assert!(lines.contains("\"battery_recovered\""));
+    }
+
+    #[test]
+    fn rotates_power_jsonl_and_caps_backup_count() {
+        let dir = std::env::temp_dir().join(format!("mouse-power-rotate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let base = dir.join("power.jsonl");
+
+        for i in 0..12u64 {
+            let ev = PowerEvent {
+                unix_s: 1_700_000_000 + i,
+                mono_ms: i * 1000,
+                kind: PowerEventKind::ChargerAttached,
+                v_volts: 11.80,
+                prev_v_volts: Some(11.40),
+                detail: format!("rotation test event #{i:02}"),
+            };
+            append_jsonl_rotating(&base, &ev, 160, 3).unwrap();
+        }
+
+        assert!(base.exists());
+        assert!(rotated_path(&base, 1).exists());
+        assert!(rotated_path(&base, 2).exists());
+        assert!(rotated_path(&base, 3).exists());
+        assert!(!rotated_path(&base, 4).exists());
+
+        let active = fs::read_to_string(&base).unwrap();
+        assert!(active.contains("rotation test event #11"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
