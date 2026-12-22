@@ -2,7 +2,9 @@ use super::Feedback;
 use serde::Deserialize;
 
 // Decode the module 0 format strictly. Missing axes, pan/tilt, servo errors
-// and serial command echoes must never refresh wheel feedback.
+// and serial command echoes must never refresh wheel feedback. Optional
+// Mouse v2 ESP32 telemetry fields (raw encoder ticks, INA219 mA/mW, fw tag)
+// are explicitly typed so unknown keys remain rejected.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Sample {
@@ -24,6 +26,16 @@ pub(super) struct Sample {
     mx: i16,
     my: i16,
     mz: i16,
+    #[serde(default, rename = "el")]
+    _el: Option<i64>,
+    #[serde(default, rename = "er")]
+    _er: Option<i64>,
+    #[serde(default, rename = "ma")]
+    _ma: Option<i32>,
+    #[serde(default, rename = "mw")]
+    _mw: Option<i32>,
+    #[serde(default, rename = "fw")]
+    _fw: Option<u16>,
 }
 
 impl TryFrom<Sample> for Feedback {
@@ -42,5 +54,24 @@ impl TryFrom<Sample> for Feedback {
                 sample.my, sample.mz,
             ],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_v2_fields_and_still_rejects_unknown_or_gimbal_keys() {
+        let v2 = r#"{"T":1001,"L":0.15,"R":-0.15,"ax":1,"ay":2,"az":8700,"gx":0,"gy":0,"gz":-10,"mx":0,"my":0,"mz":0,"odl":1,"odr":-1,"el":84,"er":-84,"v":1170,"ma":550,"mw":6435,"fw":2}"#;
+        let parsed: Feedback = serde_json::from_str(v2).expect("v2 module-0 telemetry parses");
+        assert_eq!(parsed.speeds_mps, [0.15, -0.15]);
+        assert_eq!(parsed.centivolts, 1170);
+
+        let with_gimbal = r#"{"T":1001,"L":0,"R":0,"ax":1,"ay":2,"az":8700,"gx":0,"gy":0,"gz":0,"mx":0,"my":0,"mz":0,"odl":0,"odr":0,"v":1170,"pan":0,"tilt":0}"#;
+        assert!(serde_json::from_str::<Feedback>(with_gimbal).is_err());
+
+        let with_unknown = r#"{"T":1001,"L":0,"R":0,"ax":1,"ay":2,"az":8700,"gx":0,"gy":0,"gz":0,"mx":0,"my":0,"mz":0,"odl":0,"odr":0,"v":1170,"bogus":1}"#;
+        assert!(serde_json::from_str::<Feedback>(with_unknown).is_err());
     }
 }
