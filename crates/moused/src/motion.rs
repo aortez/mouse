@@ -131,6 +131,8 @@ const CURVED_EMERGENCY_FRONT_M: f64 = 0.165;
 const MIN_FORWARD_CLEARANCE_M: f64 = 0.26;
 const STOP_CLEARANCE_M: f64 = 0.21;
 const BRAKING_MARGIN_M: f64 = 0.035;
+/// Minimum LD19 return confidence accepted for obstacle Reflex (rejects weak glass/multipath glints).
+const MIN_LIDAR_CONFIDENCE: u8 = 15;
 const MASK_START_DEG: f64 = 66.0;
 const MASK_END_DEG: f64 = 148.0;
 const FORWARD_DEG: f64 = 270.0;
@@ -499,7 +501,10 @@ pub fn evaluate_ld19_scan(rev_bytes: &[u8]) -> (LidarClearance, Vec<(f32, f32)>)
                 bin_masked[idx] = true;
                 continue;
             }
-            if sample.range_mm < 80 || sample.range_mm > 12_000 {
+            if sample.range_mm < 80
+                || sample.range_mm > 12_000
+                || sample.confidence < MIN_LIDAR_CONFIDENCE
+            {
                 continue;
             }
             let r_m = f64::from(sample.range_mm) / 1000.0;
@@ -594,6 +599,16 @@ pub fn curved_arc_min_margin_m(
     omega_rps: f64,
     scan_age_s: f64,
 ) -> Option<f64> {
+    curved_arc_margin_detail(near_points, v_mps, omega_rps, scan_age_s, 1).map(|(m, _, _)| m)
+}
+
+fn curved_arc_margin_detail(
+    near_points: &[(f32, f32)],
+    v_mps: f64,
+    omega_rps: f64,
+    scan_age_s: f64,
+    min_corroborating: usize,
+) -> Option<(f64, f32, f32)> {
     if v_mps <= 0.01 || near_points.is_empty() {
         return None;
     }
@@ -613,11 +628,13 @@ pub fn curved_arc_min_margin_m(
         };
     }
 
-    let mut min_margin = f64::INFINITY;
+    let mut min1: Option<(f64, f32, f32)> = None;
+    let mut min2: Option<(f64, f32, f32)> = None;
     for &(ox_f, oy_f) in near_points {
         let ox = f64::from(ox_f);
         let oy = f64::from(oy_f);
         let d0 = point_to_chassis_box_dist(ox, oy);
+        let mut pt_min = f64::INFINITY;
         for &(px, py, cos_th, sin_th) in &stations {
             let dx = ox - px;
             let dy = oy - py;
@@ -626,12 +643,21 @@ pub fn curved_arc_min_margin_m(
             let lx = dx * cos_th - dy * sin_th;
             let ly = dx * sin_th + dy * cos_th;
             let d = point_to_chassis_box_dist(lx, ly);
-            if (d < d0 - 0.002 || d < 0.0) && d < min_margin {
-                min_margin = d;
+            if (d < d0 - 0.002 || d < 0.0) && d < pt_min {
+                pt_min = d;
+            }
+        }
+        if pt_min.is_finite() {
+            let entry = (pt_min, ox_f, oy_f);
+            if min1.is_none_or(|cur| pt_min < cur.0) {
+                min2 = min1;
+                min1 = Some(entry);
+            } else if min2.is_none_or(|cur| pt_min < cur.0) {
+                min2 = Some(entry);
             }
         }
     }
-    min_margin.is_finite().then_some(min_margin)
+    if min_corroborating >= 2 { min2 } else { min1 }
 }
 
 #[derive(Clone, Debug)]
@@ -721,6 +747,8 @@ pub struct CompletedStep {
     pub duration_ms: u64,
     pub travel_cm: f64,
     pub gyro_deg: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub veto_detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pre_scan_hex: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -901,6 +929,7 @@ struct ActiveStep {
     path_idx: usize,
     drive_writes: usize,
     pre_scan_hex: Option<String>,
+    veto_detail: Option<String>,
     trace_events: Vec<Value>,
     phase: StepPhase,
 }
@@ -995,17 +1024,21 @@ impl MotionSupervisor {
         self.virtual_obstacles = pts;
     }
 
-    fn combined_arc_margin_m(
+    fn combined_arc_margin_detail(
         &self,
         near_points: &[(f32, f32)],
         v_mps: f64,
         omega_rps: f64,
         scan_age_s: f64,
-    ) -> Option<f64> {
-        let a = curved_arc_min_margin_m(near_points, v_mps, omega_rps, scan_age_s);
-        let b = curved_arc_min_margin_m(&self.virtual_obstacles, v_mps, omega_rps, scan_age_s);
+    ) -> Option<(f64, &'static str, f32, f32)> {
+        // Require 2 corroborating LiDAR rays so a single glass-refraction multipath glint never
+        // false-vetoes, while keeping strict single-point protection on synthetic virtual keep-outs.
+        let a = curved_arc_margin_detail(near_points, v_mps, omega_rps, scan_age_s, 2)
+            .map(|(m, x, y)| (m, "lidar", x, y));
+        let b = curved_arc_margin_detail(&self.virtual_obstacles, v_mps, omega_rps, scan_age_s, 1)
+            .map(|(m, x, y)| (m, "virtual", x, y));
         match (a, b) {
-            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
             (Some(x), None) => Some(x),
             (None, Some(y)) => Some(y),
             (None, None) => None,
@@ -1053,7 +1086,7 @@ impl MotionSupervisor {
 
     pub fn observe_lidar(&mut self, now_ms: u64, rev_bytes: &[u8]) -> SupervisorOutputs {
         let (clearance, near_points) = evaluate_ld19_scan(rev_bytes);
-        let mut veto_step = false;
+        let mut veto_step_detail: Option<String> = None;
         let mut veto_drive = false;
         let step_arc_check = match &self.mode {
             Mode::Step(st)
@@ -1084,17 +1117,15 @@ impl MotionSupervisor {
             near_points,
         };
         if let Some((v, w)) = step_arc_check
-            && self
-                .check_arc_clearance(
-                    &scan_snapshot,
-                    0.0,
-                    v,
-                    w,
-                    STOP_CLEARANCE_M + BRAKING_MARGIN_M,
-                )
-                .is_err()
+            && let Err((_, msg)) = self.check_arc_clearance(
+                &scan_snapshot,
+                0.0,
+                v,
+                w,
+                STOP_CLEARANCE_M + BRAKING_MARGIN_M,
+            )
         {
-            veto_step = true;
+            veto_step_detail = Some(msg);
         }
         if let Some((cv, cw, tv, tw)) = drive_arc_check {
             let cur_err = self
@@ -1129,8 +1160,13 @@ impl MotionSupervisor {
         self.last_lidar = Some(scan_snapshot);
 
         let mut out = SupervisorOutputs::default();
-        if veto_step {
-            self.begin_step_settle(now_ms, StopReason::ObstacleVeto, &mut out);
+        if let Some(detail) = veto_step_detail {
+            self.begin_step_settle_with_detail(
+                now_ms,
+                StopReason::ObstacleVeto,
+                Some(detail),
+                &mut out,
+            );
         } else if veto_drive {
             self.halt_drive(StopReason::ObstacleVeto, &mut out);
         }
@@ -1503,6 +1539,7 @@ impl MotionSupervisor {
             path_idx: 0,
             drive_writes: 0,
             pre_scan_hex,
+            veto_detail: None,
             trace_events,
             phase: StepPhase::Driving,
         };
@@ -1745,7 +1782,7 @@ impl MotionSupervisor {
             Return,
             Continue,
             HaltDrive(StopReason),
-            BeginSettle(StopReason),
+            BeginSettle(StopReason, Option<String>),
             FinishStep(bool),
             BackupZero,
         }
@@ -1760,10 +1797,14 @@ impl MotionSupervisor {
                 } else if now_ms >= drv.lease_expires_ms {
                     TickPreAction::HaltDrive(StopReason::LeaseExpired)
                 } else if drv.target_v_mps > 0.0
-                    && let Some(reason) = self
-                        .check_lidar_for_arc(now_ms, drv.cur_v_mps, drv.cur_omega_rps)
+                    && let Some((reason, _)) = self
+                        .check_lidar_for_arc_detail(now_ms, drv.cur_v_mps, drv.cur_omega_rps)
                         .or_else(|| {
-                            self.check_lidar_for_arc(now_ms, drv.target_v_mps, drv.target_omega_rps)
+                            self.check_lidar_for_arc_detail(
+                                now_ms,
+                                drv.target_v_mps,
+                                drv.target_omega_rps,
+                            )
                         })
                 {
                     TickPreAction::HaltDrive(reason)
@@ -1774,19 +1815,21 @@ impl MotionSupervisor {
             Mode::Step(st) => match st.phase {
                 StepPhase::Driving => {
                     if low_batt {
-                        TickPreAction::BeginSettle(StopReason::LowBattery)
+                        TickPreAction::BeginSettle(StopReason::LowBattery, None)
                     } else if tel_stale {
-                        TickPreAction::BeginSettle(StopReason::StaleTelemetry)
+                        TickPreAction::BeginSettle(StopReason::StaleTelemetry, None)
                     } else if now_ms.saturating_sub(st.started_ms) >= st.mv.duration_cap_ms() {
-                        TickPreAction::BeginSettle(StopReason::DurationLimit)
+                        TickPreAction::BeginSettle(StopReason::DurationLimit, None)
                     } else if matches!(st.mv, StepMove::Forward { .. })
                         || (matches!(st.mv, StepMove::Waypoint { .. } | StepMove::Path { .. })
                             && !st.waypoint_aligning)
                     {
-                        if let Some(reason) =
-                            self.check_lidar_for_arc(now_ms, st.cur_linear_mps, st.cur_omega_rps)
-                        {
-                            TickPreAction::BeginSettle(reason)
+                        if let Some((reason, msg)) = self.check_lidar_for_arc_detail(
+                            now_ms,
+                            st.cur_linear_mps,
+                            st.cur_omega_rps,
+                        ) {
+                            TickPreAction::BeginSettle(reason, Some(msg))
                         } else {
                             TickPreAction::Continue
                         }
@@ -1818,8 +1861,8 @@ impl MotionSupervisor {
                 self.halt_drive(reason, &mut out);
                 return out;
             }
-            TickPreAction::BeginSettle(reason) => {
-                self.begin_step_settle(now_ms, reason, &mut out);
+            TickPreAction::BeginSettle(reason, detail) => {
+                self.begin_step_settle_with_detail(now_ms, reason, detail, &mut out);
                 return out;
             }
             TickPreAction::FinishStep(settled) => {
@@ -1960,32 +2003,35 @@ impl MotionSupervisor {
                 ),
             ));
         }
-        if let Some(margin) =
-            self.combined_arc_margin_m(&scan.near_points, speed_mps, omega_rps, age_s)
+        if let Some((margin, source, ox, oy)) =
+            self.combined_arc_margin_detail(&scan.near_points, speed_mps, omega_rps, age_s)
             && margin < CURVED_ARC_MIN_MARGIN_M
         {
             return Err((
                 StopReason::ObstacleVeto,
                 format!(
-                    "curved arc obstacle veto (swept margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m)"
+                    "curved arc obstacle veto ({source} margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m at R={ox:+.3},F={oy:+.3} v={speed_mps:.2} w={omega_rps:+.2})"
                 ),
             ));
         }
         Ok(())
     }
 
-    fn check_lidar_for_arc(
+    fn check_lidar_for_arc_detail(
         &self,
         now_ms: u64,
         speed_mps: f64,
         omega_rps: f64,
-    ) -> Option<StopReason> {
+    ) -> Option<(StopReason, String)> {
         let Some(scan) = &self.last_lidar else {
-            return Some(StopReason::StaleLidar);
+            return Some((StopReason::StaleLidar, "no LiDAR scan yet".to_owned()));
         };
         let age_ms = now_ms.saturating_sub(scan.mono_ms);
         if age_ms > MAX_LIDAR_AGE_MS {
-            return Some(StopReason::StaleLidar);
+            return Some((
+                StopReason::StaleLidar,
+                format!("LiDAR scan stale ({age_ms} ms > {MAX_LIDAR_AGE_MS} ms)"),
+            ));
         }
         let age_s = age_ms as f64 / 1000.0;
         self.check_arc_clearance(
@@ -1996,7 +2042,6 @@ impl MotionSupervisor {
             STOP_CLEARANCE_M + BRAKING_MARGIN_M,
         )
         .err()
-        .map(|(reason, _)| reason)
     }
 
     fn halt_drive(&mut self, reason: StopReason, out: &mut SupervisorOutputs) {
@@ -2008,6 +2053,16 @@ impl MotionSupervisor {
     }
 
     fn begin_step_settle(&mut self, now_ms: u64, reason: StopReason, out: &mut SupervisorOutputs) {
+        self.begin_step_settle_with_detail(now_ms, reason, None, out);
+    }
+
+    fn begin_step_settle_with_detail(
+        &mut self,
+        now_ms: u64,
+        reason: StopReason,
+        detail: Option<String>,
+        out: &mut SupervisorOutputs,
+    ) {
         self.cmd_left_mps = 0.0;
         self.cmd_right_mps = 0.0;
         self.last_stop_reason = Some(reason);
@@ -2029,6 +2084,14 @@ impl MotionSupervisor {
                 "kind": "stop",
                 "raw": reason.as_str(),
             }));
+            if let Some(msg) = detail {
+                st.trace_events.push(json!({
+                    "us": now_ms * 1000,
+                    "kind": "veto_detail",
+                    "raw": msg,
+                }));
+                st.veto_detail = Some(msg);
+            }
         }
         out.uart_lines.push(ESP32_ZERO_CMD.to_owned());
     }
@@ -2050,6 +2113,7 @@ impl MotionSupervisor {
             duration_ms: now_ms.saturating_sub(st.started_ms),
             travel_cm: (st.progress_cm * 100.0).round() / 100.0,
             gyro_deg: (st.integrated_yaw_deg * 100.0).round() / 100.0,
+            veto_detail: st.veto_detail.clone(),
             pre_scan_hex: st.pre_scan_hex.clone(),
             post_scan_hex: post_scan_hex.clone(),
         };
@@ -2057,6 +2121,7 @@ impl MotionSupervisor {
             "move": completed.move_spec,
             "enabled": true,
             "stop_reason": reason.as_str(),
+            "veto_detail": completed.veto_detail,
             "settled_at_rest": settled_at_rest,
             "paused_service": "none",
             "drive_writes": st.drive_writes,
@@ -3057,6 +3122,47 @@ mod tests {
             done.gyro_deg < -310.0,
             "expected ~-360° full CCW orbit, got {:.1}°",
             done.gyro_deg
+        );
+    }
+
+    #[test]
+    fn glass_glint_is_filtered_while_corroborated_lidar_and_virtual_veto_report_detail() {
+        let mut sup = MotionSupervisor::new(true);
+        // 1. Single isolated stray ray inside the swept arc is ignored (2-ray corroboration).
+        let single_glint = [(0.08_f32, 0.16_f32)];
+        assert!(
+            sup.combined_arc_margin_detail(&single_glint, 0.12, 0.4, 0.0)
+                .is_none(),
+            "single isolated LiDAR glint must not false-veto"
+        );
+        // 2. Two corroborating rays (a real >= 1.5 cm object) DO trigger with source=lidar.
+        let real_object = [(0.08_f32, 0.16_f32), (0.09_f32, 0.165_f32)];
+        let (m, src, _, _) = sup
+            .combined_arc_margin_detail(&real_object, 0.12, 0.4, 0.0)
+            .expect("corroborated LiDAR obstacle must report margin");
+        assert_eq!(src, "lidar");
+        assert!(m < CURVED_ARC_MIN_MARGIN_M);
+
+        // 3. Even a single synthetic virtual low-obstacle point triggers with source=virtual.
+        sup.set_virtual_obstacles(vec![(0.08_f32, 0.16_f32)]);
+        let (vm, vsrc, _, _) = sup
+            .combined_arc_margin_detail(&[], 0.12, 0.4, 0.0)
+            .expect("virtual keep-out must trigger on single point");
+        assert_eq!(vsrc, "virtual");
+        assert!(vm < CURVED_ARC_MIN_MARGIN_M);
+
+        // 4. Low-confidence (< 15) glass refraction packets are stripped in evaluate_ld19_scan.
+        let mut noisy = synth_ld19_rev(1500);
+        // Corrupt the first sample in packet 27 (bearing ~0°) to range 120mm, confidence 5.
+        let pkt_off = 27 * 47;
+        noisy[pkt_off + 6..pkt_off + 8].copy_from_slice(&120u16.to_le_bytes());
+        noisy[pkt_off + 8] = 5;
+        noisy[pkt_off + 46] = crc8(&noisy[pkt_off..pkt_off + 46]);
+        let (clr, near) = evaluate_ld19_scan(&noisy);
+        assert!(!clr.reflex_veto, "conf=5 glint must not trip reflex_veto");
+        assert!(
+            near.is_empty(),
+            "conf=5 glint must be stripped from near_points: {near:?}"
         );
     }
 }

@@ -407,10 +407,14 @@ impl HubState {
             self.queue_uart_line(line);
         }
         if let Some(step) = out.completed_step {
+            let detail_suffix = step
+                .veto_detail
+                .as_deref()
+                .map_or_else(String::new, |d| format!(" detail=[{d}]"));
             log::info(
                 "motion",
                 &format!(
-                    "step #{} {} done reason={} settled={} travel={:.2}cm gyro={:+.1}deg writes={} ({}ms)",
+                    "step #{} {} done reason={} settled={} travel={:.2}cm gyro={:+.1}deg writes={} ({}ms){}",
                     step.step_id,
                     step.move_spec,
                     step.stop_reason.as_str(),
@@ -418,7 +422,8 @@ impl HubState {
                     step.travel_cm,
                     step.gyro_deg,
                     step.drive_writes,
-                    step.duration_ms
+                    step.duration_ms,
+                    detail_suffix,
                 ),
             );
             let ev = StreamEvent::Motion { mono_ms, step };
