@@ -111,15 +111,16 @@ const PIVOT_STOP_LEAD_BASE_DEG: f64 = 1.0;
 const PIVOT_COAST_TIME_S: f64 = 0.045;
 const PIVOT_ENCODER_LIMIT_FACTOR: f64 = 1.35;
 
-/// Swept-shoulder forward & curved-arc LiDAR Reflex geometry (matching `step_guard.py` & `mouse_sim::reflex`).
-const ROVER_RADIUS_M: f64 = 0.145;
+/// Swept-shoulder forward & curved-arc LiDAR Reflex geometry.
 /// Physical chassis half-width (`0.19 m` wide + `1 cm` tolerance) and half-length
 /// (`0.23 m` long + `1 cm` tolerance) for oriented curved-arc Reflex checks.
 const ROVER_HALF_WIDTH_M: f64 = 0.105;
 const ROVER_HALF_LENGTH_M: f64 = 0.125;
 const SCANNER_FORWARD_OFFSET_M: f64 = 0.058;
-const SWEPT_SHOULDER_RADIUS_M: f64 = ROVER_RADIUS_M + 0.022;
+/// Straight swept-shoulder corridor (`3.5 cm` past actual `9.5 cm` outer wheels, `5.5 cm` past `11.5 cm` nose).
+const SWEPT_SHOULDER_HALF_WIDTH_M: f64 = ROVER_HALF_WIDTH_M + 0.025;
 const SWEPT_FORWARD_MARGIN_M: f64 = 0.045;
+const SWEPT_SHOULDER_FRONT_M: f64 = ROVER_HALF_LENGTH_M + SWEPT_FORWARD_MARGIN_M;
 const CURVED_ARC_LOOKAHEAD_S: f64 = 0.50;
 /// Minimum outer body clearance along a curved swept arc (covers rectangular corners + braking).
 const CURVED_ARC_MIN_MARGIN_M: f64 = 0.035;
@@ -543,13 +544,8 @@ pub fn evaluate_ld19_scan(rev_bytes: &[u8]) -> (LidarClearance, Vec<(f32, f32)>)
             let rad = b_deg.to_radians();
             let ox = r_m * rad.sin();
             let oy = r_m * rad.cos() + SCANNER_FORWARD_OFFSET_M;
-            if oy > -0.02 && ox.abs() < SWEPT_SHOULDER_RADIUS_M {
-                let chord = (SWEPT_SHOULDER_RADIUS_M * SWEPT_SHOULDER_RADIUS_M - ox * ox)
-                    .max(0.0)
-                    .sqrt();
-                if oy < chord + SWEPT_FORWARD_MARGIN_M {
-                    reflex_veto = true;
-                }
+            if oy > -0.02 && ox.abs() < SWEPT_SHOULDER_HALF_WIDTH_M && oy < SWEPT_SHOULDER_FRONT_M {
+                reflex_veto = true;
             }
         }
     }
@@ -1075,22 +1071,45 @@ impl MotionSupervisor {
             )),
             _ => None,
         };
-        if let Some((v, w)) = step_arc_check {
-            let arc_veto = self
-                .combined_arc_margin_m(&near_points, v, w, 0.0)
-                .is_some_and(|m| m < CURVED_ARC_MIN_MARGIN_M);
-            if clearance.reflex_veto || arc_veto {
-                veto_step = true;
-            }
+        let scan_snapshot = LastLidarScan {
+            mono_ms: now_ms,
+            clearance,
+            raw: rev_bytes.to_vec(),
+            near_points,
+        };
+        if let Some((v, w)) = step_arc_check
+            && self
+                .check_arc_clearance(
+                    &scan_snapshot,
+                    0.0,
+                    v,
+                    w,
+                    STOP_CLEARANCE_M + BRAKING_MARGIN_M,
+                )
+                .is_err()
+        {
+            veto_step = true;
         }
         if let Some((cv, cw, tv, tw)) = drive_arc_check {
-            let cur_arc_veto = self
-                .combined_arc_margin_m(&near_points, cv, cw, 0.0)
-                .is_some_and(|m| m < CURVED_ARC_MIN_MARGIN_M);
-            let target_arc_veto = self
-                .combined_arc_margin_m(&near_points, tv, tw, 0.0)
-                .is_some_and(|m| m < CURVED_ARC_MIN_MARGIN_M);
-            if clearance.reflex_veto || cur_arc_veto || target_arc_veto {
+            let cur_err = self
+                .check_arc_clearance(
+                    &scan_snapshot,
+                    0.0,
+                    cv,
+                    cw,
+                    STOP_CLEARANCE_M + BRAKING_MARGIN_M,
+                )
+                .is_err();
+            let target_err = self
+                .check_arc_clearance(
+                    &scan_snapshot,
+                    0.0,
+                    tv,
+                    tw,
+                    STOP_CLEARANCE_M + BRAKING_MARGIN_M,
+                )
+                .is_err();
+            if cur_err || target_err {
                 veto_drive = true;
             }
         }
@@ -1101,12 +1120,7 @@ impl MotionSupervisor {
                 "raw": clearance,
             }));
         }
-        self.last_lidar = Some(LastLidarScan {
-            mono_ms: now_ms,
-            clearance,
-            raw: rev_bytes.to_vec(),
-            near_points,
-        });
+        self.last_lidar = Some(scan_snapshot);
 
         let mut out = SupervisorOutputs::default();
         if veto_step {
