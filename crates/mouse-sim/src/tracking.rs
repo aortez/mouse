@@ -98,6 +98,13 @@ impl OdometryTracker {
         };
     }
 
+    /// Rebase the coordinate origin (e.g. on `POST /map/reset`) without discarding live
+    /// gyro calibration or encoder baselines, while clearing map-specific localization history.
+    pub fn rebase_pose(&mut self, pose: Pose) {
+        self.set_pose(pose);
+        self.last_fused_pose = None;
+    }
+
     pub fn reset(&mut self, pose: Pose) {
         *self = Self::new(pose);
     }

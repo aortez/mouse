@@ -5322,5 +5322,57 @@ mod tests {
             409,
             "map reset must preserve body-frame keep-out and keep vetoing unsafe rearward splice"
         );
+
+        // Moving map-reset check (B6): keep feeding non-stationary wheel + gyro telemetry after
+        // reset_map(true) with a low obstacle behind-right (-0.19 m fwd, +0.15 m right). Gyro
+        // integration must stay active so world heading tracks the pivot and vetoes before collision!
+        hub.world.delete_landmark(Some("side_box"), false);
+        hub.world
+            .upsert_landmark(
+                crate::world::LandmarkUpsert {
+                    name: "rear_right_box".to_owned(),
+                    x_m: None,
+                    y_m: None,
+                    dx_m: Some(-0.19),
+                    dy_m: Some(0.15),
+                    bearing_deg: None,
+                    range_m: None,
+                    kind: "low_obstacle".to_owned(),
+                    note: "Behind-right low box".to_owned(),
+                    radius_m: 0.04,
+                    low_obstacle: true,
+                },
+                now_unix_s(),
+            )
+            .unwrap();
+        hub.world.reset_map(true);
+        hub.sync_world_to_motion();
+
+        // Feed non-stationary pivoting telemetry (wheels moving, 60 deg/s CW gyro) with no
+        // stationary frames in between: tracker heading must still advance continuously!
+        let heading_before = hub.world.pose().heading_deg;
+        let gz_60dps = (60.0 * crate::motion::GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+        for step in 1..=6u64 {
+            let t = base_ms + 80 + step * 50;
+            hub.observe_event(StreamEvent::Telemetry {
+                mono_ms: t,
+                v_volts: 11.80,
+                pan_deg: Some(0.0),
+                tilt_deg: Some(0.0),
+                odl_cm: step as f64 * 0.7,
+                odr_cm: -(step as f64 * 0.7),
+                el_ticks: Some((step * 60) as i64),
+                er_ticks: Some(-((step * 60) as i64)),
+                l_mps: 0.14,
+                r_mps: -0.14,
+                gz_raw: gz_60dps,
+                raw_esp32: None,
+            });
+        }
+        let heading_after = hub.world.pose().heading_deg;
+        assert!(
+            (heading_after - heading_before).abs() > 10.0,
+            "moving map reset must preserve gyro calibration and keep integrating yaw (before={heading_before:.1}°, after={heading_after:.1}°)"
+        );
     }
 }

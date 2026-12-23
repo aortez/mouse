@@ -332,7 +332,7 @@ impl LiveWorldState {
 
     #[cfg(test)]
     pub fn set_pose_for_test(&mut self, pose: Pose) {
-        self.tracker.reset(pose);
+        self.tracker.set_pose(pose);
     }
 
     pub fn map_revision(&self) -> u64 {
@@ -423,7 +423,7 @@ impl LiveWorldState {
     pub fn reset_map(&mut self, keep_landmarks: bool) {
         let prev_pose = self.tracker.pose();
         self.grid.reset();
-        self.tracker.reset(Pose::default());
+        self.tracker.rebase_pose(Pose::default());
         self.map_revision = 0;
         self.trail.clear();
         self.trail.push_back(PoseDto::from(Pose::default()));

@@ -2495,17 +2495,39 @@ impl MotionSupervisor {
             );
         }
 
-        // For in-flight `splice`, evaluate the candidate polyline with the exact blend advancement,
-        // adaptive lookahead, alignment pivot decision, and nominal velocity used by the controller.
+        // For in-flight `splice`, reject already-arrived effective goals atomically, then evaluate
+        // the candidate polyline with the exact blend advancement, adaptive lookahead, alignment
+        // pivot decision, and nominal velocity used by the controller.
+        let post_nom = compute_path_nominal_state(
+            &next_wps,
+            next_idx,
+            local_x,
+            local_y,
+            yaw_deg,
+            cur_nudge_ticks > 0,
+        );
         if matches!(mode, PathQueueMode::Splice) {
-            let nom = compute_path_nominal_state(
+            let mut eff_idx = next_idx.min(next_wps.len().saturating_sub(1));
+            advance_blended_path_index(
                 &next_wps,
-                next_idx,
                 local_x,
                 local_y,
-                yaw_deg,
                 cur_nudge_ticks > 0,
+                &mut eff_idx,
             );
+            if eff_idx + 1 >= next_wps.len()
+                && let Some(&(fx, fy)) = next_wps.last()
+                && (fx - local_x).hypot(fy - local_y) <= WAYPOINT_ARRIVE_RADIUS_M + 1e-6
+            {
+                return (
+                    Err((
+                        400,
+                        "spliced final waypoint is already within 3 cm arrival radius".to_owned(),
+                    )),
+                    out,
+                );
+            }
+            let nom = &post_nom;
             let will_align = if cur_waypoint_aligning {
                 nom.err_deg.abs() > cur_align_exit_deg
             } else {
@@ -2557,7 +2579,13 @@ impl MotionSupervisor {
 
         // Commit updated rolling path atomically without resetting SLAM pose, velocity, or yaw PI.
         let elapsed_ms = now_ms.saturating_sub(started_ms);
-        let rem_cap_ms = ((rem_m / WAYPOINT_MIN_MPS) * 1000.0).ceil() as u64 + 2_200;
+        let pivot_speed = 0.5 * (STEP_PIVOT_MIN_MPS + STEP_PIVOT_CRUISE_MPS);
+        let turn_ms = ((post_nom.err_deg.abs().to_radians()
+            * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5)
+            / pivot_speed)
+            * 1000.0)
+            .ceil() as u64;
+        let rem_cap_ms = ((rem_m / WAYPOINT_MIN_MPS) * 1000.0).ceil() as u64 + turn_ms + 2_200;
         let new_duration_cap = elapsed_ms
             .saturating_add(rem_cap_ms)
             .min(MAX_ROLLING_PATH_DURATION_MS);
@@ -6468,6 +6496,98 @@ mod tests {
         assert_ne!(
             sup.status(260).last_stop_reason,
             Some(StopReason::TargetReached)
+        );
+
+        // N4a: Already-arrived splice goals (both direct (-0.03,0) and blended (0.04,0),(-0.02,0))
+        // must be rejected atomically with 400 without emitting any forward wheel command.
+        let (arrived_direct, out_d) = sup.modify_active_path(
+            270,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(-0.03, 0.0)],
+            Some(4_000),
+            Some(sid),
+        );
+        assert_eq!(arrived_direct.unwrap_err().0, 400);
+        assert!(out_d.uart_lines.is_empty());
+
+        let (arrived_blended, out_b) = sup.modify_active_path(
+            275,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(0.04, 0.0), (-0.02, 0.0)],
+            Some(4_000),
+            Some(sid),
+        );
+        assert_eq!(arrived_blended.unwrap_err().0, 400);
+        assert!(out_b.uart_lines.is_empty());
+
+        // N4b: A short 5 cm directly rearward splice budgets alignment-pivot time and completes
+        // TargetReached cleanly in closed-loop simulation rather than hitting DurationLimit!
+        let mut sup2 = MotionSupervisor::new(true);
+        let _ = sup2.observe_lidar(100, &clear);
+        let _ = sup2.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+        let (sid2, _) = sup2
+            .start_step_with_lease(
+                110,
+                StepMove::explicit_path(vec![(0.40, 0.0), (0.80, 0.0)]).unwrap(),
+                Some(9_000),
+            )
+            .unwrap();
+        let _ = sup2.observe_lidar(160, &clear);
+        let _ = sup2.observe_telemetry(tel(160, 11.80, 0.14, 0.14, 25, 25, 0));
+        let (ok_short, _) = sup2.modify_active_path(
+            180,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(-0.05, 0.0)],
+            Some(9_000),
+            Some(sid2),
+        );
+        assert!(ok_short.is_ok(), "5 cm rearward splice should succeed");
+        let (mut rx, mut ry, mut yaw_deg) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut el, mut er) = (25.0_f64, 25.0_f64);
+        let mut done_short = None;
+        for step_i in 1..=200_u64 {
+            let t = 180 + step_i * 50;
+            let (l, r) = (sup2.cmd_left_mps, sup2.cmd_right_mps);
+            let v = 0.5 * (l + r);
+            let track = if l * r < 0.0 {
+                EFFECTIVE_PIVOT_TRACK_WIDTH_M
+            } else {
+                EFFECTIVE_ARC_TRACK_WIDTH_M
+            };
+            let omega_rps = (l - r) / track;
+            let mid_yaw = (yaw_deg + 0.5 * omega_rps.to_degrees() * 0.05).to_radians();
+            rx += v * 0.05 * mid_yaw.cos();
+            ry += v * 0.05 * mid_yaw.sin();
+            yaw_deg += omega_rps.to_degrees() * 0.05;
+            el += (l * 0.05 * 100.0) / CM_PER_TICK;
+            er += (r * 0.05 * 100.0) / CM_PER_TICK;
+            if step_i % 2 == 0 {
+                let _ = sup2.observe_lidar(t, &clear);
+            }
+            let gz_raw = (omega_rps.to_degrees() * GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+            let out_t = sup2.observe_telemetry(tel(
+                t,
+                11.80,
+                l,
+                r,
+                el.round() as i64,
+                er.round() as i64,
+                gz_raw,
+            ));
+            let out_k = sup2.tick(t);
+            if let Some(d) = out_t.completed_step.or(out_k.completed_step) {
+                done_short = Some(d);
+                break;
+            }
+        }
+        let d = done_short.expect("5 cm rearward splice must complete");
+        assert_eq!(
+            d.stop_reason,
+            StopReason::TargetReached,
+            "5 cm rearward splice should reach target rather than hitting DurationLimit (rx={rx:.3}, ry={ry:.3}, yaw={yaw_deg:.1})"
         );
     }
 }
