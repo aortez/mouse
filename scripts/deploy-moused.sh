@@ -36,6 +36,7 @@ scp -q "scripts/step_guard.py" "${TARGET}:~/.local/bin/step_guard.py.new"
 UNIT_CONTENT="$(sed -e "s|__MOUSE_USER__|${REMOTE_USER}|g" -e "s|__MOUSE_HOME__|${REMOTE_HOME}|g" deploy/moused.service)"
 JOURNALD_CONTENT="$(cat deploy/mouse-journald.conf)"
 WIFI_PS_CONTENT="$(cat deploy/mouse-wifi-powersave.service)"
+CPU_GOV_CONTENT="$(cat deploy/mouse-cpu-governor.service)"
 UDEV_RULES_CONTENT="$(cat deploy/99-mouse-devices.rules)"
 
 ssh -o BatchMode=yes "$TARGET" "ENABLE_SERVICE=${ENABLE_SERVICE} bash -s" <<EOF
@@ -89,6 +90,10 @@ sudo tee /etc/systemd/system/mouse-wifi-powersave.service >/dev/null <<'WUNIT'
 ${WIFI_PS_CONTENT}
 WUNIT
 
+sudo tee /etc/systemd/system/mouse-cpu-governor.service >/dev/null <<'GUNIT'
+${CPU_GOV_CONTENT}
+GUNIT
+
 sudo tee /etc/systemd/system/moused.service >/dev/null <<'UNIT'
 ${UNIT_CONTENT}
 UNIT
@@ -99,6 +104,8 @@ if [ "\${ENABLE_SERVICE}" = "1" ]; then
     sudo systemctl enable mouse-wifi-powersave.service || true
     sudo systemctl start mouse-wifi-powersave.service || true
   fi
+  sudo systemctl enable mouse-cpu-governor.service || true
+  sudo systemctl start mouse-cpu-governor.service || true
   if systemctl is-enabled --quiet rasprover.service 2>/dev/null; then
     sudo systemctl disable rasprover.service
   fi
