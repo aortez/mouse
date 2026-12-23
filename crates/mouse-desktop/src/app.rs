@@ -3527,13 +3527,20 @@ fn draw_battery_estimator_widget(
         })
         .response;
 
+    let low_line = power
+        .and_then(|p| p.remaining_to_low_minutes)
+        .map_or(String::new(), |m| {
+            format!("\nLow/motion margin (10.60 V): ~{:.0} min", m.max(0.0))
+        });
     resp.on_hover_text(format!(
         "Load-compensated 3S Li-ion estimator ({:.1} Wh nominal usable pack).\n\
-         State: {} · Level: {}\n\
+         State: {} · Level: {}{}\n\
+         INA219 load covers the 5V DC-DC branch (excludes direct DC_IN motors & gimbal servos).\n\
          Calibration: {} (will refine after a full discharge curve).",
         moused::power::USABLE_PACK_WH,
         state.as_str(),
         level.as_str(),
+        low_line,
         if calibrated {
             "calibrated"
         } else {

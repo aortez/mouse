@@ -53,10 +53,16 @@ and resuming a stock background service on every connection.
 - **Continuous 3S battery & power-event tracker (`--power-log FILE.jsonl`):**
   Monitors pack voltage continuously even with zero UI clients connected,
   ignores voltage bounce immediately following wheel load, detects charger
-  attach/detach (`charger_attached`, `charger_detached`, `charge_full`) and
-  low/critical bands (`battery_low` `< 10.60 V`, `battery_critical` `< 10.10 V`
-  with `+0.15 V` hysteresis), and appends events to a size-rotated JSONL log
-  (`1 MiB` × 3 backups, capped at `4 MiB`).
+  attach/detach (`charger_attached`, `charger_detached`, `charge_full`—including
+  slow CV climb and `12.18–12.23 V` float plateaus under steady load, plus
+  gentle OCV-compensated unplugs) and low/critical bands (`battery_low`
+  `< 10.60 V`, `battery_critical` `< 10.10 V` with `+0.15 V` hysteresis),
+  reports both low/motion-cutoff runtime (`remaining_to_low_minutes`) and
+  critical-cutoff runtime (`remaining_minutes`), and appends events to a
+  size-rotated JSONL log (`1 MiB` × 3 backups, capped at `4 MiB`). Note that
+  the ESP32 board's `0.01 Ω` INA219 shunt measures the **5V DC-DC buck branch**
+  (Pi 5, USB peripherals, ESP32 logic) and excludes direct `DC_IN` wheel motors
+  and gimbal servos.
 - **Quiet, level-filtered operational logging (`journald`):**
   Emits systemd priority-prefixed (`<3>`/`<4>`/`<6>`/`<7>`) subsystem lines
   (`[boot]`, `[power]`, `[serial]`, `[esp32]`, `[lidar]`, `[motion]`, `[gimbal]`,
@@ -78,7 +84,10 @@ and resuming a stock background service on every connection.
   - `POST /stop` — global immediate unsmoothed zero-stop
   - `POST /gimbal` — safe pan/tilt orientation (`{"pan_deg":0,"tilt_deg":0}` or `{"center":true}`)
   - `GET /events` — JSON array of recorded power events
-  - `GET /metrics` — Prometheus exposition format (`mouse_battery_*`, `mouse_host_cpu_*`,
+  - `GET /metrics` — Prometheus exposition format (`mouse_battery_*` including
+    `mouse_battery_remaining_to_low_minutes` and 5V-branch INA219 metrics,
+    `mouse_host_cpu_*`, `mouse_host_cpu_freq_mhz`, `mouse_host_cpu_max_freq_ratio`,
+    `mouse_host_fan_*`, `mouse_host_pmic_*`, `mouse_host_ext5v_volts`,
     `mouse_host_memory_*`, `mouse_host_net_*`, `mouse_host_wifi_*`, `mouse_esp32_*`,
     `mouse_motion_*`, `mouse_forward_clearance_meters`, `mouse_lidar_scans_total`, etc.)
   - `GET /snapshot.jpg` — on-demand 640×480 hardware-MJPEG stream cache (`X-Frame-Seq` header, ~2 ms cached response, releases `--camera /dev/video0` automatically after 10 s idle)

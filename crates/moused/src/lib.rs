@@ -90,6 +90,8 @@ pub enum StreamEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remaining_minutes: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        remaining_to_low_minutes: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         ema_load_w: Option<f64>,
         #[serde(default)]
         soc_calibrated: bool,

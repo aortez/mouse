@@ -325,21 +325,27 @@ pub fn format_status_report(rover: &str, v: &Value) -> String {
         let soc = p["soc_pct"].as_f64();
         let rem_wh = p["remaining_wh"].as_f64();
         let rem_min = p["remaining_minutes"].as_f64();
+        let rem_low_min = p["remaining_to_low_minutes"].as_f64();
         let cal = p["soc_calibrated"].as_bool().unwrap_or(false);
         if let Some(pct) = soc {
             let filled = ((pct / 10.0).round() as usize).clamp(0, 10);
             let bar: String = (0..10)
                 .map(|idx| if idx < filled { '█' } else { '░' })
                 .collect();
-            let rt_str = if chg == "charging" || chg == "full" {
-                chg.to_owned()
-            } else if let Some(m) = rem_min {
+            let fmt_mins = |m: f64| {
                 let tot = m.max(0.0).round() as u64;
                 if tot >= 60 {
-                    format!("~{}h{:02}m left", tot / 60, tot % 60)
+                    format!("{}h{:02}m", tot / 60, tot % 60)
                 } else {
-                    format!("~{tot}m left")
+                    format!("{tot}m")
                 }
+            };
+            let rt_str = if chg == "charging" || chg == "full" {
+                chg.to_owned()
+            } else if let (Some(ml), Some(mc)) = (rem_low_min, rem_min) {
+                format!("~{} to low ({} cutoff)", fmt_mins(ml), fmt_mins(mc))
+            } else if let Some(m) = rem_min {
+                format!("~{} left", fmt_mins(m))
             } else {
                 "n/a".to_owned()
             };
@@ -358,7 +364,7 @@ pub fn format_status_report(rover: &str, v: &Value) -> String {
         let start_v = p["cycle_start_v"].as_f64().unwrap_or(volts);
         let wh = p["cycle_wh"].as_f64().unwrap_or(0.0);
         let load_str = match (cur, w) {
-            (Some(a), Some(pw)) => format!("{a:.2}A / {pw:.2}W"),
+            (Some(a), Some(pw)) => format!("{a:.2}A / {pw:.2}W (5V-bus INA219)"),
             _ => "n/a".to_owned(),
         };
         out.push_str(&format!(
@@ -441,12 +447,24 @@ pub fn format_status_report(rover: &str, v: &Value) -> String {
         let disk_str = host["disk"]["used_ratio"]
             .as_f64()
             .map_or(String::new(), |r| format!("  disk={:.0}%", r * 100.0));
+        let freq_str = host["cpu_freq_mhz"].as_f64().map_or(String::new(), |mhz| {
+            let max_pct = host["cpu_max_freq_ratio"]
+                .as_f64()
+                .map_or(String::new(), |r| format!(" ({:.0}% max)", r * 100.0));
+            format!("  freq={mhz:.0}MHz{max_pct}")
+        });
+        let fan_str = host["fan"]["rpm"]
+            .as_u64()
+            .map_or(String::new(), |rpm| format!("  fan={rpm}rpm"));
+        let pmic_str = host["pmic_power"]["total_watts"]
+            .as_f64()
+            .map_or(String::new(), |w| format!("  pmic={w:.2}W"));
         let throttle_str = host["throttled"]["raw"]
             .as_u64()
             .filter(|&raw| raw != 0)
             .map_or(String::new(), |raw| format!("  THROTTLED=0x{raw:x}"));
         out.push_str(&format!(
-            "  Host:    cpu={cpu:.1}%  ram={mem_used:.0}/{mem_tot:.0}MiB  temp={temp}  wifi={wifi}{ip_str}{disk_str}{throttle_str}\n"
+            "  Host:    cpu={cpu:.1}%  ram={mem_used:.0}/{mem_tot:.0}MiB  temp={temp}{freq_str}{fan_str}{pmic_str}  wifi={wifi}{ip_str}{disk_str}{throttle_str}\n"
         ));
     }
 
@@ -1259,5 +1277,67 @@ mod tests {
         assert!(expired.fallback_note.is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formats_status_power_margin_and_host_power_telemetry() {
+        let status = json!({
+            "version": 1,
+            "source": "live",
+            "uptime_s": 3600.0,
+            "clients": 0,
+            "scans_total": 36000,
+            "crc_errors_total": 0,
+            "telemetry_total": 72000,
+            "power": {
+                "samples": 72000,
+                "v_volts": 11.81,
+                "ema_v": 11.81,
+                "dv_dt_v_per_min": -0.010,
+                "level": "ok",
+                "state": "discharging",
+                "tether_state": "disconnected",
+                "tether_source": "operator",
+                "soc_pct": 75.7,
+                "remaining_wh": 12.11,
+                "remaining_minutes": 107.6,
+                "remaining_to_low_minutes": 93.7,
+                "soc_calibrated": false,
+                "cycle_duration_s": 1800,
+                "cycle_start_v": 12.04,
+                "cycle_wh": 3.30
+            },
+            "esp32": {
+                "fw": 7,
+                "current_a": 0.56,
+                "power_w": 6.65
+            },
+            "motion": {
+                "mode": "idle",
+                "motion_enabled": true,
+                "gimbal": {"pan_deg": 0.0, "tilt_deg": 0.0},
+                "lidar": {"forward_clearance_m": 0.71}
+            },
+            "host": {
+                "cpu_usage_ratio": 0.02,
+                "mem_used_bytes": 190_000_000u64,
+                "mem_total_bytes": 4_200_000_000u64,
+                "cpu_temp_c": 47.4,
+                "cpu_freq_mhz": 2400.0,
+                "cpu_max_freq_ratio": 0.826,
+                "fan": {"rpm": 3586, "pwm": 75, "pwm_ratio": 0.294},
+                "pmic_power": {"total_watts": 2.24, "vdd_core_watts": 0.865, "wifi_watts": 0.179, "ext5v_volts": 5.38},
+                "wifi": [{"iface": "wlan0", "signal_dbm": -47.0}]
+            }
+        });
+        let rendered = format_status_report("http://rover-host:7421", &status);
+        assert!(
+            rendered.contains("~1h34m to low (1h48m cutoff)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("5V-bus INA219"), "{rendered}");
+        assert!(rendered.contains("freq=2400MHz (83% max)"), "{rendered}");
+        assert!(rendered.contains("fan=3586rpm"), "{rendered}");
+        assert!(rendered.contains("pmic=2.24W"), "{rendered}");
     }
 }

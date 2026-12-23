@@ -1060,6 +1060,15 @@ impl HubState {
             if let Some(t) = h.cpu_temp_c {
                 let _ = write!(line, " temp={t:.1}C");
             }
+            if let Some(mhz) = h.cpu_freq_mhz {
+                let _ = write!(line, " freq={mhz:.0}MHz");
+            }
+            if let Some(rpm) = h.fan.as_ref().and_then(|f| f.rpm) {
+                let _ = write!(line, " fan={rpm}rpm");
+            }
+            if let Some(pmic) = &h.pmic_power {
+                let _ = write!(line, " pmic={:.2}W", pmic.total_watts);
+            }
             if let Some(w) = h.wifi.first() {
                 let _ = write!(line, " {}={:.0}dBm", w.iface, w.signal_dbm);
             }
@@ -1103,6 +1112,9 @@ impl HubState {
             "battery_volts": (p.samples > 0).then_some((p.v_volts * 100.0).round() / 100.0),
             "battery_soc_pct": (p.samples > 0).then_some(p.soc_pct),
             "battery_remaining_minutes": (p.samples > 0).then_some(p.remaining_minutes).flatten(),
+            "battery_remaining_to_low_minutes": (p.samples > 0)
+                .then_some(p.remaining_to_low_minutes)
+                .flatten(),
             "power_state": p.state,
             "charging_estimate": p.state,
             "tether_state": p.tether_state,
@@ -1312,10 +1324,20 @@ impl HubState {
             let _ = writeln!(out, "mouse_battery_soc_pct {:.1}", p.soc_pct);
             let _ = writeln!(
                 out,
-                "# HELP mouse_battery_remaining_wh Estimated remaining usable battery energy in watt-hours."
+                "# HELP mouse_battery_remaining_wh Estimated remaining usable battery energy above critical cutoff (10.05 V OCV) in watt-hours."
             );
             let _ = writeln!(out, "# TYPE mouse_battery_remaining_wh gauge");
             let _ = writeln!(out, "mouse_battery_remaining_wh {:.2}", p.remaining_wh);
+            let _ = writeln!(
+                out,
+                "# HELP mouse_battery_remaining_to_low_wh Estimated remaining usable battery energy above low/motion threshold (10.60 V under load) in watt-hours."
+            );
+            let _ = writeln!(out, "# TYPE mouse_battery_remaining_to_low_wh gauge");
+            let _ = writeln!(
+                out,
+                "mouse_battery_remaining_to_low_wh {:.2}",
+                p.remaining_to_low_wh
+            );
             let _ = writeln!(
                 out,
                 "# HELP mouse_battery_usable_wh Configured or calibrated usable 3S pack capacity in watt-hours."
@@ -1343,10 +1365,22 @@ impl HubState {
             if let Some(mins) = p.remaining_minutes {
                 let _ = writeln!(
                     out,
-                    "# HELP mouse_battery_remaining_minutes Estimated remaining runtime in minutes at smoothed bus load."
+                    "# HELP mouse_battery_remaining_minutes Estimated remaining runtime in minutes to critical cutoff (0% / 10.05 V OCV) at smoothed INA219 5V-branch load."
                 );
                 let _ = writeln!(out, "# TYPE mouse_battery_remaining_minutes gauge");
                 let _ = writeln!(out, "mouse_battery_remaining_minutes {:.1}", mins);
+            }
+            if let Some(low_mins) = p.remaining_to_low_minutes {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_battery_remaining_to_low_minutes Estimated remaining runtime in minutes to low/motion cutoff (10.60 V under load) at smoothed INA219 5V-branch load."
+                );
+                let _ = writeln!(out, "# TYPE mouse_battery_remaining_to_low_minutes gauge");
+                let _ = writeln!(
+                    out,
+                    "mouse_battery_remaining_to_low_minutes {:.1}",
+                    low_mins
+                );
             }
             let _ = writeln!(
                 out,
@@ -1366,13 +1400,13 @@ impl HubState {
             let _ = writeln!(out, "mouse_power_cycle_seconds {}", p.cycle_duration_s);
             let _ = writeln!(
                 out,
-                "# HELP mouse_power_cycle_amp_hours Integrated DC bus amp-hours in the current cycle."
+                "# HELP mouse_power_cycle_amp_hours Integrated INA219 5V DC-DC branch amp-hours in the current cycle (excludes direct DC_IN motors and servos)."
             );
             let _ = writeln!(out, "# TYPE mouse_power_cycle_amp_hours gauge");
             let _ = writeln!(out, "mouse_power_cycle_amp_hours {:.4}", p.cycle_ah);
             let _ = writeln!(
                 out,
-                "# HELP mouse_power_cycle_watt_hours Integrated DC bus watt-hours in the current cycle."
+                "# HELP mouse_power_cycle_watt_hours Integrated INA219 5V DC-DC branch watt-hours in the current cycle (excludes direct DC_IN motors and servos)."
             );
             let _ = writeln!(out, "# TYPE mouse_power_cycle_watt_hours gauge");
             let _ = writeln!(out, "mouse_power_cycle_watt_hours {:.3}", p.cycle_wh);
@@ -1393,7 +1427,7 @@ impl HubState {
             if let Some(a) = diag.current_a {
                 let _ = writeln!(
                     out,
-                    "# HELP mouse_battery_current_amps Live INA219 DC bus current in amperes."
+                    "# HELP mouse_battery_current_amps Live INA219 5V DC-DC branch current in amperes (excludes direct DC_IN motors and gimbal servos)."
                 );
                 let _ = writeln!(out, "# TYPE mouse_battery_current_amps gauge");
                 let _ = writeln!(out, "mouse_battery_current_amps {a:.3}");
@@ -1401,7 +1435,7 @@ impl HubState {
             if let Some(w) = diag.power_w {
                 let _ = writeln!(
                     out,
-                    "# HELP mouse_battery_power_watts Live INA219 DC bus power in watts."
+                    "# HELP mouse_battery_power_watts Live INA219 5V DC-DC branch power in watts (excludes direct DC_IN motors and gimbal servos)."
                 );
                 let _ = writeln!(out, "# TYPE mouse_battery_power_watts gauge");
                 let _ = writeln!(out, "mouse_battery_power_watts {w:.3}");
@@ -1530,6 +1564,72 @@ impl HubState {
                 );
                 let _ = writeln!(out, "# TYPE mouse_host_cpu_temp_celsius gauge");
                 let _ = writeln!(out, "mouse_host_cpu_temp_celsius {temp_c:.2}");
+            }
+            if let Some(mhz) = h.cpu_freq_mhz {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_cpu_freq_mhz Current rover host CPU clock frequency in MHz."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_cpu_freq_mhz gauge");
+                let _ = writeln!(out, "mouse_host_cpu_freq_mhz {mhz:.1}");
+            }
+            if let Some(ratio) = h.cpu_max_freq_ratio {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_cpu_max_freq_ratio Fraction of CPU time spent at the highest frequency step (0..1)."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_cpu_max_freq_ratio gauge");
+                let _ = writeln!(out, "mouse_host_cpu_max_freq_ratio {ratio:.4}");
+            }
+            if let Some(fan) = &h.fan {
+                if let Some(rpm) = fan.rpm {
+                    let _ = writeln!(
+                        out,
+                        "# HELP mouse_host_fan_rpm Rover host cooling fan speed in RPM."
+                    );
+                    let _ = writeln!(out, "# TYPE mouse_host_fan_rpm gauge");
+                    let _ = writeln!(out, "mouse_host_fan_rpm {rpm}");
+                }
+                if let Some(ratio) = fan.pwm_ratio {
+                    let _ = writeln!(
+                        out,
+                        "# HELP mouse_host_fan_pwm_ratio Rover host cooling fan PWM duty ratio (0..1)."
+                    );
+                    let _ = writeln!(out, "# TYPE mouse_host_fan_pwm_ratio gauge");
+                    let _ = writeln!(out, "mouse_host_fan_pwm_ratio {ratio:.3}");
+                }
+            }
+            if let Some(pmic) = &h.pmic_power {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_host_pmic_watts Sum of regulated Pi 5 PMIC output rails in watts (excludes 5V USB and fan)."
+                );
+                let _ = writeln!(out, "# TYPE mouse_host_pmic_watts gauge");
+                let _ = writeln!(out, "mouse_host_pmic_watts {:.3}", pmic.total_watts);
+                if let Some(w) = pmic.vdd_core_watts {
+                    let _ = writeln!(
+                        out,
+                        "# HELP mouse_host_pmic_vdd_core_watts Pi 5 BCM2712 VDD_CORE rail power in watts."
+                    );
+                    let _ = writeln!(out, "# TYPE mouse_host_pmic_vdd_core_watts gauge");
+                    let _ = writeln!(out, "mouse_host_pmic_vdd_core_watts {w:.3}");
+                }
+                if let Some(w) = pmic.wifi_watts {
+                    let _ = writeln!(
+                        out,
+                        "# HELP mouse_host_pmic_wifi_watts Pi 5 3V7_WL_SW wireless rail power in watts."
+                    );
+                    let _ = writeln!(out, "# TYPE mouse_host_pmic_wifi_watts gauge");
+                    let _ = writeln!(out, "mouse_host_pmic_wifi_watts {w:.3}");
+                }
+                if let Some(v) = pmic.ext5v_volts {
+                    let _ = writeln!(
+                        out,
+                        "# HELP mouse_host_ext5v_volts Pi 5 external 5V input rail voltage reported by PMIC ADC."
+                    );
+                    let _ = writeln!(out, "# TYPE mouse_host_ext5v_volts gauge");
+                    let _ = writeln!(out, "mouse_host_ext5v_volts {v:.3}");
+                }
             }
             if let Some(d) = &h.disk {
                 let _ = writeln!(
@@ -1800,6 +1900,7 @@ fn build_power_stream_event(
         soc_pct: snap.soc_pct,
         remaining_wh: snap.remaining_wh,
         remaining_minutes: snap.remaining_minutes,
+        remaining_to_low_minutes: snap.remaining_to_low_minutes,
         ema_load_w: snap.ema_load_w,
         soc_calibrated: snap.soc_calibrated,
         recent_event: recent.map(|e| format!("{}: {}", e.kind.as_str(), e.detail)),
@@ -4825,6 +4926,10 @@ mod tests {
         let health = http_get(http_addr, "/health");
         assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
         assert!(health.contains("\"ok\":true"), "{health}");
+        assert!(
+            health.contains("\"battery_remaining_to_low_minutes\":"),
+            "{health}"
+        );
 
         let status = http_get(http_addr, "/status");
         assert!(status.contains("\"scans_total\""), "{status}");
@@ -4835,6 +4940,14 @@ mod tests {
 
         let metrics = http_get(http_addr, "/metrics");
         assert!(metrics.contains("mouse_battery_volts 11.400"), "{metrics}");
+        assert!(
+            metrics.contains("mouse_battery_remaining_to_low_wh "),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("mouse_battery_remaining_to_low_minutes "),
+            "{metrics}"
+        );
         assert!(metrics.contains("mouse_connected_clients 2"), "{metrics}");
         assert!(
             metrics.contains("mouse_power_events_total{kind=\"boot\"} 1"),

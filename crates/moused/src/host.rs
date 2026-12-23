@@ -3,13 +3,17 @@
 //! Uses only `/proc` and `/sys` via `std::fs` so the battery-powered rover exposes
 //! host resource metrics directly on its existing `/metrics` endpoint without extra daemons.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, UdpSocket};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 const MIN_CPU_DELTA_INTERVAL: Duration = Duration::from_millis(500);
+/// Rate-limit `vcgencmd pmic_read_adc` subprocess calls on Pi 5 so fast scrapes stay cheap.
+const PMIC_SAMPLE_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RawCpuJiffies {
@@ -117,6 +121,30 @@ pub fn parse_throttled_hex(raw: &str) -> Option<PiThrottleFlags> {
         .map(PiThrottleFlags::from_raw)
 }
 
+/// Cooling fan telemetry parsed from Linux `/sys/class/hwmon` (e.g., Pi 5 `pwmfan`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct FanStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwm: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pwm_ratio: Option<f64>,
+}
+
+/// Summary of Raspberry Pi 5 DA9091 PMIC ADC output rails (`vcgencmd pmic_read_adc`).
+/// Covers Pi SoC/RAM/Wi-Fi regulated rails only; excludes 5V USB peripherals and cooling fan.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PmicPowerStats {
+    pub total_watts: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vdd_core_watts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_watts: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext5v_volts: Option<f64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HostSnapshot {
     pub cpu_cores: u32,
@@ -135,6 +163,17 @@ pub struct HostSnapshot {
     pub mem_used_ratio: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_freq_mhz: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_governor: Option<String>,
+    /// Fraction of time spent at the highest CPU frequency step (`0.0..=1.0`, window delta).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_max_freq_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan: Option<FanStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmic_power: Option<PmicPowerStats>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub net: Vec<NetIfaceStats>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -151,6 +190,10 @@ pub struct HostMetricsTracker {
     clk_tck: f64,
     prev_cpu: Option<(Instant, RawCpuJiffies)>,
     last_cpu_usage_ratio: f64,
+    prev_cpufreq: Option<(Instant, u64, u64)>,
+    last_cpu_max_freq_ratio: Option<f64>,
+    pmic_probe_disabled: bool,
+    last_pmic_sample: Option<(Instant, Option<PmicPowerStats>)>,
 }
 
 impl Default for HostMetricsTracker {
@@ -165,6 +208,10 @@ impl HostMetricsTracker {
             clk_tck: clock_ticks_per_second(),
             prev_cpu: None,
             last_cpu_usage_ratio: 0.0,
+            prev_cpufreq: None,
+            last_cpu_max_freq_ratio: None,
+            pmic_probe_disabled: false,
+            last_pmic_sample: None,
         };
         // Seed baseline CPU counters at startup so the first /metrics scrape already has a valid delta.
         if let Ok(stat) = fs::read_to_string("/proc/stat")
@@ -172,10 +219,19 @@ impl HostMetricsTracker {
         {
             tracker.prev_cpu = Some((Instant::now(), jiffies));
         }
+        if let Some(tis) = read_cpufreq_time_in_state_text()
+            && let Some((max_ticks, total_ticks)) = parse_cpufreq_time_in_state(&tis)
+            && total_ticks > 0
+        {
+            tracker.last_cpu_max_freq_ratio =
+                Some((max_ticks as f64 / total_ticks as f64).clamp(0.0, 1.0));
+            tracker.prev_cpufreq = Some((Instant::now(), max_ticks, total_ticks));
+        }
         tracker
     }
 
     pub fn sample(&mut self) -> Option<HostSnapshot> {
+        let now = Instant::now();
         let stat_text = fs::read_to_string("/proc/stat").ok()?;
         let mem_text = fs::read_to_string("/proc/meminfo").ok()?;
         let load_text = fs::read_to_string("/proc/loadavg").ok()?;
@@ -183,7 +239,7 @@ impl HostMetricsTracker {
         let net_text = fs::read_to_string("/proc/net/dev").ok();
         let wifi_text = fs::read_to_string("/proc/net/wireless").ok();
         let mut snap = self.sample_from_texts(
-            Instant::now(),
+            now,
             &stat_text,
             &mem_text,
             &load_text,
@@ -201,10 +257,71 @@ impl HostMetricsTracker {
                 };
             }
         }
+        snap.cpu_freq_mhz = read_cpu_freq_mhz();
+        snap.cpu_governor = read_cpu_governor();
+        if let Some(tis) = read_cpufreq_time_in_state_text() {
+            snap.cpu_max_freq_ratio = self.update_cpufreq_max_ratio(now, &tis);
+        }
+        snap.fan = read_hwmon_fan_stats();
+        snap.pmic_power = self.sample_pmic_cached(now);
         snap.ipv4 = detect_primary_ipv4();
         snap.disk = sample_disk_stats("/");
         snap.throttled = read_pi_throttled_flags();
         Some(snap)
+    }
+
+    fn update_cpufreq_max_ratio(&mut self, now: Instant, text: &str) -> Option<f64> {
+        let (max_ticks, total_ticks) = parse_cpufreq_time_in_state(text)?;
+        if total_ticks == 0 {
+            return self.last_cpu_max_freq_ratio;
+        }
+        match self.prev_cpufreq {
+            Some((prev_t, prev_max, prev_tot))
+                if now.saturating_duration_since(prev_t) >= MIN_CPU_DELTA_INTERVAL =>
+            {
+                let d_tot = total_ticks.saturating_sub(prev_tot);
+                let d_max = max_ticks.saturating_sub(prev_max);
+                if d_tot > 0 {
+                    self.last_cpu_max_freq_ratio =
+                        Some((d_max as f64 / d_tot as f64).clamp(0.0, 1.0));
+                }
+                self.prev_cpufreq = Some((now, max_ticks, total_ticks));
+            }
+            None => {
+                self.last_cpu_max_freq_ratio =
+                    Some((max_ticks as f64 / total_ticks as f64).clamp(0.0, 1.0));
+                self.prev_cpufreq = Some((now, max_ticks, total_ticks));
+            }
+            Some(_) => {}
+        }
+        self.last_cpu_max_freq_ratio
+    }
+
+    fn sample_pmic_cached(&mut self, now: Instant) -> Option<PmicPowerStats> {
+        if self.pmic_probe_disabled {
+            return None;
+        }
+        if let Some((prev_t, ref cached)) = self.last_pmic_sample
+            && now.saturating_duration_since(prev_t) < PMIC_SAMPLE_INTERVAL
+        {
+            return cached.clone();
+        }
+        let sampled = match Command::new("vcgencmd").arg("pmic_read_adc").output() {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let parsed = parse_pmic_read_adc(&text);
+                if parsed.is_none() {
+                    self.pmic_probe_disabled = true;
+                }
+                parsed
+            }
+            Ok(_) | Err(_) => {
+                self.pmic_probe_disabled = true;
+                None
+            }
+        };
+        self.last_pmic_sample = Some((now, sampled.clone()));
+        sampled
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -271,6 +388,11 @@ impl HostMetricsTracker {
             mem_used_bytes,
             mem_used_ratio,
             cpu_temp_c,
+            cpu_freq_mhz: None,
+            cpu_governor: None,
+            cpu_max_freq_ratio: None,
+            fan: None,
+            pmic_power: None,
             net,
             wifi,
             ipv4: None,
@@ -278,6 +400,178 @@ impl HostMetricsTracker {
             throttled: None,
         })
     }
+}
+
+pub fn parse_khz_to_mhz(text: &str) -> Option<f64> {
+    let khz: f64 = text.trim().parse().ok()?;
+    if !khz.is_finite() || khz <= 0.0 {
+        return None;
+    }
+    Some((khz / 1000.0 * 10.0).round() / 10.0)
+}
+
+/// Parse `/sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state` into
+/// `(ticks_at_max_freq, total_ticks)`.
+pub fn parse_cpufreq_time_in_state(text: &str) -> Option<(u64, u64)> {
+    let mut max_freq = 0u64;
+    let mut max_freq_ticks = 0u64;
+    let mut total_ticks = 0u64;
+    let mut seen = false;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(f_str), Some(t_str)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(freq), Ok(ticks)) = (f_str.parse::<u64>(), t_str.parse::<u64>()) else {
+            continue;
+        };
+        seen = true;
+        total_ticks = total_ticks.saturating_add(ticks);
+        if freq >= max_freq {
+            max_freq = freq;
+            max_freq_ticks = ticks;
+        }
+    }
+    seen.then_some((max_freq_ticks, total_ticks))
+}
+
+pub fn parse_fan_stats(rpm_text: Option<&str>, pwm_text: Option<&str>) -> Option<FanStats> {
+    let rpm = rpm_text.and_then(|s| s.trim().parse::<u32>().ok());
+    let pwm = pwm_text.and_then(|s| s.trim().parse::<u8>().ok());
+    if rpm.is_none() && pwm.is_none() {
+        return None;
+    }
+    let pwm_ratio = pwm.map(|p| ((p as f64 / 255.0) * 1000.0).round() / 1000.0);
+    Some(FanStats {
+        rpm,
+        pwm,
+        pwm_ratio,
+    })
+}
+
+/// Parse `vcgencmd pmic_read_adc` text output into total regulated rail power and key rails.
+pub fn parse_pmic_read_adc(text: &str) -> Option<PmicPowerStats> {
+    let mut amps: BTreeMap<String, f64> = BTreeMap::new();
+    let mut volts: BTreeMap<String, f64> = BTreeMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(label), Some(reading)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some((_, rhs)) = reading.split_once('=') else {
+            continue;
+        };
+        if let Some(rail) = label.strip_suffix("_A") {
+            if let Some(num_str) = rhs.strip_suffix('A')
+                && let Ok(val) = num_str.parse::<f64>()
+                && val.is_finite()
+                && val >= 0.0
+            {
+                amps.insert(rail.to_owned(), val);
+            }
+        } else if let Some(rail) = label.strip_suffix("_V")
+            && let Some(num_str) = rhs.strip_suffix('V')
+            && let Ok(val) = num_str.parse::<f64>()
+            && val.is_finite()
+            && val >= 0.0
+        {
+            volts.insert(rail.to_owned(), val);
+        }
+    }
+    let mut total_w = 0.0;
+    let mut matched = 0usize;
+    let mut vdd_core_w = None;
+    let mut wifi_w = None;
+    for (rail, &a) in &amps {
+        if let Some(&v) = volts.get(rail) {
+            let w = a * v;
+            total_w += w;
+            matched += 1;
+            if rail == "VDD_CORE" {
+                vdd_core_w = Some((w * 1000.0).round() / 1000.0);
+            } else if rail == "3V7_WL_SW" {
+                wifi_w = Some((w * 1000.0).round() / 1000.0);
+            }
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+    let ext5v_volts = volts.get("EXT5V").map(|&v| (v * 1000.0).round() / 1000.0);
+    Some(PmicPowerStats {
+        total_watts: (total_w * 1000.0).round() / 1000.0,
+        vdd_core_watts: vdd_core_w,
+        wifi_watts: wifi_w,
+        ext5v_volts,
+    })
+}
+
+fn read_cpu_freq_mhz() -> Option<f64> {
+    const PATHS: &[&str] = &[
+        "/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq",
+        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+    ];
+    for path in PATHS {
+        if let Ok(raw) = fs::read_to_string(path)
+            && let Some(mhz) = parse_khz_to_mhz(&raw)
+        {
+            return Some(mhz);
+        }
+    }
+    None
+}
+
+fn read_cpu_governor() -> Option<String> {
+    const PATHS: &[&str] = &[
+        "/sys/devices/system/cpu/cpufreq/policy0/scaling_governor",
+        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+    ];
+    for path in PATHS {
+        if let Ok(raw) = fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn read_cpufreq_time_in_state_text() -> Option<String> {
+    const PATHS: &[&str] = &[
+        "/sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state",
+        "/sys/devices/system/cpu/cpu0/cpufreq/stats/time_in_state",
+    ];
+    for path in PATHS {
+        if let Ok(raw) = fs::read_to_string(path) {
+            return Some(raw);
+        }
+    }
+    None
+}
+
+fn read_hwmon_fan_stats() -> Option<FanStats> {
+    let entries = fs::read_dir("/sys/class/hwmon").ok()?;
+    let mut fallback = None;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let name = fs::read_to_string(dir.join("name"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let rpm_txt = fs::read_to_string(dir.join("fan1_input")).ok();
+        let pwm_txt = fs::read_to_string(dir.join("pwm1")).ok();
+        let Some(stats) = parse_fan_stats(rpm_txt.as_deref(), pwm_txt.as_deref()) else {
+            continue;
+        };
+        if name.contains("fan") {
+            return Some(stats);
+        }
+        if fallback.is_none() {
+            fallback = Some(stats);
+        }
+    }
+    fallback
 }
 
 fn read_pi_throttled_flags() -> Option<PiThrottleFlags> {
@@ -518,6 +812,10 @@ mod tests {
             clk_tck: 100.0,
             prev_cpu: None,
             last_cpu_usage_ratio: 0.0,
+            prev_cpufreq: None,
+            last_cpu_max_freq_ratio: None,
+            pmic_probe_disabled: true,
+            last_pmic_sample: None,
         };
         let stat1 = "\
 cpu  1000 100 500 8000 200 50 150 0 0 0
@@ -616,5 +914,70 @@ Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE
             assert!(disk.total_bytes > 0);
             assert!((0.0..=1.0).contains(&disk.used_ratio));
         }
+    }
+
+    #[test]
+    fn parses_cpufreq_fan_and_pi5_pmic_adc_telemetry() {
+        assert_eq!(parse_khz_to_mhz("2400000\n"), Some(2400.0));
+        assert_eq!(parse_khz_to_mhz("1500000"), Some(1500.0));
+        assert_eq!(parse_khz_to_mhz("0"), None);
+
+        let tis1 = "\
+1500000 150000
+1600000 30000
+2400000 820000
+";
+        assert_eq!(
+            parse_cpufreq_time_in_state(tis1),
+            Some((820_000, 1_000_000))
+        );
+        let tis2 = "\
+1500000 160000
+1600000 30000
+2400000 830000
+";
+        let mut tracker = HostMetricsTracker {
+            clk_tck: 100.0,
+            prev_cpu: None,
+            last_cpu_usage_ratio: 0.0,
+            prev_cpufreq: None,
+            last_cpu_max_freq_ratio: None,
+            pmic_probe_disabled: true,
+            last_pmic_sample: None,
+        };
+        let t0 = Instant::now();
+        let r1 = tracker.update_cpufreq_max_ratio(t0, tis1).unwrap();
+        assert!((r1 - 0.82).abs() < 1e-6);
+        // Delta over next second: +10_000 at 1.5 GHz and +10_000 at 2.4 GHz => 50%.
+        let r2 = tracker
+            .update_cpufreq_max_ratio(t0 + Duration::from_secs(1), tis2)
+            .unwrap();
+        assert!((r2 - 0.50).abs() < 1e-6);
+
+        let fan = parse_fan_stats(Some("3588\n"), Some("75\n")).unwrap();
+        assert_eq!(fan.rpm, Some(3588));
+        assert_eq!(fan.pwm, Some(75));
+        assert!((fan.pwm_ratio.unwrap() - 0.294).abs() < 0.002);
+        assert!(parse_fan_stats(None, None).is_none());
+
+        let pmic_raw = "\
+ 3V7_WL_SW_A current(0)=0.05270022A
+   3V3_SYS_A current(1)=0.11320790A
+   1V8_SYS_A current(2)=0.20104160A
+  VDD_CORE_A current(7)=0.95551000A
+      HDMI_A current(22)=0.02551890A
+ 3V7_WL_SW_V volt(8)=3.69699300V
+   3V3_SYS_V volt(9)=3.30260900V
+   1V8_SYS_V volt(10)=1.79487000V
+  VDD_CORE_V volt(15)=0.88107370V
+      HDMI_V volt(23)=5.37072000V
+     EXT5V_V volt(24)=5.37876000V
+";
+        let pmic = parse_pmic_read_adc(pmic_raw).unwrap();
+        assert!((pmic.vdd_core_watts.unwrap() - 0.842).abs() < 0.002);
+        assert!((pmic.wifi_watts.unwrap() - 0.195).abs() < 0.002);
+        assert!((pmic.ext5v_volts.unwrap() - 5.379).abs() < 0.002);
+        assert!((pmic.total_watts - 1.909).abs() < 0.005);
+        assert!(parse_pmic_read_adc("not supported\n").is_none());
     }
 }
