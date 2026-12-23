@@ -5,16 +5,21 @@
 #   sudo udevadm control --reload-rules && sudo udevadm trigger
 #
 # Once installed, `moused` can bind `--lidar /dev/mouse-lidar --camera /dev/mouse-camera`
-# so USB re-enumeration or plugging in an ESP32 flashing cable never shifts /dev/ttyUSB0.
+# so USB re-enumeration or plugging in an ESP32 flashing cable never breaks moused's
+# device path even when kernel /dev/ttyUSB* or /dev/ttyACM* numbering shifts.
 
-# LD19 LiDAR USB-UART bridge:
-# - Standalone Silicon Labs CP210x (10c4:ea60) or WCH CH340 (1a86:7523), or
-# - RPi Audio HAT onboard CH343P (1a86:55d3) behind its FE1.1S hub (1a40:0101),
-#   which avoids matching a direct-plugged ROS Driver ESP32 CH343P flashing cable.
-SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", SYMLINK+="mouse-lidar", MODE="0660", GROUP="dialout"
-SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="mouse-lidar", MODE="0660", GROUP="dialout"
-SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1a40", ATTRS{idProduct}=="0101", ENV{MOUSE_AUDIO_HAT_HUB}="1"
-SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ENV{MOUSE_AUDIO_HAT_HUB}=="1", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", SYMLINK+="mouse-lidar", MODE="0660", GROUP="dialout"
+# LD19 LiDAR USB-UART bridge (assumes one active LiDAR bridge on the rover):
+# - Standalone Silicon Labs CP210x (10c4:ea60) or WCH CH340 (1a86:7523) get higher
+#   link_priority=10 so an external dongle deterministically wins if an Audio HAT is
+#   also attached for audio only.
+# - RPi Audio HAT onboard CH343P (1a86:55d3) behind its FE1.1S hub (1a40:0101) gets
+#   default link_priority=0; the event-local hub marker avoids matching a direct-plugged
+#   ROS Driver ESP32 CH343P flashing cable (do not plug a second CH343P behind a
+#   1a40:0101 hub).
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", SYMLINK+="mouse-lidar", OPTIONS+="link_priority=10", MODE="0660", GROUP="dialout"
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", SYMLINK+="mouse-lidar", OPTIONS+="link_priority=10", MODE="0660", GROUP="dialout"
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1a40", ATTRS{idProduct}=="0101", ENV{.MOUSE_AUDIO_HAT_HUB}="1"
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ENV{.MOUSE_AUDIO_HAT_HUB}=="1", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", SYMLINK+="mouse-lidar", MODE="0660", GROUP="dialout"
 
 # USB UVC rover camera (primary capture node index 0; excludes Pi ISP/codec V4L2 M2M nodes).
 SUBSYSTEM=="video4linux", SUBSYSTEMS=="usb", ATTR{index}=="0", ENV{ID_V4L_CAPABILITIES}=="*:capture:*", KERNEL=="video[0-9]*", SYMLINK+="mouse-camera", MODE="0660", GROUP="video"

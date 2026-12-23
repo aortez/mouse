@@ -75,7 +75,7 @@ fi
 if [ "\${ENABLE_SERVICE}" = "1" ]; then
   if [ ! -e /dev/mouse-lidar ]; then
     echo "ERROR: /dev/mouse-lidar symlink did not materialize after udevadm trigger" >&2
-    ls -l /dev/ttyUSB* /dev/mouse-* 2>/dev/null || true
+    ls -l /dev/ttyUSB* /dev/ttyACM* /dev/mouse-* 2>/dev/null || true
     exit 1
   fi
   ls -l /dev/mouse-lidar
