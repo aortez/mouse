@@ -417,14 +417,10 @@ pub fn analyze_trace_json(
             }
             "uart_tx" => uart_tx_events.push((us, raw.to_owned())),
             "stop_request" => {
-                if stop_request_us.is_none() {
-                    stop_request_us = Some(us);
-                }
+                stop_request_us.get_or_insert(us);
             }
             "stop" => {
-                if stop_event_us.is_none() {
-                    stop_event_us = Some(us);
-                }
+                stop_event_us.get_or_insert(us);
             }
             _ => {}
         }
