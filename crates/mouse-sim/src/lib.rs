@@ -1,6 +1,7 @@
 //! Reproducible, hardware-independent experiments for Mouse.
 
 pub mod comparison;
+pub mod drivetrain;
 pub mod frontier;
 pub mod landmarks;
 pub mod ld19;

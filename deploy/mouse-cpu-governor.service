@@ -1,0 +1,11 @@
+[Unit]
+Description=Use schedutil CPU frequency governor on Mouse to avoid 2.4 GHz idle pinning
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do if [ -r "$p/scaling_available_governors" ] && grep -qw schedutil "$p/scaling_available_governors" && [ -w "$p/scaling_governor" ]; then echo schedutil > "$p/scaling_governor"; fi; done'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
