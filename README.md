@@ -163,6 +163,30 @@ LiDAR clearance gating and post-step pose alignment.
 A flagged recording still produces a report and returns exit code 1. The
 viewer shows the stop writes, reported wheel speeds and raw gyro readings.
 
+## Rehearse a surface crossing offline
+
+The [surface crossing example](crates/mouse-sim/examples/surface_crossing.rs)
+compares straight runs on two uniform surfaces with simultaneous, left-first
+and right-first crossings in both directions at 0.10 and 0.18 m/s.
+
+```sh
+cargo run --locked -p mouse-sim --example surface_crossing
+mkdir -p work
+cargo run --locked -p mouse-sim --example surface_crossing -- --csv > work/crossing.csv
+```
+
+Surface A transmits 100% of wheel travel and B transmits 75%. The first side
+changes at 1 s and the trailing side follows immediately or 0.5 s later.
+Braking starts at 3 s. These synthetic settings test the simulator. Real
+surface coefficients and stopping distances still need measurements.
+
+Each CSV row ends a 50 ms interval. Compare cumulative left and right
+encoder distances with chassis position, mean speed and yaw rate. The
+encoders agree even when the chassis turns. Rightward displacement and
+clockwise yaw are positive. The [drivetrain model](crates/mouse-sim/src/drivetrain.rs)
+also supports reduced turn response and lateral motion on rolling turns.
+This example runs without a rover connection.
+
 ## Development
 
 - [mouse-sim](crates/mouse-sim) contains the deterministic `ExperimentRuntime`, Reflex supervisor, swept-footprint frontier planner, LD19 decoder and occupancy grid.
