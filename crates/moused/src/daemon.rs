@@ -2463,18 +2463,21 @@ struct StepHttpBody {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WaypointHttpBody {
     dx_m: f64,
     dy_m: f64,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorldWaypointHttpBody {
     x_m: f64,
     y_m: f64,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PathHttpBody {
     #[serde(default)]
     waypoints: Vec<WaypointHttpBody>,
@@ -2486,6 +2489,8 @@ struct PathHttpBody {
     frame: Option<PathWaypointFrame>,
     #[serde(default)]
     lease_ms: Option<u64>,
+    #[serde(default)]
+    expected_step_id: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -2748,6 +2753,14 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
     };
 
     if matches!(req.mode, PathQueueMode::Replace) {
+        if req.expected_step_id.is_some() {
+            return (
+                400u16,
+                json!({"error": "expected_step_id is only valid for append, splice, or renew mode"})
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
         if frame == PathWaypointFrame::Tail {
             return (
                 400u16,
@@ -2787,7 +2800,7 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
                         };
                         local_pts.push(lp);
                     }
-                    let mv = match StepMove::path(local_pts) {
+                    let mv = match StepMove::explicit_path(local_pts) {
                         Ok(mv) => mv,
                         Err(msg) => {
                             return (400u16, json!({"error": msg}).to_string().into_bytes());
@@ -2795,6 +2808,7 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
                     };
                     g.refresh_tether_gpio(true);
                     let now_ms = g.mono_ms();
+                    g.enforce_tether_motion_veto(now_ms);
                     let p = g.power.snapshot();
                     if g.motion.status(now_ms).motion_enabled
                         && (!p.tether_state.is_safe_for_motion() || p.state.is_on_charger())
@@ -2838,7 +2852,7 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
                 Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
             };
         }
-        return match StepMove::path(raw_pts) {
+        return match StepMove::explicit_path(raw_pts) {
             Err(msg) => (400u16, json!({"error": msg}).to_string().into_bytes()),
             Ok(mv) => start_step_http_with_lease(hub, mv, req.lease_ms),
         };
@@ -2869,13 +2883,18 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
                     .into_bytes(),
                 );
             }
-            match g
-                .motion
-                .modify_active_path(now_ms, req.mode, frame, &raw_pts, req.lease_ms)
-            {
-                Ok((update, out)) => {
+            let (res, out) = g.motion.modify_active_path(
+                now_ms,
+                req.mode,
+                frame,
+                &raw_pts,
+                req.lease_ms,
+                req.expected_step_id,
+            );
+            g.apply_motion_outputs(now_ms, out);
+            match res {
+                Ok(update) => {
                     g.pending_replan = None;
-                    g.apply_motion_outputs(now_ms, out);
                     let status = g.motion.status(now_ms);
                     log::info(
                         "motion",
@@ -3069,7 +3088,7 @@ fn handle_http_conn(
                     false,
                 );
             }
-            "/path" => {
+            "/path" | "/path/queue" => {
                 let parsed: Result<PathHttpBody, _> = serde_json::from_slice(&req_body);
                 let (code, body) = match parsed {
                     Err(e) => (
@@ -4437,27 +4456,48 @@ mod tests {
             "{trace}"
         );
 
-        // Blended multi-waypoint POST /path supports rolling lease, append (tail frame),
-        // world-frame splice, lease renewal, live queue telemetry, and clean /stop!
+        // Unknown / misspelled fields must be rejected with 400 rather than defaulting to replace.
+        let typo_resp = http_post(
+            http_addr,
+            "/path/queue",
+            r#"{"mod":"append","leaseMs":500,"waypoints":[{"dx_m":0.22,"dy_m":0.0}]}"#,
+        );
+        assert!(
+            typo_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "unknown JSON fields must fail with 400, got {typo_resp}"
+        );
+
+        // Single-waypoint POST /path/queue preserves Path representation, keeps lease_ms,
+        // enforces expected_step_id, and supports append/splice/renew + clean /stop!
         let path_resp = http_post(
             http_addr,
-            "/path",
-            r#"{"waypoints":[{"dx_m":0.22,"dy_m":0.10},{"dx_m":0.44,"dy_m":0.0}],"lease_ms":2500}"#,
+            "/path/queue",
+            r#"{"waypoints":[{"dx_m":0.40,"dy_m":0.0}],"lease_ms":2500}"#,
         );
         assert!(
             path_resp.starts_with("HTTP/1.1 202 Accepted"),
             "{path_resp}"
         );
-        assert!(path_resp.contains("path:2("), "{path_resp}");
+        assert!(path_resp.contains("path:1("), "{path_resp}");
         assert!(
             path_resp.contains("\"path_lease_remaining_ms\":"),
             "{path_resp}"
         );
 
+        let wrong_id_resp = http_post(
+            http_addr,
+            "/path/queue",
+            r#"{"mode":"renew","lease_ms":2500,"expected_step_id":999}"#,
+        );
+        assert!(
+            wrong_id_resp.starts_with("HTTP/1.1 409 Conflict"),
+            "mismatched expected_step_id must fail with 409, got {wrong_id_resp}"
+        );
+
         let append_resp = http_post(
             http_addr,
-            "/path",
-            r#"{"mode":"append","waypoints":[{"dx_m":0.24,"dy_m":-0.08}],"lease_ms":2500}"#,
+            "/path/queue",
+            r#"{"mode":"append","waypoints":[{"dx_m":0.24,"dy_m":-0.08}],"lease_ms":2500,"expected_step_id":2}"#,
         );
         assert!(
             append_resp.starts_with("HTTP/1.1 200 OK"),
@@ -4465,14 +4505,14 @@ mod tests {
         );
         assert!(append_resp.contains("\"splices\":1"), "{append_resp}");
         assert!(
-            append_resp.contains("\"waypoints_remaining\":3"),
+            append_resp.contains("\"waypoints_remaining\":2"),
             "{append_resp}"
         );
 
         let splice_resp = http_post(
             http_addr,
-            "/path",
-            r#"{"mode":"splice","world_waypoints":[{"x_m":0.0,"y_m":0.28},{"x_m":0.12,"y_m":0.52}],"lease_ms":2500}"#,
+            "/path/queue",
+            r#"{"mode":"splice","world_waypoints":[{"x_m":0.0,"y_m":0.28},{"x_m":0.12,"y_m":0.52}],"lease_ms":2500,"expected_step_id":2}"#,
         );
         assert!(
             splice_resp.starts_with("HTTP/1.1 200 OK"),
@@ -4480,7 +4520,11 @@ mod tests {
         );
         assert!(splice_resp.contains("\"splices\":2"), "{splice_resp}");
 
-        let renew_resp = http_post(http_addr, "/path", r#"{"mode":"renew","lease_ms":2500}"#);
+        let renew_resp = http_post(
+            http_addr,
+            "/path/queue",
+            r#"{"mode":"renew","lease_ms":2500,"expected_step_id":2}"#,
+        );
         assert!(
             renew_resp.starts_with("HTTP/1.1 200 OK"),
             "expected 200 OK for lease renew, got {renew_resp}"
@@ -4513,7 +4557,7 @@ mod tests {
         );
         let append_idle = http_post(
             http_addr,
-            "/path",
+            "/path/queue",
             r#"{"mode":"append","waypoints":[{"dx_m":0.20,"dy_m":0.0}]}"#,
         );
         assert!(

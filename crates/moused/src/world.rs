@@ -1234,5 +1234,32 @@ mod tests {
             "45 cm radius orbit exceeding single-step path length must be rejected, got: {:?}",
             oversized
         );
+
+        // 5. Large landmark (radius_m > 0.14 m => min_safe_r > 0.36 m) with default radius=None
+        // must return a clean Err rather than panicking inside f64::clamp.
+        world
+            .upsert_landmark(
+                LandmarkUpsert {
+                    name: "big_table".to_owned(),
+                    x_m: Some(-0.55),
+                    y_m: Some(0.0),
+                    dx_m: None,
+                    dy_m: None,
+                    bearing_deg: None,
+                    range_m: None,
+                    kind: "furniture".to_owned(),
+                    note: "Large obstacle".to_owned(),
+                    radius_m: 0.20,
+                    low_obstacle: false,
+                },
+                1_700_000_002,
+            )
+            .unwrap();
+        let big_default = world.plan_orbit(Some("big_table"), None, None, true);
+        assert!(
+            big_default.is_err(),
+            "default orbit on large landmark must return clean Err, got: {:?}",
+            big_default
+        );
     }
 }

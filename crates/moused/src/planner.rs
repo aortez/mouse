@@ -671,7 +671,14 @@ pub fn plan_landmark_orbit(
             }
             r
         }
-        None => (object_radius_m + 0.30).clamp(min_safe_r, 0.36),
+        None => {
+            if min_safe_r > 0.36 {
+                return Err(format!(
+                    "landmark radius {object_radius_m:.2} m requires minimum orbit radius {min_safe_r:.2} m, which exceeds single-step 360-deg path limits"
+                ));
+            }
+            (object_radius_m + 0.30).clamp(min_safe_r, 0.36)
+        }
     };
 
     // Entry angle around the center starting from the direction of Mouse.
