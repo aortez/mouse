@@ -28,6 +28,7 @@ const HELP: &str = "Usage: mouse status [HOST[:7421]] [--rover HOST[:7421]] [--j
        mouse viewpoints [HOST[:7421]] [--rover HOST[:7421]] [--policy geometry|nearest] [--json]
        mouse landmarks [HOST[:7421]] [list | add NAME ... | rm NAME | clear] [--json]
        mouse go [HOST[:7421]] <forward:M|pivot:DEG|waypoint:DX,DY|path:DX,DY;...> [--no-wait] [--json]
+       mouse path [HOST[:7421]] [--append|--splice|--renew] [--world|--tail|--rover-frame|--anchor] [--lease-ms MS] [--wait|--no-wait] [--json] [DX,DY;... | X,Y;...]
        mouse goto [HOST[:7421]] (--x M --y M | --dx M --dy M | --landmark NAME) [--standoff M] [--no-replan] [--dry-run] [--no-wait] [--json]
        mouse orbit [HOST[:7421]] (LANDMARK | --x M --y M) [--radius M] [--cw | --ccw] [--dry-run] [--no-wait] [--json]
        mouse stop [HOST[:7421]] [--rover HOST[:7421]] [--json]
@@ -135,6 +136,12 @@ fn main() -> ExitCode {
         }
         [cmd, rest @ ..] if cmd == "go" => {
             if let Err(message) = rover_cmd::run_go(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "path" => {
+            if let Err(message) = rover_cmd::run_path(rest) {
                 eprintln!("{message}");
                 return ExitCode::from(2);
             }

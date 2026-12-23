@@ -666,6 +666,19 @@ impl LiveWorldState {
         ])
     }
 
+    /// Convert an absolute world `(x_m, y_m)` position into rover-local `(dx_fwd_m, dy_right_m)`
+    /// relative to the live SLAM pose. Returns `None` if coordinates are non-finite or map isn't seeded.
+    pub fn world_to_local(&self, wx_m: f64, wy_m: f64) -> Option<(f64, f64)> {
+        if !wx_m.is_finite() || !wy_m.is_finite() || self.map_revision == 0 {
+            return None;
+        }
+        let pose = self.tracker.pose();
+        let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
+        let dwx = wx_m - pose.x_m;
+        let dwy = wy_m - pose.y_m;
+        Some((dwx * sin_h + dwy * cos_h, dwx * cos_h - dwy * sin_h))
+    }
+
     /// Plan a clearance-centered route to a rover-local `(dx_m forward, dy_m right)` offset.
     pub fn plan_goto_local(
         &self,

@@ -1009,6 +1009,181 @@ pub fn format_go_result(v: &Value) -> String {
     }
 }
 
+pub fn parse_path_waypoint_pairs(raw: &str) -> Result<Vec<(f64, f64)>, String> {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .strip_prefix("path:")
+        .or_else(|| trimmed.strip_prefix("PATH:"))
+        .unwrap_or(trimmed);
+    let mut pts = Vec::new();
+    for seg in body.split(';') {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let (a_str, b_str) = seg
+            .split_once(',')
+            .ok_or_else(|| format!("invalid waypoint `{seg}` (expected X,Y)"))?;
+        let a: f64 = a_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid coordinate `{a_str}` in `{seg}`"))?;
+        let b: f64 = b_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid coordinate `{b_str}` in `{seg}`"))?;
+        if !a.is_finite() || !b.is_finite() {
+            return Err(format!("non-finite waypoint `{seg}`"));
+        }
+        pts.push((a, b));
+    }
+    if pts.is_empty() {
+        return Err("path requires at least one X,Y waypoint pair".to_owned());
+    }
+    Ok(pts)
+}
+
+pub fn format_path_queue_result(v: &Value) -> String {
+    if let Some(q) = v.get("queue").filter(|x| x.is_object()) {
+        let id = q["step_id"].as_u64().unwrap_or(0);
+        let mode = q["mode"].as_str().unwrap_or("update");
+        let rem_wp = q["waypoints_remaining"].as_u64().unwrap_or(0);
+        let tot_wp = q["waypoints_total"].as_u64().unwrap_or(rem_wp);
+        let seg = q["active_segment"].as_u64().unwrap_or(0);
+        let rem_m = q["remaining_m"].as_f64().unwrap_or(0.0);
+        let splices = q["splices"].as_u64().unwrap_or(0);
+        let lease = q["lease_remaining_ms"]
+            .as_u64()
+            .map_or("none".to_owned(), |ms| format!("{ms}ms"));
+        let mut out = format!(
+            "Path #{id} {mode}: seg={seg}/{tot_wp}  rem={rem_wp}wp ({rem_m:.2}m)  splices={splices}  lease={lease}\n"
+        );
+        if v.get("last_step").is_some_and(|x| x.is_object()) {
+            out.push_str(&format_go_result(v));
+        }
+        out
+    } else {
+        format_go_result(v)
+    }
+}
+
+/// `mouse path [HOST[:7421]] [--append|--splice|--renew] [--world|--tail|--rover|--anchor] [--lease-ms MS] [--wait|--no-wait] [--json] [DX,DY;... | X,Y;...]`
+pub fn run_path(args: &[String]) -> Result<(), String> {
+    let mut rover: Option<String> = None;
+    let mut mode = "replace";
+    let mut frame: Option<&'static str> = None;
+    let mut lease_ms: Option<u64> = None;
+    let mut explicit_wait: Option<bool> = None;
+    let mut as_json = false;
+    let mut raw_points: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(args.get(i).cloned().ok_or("--rover requires HOST[:7421]")?);
+            }
+            "--append" => mode = "append",
+            "--splice" => mode = "splice",
+            "--renew" => mode = "renew",
+            "--replace" => mode = "replace",
+            "--world" => frame = Some("world"),
+            "--tail" => frame = Some("tail"),
+            "--rover-frame" => frame = Some("rover"),
+            "--anchor" => frame = Some("anchor"),
+            "--lease-ms" => {
+                i += 1;
+                let s = args.get(i).ok_or("--lease-ms requires integer ms")?;
+                lease_ms = Some(
+                    s.parse::<u64>()
+                        .map_err(|_| format!("invalid --lease-ms: {s}"))?,
+                );
+            }
+            "--wait" => explicit_wait = Some(true),
+            "--no-wait" => explicit_wait = Some(false),
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: mouse path [HOST[:7421]] [--append|--splice|--renew] [--world|--tail|--rover-frame|--anchor] [--lease-ms MS] [--wait|--no-wait] [--json] [DX,DY;... | X,Y;...]"
+                );
+                return Ok(());
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown path option: {flag}")),
+            pos => {
+                let looks_like_pts = pos.contains(',') || pos.starts_with("path:");
+                if looks_like_pts && raw_points.is_none() {
+                    raw_points = Some(pos.to_owned());
+                } else if rover.is_none() {
+                    rover = Some(pos.to_owned());
+                } else if raw_points.is_none() {
+                    raw_points = Some(pos.to_owned());
+                } else {
+                    return Err(format!("unexpected path argument: {pos}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let mut payload = json!({ "mode": mode });
+    if let Some(f) = frame {
+        payload["frame"] = json!(f);
+    }
+    if let Some(ms) = lease_ms {
+        payload["lease_ms"] = json!(ms);
+    }
+
+    if mode == "renew" {
+        if raw_points.is_some() {
+            return Err("--renew does not accept waypoint coordinates".to_owned());
+        }
+    } else {
+        let raw = raw_points
+            .as_deref()
+            .ok_or("path requires semicolon-separated waypoints (e.g. 0.25,0.0;0.45,0.20)")?;
+        let pts = parse_path_waypoint_pairs(raw)?;
+        if frame == Some("world") {
+            let arr: Vec<Value> = pts
+                .into_iter()
+                .map(|(x_m, y_m)| json!({ "x_m": x_m, "y_m": y_m }))
+                .collect();
+            payload["world_waypoints"] = json!(arr);
+        } else {
+            let arr: Vec<Value> = pts
+                .into_iter()
+                .map(|(dx_m, dy_m)| json!({ "dx_m": dx_m, "dy_m": dy_m }))
+                .collect();
+            payload["waypoints"] = json!(arr);
+        }
+    }
+
+    let wait = explicit_wait.unwrap_or(mode == "replace");
+    let rover_http = resolve_rover_mutating(rover)?;
+    let (code, started) = rover_post_json(&rover_http, "/path", &payload, Duration::from_secs(4))?;
+    if code != 202 && code != 200 {
+        let msg = started["error"]
+            .as_str()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| started.to_string());
+        return Err(format!("path refused (HTTP {code}): {msg}"));
+    }
+    let result = if wait {
+        wait_for_idle_step(&rover_http, started)?
+    } else {
+        started
+    };
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", format_path_queue_result(&result));
+    }
+    Ok(())
+}
+
 /// `mouse go [HOST[:7421]] <forward:M|pivot:DEG|waypoint:DX,DY|path:DX,DY;...> [--no-wait] [--json]`
 pub fn run_go(args: &[String]) -> Result<(), String> {
     let mut rover: Option<String> = None;
@@ -1440,5 +1615,26 @@ mod tests {
         assert!(text.contains("min_clr=0.25m"));
         assert!(text.contains("path:+0.30,+0.15;+0.60,+0.00"));
         assert!(!text.contains("Started step"));
+
+        let pts = parse_path_waypoint_pairs("0.25,0.0; 0.45,-0.20").unwrap();
+        assert_eq!(pts, vec![(0.25, 0.0), (0.45, -0.20)]);
+        let q = json!({
+            "ok": true,
+            "queue": {
+                "step_id": 4,
+                "mode": "append",
+                "waypoints_remaining": 6,
+                "waypoints_total": 7,
+                "active_segment": 1,
+                "remaining_m": 1.32,
+                "splices": 2,
+                "lease_remaining_ms": 4000
+            }
+        });
+        let q_text = format_path_queue_result(&q);
+        assert!(q_text.contains("Path #4 append"));
+        assert!(q_text.contains("rem=6wp (1.32m)"));
+        assert!(q_text.contains("splices=2"));
+        assert!(q_text.contains("lease=4000ms"));
     }
 }
