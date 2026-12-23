@@ -526,3 +526,99 @@ fn trace_analyzes_recorded_step_json_and_flags_unsettled_chatter() {
     assert_eq!(rows[0]["metrics"]["breakaway_asymmetry_ms"], 150.0);
     assert_eq!(rows[1]["metrics"]["settled_at_rest"], false);
 }
+
+#[test]
+fn longitudinal_sim_and_trace_replay_score_start_stop_and_estop() {
+    let sim = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args([
+            "gym",
+            "longitudinal",
+            "--sim",
+            "emergency-stop",
+            "--surface",
+            "carpet",
+            "--catalog",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sim.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sim.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&sim.stdout).unwrap();
+    let trials = report["trials"].as_array().unwrap();
+    assert_eq!(trials.len(), 3);
+    for t in trials {
+        assert_eq!(t["case"], "emergency-stop");
+        assert_eq!(t["original_stop_reason"], "operator_stop");
+        assert_eq!(t["aborted"], false);
+        assert_eq!(t["emergency_stop"]["smoothing_delayed_estop"], false);
+        assert_eq!(t["emergency_stop"]["nonzero_cmds_after_request"], 0);
+        assert_eq!(t["emergency_stop"]["triggered_before_normal_decel"], true);
+        assert!(t["emergency_stop"]["request_to_cmd_ms"].as_f64().unwrap() <= 1.0);
+        assert!(t["emergency_stop"]["request_to_uart_ms"].as_f64().unwrap() <= 2.0);
+    }
+
+    // Verify trace replay flags smoothing-delayed E-stop when a non-zero command follows stop_request.
+    let dir = std::env::temp_dir().join(format!("mouse-cli-longit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad_path = dir.join("delayed-estop.json");
+    let base = 10_000_000u64;
+    let payload = serde_json::json!({
+        "move": "forward:0.40@0.16",
+        "case": "emergency-stop",
+        "surface": "carpet",
+        "requested_distance_m": 0.40,
+        "requested_speed_mps": 0.16,
+        "moused_version": "0.1.0",
+        "esp32_fw": 7,
+        "enabled": true,
+        "stop_reason": "operator_stop",
+        "events": [
+            {"us": base, "kind": "rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"odl\":0,\"odr\":0,\"el\":0,\"er\":0,\"gz\":-12,\"v\":1180,\"fw\":7}\r\n"},
+            {"us": base + 50_000, "kind": "tx", "raw": "{\"T\":1,\"L\":0.160,\"R\":0.160}\n"},
+            {"us": base + 200_000, "kind": "rx", "raw": "{\"T\":1001,\"L\":0.160,\"R\":0.160,\"odl\":3,\"odr\":3,\"el\":250,\"er\":250,\"gz\":-12,\"v\":1180,\"fw\":7}\r\n"},
+            {"us": base + 210_000, "kind": "stop_request", "raw": "operator_stop"},
+            {"us": base + 220_000, "kind": "tx", "raw": "{\"T\":1,\"L\":0.080,\"R\":0.080}\n"},
+            {"us": base + 260_000, "kind": "tx", "raw": "{\"T\":1,\"L\":0.000,\"R\":0.000}\n"},
+            {"us": base + 310_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"odl\":4,\"odr\":4,\"el\":330,\"er\":330,\"gz\":-12,\"v\":1180,\"fw\":7}\r\n"},
+            {"us": base + 360_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"odl\":4,\"odr\":4,\"el\":330,\"er\":330,\"gz\":-12,\"v\":1180,\"fw\":7}\r\n"},
+            {"us": base + 410_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"odl\":4,\"odr\":4,\"el\":330,\"er\":330,\"gz\":-12,\"v\":1180,\"fw\":7}\r\n"},
+            {"us": base + 460_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"odl\":4,\"odr\":4,\"el\":330,\"er\":330,\"gz\":-12,\"v\":1180,\"fw\":7}\r\n"},
+            {"us": base + 510_000, "kind": "post_rx", "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"odl\":4,\"odr\":4,\"el\":330,\"er\":330,\"gz\":-12,\"v\":1180,\"fw\":7}\r\n"}
+        ]
+    });
+    std::fs::write(&bad_path, payload.to_string()).unwrap();
+
+    let replay = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args([
+            "gym",
+            "longitudinal",
+            "--trace",
+            bad_path.to_str().unwrap(),
+            "--catalog",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+    let t = &rep["trials"][0];
+    assert_eq!(t["emergency_stop"]["nonzero_cmds_after_request"], 1);
+    assert_eq!(t["emergency_stop"]["smoothing_delayed_estop"], true);
+    assert!(
+        rep["catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["surface"] == "hard-floor" && c["status"] == "unknown")
+    );
+}

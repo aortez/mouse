@@ -77,11 +77,11 @@ and resuming a stock background service on every connection.
   - `GET /health` — compact JSON health, motion mode, & sensor freshness summary
   - `GET /status` — full JSON status (uptime, motion, power snapshot, host CPU/RAM/net/Wi-Fi, ESP32 diagnostics, recent events, latest telemetry)
   - `GET /motion` — Stage 2 motion & gimbal state, active step, LiDAR clearance, last stop reason
-  - `GET /motion/last-trace` — Motion Lab JSON trace of the most recent completed step
-  - `POST /step` — start one bounded step (`{"move":"forward:0.15"}` or `{"move":"pivot:45"}`) → `202 Accepted`
+  - `GET /motion/last-trace` — Motion Lab JSON trace of the most recent completed step (including `moused_version`, `esp32_fw`, `requested_distance_m`, `requested_speed_mps`, and `stop_request`/`tx`/`uart_tx` microsecond timestamps)
+  - `POST /step` — start one bounded step (`{"move":"forward:0.15"}`, `{"move":"forward:0.40@0.12"}` or `{"move":"forward:0.40","speed_mps":0.12}` in `0.08..=0.20 m/s` up to `0.60 m`, or `{"move":"pivot:45"}`) → `202 Accepted`
   - `POST /path` or `POST /path/queue` — follow blended waypoints with an [optional final approach heading](#final-approach-heading)
   - `POST /drive` — start/renew a leased smooth arc drive (`{"v_mps":0.12,"omega_rps":0.3,"lease_ms":200}`)
-  - `POST /stop` — global immediate unsmoothed zero-stop
+  - `POST /stop` — global immediate unsmoothed zero-stop (wakes the UART writer immediately and returns `stop_request_us`)
   - `POST /gimbal` — safe pan/tilt orientation (`{"pan_deg":0,"tilt_deg":0}` or `{"center":true}`)
   - `GET /events` — JSON array of recorded power events
   - `GET /metrics` — Prometheus exposition format (`mouse_battery_*` including
