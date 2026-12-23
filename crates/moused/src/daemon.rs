@@ -272,6 +272,8 @@ struct HubState {
     world: LiveWorldState,
     pending_replan: Option<PendingReplan>,
     uart_tx: Option<SyncSender<String>>,
+    #[cfg(unix)]
+    uart_wake: Option<UartWakeTx>,
     tether_gpio_file: Option<PathBuf>,
     tether_gpio_active_low: bool,
     last_gpio_poll: Instant,
@@ -376,6 +378,8 @@ impl HubState {
             world,
             pending_replan: None,
             uart_tx,
+            #[cfg(unix)]
+            uart_wake: None,
             tether_gpio_file,
             tether_gpio_active_low,
             last_gpio_poll: started_at,
@@ -488,11 +492,20 @@ impl HubState {
         self.started_at.elapsed().as_millis() as u64
     }
 
+    fn mono_us(&self) -> u64 {
+        self.started_at.elapsed().as_micros() as u64
+    }
+
     fn queue_uart_line(&self, line: String) {
-        if let Some(tx) = &self.uart_tx
-            && let Err(e) = tx.try_send(line)
-        {
-            log::warn("motion", &format!("UART write queue dropped command: {e}"));
+        if let Some(tx) = &self.uart_tx {
+            if let Err(e) = tx.try_send(line) {
+                log::warn("motion", &format!("UART write queue dropped command: {e}"));
+            } else {
+                #[cfg(unix)]
+                if let Some(wake) = &self.uart_wake {
+                    wake.wake();
+                }
+            }
         }
     }
 
@@ -1917,6 +1930,15 @@ pub fn run_daemon_with_listeners(
     } else {
         (None, None)
     };
+    #[cfg(unix)]
+    let (uart_wake_tx, uart_wake_rx) = if config.enable_motion {
+        match create_uart_wake_pipe() {
+            Some((tx, rx)) => (Some(tx), Some(rx)),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
     let mut hub_init = HubState::new(
         source.clone(),
         started_at,
@@ -1929,6 +1951,10 @@ pub fn run_daemon_with_listeners(
         config.enable_motion,
         uart_tx,
     );
+    #[cfg(unix)]
+    {
+        hub_init.uart_wake = uart_wake_tx;
+    }
     hub_init.devices = DeviceHealthTracker::new(
         (!config.lidar_dev.is_empty()).then(|| config.lidar_dev.clone()),
         config.uart_dev.clone(),
@@ -1962,6 +1988,7 @@ pub fn run_daemon_with_listeners(
                 uart_dev.as_deref(),
                 enable_motion,
                 uart_rx.as_ref(),
+                uart_wake_rx.as_ref(),
                 &stop_sensor,
             );
             #[cfg(not(unix))]
@@ -2202,16 +2229,90 @@ impl UartPort {
 }
 
 #[cfg(unix)]
-fn drain_uart_queue(uart: &mut Option<UartPort>, uart_rx: Option<&Receiver<String>>) {
+struct UartWakeTx(std::os::fd::OwnedFd);
+
+#[cfg(unix)]
+impl UartWakeTx {
+    fn wake(&self) {
+        use std::os::fd::AsRawFd;
+        let byte: u8 = 1;
+        // SAFETY: non-blocking 1-byte write to owned pipe write-end.
+        let _ = unsafe { libc::write(self.0.as_raw_fd(), (&raw const byte).cast(), 1) };
+    }
+}
+
+#[cfg(unix)]
+struct UartWakeRx(std::os::fd::OwnedFd);
+
+#[cfg(unix)]
+impl UartWakeRx {
+    fn fd(&self) -> libc::c_int {
+        use std::os::fd::AsRawFd;
+        self.0.as_raw_fd()
+    }
+
+    fn drain(&self) {
+        use std::os::fd::AsRawFd;
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: non-blocking drain of owned pipe read-end.
+            let n = unsafe { libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn create_uart_wake_pipe() -> Option<(UartWakeTx, UartWakeRx)> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let mut fds = [-1i32; 2];
+    // SAFETY: valid 2-element array for pipe(2).
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    for &fd in &fds {
+        // SAFETY: setting O_NONBLOCK and FD_CLOEXEC on newly created pipe FDs.
+        unsafe {
+            let fl = libc::fcntl(fd, libc::F_GETFL);
+            if fl >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+            let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+    }
+    // SAFETY: both FDs were returned by pipe(2) and are uniquely owned.
+    Some((
+        UartWakeTx(unsafe { OwnedFd::from_raw_fd(fds[1]) }),
+        UartWakeRx(unsafe { OwnedFd::from_raw_fd(fds[0]) }),
+    ))
+}
+
+#[cfg(unix)]
+fn drain_uart_queue(
+    uart: &mut Option<UartPort>,
+    uart_rx: Option<&Receiver<String>>,
+    hub: &Arc<Mutex<HubState>>,
+    started_at: Instant,
+) {
     let Some(rx) = uart_rx else { return };
     let mut dropped = false;
     while let Ok(line) = rx.try_recv() {
-        if let Some(port) = uart.as_ref()
-            && let Err(err) = port.write_line(&line)
-        {
-            log::warn("serial", &format!("uart write error: {err}"));
-            dropped = true;
-            break;
+        if let Some(port) = uart.as_ref() {
+            match port.write_line(&line) {
+                Ok(()) => {
+                    let write_us = started_at.elapsed().as_micros() as u64;
+                    if let Ok(mut guard) = hub.lock() {
+                        guard.motion.record_uart_write_us(write_us, &line);
+                    }
+                }
+                Err(err) => {
+                    log::warn("serial", &format!("uart write error: {err}"));
+                    dropped = true;
+                    break;
+                }
+            }
         }
     }
     if dropped {
@@ -2220,6 +2321,7 @@ fn drain_uart_queue(uart: &mut Option<UartPort>, uart_rx: Option<&Receiver<Strin
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn run_live_serial_feed(
     hub: &Arc<Mutex<HubState>>,
     started_at: Instant,
@@ -2227,6 +2329,7 @@ fn run_live_serial_feed(
     uart_dev: Option<&str>,
     enable_motion: bool,
     uart_rx: Option<&Receiver<String>>,
+    uart_wake_rx: Option<&UartWakeRx>,
     stop: &AtomicBool,
 ) {
     let mut lidar: Option<ReadOnlySerial> = None;
@@ -2308,7 +2411,7 @@ fn run_live_serial_feed(
             }
         }
 
-        drain_uart_queue(&mut uart, uart_rx);
+        drain_uart_queue(&mut uart, uart_rx, hub, started_at);
 
         let mut pfds = [
             libc::pollfd {
@@ -2318,6 +2421,11 @@ fn run_live_serial_feed(
             },
             libc::pollfd {
                 fd: uart.as_ref().map_or(-1, UartPort::fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: uart_wake_rx.map_or(-1, UartWakeRx::fd),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -2332,6 +2440,15 @@ fn run_live_serial_feed(
         // SAFETY: polling valid open FDs (or -1) with bounded timeout.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
         let mono_ms = started_at.elapsed().as_millis() as u64;
+
+        if rc > 0 && (pfds[2].revents & libc::POLLIN) != 0 {
+            if let Some(wake) = uart_wake_rx {
+                wake.drain();
+            }
+            if enable_motion {
+                drain_uart_queue(&mut uart, uart_rx, hub, started_at);
+            }
+        }
 
         if rc > 0 {
             if pfds[0].revents != 0 {
@@ -2424,7 +2541,7 @@ fn run_live_serial_feed(
             }
         }
         if enable_motion {
-            drain_uart_queue(&mut uart, uart_rx);
+            drain_uart_queue(&mut uart, uart_rx, hub, started_at);
         }
     }
 
@@ -2465,6 +2582,27 @@ fn serve_http(
 struct StepHttpBody {
     #[serde(rename = "move")]
     move_spec: String,
+    #[serde(default)]
+    speed_mps: Option<f64>,
+}
+
+fn parse_step_http_body(req: &StepHttpBody) -> Result<StepMove, String> {
+    let mv = StepMove::parse_spec(&req.move_spec)?;
+    let Some(speed) = req.speed_mps else {
+        return Ok(mv);
+    };
+    match mv {
+        StepMove::Forward {
+            distance_m,
+            speed_mps: None,
+        } => StepMove::forward(distance_m, Some(speed)),
+        StepMove::Forward {
+            speed_mps: Some(_), ..
+        } => {
+            Err("specify forward speed via either @SPEED in move or speed_mps, not both".to_owned())
+        }
+        _ => Err("speed_mps is only supported on forward steps".to_owned()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -2959,15 +3097,20 @@ fn handle_http_conn(
                 let (code, body) = match hub.lock() {
                     Ok(mut g) => {
                         g.pending_replan = None;
-                        let now_ms = g.mono_ms();
-                        let out = g.motion.operator_stop(now_ms);
+                        let req_us = g.mono_us();
+                        let now_ms = req_us / 1_000;
+                        let out = g.motion.operator_stop_at_us(now_ms, req_us);
                         g.apply_motion_outputs(now_ms, out);
                         let status = g.motion.status(now_ms);
                         log::info("motion", "POST /stop -> immediate zero-stop");
                         (
                             200u16,
-                            serde_json::to_vec(&json!({ "ok": true, "status": status }))
-                                .unwrap_or_default(),
+                            serde_json::to_vec(&json!({
+                                "ok": true,
+                                "stop_request_us": req_us,
+                                "status": status,
+                            }))
+                            .unwrap_or_default(),
                         )
                     }
                     Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
@@ -3066,7 +3209,7 @@ fn handle_http_conn(
                             .to_string()
                             .into_bytes(),
                     ),
-                    Ok(req) => match StepMove::parse_spec(&req.move_spec) {
+                    Ok(req) => match parse_step_http_body(&req) {
                         Err(msg) => (400u16, json!({"error": msg}).to_string().into_bytes()),
                         Ok(mv) => start_step_http(hub, mv),
                     },

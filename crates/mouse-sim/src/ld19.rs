@@ -84,7 +84,7 @@ fn parse_frame(packet: &[u8], offset: usize) -> Frame {
     }
 }
 
-fn crc8(bytes: &[u8]) -> u8 {
+pub fn crc8(bytes: &[u8]) -> u8 {
     let mut crc = 0u8;
     for byte in bytes {
         crc ^= byte;

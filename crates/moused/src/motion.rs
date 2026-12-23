@@ -33,9 +33,12 @@ pub const DEFAULT_DRIVE_LEASE_MS: u64 = 200;
 /// Minimum interval between consecutive `T=1` drive writes during active motion (`20 Hz`).
 pub const CMD_PERIOD_MS: u64 = 50;
 
-/// Bounded step limits (matching `mouse_motion::step`).
+/// Bounded step limits (matching `mouse_motion::step` for pivots, up to `0.60 m` straight).
 pub const MIN_FORWARD_M: f64 = 0.02;
-pub const MAX_FORWARD_M: f64 = 0.25;
+pub const MAX_FORWARD_M: f64 = 0.60;
+/// Supported straight-step cruise speed range (`m/s`).
+pub const MIN_FORWARD_SPEED_MPS: f64 = STEP_LINEAR_MIN_MPS;
+pub const MAX_FORWARD_SPEED_MPS: f64 = MAX_DRIVE_LINEAR_MPS;
 pub const MIN_PIVOT_DEG: f64 = 3.0;
 pub const MAX_PIVOT_DEG: f64 = 90.0;
 /// Bounded local-frame curved waypoint limits (`POST /waypoint` or `waypoint:DX,DY`).
@@ -53,6 +56,7 @@ pub const MIN_PATH_LEASE_MS: u64 = 500;
 pub const DEFAULT_PATH_LEASE_MS: u64 = 4_000;
 pub const MAX_PATH_LEASE_MS: u64 = 10_000;
 pub const MAX_STEP_DURATION_MS: u64 = 3_500;
+pub const MAX_FORWARD_DURATION_MS: u64 = 12_000;
 pub const MAX_WAYPOINT_DURATION_MS: u64 = 6_500;
 pub const MAX_PATH_DURATION_MS: u64 = 26_000;
 const STEP_DURATION_MARGIN_MS: u64 = 950;
@@ -60,11 +64,16 @@ const STEP_DURATION_MARGIN_MS: u64 = 950;
 /// Smooth step speeds and S-curve ramp limits.
 const STEP_LINEAR_CRUISE_MPS: f64 = 0.16;
 const STEP_LINEAR_MIN_MPS: f64 = 0.08;
+/// Calm terminal approach speed (`m/s`) used at the tail of constant-deceleration forward stops.
+const STEP_LINEAR_APPROACH_MIN_MPS: f64 = 0.06;
 const STEP_LINEAR_LAUNCH_MPS: f64 = 0.07;
 const STEP_PIVOT_CRUISE_MPS: f64 = 0.15;
 const STEP_PIVOT_MIN_MPS: f64 = 0.08;
 const STEP_PIVOT_LAUNCH_MPS: f64 = 0.08;
-const MAX_LINEAR_ACCEL_MPS2: f64 = 0.50;
+const MAX_LINEAR_ACCEL_MPS2: f64 = 0.45;
+/// Constant-deceleration kinematic braking envelope (`v = sqrt(v_min^2 + 2 a (d - d_lag))`).
+const FORWARD_DECEL_MPS2: f64 = 0.28;
+const FORWARD_BRAKE_LAG_M: f64 = 0.015;
 const MAX_PIVOT_ACCEL_MPS2: f64 = 0.35;
 const MAX_TRIM_SLEW_MPS2: f64 = 0.25;
 const MAX_DRIVE_ACCEL_MPS2: f64 = 0.45;
@@ -125,8 +134,12 @@ pub const CM_PER_TICK: f64 = std::f64::consts::PI * 8.0 / 2100.0;
 /// ICM-20948 `±2000 °/s` full scale (`-16.384 LSB` per clockwise `°/s`).
 pub const GYRO_Z_LSB_PER_CW_DPS: f64 = -16.384;
 
-/// Stop leads tuned for v3 ESP32 active TB6612 short-brake (`~0.5–1.0 cm` coast).
-const FORWARD_STOP_LEAD_CM: f64 = 1.0;
+/// Velocity-adaptive stop leads tuned for ESP32 v7 active TB6612 short-brake.
+/// Floor E-stop & precision-stop trials measured linear coast ≈ `0.072 s * v_meas` on carpet.
+const FORWARD_STOP_LEAD_BASE_CM: f64 = 0.15;
+const FORWARD_COAST_TIME_S: f64 = 0.072;
+const FORWARD_STOP_LEAD_MIN_CM: f64 = 0.45;
+const FORWARD_STOP_LEAD_MAX_CM: f64 = 2.20;
 const PIVOT_STOP_LEAD_BASE_DEG: f64 = 1.0;
 const PIVOT_COAST_TIME_S: f64 = 0.045;
 const PIVOT_ENCODER_LIMIT_FACTOR: f64 = 1.35;
@@ -210,6 +223,9 @@ pub const ESP32_RESTORE_WATCHDOG_CMD: &str = "{\"T\":136,\"cmd\":3000}\n";
 pub enum StepMove {
     Forward {
         distance_m: f64,
+        /// Optional requested straight cruise speed (`[0.08, 0.20] m/s`, default `0.16 m/s`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speed_mps: Option<f64>,
     },
     Pivot {
         angle_deg: f64,
@@ -230,6 +246,38 @@ pub enum StepMove {
 }
 
 impl StepMove {
+    pub fn forward(distance_m: f64, speed_mps: Option<f64>) -> Result<Self, String> {
+        if !distance_m.is_finite() {
+            return Err("forward distance must be finite".to_owned());
+        }
+        if !(MIN_FORWARD_M..=MAX_FORWARD_M).contains(&distance_m) {
+            return Err(format!(
+                "forward distance {distance_m} m outside [{MIN_FORWARD_M}, {MAX_FORWARD_M}]"
+            ));
+        }
+        if let Some(speed) = speed_mps {
+            if !speed.is_finite() {
+                return Err("forward speed_mps must be finite".to_owned());
+            }
+            if !(MIN_FORWARD_SPEED_MPS..=MAX_FORWARD_SPEED_MPS).contains(&speed) {
+                return Err(format!(
+                    "forward speed {speed:.3} m/s outside supported [{MIN_FORWARD_SPEED_MPS:.2}, {MAX_FORWARD_SPEED_MPS:.2}] m/s"
+                ));
+            }
+        }
+        Ok(Self::Forward {
+            distance_m,
+            speed_mps,
+        })
+    }
+
+    pub fn forward_cruise_mps(&self) -> f64 {
+        match self {
+            Self::Forward { speed_mps, .. } => speed_mps.unwrap_or(STEP_LINEAR_CRUISE_MPS),
+            _ => STEP_LINEAR_CRUISE_MPS,
+        }
+    }
+
     pub fn waypoint(dx_m: f64, dy_m: f64) -> Result<Self, String> {
         if !dx_m.is_finite() || !dy_m.is_finite() {
             return Err("waypoint dx_m and dy_m must be finite".to_owned());
@@ -381,19 +429,20 @@ impl StepMove {
                 Self::waypoint(dx_m, dy_m)
             }
             "forward" | "fwd" => {
-                let val: f64 = val_str
-                    .trim()
+                let (dist_s, speed_mps) = match val_str.split_once('@') {
+                    Some((d, s)) => {
+                        let spd: f64 = s
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("invalid forward speed in '{spec}'"))?;
+                        (d.trim(), Some(spd))
+                    }
+                    None => (val_str.trim(), None),
+                };
+                let val: f64 = dist_s
                     .parse()
                     .map_err(|_| format!("invalid numeric value in '{spec}'"))?;
-                if !val.is_finite() {
-                    return Err(format!("non-finite value in '{spec}'"));
-                }
-                if !(MIN_FORWARD_M..=MAX_FORWARD_M).contains(&val) {
-                    return Err(format!(
-                        "forward distance {val} m outside [{MIN_FORWARD_M}, {MAX_FORWARD_M}]"
-                    ));
-                }
-                Ok(Self::Forward { distance_m: val })
+                Self::forward(val, speed_mps)
             }
             "pivot" | "turn" => {
                 let val: f64 = val_str
@@ -416,7 +465,14 @@ impl StepMove {
 
     pub fn spec_string(&self) -> String {
         match self {
-            Self::Forward { distance_m } => format!("forward:{distance_m:.2}"),
+            Self::Forward {
+                distance_m,
+                speed_mps: Some(speed),
+            } => format!("forward:{distance_m:.2}@{speed:.2}"),
+            Self::Forward {
+                distance_m,
+                speed_mps: None,
+            } => format!("forward:{distance_m:.2}"),
             Self::Pivot { angle_deg } => format!("pivot:{angle_deg:.0}"),
             Self::Waypoint { dx_m, dy_m } => format!("waypoint:{dx_m:+.2},{dy_m:+.2}"),
             Self::Path {
@@ -457,7 +513,9 @@ impl StepMove {
 
     fn initial_arc_command(&self) -> Option<(f64, f64)> {
         match self {
-            Self::Forward { .. } => Some((STEP_LINEAR_CRUISE_MPS, 0.0)),
+            Self::Forward { speed_mps, .. } => {
+                Some((speed_mps.unwrap_or(STEP_LINEAR_CRUISE_MPS), 0.0))
+            }
             Self::Pivot { .. } => None,
             Self::Waypoint { dx_m, dy_m } => {
                 let bearing = dy_m.atan2(*dx_m);
@@ -487,7 +545,7 @@ impl StepMove {
 
     fn target_arc_cm(&self) -> f64 {
         match self {
-            Self::Forward { distance_m } => distance_m * 100.0,
+            Self::Forward { distance_m, .. } => distance_m * 100.0,
             Self::Pivot { angle_deg } => {
                 angle_deg.abs().to_radians() * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5) * 100.0
             }
@@ -506,9 +564,14 @@ impl StepMove {
 
     fn duration_cap_ms(&self) -> u64 {
         match self {
-            Self::Forward { distance_m } => {
-                ((distance_m / STEP_LINEAR_CRUISE_MPS) * 1000.0).ceil() as u64
-                    + STEP_DURATION_MARGIN_MS
+            Self::Forward {
+                distance_m,
+                speed_mps,
+            } => {
+                let speed = speed_mps.unwrap_or(STEP_LINEAR_CRUISE_MPS);
+                (((distance_m / speed) * 1_650.0).ceil() as u64)
+                    .saturating_add(STEP_DURATION_MARGIN_MS + 600)
+                    .min(MAX_FORWARD_DURATION_MS)
             }
             Self::Pivot { angle_deg } => {
                 let arc_m = angle_deg.abs().to_radians() * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5);
@@ -1166,6 +1229,7 @@ impl MotorProgress {
 #[derive(Clone, Copy, Debug, Default)]
 struct TelemetryMeta {
     motor: Option<MotorProgress>,
+    esp32_fw: Option<u32>,
     esp32_ms: Option<u64>,
     gyro_samples: Option<u64>,
     gz_sum: Option<i64>,
@@ -1180,6 +1244,10 @@ fn parse_telemetry_meta(raw: Option<&str>) -> TelemetryMeta {
     };
     TelemetryMeta {
         motor: MotorProgress::parse(&v),
+        esp32_fw: v
+            .get("fw")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok()),
         esp32_ms: v.get("ms").and_then(Value::as_u64),
         gyro_samples: v.get("gn").and_then(Value::as_u64),
         gz_sum: v.get("gzs").and_then(Value::as_i64),
@@ -1357,6 +1425,8 @@ struct ActiveStep {
     final_goal_approached: bool,
     path_idx: usize,
     drive_writes: usize,
+    esp32_fw: Option<u32>,
+    stop_request_us: Option<u64>,
     pre_scan_hex: Option<String>,
     veto_detail: Option<String>,
     trace_events: Vec<Value>,
@@ -1914,8 +1984,11 @@ impl MotionSupervisor {
                             match &st.mv {
                                 StepMove::Forward { .. } => {
                                     st.progress_cm = 0.5 * (dl + dr);
-                                    let stop_cm =
-                                        (st.mv.target_arc_cm() - FORWARD_STOP_LEAD_CM).max(0.8);
+                                    let active_speed_mps = (0.5 * (tel.l_mps + tel.r_mps)).max(0.0);
+                                    let lead_cm = (FORWARD_STOP_LEAD_BASE_CM
+                                        + FORWARD_COAST_TIME_S * active_speed_mps * 100.0)
+                                        .clamp(FORWARD_STOP_LEAD_MIN_CM, FORWARD_STOP_LEAD_MAX_CM);
+                                    let stop_cm = (st.mv.target_arc_cm() - lead_cm).max(0.8);
                                     if st.progress_cm >= stop_cm {
                                         action = TelAction::BeginSettle(StopReason::TargetReached);
                                     }
@@ -2225,6 +2298,11 @@ impl MotionSupervisor {
         } else {
             None
         };
+        let init_linear_mps = if waypoint_aligning {
+            0.0
+        } else {
+            STEP_LINEAR_LAUNCH_MPS.min(mv.forward_cruise_mps())
+        };
         let active = ActiveStep {
             step_id,
             mv,
@@ -2249,11 +2327,7 @@ impl MotionSupervisor {
             last_slam_revision,
             slam_corrections: 0,
             progress_cm: 0.0,
-            cur_linear_mps: if waypoint_aligning {
-                0.0
-            } else {
-                STEP_LINEAR_LAUNCH_MPS
-            },
+            cur_linear_mps: init_linear_mps,
             cur_pivot_mps: STEP_PIVOT_LAUNCH_MPS,
             cur_trim_mps: 0.0,
             cur_omega_rps: init_nudge_omega,
@@ -2267,6 +2341,8 @@ impl MotionSupervisor {
             final_goal_approached: false,
             path_idx: 0,
             drive_writes: 0,
+            esp32_fw: init_imu.esp32_fw,
+            stop_request_us: None,
             pre_scan_hex,
             veto_detail: None,
             trace_events,
@@ -2998,6 +3074,24 @@ impl MotionSupervisor {
     /// Only the explicit stop endpoint can acknowledge a recorded stall. A
     /// joystick's zero lease or a controller-generated zero must leave it latched.
     pub fn operator_stop(&mut self, now_ms: u64) -> SupervisorOutputs {
+        self.operator_stop_at_us(now_ms, now_ms.saturating_mul(1_000))
+    }
+
+    /// Explicit operator stop with exact monotonic microsecond request timestamp so
+    /// traces distinguish HTTP stop receipt (`stop_request`), supervisor zero emission (`tx`),
+    /// hardware UART write (`uart_tx`), and physical rest (`post_rx`).
+    pub fn operator_stop_at_us(&mut self, now_ms: u64, req_us: u64) -> SupervisorOutputs {
+        if let Mode::Step(st) = &mut self.mode
+            && matches!(st.phase, StepPhase::Driving)
+            && st.stop_request_us.is_none()
+        {
+            st.stop_request_us = Some(req_us);
+            st.trace_events.push(json!({
+                "us": req_us,
+                "kind": "stop_request",
+                "raw": StopReason::OperatorStop.as_str(),
+            }));
+        }
         if self.is_idle()
             && self
                 .last_telemetry_meta
@@ -3012,6 +3106,33 @@ impl MotionSupervisor {
             self.motor_stall = None;
         }
         self.stop(now_ms, StopReason::OperatorStop)
+    }
+
+    /// Record the actual monotonic microsecond timestamp when a queued UART drive/stop command
+    /// completed writing to the serial port.
+    pub fn record_uart_write_us(&mut self, write_us: u64, line: &str) {
+        if !line.contains("\"T\":1") {
+            return;
+        }
+        let ev = json!({
+            "us": write_us,
+            "kind": "uart_tx",
+            "raw": line,
+        });
+        if let Mode::Step(st) = &mut self.mode {
+            st.trace_events.push(ev);
+        } else if line == ESP32_ZERO_CMD
+            && let Some(trace) = self.last_trace.as_mut()
+            && let Some(events) = trace.get_mut("events").and_then(Value::as_array_mut)
+        {
+            let has_zero_uart = events.iter().any(|e| {
+                e.get("kind").and_then(Value::as_str) == Some("uart_tx")
+                    && e.get("raw").and_then(Value::as_str) == Some(ESP32_ZERO_CMD)
+            });
+            if !has_zero_uart {
+                events.push(ev);
+            }
+        }
     }
 
     /// Global immediate STOP (cancels any active step or drive lease without smoothing).
@@ -3833,19 +3954,20 @@ impl MotionSupervisor {
                 quiet_ref_pos: None,
                 last_zero_ms: now_ms,
             };
+            let stop_tx_us = (now_ms * 1000).max(st.stop_request_us.unwrap_or(0));
             st.trace_events.push(json!({
-                "us": now_ms * 1000,
+                "us": stop_tx_us,
                 "kind": "tx",
                 "raw": ESP32_ZERO_CMD,
             }));
             st.trace_events.push(json!({
-                "us": now_ms * 1000,
+                "us": stop_tx_us,
                 "kind": "stop",
                 "raw": reason.as_str(),
             }));
             if let Some(msg) = detail {
                 st.trace_events.push(json!({
-                    "us": now_ms * 1000,
+                    "us": stop_tx_us,
                     "kind": "veto_detail",
                     "raw": msg,
                 }));
@@ -3888,8 +4010,22 @@ impl MotionSupervisor {
             pre_scan_hex: st.pre_scan_hex.clone(),
             post_scan_hex: post_scan_hex.clone(),
         };
+        let (requested_distance_m, requested_speed_mps) = match &st.mv {
+            StepMove::Forward {
+                distance_m,
+                speed_mps,
+            } => (
+                Some(*distance_m),
+                Some(speed_mps.unwrap_or(STEP_LINEAR_CRUISE_MPS)),
+            ),
+            _ => (None, None),
+        };
         self.last_trace = Some(json!({
             "move": completed.move_spec,
+            "moused_version": env!("CARGO_PKG_VERSION"),
+            "esp32_fw": st.esp32_fw,
+            "requested_distance_m": requested_distance_m,
+            "requested_speed_mps": requested_speed_mps,
             "final_heading_error_deg": completed.final_heading_error_deg,
             "enabled": true,
             "stop_reason": reason.as_str(),
@@ -4197,12 +4333,14 @@ fn finish_curvature(
 
 fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
     let (left, right) = match &st.mv {
-        StepMove::Forward { .. } => {
-            let rem_cm = (st.mv.target_arc_cm() - st.progress_cm).max(0.0);
-            let decel = (rem_cm / 5.5).clamp(0.0, 1.0);
-            let target_base =
-                STEP_LINEAR_MIN_MPS + (STEP_LINEAR_CRUISE_MPS - STEP_LINEAR_MIN_MPS) * decel;
-            // S-curve ramp up on launch, immediate deceleration taper near target.
+        StepMove::Forward { speed_mps, .. } => {
+            let cruise = speed_mps.unwrap_or(STEP_LINEAR_CRUISE_MPS);
+            let floor = STEP_LINEAR_APPROACH_MIN_MPS.min(cruise);
+            let rem_m = (st.mv.target_arc_cm() - st.progress_cm).max(0.0) / 100.0;
+            let brake_dist_m = (rem_m - FORWARD_BRAKE_LAG_M).max(0.0);
+            let decel_cap = (floor * floor + 2.0 * FORWARD_DECEL_MPS2 * brake_dist_m).sqrt();
+            let target_base = cruise.min(decel_cap).max(floor);
+            // Smooth acceleration ramp up on launch, immediate kinematic deceleration taper near target.
             st.cur_linear_mps = if target_base > st.cur_linear_mps {
                 ramp_toward(st.cur_linear_mps, target_base, MAX_LINEAR_ACCEL_MPS2 * dt_s)
             } else {
@@ -4885,7 +5023,13 @@ mod tests {
         let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, -10));
 
         let (id, start_out) = sup
-            .start_step(110, StepMove::Forward { distance_m: 0.15 })
+            .start_step(
+                110,
+                StepMove::Forward {
+                    distance_m: 0.15,
+                    speed_mps: None,
+                },
+            )
             .expect("clear forward step starts");
         assert_eq!(id, 1);
         assert_eq!(start_out.uart_lines.len(), 1);
@@ -7182,5 +7326,98 @@ mod tests {
             }
         }
         assert!(saw_pivot, "expected immediate opposing-wheel pivot command");
+    }
+
+    #[test]
+    fn forward_speed_spec_and_bounds_are_validated() {
+        let def = StepMove::parse_spec("forward:0.20").expect("default forward parses");
+        assert_eq!(def.spec_string(), "forward:0.20");
+        assert!((def.forward_cruise_mps() - STEP_LINEAR_CRUISE_MPS).abs() < 1e-9);
+
+        let timed = StepMove::parse_spec("forward:0.45@0.12").expect("custom speed parses");
+        assert_eq!(timed.spec_string(), "forward:0.45@0.12");
+        assert!((timed.forward_cruise_mps() - 0.12).abs() < 1e-9);
+
+        assert!(StepMove::parse_spec("forward:0.25@0.04").is_err());
+        assert!(StepMove::parse_spec("forward:0.25@0.25").is_err());
+        assert!(StepMove::parse_spec("forward:0.65@0.16").is_err());
+    }
+
+    #[test]
+    fn emergency_stop_bypasses_smoothing_and_records_monotonic_timestamps() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1800);
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.85, 0.0, 0.0, 0, 0, -10));
+
+        let (_id, start_out) = sup
+            .start_step(110, StepMove::forward(0.50, Some(0.18)).unwrap())
+            .expect("0.50 m forward step starts");
+        assert_eq!(start_out.uart_lines.len(), 1);
+
+        // Ramp up into steady cruise (still far from normal deceleration).
+        let mut ms = 110u64;
+        let mut ticks = 0i64;
+        for _ in 0..8 {
+            ms += 50;
+            if ms % 100 == 10 {
+                let _ = sup.observe_lidar(ms, &clear);
+            }
+            ticks += 72; // ~0.86 cm per 50 ms (~0.17 m/s)
+            let _ = sup.observe_telemetry(tel(ms, 11.82, 0.17, 0.17, ticks, ticks, -10));
+            let _ = sup.tick(ms);
+        }
+        assert!(sup.cmd_left_mps >= 0.15, "should be cruising before E-stop");
+
+        // Trigger explicit operator emergency stop at exact microsecond timestamp.
+        let req_us = ms * 1000 + 250;
+        let stop_out = sup.operator_stop_at_us(ms, req_us);
+        assert_eq!(
+            stop_out.uart_lines,
+            vec![ESP32_ZERO_CMD.to_owned()],
+            "operator_stop must emit immediate zero command without smoothing"
+        );
+        assert_eq!(sup.cmd_left_mps, 0.0);
+        assert_eq!(sup.cmd_right_mps, 0.0);
+        sup.record_uart_write_us(req_us + 400, ESP32_ZERO_CMD);
+
+        // Settle to verified rest.
+        for _ in 0..8 {
+            ms += 50;
+            let _ = sup.observe_telemetry(tel(ms, 11.85, 0.0, 0.0, ticks, ticks, -10));
+            let _ = sup.tick(ms);
+        }
+        assert!(sup.is_idle());
+        let trace = sup.last_trace().expect("trace recorded");
+        assert_eq!(trace["stop_reason"], "operator_stop");
+        assert_eq!(trace["requested_speed_mps"], 0.18);
+        assert_eq!(trace["requested_distance_m"], 0.5);
+
+        let events = trace["events"].as_array().expect("events array");
+        let req_ev = events
+            .iter()
+            .find(|e| e["kind"] == "stop_request")
+            .expect("stop_request recorded");
+        let zero_tx = events
+            .iter()
+            .find(|e| e["kind"] == "tx" && e["raw"] == ESP32_ZERO_CMD)
+            .expect("zero tx recorded");
+        let uart_tx = events
+            .iter()
+            .find(|e| e["kind"] == "uart_tx" && e["raw"] == ESP32_ZERO_CMD)
+            .expect("zero uart_tx recorded");
+        let req_t = req_ev["us"].as_u64().unwrap();
+        let tx_t = zero_tx["us"].as_u64().unwrap();
+        let uart_t = uart_tx["us"].as_u64().unwrap();
+        assert!(req_t <= tx_t && tx_t <= uart_t);
+        // Zero non-zero T=1 writes may appear after stop_request.
+        assert!(
+            !events.iter().any(|e| {
+                e["kind"] == "tx"
+                    && e["us"].as_u64().unwrap_or(0) > req_t
+                    && e["raw"].as_str() != Some(ESP32_ZERO_CMD)
+            }),
+            "no non-zero drive write may occur after stop_request"
+        );
     }
 }
