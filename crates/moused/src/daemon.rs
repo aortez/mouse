@@ -5215,4 +5215,112 @@ mod tests {
             "expected StreamEvent::Motion handoff for step #1 -> step #2"
         );
     }
+
+    #[test]
+    fn map_reset_keeps_side_low_obstacle_vetoing_rearward_splice_on_active_path() {
+        let (uart_tx, _uart_rx) = mpsc::sync_channel::<String>(64);
+        let started_at = Instant::now() - Duration::from_secs(30);
+        let mut hub = HubState::new(
+            "replay".to_owned(),
+            started_at,
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            Some(uart_tx),
+        );
+        let base_ms = hub.mono_ms();
+        let _ = hub.power.set_tether_state(
+            TetherState::Disconnected,
+            "operator",
+            base_ms,
+            now_unix_s(),
+        );
+        let clear = synthetic_ld19();
+        hub.observe_event(StreamEvent::Telemetry {
+            mono_ms: base_ms,
+            v_volts: 11.80,
+            pan_deg: Some(0.0),
+            tilt_deg: Some(0.0),
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: None,
+        });
+        hub.observe_scan_raw(1, base_ms, 0, &clear);
+
+        // Place rover at translated + rotated world pose (0.30, 0.40, 35°) and pin a 4 cm radius
+        // low-obstacle 18.2 cm directly to Mouse's right in body frame!
+        hub.world.set_pose_for_test(mouse_sim::occupancy::Pose {
+            x_m: 0.30,
+            y_m: 0.40,
+            heading_deg: 35.0,
+        });
+        hub.world
+            .upsert_landmark(
+                crate::world::LandmarkUpsert {
+                    name: "side_box".to_owned(),
+                    x_m: None,
+                    y_m: None,
+                    dx_m: Some(0.0),
+                    dy_m: Some(0.182),
+                    bearing_deg: None,
+                    range_m: None,
+                    kind: "low_obstacle".to_owned(),
+                    note: "Right-side box".to_owned(),
+                    radius_m: 0.04,
+                    low_obstacle: true,
+                },
+                now_unix_s(),
+            )
+            .unwrap();
+        hub.sync_world_to_motion();
+
+        let (sid, start_out) = hub
+            .motion
+            .start_step_with_lease(
+                base_ms + 20,
+                StepMove::explicit_path(vec![(0.40, 0.0), (0.80, 0.0)]).unwrap(),
+                Some(3_000),
+            )
+            .unwrap();
+        hub.apply_motion_outputs(base_ms + 20, start_out);
+
+        // Before reset: rearward splice (-0.40, 0) must be vetoed with 409 due to rotational corner sweep.
+        let (before_res, _) = hub.motion.modify_active_path(
+            base_ms + 40,
+            crate::motion::PathQueueMode::Splice,
+            crate::motion::PathWaypointFrame::Rover,
+            &[(-0.40, 0.0)],
+            Some(3_000),
+            Some(sid),
+        );
+        assert_eq!(before_res.unwrap_err().0, 409);
+
+        // Simulate map reset with keep_landmarks=true after pose moved away from origin ->
+        // transformed landmark keeps exact body-frame offset, so identical splice is STILL 409!
+        hub.world.reset_map(true);
+        hub.sync_world_to_motion();
+
+        let (after_res, _) = hub.motion.modify_active_path(
+            base_ms + 60,
+            crate::motion::PathQueueMode::Splice,
+            crate::motion::PathWaypointFrame::Rover,
+            &[(-0.40, 0.0)],
+            Some(3_000),
+            Some(sid),
+        );
+        assert_eq!(
+            after_res.unwrap_err().0,
+            409,
+            "map reset must preserve body-frame keep-out and keep vetoing unsafe rearward splice"
+        );
+    }
 }

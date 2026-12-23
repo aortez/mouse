@@ -1242,6 +1242,7 @@ struct ActiveStep {
     yaw_ctrl: YawRateController,
     waypoint_aligning: bool,
     align_exit_deg: f64,
+    final_goal_approached: bool,
     path_idx: usize,
     drive_writes: usize,
     pre_scan_hex: Option<String>,
@@ -1820,7 +1821,11 @@ impl MotionSupervisor {
                                     let rem_m = gx.hypot(gy);
                                     let err_deg =
                                         wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
-                                    let passed_goal = rem_m <= WAYPOINT_PASS_RADIUS_M
+                                    if err_deg.to_radians().cos() > 0.15 {
+                                        st.final_goal_approached = true;
+                                    }
+                                    let passed_goal = st.final_goal_approached
+                                        && rem_m <= WAYPOINT_PASS_RADIUS_M
                                         && err_deg.to_radians().cos() < 0.0;
                                     if rem_m <= WAYPOINT_ARRIVE_RADIUS_M || passed_goal {
                                         action = TelAction::BeginSettle(StopReason::TargetReached);
@@ -1844,7 +1849,11 @@ impl MotionSupervisor {
                                         let err_deg = wrap_deg(
                                             gy.atan2(gx).to_degrees() - st.integrated_yaw_deg,
                                         );
-                                        let passed_goal = rem_m <= WAYPOINT_PASS_RADIUS_M
+                                        if err_deg.to_radians().cos() > 0.15 {
+                                            st.final_goal_approached = true;
+                                        }
+                                        let passed_goal = st.final_goal_approached
+                                            && rem_m <= WAYPOINT_PASS_RADIUS_M
                                             && err_deg.to_radians().cos() < 0.0;
                                         if rem_m <= WAYPOINT_ARRIVE_RADIUS_M || passed_goal {
                                             action =
@@ -2113,6 +2122,7 @@ impl MotionSupervisor {
             yaw_ctrl: YawRateController::default(),
             waypoint_aligning,
             align_exit_deg,
+            final_goal_approached: false,
             path_idx: 0,
             drive_writes: 0,
             pre_scan_hex,
@@ -2315,23 +2325,21 @@ impl MotionSupervisor {
             }
             let new_exp = now_ms.saturating_add(lease_eff);
             let mut move_spec = String::new();
-            let mut rem_wps = 0usize;
-            let mut total_wps = 0usize;
-            let mut active_seg = 0usize;
-            let mut rem_m = 0.0;
             if let Mode::Step(st) = &mut self.mode {
                 st.queue_lease_expires_ms = Some(new_exp);
-                if let StepMove::Path { waypoints } = &st.mv {
-                    rem_wps = waypoints.len().saturating_sub(st.path_idx);
-                    total_wps = waypoints.len();
-                    active_seg = st.path_idx;
-                    rem_m = path_remaining_distance_m(
-                        waypoints,
-                        st.path_idx,
-                        st.local_x_m,
-                        st.local_y_m,
-                    );
-                }
+                let (rem_wps, rem_m) = if let StepMove::Path { waypoints } = &st.mv {
+                    (
+                        waypoints.len().saturating_sub(st.path_idx),
+                        path_remaining_distance_m(
+                            waypoints,
+                            st.path_idx,
+                            st.local_x_m,
+                            st.local_y_m,
+                        ),
+                    )
+                } else {
+                    (0, 0.0)
+                };
                 move_spec = st.mv.spec_string();
                 st.trace_events.push(json!({
                     "us": now_ms * 1000,
@@ -2339,18 +2347,9 @@ impl MotionSupervisor {
                     "raw": format!("lease_ms={lease_eff} rem_wp={rem_wps} rem_m={rem_m:.2}"),
                 }));
             }
-            let update = PathQueueUpdate {
-                step_id,
-                mode,
-                move_spec,
-                waypoints_remaining: rem_wps,
-                waypoints_total: total_wps,
-                active_segment: active_seg,
-                remaining_m: (rem_m * 1000.0).round() / 1000.0,
-                splices: cur_splices,
-                lease_remaining_ms: Some(lease_eff),
-            };
             let tick_out = self.tick(now_ms);
+            let update =
+                self.build_path_queue_update(now_ms, step_id, mode, move_spec, cur_splices);
             return (Ok(update), tick_out);
         }
 
@@ -2510,7 +2509,11 @@ impl MotionSupervisor {
             let will_align = if cur_waypoint_aligning {
                 nom.err_deg.abs() > cur_align_exit_deg
             } else {
-                nom.err_deg.abs() > PATH_PIVOT_ENTER_DEG && nom.look_dist_m > WAYPOINT_PASS_RADIUS_M
+                // Freshly spliced routes have not yet approached their new goal, so any rearward
+                // target outside arrival radius (> 3 cm) enters alignment pivot rather than rolling
+                // away from the goal.
+                nom.err_deg.abs() > PATH_PIVOT_ENTER_DEG
+                    && nom.look_dist_m > WAYPOINT_ARRIVE_RADIUS_M
             };
             if will_align {
                 let sweep_deg = alignment_pivot_sweep_deg(nom.err_deg, cur_align_exit_deg);
@@ -2560,7 +2563,6 @@ impl MotionSupervisor {
             .min(MAX_ROLLING_PATH_DURATION_MS);
         let new_lease_exp = now_ms.saturating_add(lease_eff);
         let new_splices = cur_splices + 1;
-        let total_wps = next_wps.len();
 
         let mut move_spec = String::new();
         if let Mode::Step(st) = &mut self.mode {
@@ -2569,6 +2571,7 @@ impl MotionSupervisor {
             };
             st.path_idx = next_idx;
             st.path_splices = new_splices;
+            st.final_goal_approached = false;
             st.duration_cap_ms = new_duration_cap;
             st.queue_lease_expires_ms = Some(new_lease_exp);
             move_spec = st.mv.spec_string();
@@ -2586,19 +2589,31 @@ impl MotionSupervisor {
             }));
         }
 
-        let update = PathQueueUpdate {
+        let tick_out = self.tick(now_ms);
+        let update = self.build_path_queue_update(now_ms, step_id, mode, move_spec, new_splices);
+        (Ok(update), tick_out)
+    }
+
+    fn build_path_queue_update(
+        &self,
+        now_ms: u64,
+        step_id: u64,
+        mode: PathQueueMode,
+        fallback_move_spec: String,
+        fallback_splices: usize,
+    ) -> PathQueueUpdate {
+        let st = self.status(now_ms);
+        PathQueueUpdate {
             step_id,
             mode,
-            move_spec,
-            waypoints_remaining: rem_wps,
-            waypoints_total: total_wps,
-            active_segment: next_idx,
-            remaining_m: (rem_m * 1000.0).round() / 1000.0,
-            splices: new_splices,
-            lease_remaining_ms: Some(lease_eff),
-        };
-        let tick_out = self.tick(now_ms);
-        (Ok(update), tick_out)
+            move_spec: st.active_move.unwrap_or(fallback_move_spec),
+            waypoints_remaining: st.path_waypoints_remaining.unwrap_or(0),
+            waypoints_total: st.path_waypoints_total.unwrap_or(0),
+            active_segment: st.path_active_segment.unwrap_or(0),
+            remaining_m: st.path_remaining_m.unwrap_or(0.0),
+            splices: st.path_splices.unwrap_or(fallback_splices),
+            lease_remaining_ms: st.path_lease_remaining_ms,
+        }
     }
 
     /// Start or renew a leased continuous smooth velocity/arc drive.
@@ -3942,12 +3957,17 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
             let err_deg = wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
 
             // Hysteresis between in-place alignment (for targets behind Mouse) and rolling arc.
+            let min_align_dist = if st.final_goal_approached {
+                WAYPOINT_PASS_RADIUS_M
+            } else {
+                WAYPOINT_ARRIVE_RADIUS_M
+            };
             if st.waypoint_aligning {
                 if err_deg.abs() <= st.align_exit_deg {
                     st.waypoint_aligning = false;
                     st.align_exit_deg = WAYPOINT_PIVOT_EXIT_DEG;
                 }
-            } else if err_deg.abs() > WAYPOINT_PIVOT_ENTER_DEG && rem_m > WAYPOINT_PASS_RADIUS_M {
+            } else if err_deg.abs() > WAYPOINT_PIVOT_ENTER_DEG && rem_m > min_align_dist {
                 st.waypoint_aligning = true;
             }
 
@@ -4019,12 +4039,17 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
             let look_dist = gx.hypot(gy);
             let err_deg = wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
 
+            let min_align_dist = if st.final_goal_approached {
+                WAYPOINT_PASS_RADIUS_M
+            } else {
+                WAYPOINT_ARRIVE_RADIUS_M
+            };
             if st.waypoint_aligning {
                 if err_deg.abs() <= st.align_exit_deg {
                     st.waypoint_aligning = false;
                     st.align_exit_deg = WAYPOINT_PIVOT_EXIT_DEG;
                 }
-            } else if err_deg.abs() > PATH_PIVOT_ENTER_DEG && look_dist > WAYPOINT_PASS_RADIUS_M {
+            } else if err_deg.abs() > PATH_PIVOT_ENTER_DEG && look_dist > min_align_dist {
                 st.waypoint_aligning = true;
             }
 
@@ -6350,6 +6375,99 @@ mod tests {
             upd.move_spec.contains("+1.40,+0.00"),
             "single-segment tail append should extend to (+1.40,+0.00), got {}",
             upd.move_spec
+        );
+    }
+
+    #[test]
+    fn short_rearward_splice_pivots_toward_goal_and_queue_update_matches_post_tick_status() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1800);
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        let (sid, _) = sup
+            .start_step_with_lease(
+                110,
+                StepMove::explicit_path(vec![(0.40, 0.0), (0.80, 0.0)]).unwrap(),
+                Some(4_000),
+            )
+            .unwrap();
+        let _ = sup.observe_lidar(160, &clear);
+        let _ = sup.observe_telemetry(tel(160, 11.80, 0.14, 0.14, 25, 25, 0));
+
+        // N5: Splice with a short leading waypoint (-0.04, 0.0) that tick() immediately blends past
+        // onto (0.40, 0.0). `PathQueueUpdate` must match post-tick `status(now_ms)` exactly!
+        let (res_blend, _) = sup.modify_active_path(
+            180,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(-0.04, 0.0), (0.40, 0.0)],
+            Some(4_000),
+            Some(sid),
+        );
+        let upd_blend = res_blend.expect("blend splice succeeds");
+        let st_blend = sup.status(180);
+        assert_eq!(
+            Some(upd_blend.active_segment),
+            st_blend.path_active_segment,
+            "queue.active_segment must match post-tick status"
+        );
+        assert_eq!(
+            Some(upd_blend.waypoints_remaining),
+            st_blend.path_waypoints_remaining,
+            "queue.waypoints_remaining must match post-tick status"
+        );
+        assert_eq!(
+            Some(upd_blend.remaining_m),
+            st_blend.path_remaining_m,
+            "queue.remaining_m must match post-tick status"
+        );
+
+        // N4: Short rearward splice (-0.08, 0.0) within 8.5 cm pass radius must pivot in place
+        // toward the target rather than commanding forward motion or falsely reporting TargetReached!
+        let _ = sup.observe_lidar(220, &clear);
+        let _ = sup.observe_telemetry(tel(220, 11.80, 0.10, 0.10, 40, 40, 0));
+        let (res_rear, out_rear) = sup.modify_active_path(
+            240,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(-0.08, 0.0)],
+            Some(4_000),
+            Some(sid),
+        );
+        assert!(
+            res_rear.is_ok(),
+            "open-floor short rearward splice succeeds"
+        );
+        // Verify emitted command is an in-place pivot (opposing wheel signs), never forward +v.
+        let mut saw_pivot_cmd = false;
+        for line in &out_rear.uart_lines {
+            let v: Value = serde_json::from_str(line.trim()).unwrap();
+            if v["T"].as_i64() == Some(1) {
+                let l = v["L"].as_f64().unwrap();
+                let r = v["R"].as_f64().unwrap();
+                assert!(
+                    l * r <= 0.0,
+                    "short rearward splice must not drive forward away from goal: L={l}, R={r}"
+                );
+                if l.abs() > 0.01 && r.abs() > 0.01 {
+                    saw_pivot_cmd = true;
+                }
+            }
+        }
+        assert!(saw_pivot_cmd, "expected opposing-wheel alignment command");
+
+        // Moving 4 mm farther forward (away from newly spliced rearward goal) must NOT trigger
+        // TargetReached!
+        let out_tel = sup.observe_telemetry(tel(260, 11.80, 0.0, 0.0, 74, 74, 0));
+        assert!(
+            out_tel.uart_lines.is_empty(),
+            "moving away from freshly spliced rearward goal must not falsely settle as TargetReached"
+        );
+        assert_eq!(sup.status(260).mode, "step");
+        assert_ne!(
+            sup.status(260).last_stop_reason,
+            Some(StopReason::TargetReached)
         );
     }
 }
