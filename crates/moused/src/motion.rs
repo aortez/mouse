@@ -3916,12 +3916,14 @@ fn path_lookahead_point(
     lookahead_m: f64,
 ) -> (f64, f64) {
     let mut idx = path_idx.min(waypoints.len() - 1);
-    let mut cur = waypoints[idx];
+    let active_wp = waypoints[idx];
+    let mut cur = active_wp;
     let rem_cur = (cur.0 - local_x_m).hypot(cur.1 - local_y_m);
     if rem_cur >= lookahead_m || idx + 1 >= waypoints.len() {
         return cur;
     }
     let mut extra = lookahead_m - rem_cur;
+    let mut candidate = cur;
     while idx + 1 < waypoints.len() {
         let next = waypoints[idx + 1];
         let seg_x = next.0 - cur.0;
@@ -3929,13 +3931,22 @@ fn path_lookahead_point(
         let seg_len = seg_x.hypot(seg_y).max(1e-4);
         if extra <= seg_len {
             let t = (extra / seg_len).clamp(0.0, 1.0);
-            return (cur.0 + t * seg_x, cur.1 + t * seg_y);
+            candidate = (cur.0 + t * seg_x, cur.1 + t * seg_y);
+            break;
         }
         extra -= seg_len;
         cur = next;
+        candidate = cur;
         idx += 1;
     }
-    cur
+    // If a non-final reversing polyline folds its lookahead back within arrival radius of the
+    // rover, fall back to the active unvisited waypoint so alignment pivots and clearance checks
+    // engage immediately instead of emitting forward commands.
+    if (candidate.0 - local_x_m).hypot(candidate.1 - local_y_m) <= WAYPOINT_ARRIVE_RADIUS_M {
+        active_wp
+    } else {
+        candidate
+    }
 }
 
 fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
@@ -6589,5 +6600,61 @@ mod tests {
             StopReason::TargetReached,
             "5 cm rearward splice should reach target rather than hitting DurationLimit (rx={rx:.3}, ry={ry:.3}, yaw={yaw_deg:.1})"
         );
+
+        // N4c: Short reversing polyline (-0.06, 0), (-0.02, 0) where lookahead folds back within
+        // 3 cm must pivot immediately on clear floor and fail closed with 409 when side-obstructed!
+        let mut sup3 = MotionSupervisor::new(true);
+        let _ = sup3.observe_lidar(100, &clear);
+        let _ = sup3.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+        let (sid3, _) = sup3
+            .start_step_with_lease(
+                110,
+                StepMove::explicit_path(vec![(0.40, 0.0), (0.80, 0.0)]).unwrap(),
+                Some(4_000),
+            )
+            .unwrap();
+        let _ = sup3.observe_lidar(160, &clear);
+        let _ = sup3.observe_telemetry(tel(160, 11.80, 0.14, 0.14, 25, 25, 0));
+
+        // With side obstacle at 14.2 cm right, splice must reject atomically with 409 (zero TX).
+        sup3.set_virtual_obstacles(vec![(0.142_f32, 0.0_f32)]);
+        let (obs_rev, obs_out) = sup3.modify_active_path(
+            180,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(-0.06, 0.0), (-0.02, 0.0)],
+            Some(800),
+            Some(sid3),
+        );
+        assert_eq!(obs_rev.unwrap_err().0, 409);
+        assert!(obs_out.uart_lines.is_empty());
+
+        // On clear floor, splice must emit an opposing-wheel pivot immediately (never forward +v).
+        sup3.set_virtual_obstacles(Vec::new());
+        let (clr_rev, clr_out) = sup3.modify_active_path(
+            200,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(-0.06, 0.0), (-0.02, 0.0)],
+            Some(800),
+            Some(sid3),
+        );
+        assert!(clr_rev.is_ok());
+        let mut saw_pivot = false;
+        for line in &clr_out.uart_lines {
+            let v: Value = serde_json::from_str(line.trim()).unwrap();
+            if v["T"].as_i64() == Some(1) {
+                let l = v["L"].as_f64().unwrap();
+                let r = v["R"].as_f64().unwrap();
+                assert!(
+                    l * r <= 0.0,
+                    "reversing splice must pivot immediately rather than driving forward: L={l}, R={r}"
+                );
+                if l.abs() > 0.01 && r.abs() > 0.01 {
+                    saw_pivot = true;
+                }
+            }
+        }
+        assert!(saw_pivot, "expected immediate opposing-wheel pivot command");
     }
 }

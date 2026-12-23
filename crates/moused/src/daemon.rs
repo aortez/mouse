@@ -5323,56 +5323,104 @@ mod tests {
             "map reset must preserve body-frame keep-out and keep vetoing unsafe rearward splice"
         );
 
-        // Moving map-reset check (B6): keep feeding non-stationary wheel + gyro telemetry after
-        // reset_map(true) with a low obstacle behind-right (-0.19 m fwd, +0.15 m right). Gyro
-        // integration must stay active so world heading tracks the pivot and vetoes before collision!
-        hub.world.delete_landmark(Some("side_box"), false);
-        hub.world
-            .upsert_landmark(
-                crate::world::LandmarkUpsert {
-                    name: "rear_right_box".to_owned(),
-                    x_m: None,
-                    y_m: None,
-                    dx_m: Some(-0.19),
-                    dy_m: Some(0.15),
-                    bearing_deg: None,
-                    range_m: None,
-                    kind: "low_obstacle".to_owned(),
-                    note: "Behind-right low box".to_owned(),
-                    radius_m: 0.04,
-                    low_obstacle: true,
-                },
-                now_unix_s(),
-            )
-            .unwrap();
-        hub.world.reset_map(true);
-        hub.sync_world_to_motion();
+        // Moving map-reset check (B6 / Q2): verify signed yaw delta matches an identical no-reset
+        // control across BOTH CW (+60 deg/s) and CCW (-60 deg/s) turns with a nonzero gyro bias
+        // and already-moving telemetry prior to `reset_map(true)` (catching direction inversions
+        // or dropped first-interval integration).
+        const NONZERO_GZ_BIAS: i64 = 120;
+        for turn_dps in [60.0_f64, -60.0_f64] {
+            let make_hub = || {
+                let (tx, _rx) = mpsc::sync_channel::<String>(32);
+                HubState::new(
+                    "replay".to_owned(),
+                    Instant::now() - Duration::from_secs(30),
+                    None,
+                    None,
+                    0,
+                    None,
+                    false,
+                    None,
+                    true,
+                    Some(tx),
+                )
+            };
+            let mut reset_hub = make_hub();
+            let mut ctrl_hub = make_hub();
+            let t0 = reset_hub.mono_ms();
+            // Calibrate nonzero gyro bias with stationary frames, then start moving before reset.
+            for k in 0..3u64 {
+                let t = t0 + k * 50;
+                for h in [&mut reset_hub, &mut ctrl_hub] {
+                    h.observe_event(StreamEvent::Telemetry {
+                        mono_ms: t,
+                        v_volts: 11.80,
+                        pan_deg: Some(0.0),
+                        tilt_deg: Some(0.0),
+                        odl_cm: 0.0,
+                        odr_cm: 0.0,
+                        el_ticks: Some(0),
+                        er_ticks: Some(0),
+                        l_mps: 0.0,
+                        r_mps: 0.0,
+                        gz_raw: NONZERO_GZ_BIAS,
+                        raw_esp32: None,
+                    });
+                }
+            }
+            let gz_turn =
+                NONZERO_GZ_BIAS + (turn_dps * crate::motion::GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+            let sign = turn_dps.signum();
+            // Two already-moving telemetry packets before map reset.
+            for step in 1..=2u64 {
+                let t = t0 + 150 + step * 50;
+                for h in [&mut reset_hub, &mut ctrl_hub] {
+                    h.observe_event(StreamEvent::Telemetry {
+                        mono_ms: t,
+                        v_volts: 11.80,
+                        pan_deg: Some(0.0),
+                        tilt_deg: Some(0.0),
+                        odl_cm: sign * step as f64 * 0.7,
+                        odr_cm: -sign * step as f64 * 0.7,
+                        el_ticks: Some((sign * (step * 60) as f64) as i64),
+                        er_ticks: Some((-sign * (step * 60) as f64) as i64),
+                        l_mps: sign * 0.14,
+                        r_mps: -sign * 0.14,
+                        gz_raw: gz_turn,
+                        raw_esp32: None,
+                    });
+                }
+            }
+            reset_hub.world.reset_map(true);
+            reset_hub.sync_world_to_motion();
+            let ctrl_before = ctrl_hub.world.pose().heading_deg;
+            let reset_before = reset_hub.world.pose().heading_deg;
 
-        // Feed non-stationary pivoting telemetry (wheels moving, 60 deg/s CW gyro) with no
-        // stationary frames in between: tracker heading must still advance continuously!
-        let heading_before = hub.world.pose().heading_deg;
-        let gz_60dps = (60.0 * crate::motion::GYRO_Z_LSB_PER_CW_DPS).round() as i64;
-        for step in 1..=6u64 {
-            let t = base_ms + 80 + step * 50;
-            hub.observe_event(StreamEvent::Telemetry {
-                mono_ms: t,
-                v_volts: 11.80,
-                pan_deg: Some(0.0),
-                tilt_deg: Some(0.0),
-                odl_cm: step as f64 * 0.7,
-                odr_cm: -(step as f64 * 0.7),
-                el_ticks: Some((step * 60) as i64),
-                er_ticks: Some(-((step * 60) as i64)),
-                l_mps: 0.14,
-                r_mps: -0.14,
-                gz_raw: gz_60dps,
-                raw_esp32: None,
-            });
+            for step in 3..=8u64 {
+                let t = t0 + 150 + step * 50;
+                for h in [&mut reset_hub, &mut ctrl_hub] {
+                    h.observe_event(StreamEvent::Telemetry {
+                        mono_ms: t,
+                        v_volts: 11.80,
+                        pan_deg: Some(0.0),
+                        tilt_deg: Some(0.0),
+                        odl_cm: sign * step as f64 * 0.7,
+                        odr_cm: -sign * step as f64 * 0.7,
+                        el_ticks: Some((sign * (step * 60) as f64) as i64),
+                        er_ticks: Some((-sign * (step * 60) as f64) as i64),
+                        l_mps: sign * 0.14,
+                        r_mps: -sign * 0.14,
+                        gz_raw: gz_turn,
+                        raw_esp32: None,
+                    });
+                }
+            }
+            let wrap = |d: f64| (d + 180.0).rem_euclid(360.0) - 180.0;
+            let ctrl_delta = wrap(ctrl_hub.world.pose().heading_deg - ctrl_before);
+            let reset_delta = wrap(reset_hub.world.pose().heading_deg - reset_before);
+            assert!(
+                (reset_delta - ctrl_delta).abs() < 0.15 && reset_delta * turn_dps > 0.0,
+                "moving map reset signed yaw diverged for {turn_dps:+.0} dps: reset={reset_delta:+.2}° vs ctrl={ctrl_delta:+.2}°"
+            );
         }
-        let heading_after = hub.world.pose().heading_deg;
-        assert!(
-            (heading_after - heading_before).abs() > 10.0,
-            "moving map reset must preserve gyro calibration and keep integrating yaw (before={heading_before:.1}°, after={heading_after:.1}°)"
-        );
     }
 }
