@@ -138,6 +138,13 @@ pub fn parse_esp32_telemetry(line: &str, mono_ms: u64) -> Option<StreamEvent> {
         1001 => {}
         _ => return None,
     }
+    // A partial v7 report must never refresh the supervisor as a healthy wheel sample.
+    if v.get("fw")
+        .and_then(Value::as_u64)
+        .is_some_and(|fw| fw >= 7)
+    {
+        motion::MotorProgress::parse(&v)?;
+    }
     // Module 0 still reports the wheels and IMU. Reject a partial or malformed pose.
     let (pan_deg, tilt_deg) = match (v.get("pan"), v.get("tilt")) {
         (None, None) => (None, None),
