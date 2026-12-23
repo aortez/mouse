@@ -926,11 +926,14 @@ const SIM_CARPET_PLANT: SimSurfacePlant = SimSurfacePlant {
 
 const SIM_HARD_FLOOR_PLANT: SimSurfacePlant = SimSurfacePlant {
     name: "sim-hard-floor",
-    breakaway_l_ms: 40,
-    breakaway_r_ms: 45,
-    motor_tau_s: 0.055,
+    // Calibrated against 23 live oak hardwood trials: symmetric breakaway (0 ms median R-L
+    // asymmetry), sustained motion near ~105 ms, longer active-brake E-stop coast (~1.76 cm
+    // median / 2.33 cm max at 0.20 m/s).
+    breakaway_l_ms: 85,
+    breakaway_r_ms: 85,
+    motor_tau_s: 0.060,
     active_brake_decel_mps2: 0.85,
-    yaw_kick_dps_per_mps_diff: 115.0,
+    yaw_kick_dps_per_mps_diff: 90.0,
 };
 
 /// Build a synthetic 360° LD19 revolution inside a rectangular 2.4 m × 2.0 m room so
