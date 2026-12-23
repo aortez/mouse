@@ -129,6 +129,12 @@ Read `motion.last_step.final_heading_error_deg` or the same field in `GET /motio
 
 ## Deploy & Rollback
 
+`scripts/deploy-moused.sh` also installs `deploy/mouse-wifi-powersave.service`
+(keeps `wlan0` power save off for reliable mDNS/teleop) and
+`deploy/mouse-cpu-governor.service` (switches Pi 5 cpufreq from `ondemand` to
+`schedutil`, cutting idle 2.4 GHz residency from ~86% to <1% and reducing idle
+INA219 5V-bus draw by ~0.9 W without hurting LiDAR, UART, or HTTP latency).
+
 ```sh
 # Cross-compile static ARM64 moused + mouse-motion and switch from stock service to moused.service
 scripts/deploy-moused.sh USER@ROVER_HOST
