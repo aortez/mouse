@@ -223,6 +223,9 @@ pub enum StepMove {
     /// relative to the starting pose. Intermediate waypoints blend smoothly without stopping.
     Path {
         waypoints: Vec<(f64, f64)>,
+        /// Optional approach heading relative to launch, positive clockwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        final_heading_deg: Option<f64>,
     },
 }
 
@@ -241,6 +244,14 @@ impl StepMove {
     }
 
     pub fn explicit_path(waypoints: Vec<(f64, f64)>) -> Result<Self, String> {
+        Self::explicit_path_with_heading(waypoints, None)
+    }
+
+    /// Keep a single waypoint as a Path so that it can carry a rolling lease.
+    pub fn explicit_path_with_heading(
+        waypoints: Vec<(f64, f64)>,
+        final_heading_deg: Option<f64>,
+    ) -> Result<Self, String> {
         if waypoints.is_empty() || waypoints.len() > MAX_PATH_WAYPOINTS {
             return Err(format!(
                 "path requires 1..={MAX_PATH_WAYPOINTS} waypoints, got {}",
@@ -273,20 +284,56 @@ impl StepMove {
                 "path total length {total:.3} m exceeds {MAX_PATH_TOTAL_M:.2} m limit"
             ));
         }
-        Ok(Self::Path { waypoints })
+        Self::validate_final_heading(&waypoints, final_heading_deg)?;
+        Ok(Self::Path {
+            waypoints,
+            final_heading_deg,
+        })
+    }
+
+    fn validate_final_heading(
+        waypoints: &[(f64, f64)],
+        final_heading_deg: Option<f64>,
+    ) -> Result<(), String> {
+        if let Some(heading) = final_heading_deg {
+            if !(-180.0..=180.0).contains(&heading) {
+                return Err("final_heading_deg must be finite and in [-180, 180]".to_owned());
+            }
+            // A forward-only final approach needs the endpoint ahead in the goal frame.
+            let [.., (px, py), (x, y)] = waypoints else {
+                return Err("final_heading_deg requires a multi-waypoint path".to_owned());
+            };
+            let tangent = (y - py).atan2(x - px).to_degrees();
+            if wrap_deg(heading - tangent).abs() >= 90.0 {
+                return Err(
+                    "final_heading_deg must point along the final approach (within 90 degrees)"
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn path(waypoints: Vec<(f64, f64)>) -> Result<Self, String> {
-        let Self::Path { waypoints } = Self::explicit_path(waypoints)? else {
-            unreachable!();
-        };
-        if waypoints.len() == 1 {
+        Self::path_with_heading(waypoints, None)
+    }
+
+    /// Bias the last rolling segment toward an arrival heading. Arrival and all
+    /// safety limits are unchanged. No pivot is added after arrival.
+    pub fn path_with_heading(
+        waypoints: Vec<(f64, f64)>,
+        final_heading_deg: Option<f64>,
+    ) -> Result<Self, String> {
+        let path = Self::explicit_path_with_heading(waypoints, final_heading_deg)?;
+        if let Self::Path { waypoints, .. } = &path
+            && waypoints.len() == 1
+        {
             let (dx_m, dy_m) = waypoints[0];
             if dx_m.hypot(dy_m) <= MAX_WAYPOINT_M {
                 return Ok(Self::Waypoint { dx_m, dy_m });
             }
         }
-        Ok(Self::Path { waypoints })
+        Ok(path)
     }
 
     pub fn parse_spec(spec: &str) -> Result<Self, String> {
@@ -372,7 +419,10 @@ impl StepMove {
             Self::Forward { distance_m } => format!("forward:{distance_m:.2}"),
             Self::Pivot { angle_deg } => format!("pivot:{angle_deg:.0}"),
             Self::Waypoint { dx_m, dy_m } => format!("waypoint:{dx_m:+.2},{dy_m:+.2}"),
-            Self::Path { waypoints } => {
+            Self::Path {
+                waypoints,
+                final_heading_deg,
+            } => {
                 let mut s = format!("path:{}(", waypoints.len());
                 for (i, (dx, dy)) in waypoints.iter().take(12).enumerate() {
                     if i > 0 {
@@ -384,6 +434,9 @@ impl StepMove {
                     s.push_str(";...");
                 }
                 s.push(')');
+                if let Some(heading) = final_heading_deg {
+                    let _ = write!(s, "@{heading:+}deg");
+                }
                 s
             }
         }
@@ -396,7 +449,7 @@ impl StepMove {
             Self::Waypoint { dx_m, dy_m } => {
                 dy_m.atan2(*dx_m).to_degrees().abs() <= WAYPOINT_PIVOT_ENTER_DEG
             }
-            Self::Path { waypoints } => waypoints.first().is_some_and(|&(dx_m, dy_m)| {
+            Self::Path { waypoints, .. } => waypoints.first().is_some_and(|&(dx_m, dy_m)| {
                 dy_m.atan2(dx_m).to_degrees().abs() <= WAYPOINT_PIVOT_ENTER_DEG
             }),
         }
@@ -417,7 +470,7 @@ impl StepMove {
                     .clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
                 Some((WAYPOINT_CRUISE_MPS, omega))
             }
-            Self::Path { waypoints } => {
+            Self::Path { waypoints, .. } => {
                 let &(dx_m, dy_m) = waypoints.first()?;
                 let bearing = dy_m.atan2(dx_m);
                 if bearing.to_degrees().abs() > WAYPOINT_PIVOT_ENTER_DEG {
@@ -439,7 +492,7 @@ impl StepMove {
                 angle_deg.abs().to_radians() * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5) * 100.0
             }
             Self::Waypoint { dx_m, dy_m } => dx_m.hypot(*dy_m) * 100.0,
-            Self::Path { waypoints } => {
+            Self::Path { waypoints, .. } => {
                 let mut prev = (0.0_f64, 0.0_f64);
                 let mut total = 0.0_f64;
                 for &(x, y) in waypoints {
@@ -476,7 +529,7 @@ impl StepMove {
                     .saturating_add(1_400)
                     .min(MAX_WAYPOINT_DURATION_MS)
             }
-            Self::Path { waypoints } => {
+            Self::Path { waypoints, .. } => {
                 let total_m = self.target_arc_cm() / 100.0;
                 let init_bearing = waypoints
                     .first()
@@ -507,6 +560,7 @@ pub enum StopReason {
     LowBattery,
     TetherBlocked,
     Esp32Reset,
+    MotorStall,
     LeaseExpired,
     OperatorStop,
     InvalidCommand,
@@ -524,6 +578,7 @@ impl StopReason {
             Self::LowBattery => "low_battery",
             Self::TetherBlocked => "tether_blocked",
             Self::Esp32Reset => "esp32_reset",
+            Self::MotorStall => "motor_stall",
             Self::LeaseExpired => "lease_expired",
             Self::OperatorStop => "operator_stop",
             Self::InvalidCommand => "invalid_command",
@@ -968,6 +1023,17 @@ pub enum PathWaypointFrame {
     Anchor,
 }
 
+/// A queue edit in the submitted waypoint frame. Heading is always relative
+/// to the original step launch, even when the points are in another frame.
+pub(crate) struct PathQueueEdit<'a> {
+    pub mode: PathQueueMode,
+    pub frame: PathWaypointFrame,
+    pub raw_waypoints: &'a [(f64, f64)],
+    pub final_heading_deg: Option<f64>,
+    pub lease_ms: Option<u64>,
+    pub expected_step_id: Option<u64>,
+}
+
 /// Summary returned after an in-flight `append`, `splice`, or `renew` mutation on an active path.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PathQueueUpdate {
@@ -993,6 +1059,9 @@ pub struct CompletedStep {
     pub duration_ms: u64,
     pub travel_cm: f64,
     pub gyro_deg: f64,
+    /// Signed final yaw minus requested yaw. Includes live SLAM corrections when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_heading_error_deg: Option<f64>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub slam_corrections: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
@@ -1039,6 +1108,9 @@ pub struct MotionStatus {
     pub gimbal: GimbalState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_stop_reason: Option<StopReason>,
+    /// First report of a stall, retained through the firmware's zero acknowledgement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motor_stall: Option<MotorProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_step: Option<CompletedStep>,
 }
@@ -1052,22 +1124,62 @@ pub struct SupervisorOutputs {
     pub completed_step: Option<CompletedStep>,
 }
 
-/// Parsed optional high-rate IMU fields from `fw >= 3` / `fw >= 4` `T=1001` JSON packets.
+/// ESP32 v7 progress diagnostics. A zero mask can accompany a new stop count
+/// if a zero command cleared the firmware latch between two telemetry reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct MotorProgress {
+    pub stall_mask: u8,
+    pub stalls_total: u32,
+    pub recoveries_left: u32,
+    pub recoveries_right: u32,
+}
+
+impl MotorProgress {
+    pub(crate) fn parse(v: &Value) -> Option<Self> {
+        let mask = v.get("stall")?.as_u64()?;
+        if mask > 3 {
+            return None;
+        }
+        Some(Self {
+            stall_mask: mask as u8,
+            stalls_total: v.get("stalls")?.as_u64()?.try_into().ok()?,
+            recoveries_left: v.get("rec_l")?.as_u64()?.try_into().ok()?,
+            recoveries_right: v.get("rec_r")?.as_u64()?.try_into().ok()?,
+        })
+    }
+
+    fn detail(self) -> String {
+        let side = match self.stall_mask {
+            1 => "left",
+            2 => "right",
+            3 => "both",
+            _ => "unknown (mask already cleared)",
+        };
+        format!(
+            "ESP32 motor stall, side={side}, total={}",
+            self.stalls_total
+        )
+    }
+}
+
+/// Optional timing, IMU and wheel progress fields from `T=1001`.
 #[derive(Clone, Copy, Debug, Default)]
-struct ParsedImuMeta {
+struct TelemetryMeta {
+    motor: Option<MotorProgress>,
     esp32_ms: Option<u64>,
     gyro_samples: Option<u64>,
     gz_sum: Option<i64>,
 }
 
-fn parse_imu_meta(raw: Option<&str>) -> ParsedImuMeta {
+fn parse_telemetry_meta(raw: Option<&str>) -> TelemetryMeta {
     let Some(s) = raw else {
-        return ParsedImuMeta::default();
+        return TelemetryMeta::default();
     };
     let Ok(v) = serde_json::from_str::<Value>(s.trim()) else {
-        return ParsedImuMeta::default();
+        return TelemetryMeta::default();
     };
-    ParsedImuMeta {
+    TelemetryMeta {
+        motor: MotorProgress::parse(&v),
         esp32_ms: v.get("ms").and_then(Value::as_u64),
         gyro_samples: v.get("gn").and_then(Value::as_u64),
         gz_sum: v.get("gzs").and_then(Value::as_i64),
@@ -1308,10 +1420,11 @@ pub struct MotionSupervisor {
     reinit_samples_required: u8,
     idle_gz_ema: f64,
     idle_gz_initialized: bool,
-    last_imu_meta: ParsedImuMeta,
+    last_telemetry_meta: TelemetryMeta,
     last_yaw_rate_rps: f64,
     gimbal: GimbalState,
     last_stop_reason: Option<StopReason>,
+    motor_stall: Option<MotorProgress>,
     last_step: Option<CompletedStep>,
     last_trace: Option<Value>,
 }
@@ -1331,10 +1444,11 @@ impl MotionSupervisor {
             reinit_samples_required: 0,
             idle_gz_ema: 0.0,
             idle_gz_initialized: false,
-            last_imu_meta: ParsedImuMeta::default(),
+            last_telemetry_meta: TelemetryMeta::default(),
             last_yaw_rate_rps: 0.0,
             gimbal: GimbalState::default(),
             last_stop_reason: None,
+            motor_stall: None,
             last_step: None,
             last_trace: None,
         }
@@ -1473,7 +1587,7 @@ impl MotionSupervisor {
         let (mode_str, active_step_id, active_move) = match &self.mode {
             Mode::Idle => ("idle", None, None),
             Mode::Step(st) => {
-                if let StepMove::Path { waypoints } = &st.mv {
+                if let StepMove::Path { waypoints, .. } = &st.mv {
                     let rem_wps = waypoints.len().saturating_sub(st.path_idx);
                     let rem_m = path_remaining_distance_m(
                         waypoints,
@@ -1525,6 +1639,7 @@ impl MotionSupervisor {
             lidar: self.last_lidar.as_ref().map(|scan| scan.clearance),
             gimbal: self.gimbal,
             last_stop_reason: self.last_stop_reason,
+            motor_stall: self.motor_stall,
             last_step: self.last_step.clone(),
         }
     }
@@ -1659,14 +1774,14 @@ impl MotionSupervisor {
 
     pub fn observe_telemetry(&mut self, tel: TelemetryInput) -> SupervisorOutputs {
         let now_ms = tel.mono_ms;
-        let imu_meta = parse_imu_meta(tel.raw_line.as_deref());
+        let telemetry_meta = parse_telemetry_meta(tel.raw_line.as_deref());
         // Compute exact boxcar-averaged gz across all fresh ~55 Hz DMP samples when `gn`/`gzs`
         // are available (`fw >= 4`), falling back cleanly to instantaneous `gz_raw`.
         let boxcar_gz = match (
-            imu_meta.gyro_samples,
-            imu_meta.gz_sum,
-            self.last_imu_meta.gyro_samples,
-            self.last_imu_meta.gz_sum,
+            telemetry_meta.gyro_samples,
+            telemetry_meta.gz_sum,
+            self.last_telemetry_meta.gyro_samples,
+            self.last_telemetry_meta.gz_sum,
         ) {
             (Some(gn), Some(gzs), Some(prev_gn), Some(prev_gzs)) if gn > prev_gn => {
                 Some((gzs - prev_gzs) as f64 / (gn - prev_gn) as f64)
@@ -1689,7 +1804,16 @@ impl MotionSupervisor {
         };
         let gz_for_rate = boxcar_gz.unwrap_or(tel.gz_raw as f64);
         self.last_yaw_rate_rps = ((gz_for_rate - gz_bias_now) / GYRO_Z_LSB_PER_CW_DPS).to_radians();
-        self.last_imu_meta = imu_meta;
+        let stall = telemetry_meta.motor.filter(|current| {
+            // A reset clears the previous packet, so the first report establishes
+            // a baseline even if this daemon attached partway through a boot.
+            (current.stall_mask != 0 && self.motor_stall.is_none())
+                || self
+                    .last_telemetry_meta
+                    .motor
+                    .is_some_and(|previous| current.stalls_total != previous.stalls_total)
+        });
+        self.last_telemetry_meta = telemetry_meta;
         self.last_telemetry = Some(tel.clone());
         self.reinit_samples_required = self.reinit_samples_required.saturating_sub(1);
 
@@ -1734,7 +1858,7 @@ impl MotionSupervisor {
                 // Integrate calibrated gyro Z using ESP32 `ms` + exact 55 Hz `gn`/`gzs` boxcar
                 // averaging when available (`fw >= 4`), falling back to arrival-time trapezoid.
                 let prev_yaw_deg = st.integrated_yaw_deg;
-                let dt_s = match (imu_meta.esp32_ms, st.last_esp32_ms) {
+                let dt_s = match (telemetry_meta.esp32_ms, st.last_esp32_ms) {
                     (Some(cur), Some(prev)) if cur > prev && cur - prev < 250 => {
                         Some((cur - prev) as f64 / 1000.0)
                     }
@@ -1745,8 +1869,8 @@ impl MotionSupervisor {
                 };
                 if let Some(dt_s) = dt_s {
                     match (
-                        imu_meta.gyro_samples,
-                        imu_meta.gz_sum,
+                        telemetry_meta.gyro_samples,
+                        telemetry_meta.gz_sum,
                         st.last_gyro_samples,
                         st.last_gz_sum,
                     ) {
@@ -1767,9 +1891,9 @@ impl MotionSupervisor {
                     }
                 }
                 st.last_tel_ms = Some(now_ms);
-                st.last_esp32_ms = imu_meta.esp32_ms;
-                st.last_gyro_samples = imu_meta.gyro_samples;
-                st.last_gz_sum = imu_meta.gz_sum;
+                st.last_esp32_ms = telemetry_meta.esp32_ms;
+                st.last_gyro_samples = telemetry_meta.gyro_samples;
+                st.last_gz_sum = telemetry_meta.gz_sum;
                 st.last_gz_raw = Some(tel.gz_raw);
 
                 let (pos_l, pos_r) = tel.wheel_pos_cm();
@@ -1831,7 +1955,7 @@ impl MotionSupervisor {
                                         action = TelAction::BeginSettle(StopReason::TargetReached);
                                     }
                                 }
-                                StepMove::Path { waypoints } => {
+                                StepMove::Path { waypoints, .. } => {
                                     st.progress_cm += step_ds_m.abs() * 100.0;
                                     advance_blended_path_index(
                                         waypoints,
@@ -1890,6 +2014,23 @@ impl MotionSupervisor {
         }
 
         let mut out = SupervisorOutputs::default();
+        // Keep the triggering packet and its pose integration in the trace.
+        // A late counter edge also invalidates a provisional success during settling.
+        if let Some(progress) = stall {
+            self.motor_stall = Some(progress);
+            self.last_stop_reason = Some(StopReason::MotorStall);
+            if matches!(self.mode, Mode::Step(_)) {
+                self.begin_step_settle_with_detail(
+                    now_ms,
+                    StopReason::MotorStall,
+                    Some(progress.detail()),
+                    &mut out,
+                );
+            } else {
+                out = self.stop(now_ms, StopReason::MotorStall);
+            }
+            return out;
+        }
         match action {
             TelAction::None => {}
             TelAction::HaltDrive(reason) => self.halt_drive(reason, &mut out),
@@ -1926,6 +2067,7 @@ impl MotionSupervisor {
         if !matches!(self.mode, Mode::Idle) {
             return Err((409, "motion already active".to_owned()));
         }
+        self.check_motor_stall()?;
         if self.reinit_samples_required > 0 {
             return Err((
                 503,
@@ -1960,7 +2102,7 @@ impl MotionSupervisor {
 
         let signed_init_bearing_deg = match &mv {
             StepMove::Waypoint { dx_m, dy_m } => dy_m.atan2(*dx_m).to_degrees(),
-            StepMove::Path { waypoints } => waypoints
+            StepMove::Path { waypoints, .. } => waypoints
                 .first()
                 .map_or(0.0, |&(dx_m, dy_m)| dy_m.atan2(dx_m).to_degrees()),
             _ => 0.0,
@@ -2070,7 +2212,7 @@ impl MotionSupervisor {
             tel.gz_raw as f64
         };
         let start_pos = tel.wheel_pos_cm();
-        let init_imu = parse_imu_meta(tel.raw_line.as_deref());
+        let init_imu = parse_telemetry_meta(tel.raw_line.as_deref());
         let start_world_pose = if matches!(mv, StepMove::Waypoint { .. } | StepMove::Path { .. }) {
             self.last_world_pose.filter(|p| p.map_revision > 0)
         } else {
@@ -2151,6 +2293,32 @@ impl MotionSupervisor {
         lease_ms: Option<u64>,
         expected_step_id: Option<u64>,
     ) -> (Result<PathQueueUpdate, (u16, String)>, SupervisorOutputs) {
+        self.apply_path_edit(
+            now_ms,
+            PathQueueEdit {
+                mode,
+                frame,
+                raw_waypoints,
+                final_heading_deg: None,
+                lease_ms,
+                expected_step_id,
+            },
+        )
+    }
+
+    pub(crate) fn apply_path_edit(
+        &mut self,
+        now_ms: u64,
+        edit: PathQueueEdit<'_>,
+    ) -> (Result<PathQueueUpdate, (u16, String)>, SupervisorOutputs) {
+        let PathQueueEdit {
+            mode,
+            frame,
+            raw_waypoints,
+            final_heading_deg,
+            lease_ms,
+            expected_step_id,
+        } = edit;
         let mut out = SupervisorOutputs::default();
         if !self.enabled {
             return (
@@ -2160,6 +2328,9 @@ impl MotionSupervisor {
                 )),
                 out,
             );
+        }
+        if let Err(err) = self.check_motor_stall() {
+            return (Err(err), out);
         }
         if matches!(mode, PathQueueMode::Replace) {
             return (
@@ -2264,7 +2435,7 @@ impl MotionSupervisor {
             cur_align_exit_deg,
         ) = match &self.mode {
             Mode::Step(st) if matches!(st.phase, StepPhase::Driving) => match &st.mv {
-                StepMove::Path { waypoints } => (
+                StepMove::Path { waypoints, .. } => (
                     st.step_id,
                     waypoints.clone(),
                     st.path_idx,
@@ -2314,6 +2485,12 @@ impl MotionSupervisor {
         }
 
         if matches!(mode, PathQueueMode::Renew) {
+            if final_heading_deg.is_some() {
+                return (
+                    Err((400, "renew mode cannot change final_heading_deg".to_owned())),
+                    out,
+                );
+            }
             if !raw_waypoints.is_empty() {
                 return (
                     Err((
@@ -2327,7 +2504,7 @@ impl MotionSupervisor {
             let mut move_spec = String::new();
             if let Mode::Step(st) = &mut self.mode {
                 st.queue_lease_expires_ms = Some(new_exp);
-                let (rem_wps, rem_m) = if let StepMove::Path { waypoints } = &st.mv {
+                let (rem_wps, rem_m) = if let StepMove::Path { waypoints, .. } = &st.mv {
                     (
                         waypoints.len().saturating_sub(st.path_idx),
                         path_remaining_distance_m(
@@ -2470,6 +2647,11 @@ impl MotionSupervisor {
             );
         }
 
+        // Validate the projected, deduplicated final segment before changing the
+        // route or extending its lease. A new endpoint replaces the old heading.
+        if let Err(msg) = StepMove::validate_final_heading(&next_wps, final_heading_deg) {
+            return (Err((400, msg)), out);
+        }
         let rem_wps = next_wps.len().saturating_sub(next_idx);
         if rem_wps == 0 || rem_wps > MAX_QUEUED_WAYPOINTS {
             return (
@@ -2500,6 +2682,7 @@ impl MotionSupervisor {
         // pivot decision, and nominal velocity used by the controller.
         let post_nom = compute_path_nominal_state(
             &next_wps,
+            final_heading_deg,
             next_idx,
             local_x,
             local_y,
@@ -2507,15 +2690,7 @@ impl MotionSupervisor {
             cur_nudge_ticks > 0,
         );
         if matches!(mode, PathQueueMode::Splice) {
-            let mut eff_idx = next_idx.min(next_wps.len().saturating_sub(1));
-            advance_blended_path_index(
-                &next_wps,
-                local_x,
-                local_y,
-                cur_nudge_ticks > 0,
-                &mut eff_idx,
-            );
-            if eff_idx + 1 >= next_wps.len()
+            if post_nom.idx + 1 >= next_wps.len()
                 && let Some(&(fx, fy)) = next_wps.last()
                 && (fx - local_x).hypot(fy - local_y) <= WAYPOINT_ARRIVE_RADIUS_M + 1e-6
             {
@@ -2596,6 +2771,7 @@ impl MotionSupervisor {
         if let Mode::Step(st) = &mut self.mode {
             st.mv = StepMove::Path {
                 waypoints: next_wps,
+                final_heading_deg,
             };
             st.path_idx = next_idx;
             st.path_splices = new_splices;
@@ -2678,6 +2854,7 @@ impl MotionSupervisor {
                     .to_owned(),
             ));
         }
+        self.check_motor_stall()?;
         if self.reinit_samples_required > 0 {
             return Err((
                 503,
@@ -2799,10 +2976,42 @@ impl MotionSupervisor {
         }
         self.last_telemetry = None;
         self.idle_gz_initialized = false;
-        self.last_imu_meta = ParsedImuMeta::default();
+        self.last_telemetry_meta = TelemetryMeta::default();
         self.last_yaw_rate_rps = 0.0;
         self.reinit_samples_required = 2;
         out
+    }
+
+    fn check_motor_stall(&self) -> Result<(), (u16, String)> {
+        if let Some(progress) = self.motor_stall {
+            return Err((
+                409,
+                format!(
+                    "{}. Inspect the wheels and POST /stop once idle to acknowledge.",
+                    progress.detail()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Only the explicit stop endpoint can acknowledge a recorded stall. A
+    /// joystick's zero lease or a controller-generated zero must leave it latched.
+    pub fn operator_stop(&mut self, now_ms: u64) -> SupervisorOutputs {
+        if self.is_idle()
+            && self
+                .last_telemetry_meta
+                .motor
+                .is_some_and(|m| m.stall_mask == 0)
+            && self.last_telemetry.as_ref().is_some_and(|t| {
+                now_ms.saturating_sub(t.mono_ms) <= MAX_TELEMETRY_AGE_MS
+                    && t.l_mps == 0.0
+                    && t.r_mps == 0.0
+            })
+        {
+            self.motor_stall = None;
+        }
+        self.stop(now_ms, StopReason::OperatorStop)
     }
 
     /// Global immediate STOP (cancels any active step or drive lease without smoothing).
@@ -3615,6 +3824,8 @@ impl MotionSupervisor {
         self.cmd_right_mps = 0.0;
         self.last_stop_reason = Some(reason);
         if let Mode::Step(st) = &mut self.mode {
+            // A settling step is no longer renewable, including after a stall.
+            st.queue_lease_expires_ms = None;
             st.phase = StepPhase::Settling {
                 reason,
                 stopped_ms: now_ms,
@@ -3661,6 +3872,13 @@ impl MotionSupervisor {
             duration_ms: now_ms.saturating_sub(st.started_ms),
             travel_cm: (st.progress_cm * 100.0).round() / 100.0,
             gyro_deg: (st.integrated_yaw_deg * 100.0).round() / 100.0,
+            final_heading_error_deg: match &st.mv {
+                StepMove::Path {
+                    final_heading_deg: Some(target),
+                    ..
+                } => Some((wrap_deg(st.integrated_yaw_deg - target) * 100.0).round() / 100.0),
+                _ => None,
+            },
             slam_corrections: st.slam_corrections,
             nudge_ticks: st.nudge_ticks,
             path_splices: st.path_splices,
@@ -3672,6 +3890,7 @@ impl MotionSupervisor {
         };
         self.last_trace = Some(json!({
             "move": completed.move_spec,
+            "final_heading_error_deg": completed.final_heading_error_deg,
             "enabled": true,
             "stop_reason": reason.as_str(),
             "slam_corrections": completed.slam_corrections,
@@ -3949,6 +4168,33 @@ fn path_lookahead_point(
     }
 }
 
+/// Blend out the bearing to the point as the final approach gets short.
+/// In the goal frame, a positive lateral error needs a clockwise turn.
+/// All output still passes through the normal speed, yaw slew and wheel limits.
+fn finish_curvature(
+    goal_dx: f64,
+    goal_dy: f64,
+    yaw_deg: f64,
+    target_deg: f64,
+    pursuit: f64,
+) -> f64 {
+    let (s, c) = target_deg.to_radians().sin_cos();
+    let along = goal_dx * c + goal_dy * s;
+    let right = goal_dy * c - goal_dx * s;
+    if along <= 0.0 || along >= 0.30 {
+        return pursuit;
+    }
+    // On the last 30 cm, blend over 8 cm. From 18 cm to the arrival
+    // radius, smoothly remove lateral correction to leave the desired yaw.
+    let blend = ((0.30 - along) / 0.08).clamp(0.0, 1.0);
+    let fade =
+        ((along - WAYPOINT_ARRIVE_RADIUS_M) / (0.18 - WAYPOINT_ARRIVE_RADIUS_M)).clamp(0.0, 1.0);
+    let offset = (right.atan2(along.max(0.18)) * fade).clamp(-0.8, 0.8);
+    let error = (target_deg - yaw_deg).to_radians() + offset;
+    let desired = (28.0 * error.sin()).clamp(-8.0, 8.0);
+    pursuit + blend * (desired - pursuit)
+}
+
 fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
     let (left, right) = match &st.mv {
         StepMove::Forward { .. } => {
@@ -4053,31 +4299,22 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
                     .compute(st.cur_linear_mps, st.cur_omega_rps, meas_omega_rps, dt_s)
             }
         }
-        StepMove::Path { waypoints } => {
-            advance_blended_path_index(
+        StepMove::Path {
+            waypoints,
+            final_heading_deg,
+        } => {
+            let nom = compute_path_nominal_state(
                 waypoints,
-                st.local_x_m,
-                st.local_y_m,
-                st.nudge_ticks > 0,
-                &mut st.path_idx,
-            );
-            let final_leg = st.path_idx + 1 >= waypoints.len();
-            let kappa_preview =
-                path_upcoming_curvature(waypoints, st.path_idx, st.local_x_m, st.local_y_m);
-            let lookahead_m = (PATH_LOOKAHEAD_MAX_M / (1.0 + 0.09 * kappa_preview))
-                .clamp(PATH_LOOKAHEAD_MIN_M, PATH_LOOKAHEAD_MAX_M);
-            let (tx, ty) = path_lookahead_point(
-                waypoints,
+                *final_heading_deg,
                 st.path_idx,
                 st.local_x_m,
                 st.local_y_m,
-                lookahead_m,
+                st.integrated_yaw_deg,
+                st.nudge_ticks > 0,
             );
-            let gx = tx - st.local_x_m;
-            let gy = ty - st.local_y_m;
-            let look_dist = gx.hypot(gy);
-            let err_deg = wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
-
+            st.path_idx = nom.idx;
+            let err_deg = nom.err_deg;
+            let look_dist = nom.look_dist_m;
             let min_align_dist = if st.final_goal_approached {
                 WAYPOINT_PASS_RADIUS_M
             } else {
@@ -4104,32 +4341,8 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
                     ramp_toward(st.cur_pivot_mps, target_mag, MAX_PIVOT_ACCEL_MPS2 * dt_s);
                 (sign * st.cur_pivot_mps, -sign * st.cur_pivot_mps)
             } else {
-                let lookahead = look_dist.max(0.11);
-                let curvature = 2.0 * err_deg.to_radians().sin() / lookahead;
-                // Curvature-preview speed budget: hold a steady sustainable speed around tight
-                // lobes and decelerate *before* entering upcoming curves out of straight crossings.
-                let kappa_eff = curvature.abs().max(kappa_preview);
-                let curve_v = if kappa_eff > 0.25 {
-                    (PATH_CURVE_OMEGA_BUDGET_RPS / kappa_eff)
-                        .clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS)
-                } else {
-                    WAYPOINT_CRUISE_MPS
-                };
-                // Only trim speed for heading error beyond normal pure-pursuit lead angle (~25°).
-                let excess_err_rad = (err_deg.abs() - 25.0).max(0.0).to_radians();
-                let align = excess_err_rad.cos().clamp(0.45, 1.0);
-                // Blend smoothly through intermediate waypoints without decelerating to zero;
-                // taper speed only when approaching the final goal.
-                let target_v = if final_leg {
-                    let &(fx, fy) = waypoints.last().unwrap();
-                    let rem_final = (fx - st.local_x_m).hypot(fy - st.local_y_m);
-                    let decel = (rem_final / WAYPOINT_DECEL_DIST_M).clamp(0.0, 1.0);
-                    let goal_cap =
-                        WAYPOINT_MIN_MPS + (WAYPOINT_CRUISE_MPS - WAYPOINT_MIN_MPS) * decel;
-                    curve_v.min(goal_cap) * align
-                } else {
-                    curve_v * align
-                };
+                let curvature = nom.curvature;
+                let target_v = nom.nom_v_mps;
                 let target_v = st
                     .nudge_speed_cap_mps
                     .map_or(target_v, |cap| target_v.min(cap))
@@ -4159,6 +4372,8 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
 }
 
 struct PathNominalState {
+    idx: usize,
+    curvature: f64,
     err_deg: f64,
     look_dist_m: f64,
     nom_v_mps: f64,
@@ -4169,6 +4384,7 @@ struct PathNominalState {
 /// and nominal pure-pursuit velocity `(v, omega)` used by both live execution and splice admission.
 fn compute_path_nominal_state(
     waypoints: &[(f64, f64)],
+    final_heading_deg: Option<f64>,
     path_idx: usize,
     local_x_m: f64,
     local_y_m: f64,
@@ -4193,7 +4409,11 @@ fn compute_path_nominal_state(
     let look_dist_m = gx.hypot(gy);
     let err_deg = wrap_deg(gy.atan2(gx).to_degrees() - yaw_deg);
     let lookahead = look_dist_m.max(0.11);
-    let curvature = 2.0 * err_deg.to_radians().sin() / lookahead;
+    let pursuit = 2.0 * err_deg.to_radians().sin() / lookahead;
+    let curvature = match final_heading_deg {
+        Some(target) if final_leg => finish_curvature(gx, gy, yaw_deg, target, pursuit),
+        _ => pursuit,
+    };
     let kappa_eff = curvature.abs().max(kappa_preview);
     let curve_v = if kappa_eff > 0.25 {
         (PATH_CURVE_OMEGA_BUDGET_RPS / kappa_eff).clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS)
@@ -4215,6 +4435,8 @@ fn compute_path_nominal_state(
     let nom_omega_rps =
         (nom_v_mps * curvature).clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
     PathNominalState {
+        idx,
+        curvature,
         err_deg,
         look_dist_m,
         nom_v_mps,
@@ -4230,9 +4452,13 @@ fn curved_step_align_err_deg(st: &ActiveStep) -> Option<f64> {
             let gy = dy_m - st.local_y_m;
             Some(wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg))
         }
-        StepMove::Path { waypoints } => Some(
+        StepMove::Path {
+            waypoints,
+            final_heading_deg,
+        } => Some(
             compute_path_nominal_state(
                 waypoints,
+                *final_heading_deg,
                 st.path_idx,
                 st.local_x_m,
                 st.local_y_m,
@@ -4263,9 +4489,13 @@ fn nominal_curved_targets(st: &ActiveStep) -> (f64, f64) {
             let omega = (v * curvature).clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
             (v, omega)
         }
-        StepMove::Path { waypoints } => {
+        StepMove::Path {
+            waypoints,
+            final_heading_deg,
+        } => {
             let nom = compute_path_nominal_state(
                 waypoints,
+                *final_heading_deg,
                 st.path_idx,
                 st.local_x_m,
                 st.local_y_m,
@@ -4358,6 +4588,263 @@ mod tests {
             gz_raw: gz,
             raw_line: Some(raw),
         }
+    }
+
+    fn v7(ms: u64, mask: u8, count: u32, ticks: i64) -> TelemetryInput {
+        let mut t = tel(ms, 11.9, 0.0, 0.0, ticks, ticks, 0);
+        let mut v: Value = serde_json::from_str(t.raw_line.as_ref().unwrap()).unwrap();
+        v["fw"] = json!(7);
+        v["stall"] = json!(mask);
+        v["stalls"] = json!(count);
+        v["rec_l"] = json!(1);
+        v["rec_r"] = json!(0);
+        t.raw_line = Some(v.to_string());
+        t
+    }
+
+    #[test]
+    fn motor_stall_cancels_lease_and_blocks_renewal_until_explicit_stationary_stop() {
+        let mut s = MotionSupervisor::new(true);
+        let scan = synth_ld19_rev(1500);
+        s.observe_lidar(100, &scan);
+        // Joining mid-boot with nonzero historical counters is normal.
+        s.observe_telemetry(v7(100, 0, 5, 0));
+        let req = DriveRequest {
+            v_mps: 0.05,
+            omega_rps: 0.0,
+            lease_ms: 250,
+            allow_reverse: false,
+        };
+        s.set_drive(105, req).unwrap();
+        assert_eq!(
+            s.observe_telemetry(v7(150, 2, 6, 0)).uart_lines,
+            [ESP32_ZERO_CMD]
+        );
+        assert!(s.is_idle());
+        assert_eq!(s.status(150).last_stop_reason, Some(StopReason::MotorStall));
+        assert!(s.tick(180).uart_lines.is_empty());
+        assert_eq!(s.set_drive(181, req).unwrap_err().0, 409);
+        s.operator_stop(190);
+        assert!(s.motor_stall.is_some()); // ESP32 still reports a latched side
+        let mut rolling = v7(200, 0, 6, 4);
+        rolling.l_mps = 0.04;
+        s.observe_telemetry(rolling);
+        s.operator_stop(201);
+        assert!(s.motor_stall.is_some());
+        s.observe_telemetry(v7(250, 0, 6, 4));
+        s.set_drive(251, DriveRequest { v_mps: 0., ..req }).unwrap();
+        assert_eq!(s.status(252).motor_stall.unwrap().stall_mask, 2);
+        s.operator_stop(500); // stale sample
+        assert!(s.motor_stall.is_some());
+        s.observe_lidar(510, &scan);
+        s.observe_telemetry(v7(510, 0, 6, 4));
+        s.operator_stop(511);
+        assert!(s.motor_stall.is_none());
+        assert!(s.is_idle());
+        assert!(s.tick(512).uart_lines.is_empty());
+        s.set_drive(513, req).unwrap();
+        assert!(s.is_actively_driving());
+    }
+
+    #[test]
+    fn motor_stall_overrides_path_success_even_if_mask_already_cleared() {
+        for (mask, late, side) in [(1, false, "left"), (3, false, "both"), (0, true, "unknown")] {
+            let mut s = MotionSupervisor::new(true);
+            s.observe_lidar(100, &synth_ld19_rev(1500));
+            s.observe_telemetry(v7(100, 0, 0, 0));
+            let path = StepMove::path(vec![(0.1, 0.), (0.2, 0.)]).unwrap();
+            s.start_step(101, path.clone()).unwrap();
+            if late {
+                s.observe_telemetry(v7(150, 0, 0, 1660));
+                assert_eq!(s.last_stop_reason, Some(StopReason::TargetReached));
+            }
+            let out = s.observe_telemetry(v7(200, mask, 1, 1660));
+            assert_eq!(out.uart_lines, [ESP32_ZERO_CMD]);
+            assert_eq!(s.status(200).mode, "settling");
+            assert_eq!(s.last_stop_reason, Some(StopReason::MotorStall));
+            s.operator_stop(201);
+            assert!(s.motor_stall.is_some());
+            let mut completed = None;
+            for i in 1..=SETTLE_QUIET_SAMPLES {
+                // A repeated report must not restart settling.
+                let v = v7(200 + i as u64 * 50, if i == 1 { mask } else { 0 }, 1, 1660);
+                completed = s.observe_telemetry(v).completed_step;
+            }
+            let step = completed.unwrap();
+            assert!(step.settled_at_rest);
+            assert_eq!(step.stop_reason, StopReason::MotorStall);
+            assert!(step.veto_detail.unwrap().contains(side));
+            assert_eq!(s.last_trace().unwrap()["stop_reason"], "motor_stall");
+            assert_eq!(s.start_step(460, path).unwrap_err().0, 409);
+        }
+    }
+
+    #[test]
+    fn motor_stall_revokes_rolling_lease_and_cannot_resume_an_old_queue() {
+        let mut s = MotionSupervisor::new(true);
+        let scan = synth_ld19_rev(1500);
+        s.observe_lidar(100, &scan);
+        s.observe_telemetry(v7(100, 0, 2, 0));
+        let mv = StepMove::explicit_path(vec![(0.3, 0.)]).unwrap();
+        let (id, _) = s
+            .start_step_with_lease(105, mv.clone(), Some(2000))
+            .unwrap();
+        let edit = |mode| PathQueueEdit {
+            mode,
+            frame: PathWaypointFrame::Tail,
+            raw_waypoints: if mode == PathQueueMode::Renew {
+                &[]
+            } else {
+                &[(0.20, 0.)]
+            },
+            final_heading_deg: (mode != PathQueueMode::Renew).then_some(15.),
+            lease_ms: Some(2000),
+            expected_step_id: Some(id),
+        };
+        s.apply_path_edit(120, edit(PathQueueMode::Append))
+            .0
+            .unwrap();
+        // A PI release alone is not a stop.
+        let mut recovery = v7(150, 0, 2, 6);
+        let mut raw: Value = serde_json::from_str(recovery.raw_line.as_ref().unwrap()).unwrap();
+        raw["rec_l"] = json!(2);
+        recovery.raw_line = Some(raw.to_string());
+        s.observe_telemetry(recovery);
+        assert!(s.is_actively_driving());
+        assert_eq!(
+            s.observe_telemetry(v7(200, 1, 3, 6)).uart_lines,
+            [ESP32_ZERO_CMD]
+        );
+        assert_eq!(s.status(200).path_lease_remaining_ms, None);
+        for mode in [
+            PathQueueMode::Append,
+            PathQueueMode::Splice,
+            PathQueueMode::Renew,
+        ] {
+            let (res, out) = s.apply_path_edit(205, edit(mode));
+            let (code, reason) = res.unwrap_err();
+            assert_eq!(code, 409);
+            assert!(reason.contains("motor stall"));
+            assert!(out.uart_lines.is_empty());
+        }
+        for i in 1..=SETTLE_QUIET_SAMPLES {
+            let now = 200 + 50 * i as u64;
+            s.observe_telemetry(v7(now, 0, 3, 6));
+            assert!(
+                s.tick(now)
+                    .uart_lines
+                    .iter()
+                    .all(|cmd| cmd == ESP32_ZERO_CMD)
+            );
+        }
+        let status = s.status(450);
+        assert!(s.is_idle());
+        let done = status.last_step.unwrap();
+        assert_eq!(done.stop_reason, StopReason::MotorStall);
+        assert_eq!(done.path_splices, 1);
+        assert_eq!(done.final_heading_error_deg, Some(-15.));
+        assert!(
+            s.apply_path_edit(451, edit(PathQueueMode::Renew))
+                .0
+                .is_err()
+        );
+        s.observe_lidar(460, &scan);
+        s.operator_stop(461);
+        assert!(s.motor_stall.is_none());
+        assert!(
+            s.apply_path_edit(462, edit(PathQueueMode::Renew))
+                .0
+                .is_err()
+        );
+        assert_ne!(s.start_step_with_lease(465, mv, Some(2000)).unwrap().0, id);
+    }
+
+    #[test]
+    fn rolling_heading_belongs_to_projected_endpoint_and_matches_avoidance_preview() {
+        let mut s = MotionSupervisor::new(true);
+        s.set_world_pose(Some(WorldPoseSample {
+            x_m: 0.,
+            y_m: 0.,
+            heading_deg: 90.,
+            map_revision: 1,
+        }));
+        s.observe_lidar(100, &synth_ld19_rev(1500));
+        s.observe_telemetry(v7(100, 0, 0, 0));
+        let mv = StepMove::path_with_heading(vec![(0.20, 0.), (0.40, 0.)], Some(10.)).unwrap();
+        let (id, _) = s.start_step_with_lease(110, mv, Some(2000)).unwrap();
+        let splice = |heading| PathQueueEdit {
+            mode: PathQueueMode::Splice,
+            frame: PathWaypointFrame::World,
+            raw_waypoints: &[(0.04, 0.), (0.16, 0.)],
+            final_heading_deg: heading,
+            lease_ms: Some(4000),
+            expected_step_id: Some(id),
+        };
+        // East in the map is forward at launch. Reject an opposing heading
+        // without mutating the previous endpoint, segment count, or lease.
+        let before = s.status(120);
+        assert_eq!(
+            s.apply_path_edit(120, splice(Some(160.))).0.unwrap_err().0,
+            400
+        );
+        let after = s.status(120);
+        assert_eq!(before.active_move, after.active_move);
+        assert_eq!(before.path_splices, after.path_splices);
+        assert_eq!(
+            before.path_lease_remaining_ms,
+            after.path_lease_remaining_ms
+        );
+        let (res, _) = s.apply_path_edit(165, splice(Some(25.)));
+        assert!(res.unwrap().move_spec.ends_with("@+25deg"));
+        let Mode::Step(st) = &s.mode else { panic!() };
+        let (v, w) = nominal_curved_targets(st);
+        assert!(w > 0.1);
+        assert!((w / v - finish_curvature(0.16, 0., 0., 25., 0.)).abs() < 1e-8);
+        assert!(st.cur_omega_rps > 0.);
+        let invalid_renew = PathQueueEdit {
+            mode: PathQueueMode::Renew,
+            raw_waypoints: &[],
+            ..splice(Some(5.))
+        };
+        assert_eq!(s.apply_path_edit(170, invalid_renew).0.unwrap_err().0, 400);
+        let (res, _) = s.modify_active_path(
+            175,
+            PathQueueMode::Renew,
+            PathWaypointFrame::Rover,
+            &[],
+            Some(3000),
+            Some(id),
+        );
+        assert!(res.unwrap().move_spec.ends_with("@+25deg"));
+        let (res, _) = s.modify_active_path(
+            180,
+            PathQueueMode::Append,
+            PathWaypointFrame::Tail,
+            &[(0.25, 0.)],
+            Some(3000),
+            Some(id),
+        );
+        assert!(!res.unwrap().move_spec.contains('@'));
+    }
+
+    #[test]
+    fn motor_stall_counts_wrap_and_reset_without_repeating_history() {
+        let mut s = MotionSupervisor::new(true);
+        s.observe_telemetry(v7(100, 0, 77, 0));
+        s.abort_for_esp32_reset(110);
+        s.observe_telemetry(v7(150, 0, u32::MAX, 0));
+        assert!(s.motor_stall.is_none());
+        let out = s.observe_telemetry(v7(200, 0, 0, 0));
+        assert_eq!(out.uart_lines, [ESP32_ZERO_CMD]);
+        assert_eq!(s.last_stop_reason, Some(StopReason::MotorStall));
+        let mut read_only = MotionSupervisor::new(false);
+        assert!(
+            read_only
+                .observe_telemetry(v7(100, 1, 1, 0))
+                .uart_lines
+                .is_empty()
+        );
+        assert_eq!(read_only.status(100).motor_stall.unwrap().stall_mask, 1);
     }
 
     #[test]
@@ -5134,7 +5621,7 @@ mod tests {
             }
         }
         let _ = sup
-            .start_step(110, StepMove::Path { waypoints: wps })
+            .start_step(110, StepMove::path(wps).unwrap())
             .expect("SLAM-closed 360° CW orbit starts");
 
         // Simulate 20% carpet wheel scrub: real ground displacement is 0.80 * wheel displacement,
@@ -5225,6 +5712,33 @@ mod tests {
     }
 
     #[test]
+    fn finish_heading_is_optional_relative_and_forward_facing() {
+        let pts = vec![(0.15, 0.), (0.15, 0.2)];
+        let plain = StepMove::path(pts.clone()).unwrap();
+        assert_eq!(
+            plain,
+            StepMove::path_with_heading(pts.clone(), None).unwrap()
+        );
+        assert!(!plain.spec_string().contains('@'));
+        assert!(
+            StepMove::path_with_heading(pts.clone(), Some(90.))
+                .unwrap()
+                .spec_string()
+                .ends_with("@+90deg")
+        );
+        for h in [f64::NAN, f64::INFINITY, 181., -181., 0., -90.] {
+            assert!(StepMove::path_with_heading(pts.clone(), Some(h)).is_err());
+        }
+        assert!(StepMove::path_with_heading(vec![(0.1, 0.)], Some(0.)).is_err());
+        let k = finish_curvature(0.14, 0.02, 1., 0., -1.);
+        assert!(k > 0.);
+        assert!((finish_curvature(-0.02, 0.14, 91., 90., -1.) - k).abs() < 1e-8);
+        assert!((finish_curvature(0.14, -0.02, -1., 0., 1.) + k).abs() < 1e-8);
+        assert_eq!(finish_curvature(0.35, 0., 0., 0., 1.2), 1.2);
+        assert_eq!(finish_curvature(-0.05, 0., 0., 0., 1.2), 1.2);
+    }
+
+    #[test]
     fn figure_eight_inset_completes_both_lobes_and_settles_on_completion_or_abort() {
         // Exact 12-waypoint B (`inset-nominal`) figure-eight course (two 18 cm lobes: CW front-right,
         // crossing through origin (0, 0) at waypoint 6, then CCW rear-left finishing at (0, 0)).
@@ -5251,11 +5765,14 @@ mod tests {
             "curvature preview must see upcoming Lobe 2 curve across the crossover (got {cross_preview_kappa:.2} rad/m)"
         );
 
-        for (label, wps) in [
-            ("inset-nominal", inset_nominal.clone()),
-            ("inset-mirror", inset_mirror),
+        for (label, wps, heading) in [
+            ("inset-nominal", inset_nominal.clone(), None),
+            ("inset-mirror", inset_mirror.clone(), None),
+            ("heading-nominal", inset_nominal.clone(), Some(0.0)),
+            ("heading-mirror", inset_mirror, Some(0.0)),
         ] {
-            let mv = StepMove::path(wps).expect("12-waypoint figure eight must parse cleanly");
+            let mv = StepMove::path_with_heading(wps, heading)
+                .expect("12-waypoint figure eight must parse cleanly");
             let mut sup = MotionSupervisor::new(true);
             let clear = synth_ld19_rev(1500);
             let _ = sup.observe_lidar(200, &clear);
@@ -5330,6 +5847,15 @@ mod tests {
             let done = finished.unwrap_or_else(|| panic!("{label} should complete and settle"));
             assert_eq!(done.stop_reason, StopReason::TargetReached, "{label}");
             assert!(done.settled_at_rest, "{label} must settle at rest");
+            if heading.is_some() {
+                assert!(
+                    done.final_heading_error_deg.unwrap().abs() < 3.0,
+                    "{label}: {}°",
+                    done.gyro_deg
+                );
+            } else {
+                assert_eq!(done.final_heading_error_deg, None);
+            }
             assert!(
                 done.duration_ms <= 23_000,
                 "{label} should finish with >= 3 s margin inside 26 s budget (got {} ms)",
@@ -5361,7 +5887,7 @@ mod tests {
         }
 
         // Verify mid-figure-eight operator abort immediately zeroes commands and achieves verified rest.
-        let mv = StepMove::path(inset_nominal).unwrap();
+        let mv = StepMove::path_with_heading(inset_nominal, Some(0.0)).unwrap();
         let mut sup = MotionSupervisor::new(true);
         let clear = synth_ld19_rev(1500);
         let _ = sup.observe_lidar(200, &clear);

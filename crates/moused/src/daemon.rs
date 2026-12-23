@@ -27,8 +27,8 @@ use crate::host::HostMetricsTracker;
 use crate::log::{self, LogLevel, RateLimitedCounter};
 use crate::motion::{
     DEFAULT_DRIVE_LEASE_MS, DriveRequest, GimbalRequest, MotionSupervisor, OledStatus,
-    PathQueueMode, PathWaypointFrame, StepMove, StopReason, SupervisorOutputs, TelemetryInput,
-    WorldPoseSample,
+    PathQueueEdit, PathQueueMode, PathWaypointFrame, StepMove, StopReason, SupervisorOutputs,
+    TelemetryInput, WorldPoseSample,
 };
 #[cfg(unix)]
 use crate::motion::{ESP32_INIT_COMMANDS, ESP32_RESTORE_WATCHDOG_CMD, ESP32_ZERO_CMD};
@@ -181,6 +181,8 @@ struct ClientSink {
 
 #[derive(Clone, Debug, Default, Serialize)]
 struct Esp32Diag {
+    #[serde(flatten)]
+    motor: Option<crate::motion::MotorProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fw: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -208,6 +210,7 @@ struct Esp32Diag {
 fn parse_esp32_diag(raw: &str) -> Option<Esp32Diag> {
     let v: Value = serde_json::from_str(raw.trim()).ok()?;
     let diag = Esp32Diag {
+        motor: crate::motion::MotorProgress::parse(&v),
         fw: v.get("fw").and_then(Value::as_u64),
         esp32_ms: v.get("ms").and_then(Value::as_u64),
         esp32_seq: v.get("seq").and_then(Value::as_u64),
@@ -2103,11 +2106,13 @@ fn run_replay_feed(
             break;
         }
         let seq = idx as u64 + 1;
-        let mono_ms = started_at.elapsed().as_millis() as u64;
         if let Ok(mut guard) = hub.lock() {
-            guard.observe_scan_raw(seq, mono_ms, 0, rev);
+            let scan_ms = started_at.elapsed().as_millis() as u64;
+            guard.observe_scan_raw(seq, scan_ms, 0, rev);
+            // Generate this synthetic sample after scan matching. Using the scan's
+            // timestamp can make a new replay sample stale in a debug build.
             guard.observe_event(StreamEvent::Telemetry {
-                mono_ms,
+                mono_ms: started_at.elapsed().as_millis() as u64,
                 v_volts: 11.40,
                 pan_deg: Some(0.0),
                 tilt_deg: Some(0.0),
@@ -2484,6 +2489,8 @@ struct PathHttpBody {
     #[serde(default)]
     world_waypoints: Vec<WorldWaypointHttpBody>,
     #[serde(default)]
+    final_heading_deg: Option<f64>,
+    #[serde(default)]
     mode: PathQueueMode,
     #[serde(default)]
     frame: Option<PathWaypointFrame>,
@@ -2800,7 +2807,10 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
                         };
                         local_pts.push(lp);
                     }
-                    let mv = match StepMove::explicit_path(local_pts) {
+                    let mv = match StepMove::explicit_path_with_heading(
+                        local_pts,
+                        req.final_heading_deg,
+                    ) {
                         Ok(mv) => mv,
                         Err(msg) => {
                             return (400u16, json!({"error": msg}).to_string().into_bytes());
@@ -2852,7 +2862,7 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
                 Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
             };
         }
-        return match StepMove::explicit_path(raw_pts) {
+        return match StepMove::explicit_path_with_heading(raw_pts, req.final_heading_deg) {
             Err(msg) => (400u16, json!({"error": msg}).to_string().into_bytes()),
             Ok(mv) => start_step_http_with_lease(hub, mv, req.lease_ms),
         };
@@ -2883,13 +2893,16 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
                     .into_bytes(),
                 );
             }
-            let (res, out) = g.motion.modify_active_path(
+            let (res, out) = g.motion.apply_path_edit(
                 now_ms,
-                req.mode,
-                frame,
-                &raw_pts,
-                req.lease_ms,
-                req.expected_step_id,
+                PathQueueEdit {
+                    mode: req.mode,
+                    frame,
+                    raw_waypoints: &raw_pts,
+                    final_heading_deg: req.final_heading_deg,
+                    lease_ms: req.lease_ms,
+                    expected_step_id: req.expected_step_id,
+                },
             );
             g.apply_motion_outputs(now_ms, out);
             match res {
@@ -2947,7 +2960,7 @@ fn handle_http_conn(
                     Ok(mut g) => {
                         g.pending_replan = None;
                         let now_ms = g.mono_ms();
-                        let out = g.motion.stop(now_ms, StopReason::OperatorStop);
+                        let out = g.motion.operator_stop(now_ms);
                         g.apply_motion_outputs(now_ms, out);
                         let status = g.motion.status(now_ms);
                         log::info("motion", "POST /stop -> immediate zero-stop");
@@ -4286,6 +4299,59 @@ mod tests {
     }
 
     #[test]
+    fn v7_reports_progress_and_rejects_partial_or_invalid_telemetry() {
+        let v = json!({"T":1001,"fw":7,"L":0,"R":0,"odl":0,"odr":0,"gz":-10,"v":1194,
+                       "stall":2,"stalls":3,"rec_l":4,"rec_r":5});
+        let line = v.to_string();
+        assert!(crate::parse_esp32_telemetry(&line, 100).is_some());
+        let diag = serde_json::to_value(parse_esp32_diag(&line).unwrap()).unwrap();
+        assert_eq!(diag["stall_mask"], 2);
+        assert_eq!(diag["stalls_total"], 3);
+        assert_eq!(diag["recoveries_left"], 4);
+        assert_eq!(diag["recoveries_right"], 5);
+        for (key, bad) in [
+            ("stall", json!(4)),
+            ("stalls", json!(-1)),
+            ("rec_l", Value::Null),
+            ("rec_r", json!(1u64 << 32)),
+        ] {
+            let mut damaged = v.clone();
+            damaged[key] = bad;
+            assert!(crate::parse_esp32_telemetry(&damaged.to_string(), 150).is_none());
+            damaged.as_object_mut().unwrap().remove(key);
+            assert!(crate::parse_esp32_telemetry(&damaged.to_string(), 150).is_none());
+        }
+    }
+
+    #[test]
+    fn v6_module_zero_reports_wheels_gyro_and_numeric_overflow_together() {
+        for ovf in [0, 1] {
+            let line = json!({
+                "T":1001, "fw":6, "ms":1050, "seq":20, "gn":58, "gzs":-165,
+                "L":0.10, "R":0.12, "gz":-12, "el":-188, "er":123,
+                "odl":-2, "odr":1, "v":1180, "ma":650, "mw":7670, "ovf":ovf,
+                "dt":10124, "miss":0,
+            })
+            .to_string();
+            let Some(StreamEvent::Telemetry {
+                el_ticks,
+                er_ticks,
+                raw_esp32: Some(raw),
+                ..
+            }) = crate::parse_esp32_telemetry(&line, 3000)
+            else {
+                panic!("missing module-zero telemetry");
+            };
+            assert_eq!((el_ticks, er_ticks), (Some(-188), Some(123)));
+            let diag = parse_esp32_diag(&raw).unwrap();
+            assert_eq!(diag.fw, Some(6));
+            assert_eq!(diag.esp32_gyro_samples, Some(58));
+            assert_eq!(diag.ina219_overflow, Some(ovf == 1));
+            assert_eq!(diag.ctrl_missed_deadlines, Some(0));
+        }
+    }
+
+    #[test]
     fn read_only_daemon_rejects_motion_posts_with_403() {
         let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
         let tcp_addr = tcp_l.local_addr().unwrap();
@@ -4391,6 +4457,15 @@ mod tests {
         assert!(
             blocked_step.starts_with("HTTP/1.1 409 Conflict"),
             "{blocked_step}"
+        );
+
+        let heading_path =
+            r#"{"waypoints":[{"dx_m":0.20,"dy_m":0},{"dx_m":0.4,"dy_m":0}],"final_heading_deg":0}"#;
+        let blocked_path = http_post(http_addr, "/path", heading_path);
+        assert!(
+            blocked_path.starts_with("HTTP/1.1 409 Conflict")
+                && blocked_path.contains("tether_state"),
+            "{blocked_path}"
         );
 
         // Operator confirms cord is disconnected -> wheel commands now succeed.
@@ -4512,7 +4587,7 @@ mod tests {
         let splice_resp = http_post(
             http_addr,
             "/path/queue",
-            r#"{"mode":"splice","world_waypoints":[{"x_m":0.0,"y_m":0.28},{"x_m":0.12,"y_m":0.52}],"lease_ms":2500,"expected_step_id":2}"#,
+            r#"{"mode":"splice","world_waypoints":[{"x_m":0.0,"y_m":0.28},{"x_m":0.12,"y_m":0.52}],"final_heading_deg":20,"lease_ms":2500,"expected_step_id":2}"#,
         );
         assert!(
             splice_resp.starts_with("HTTP/1.1 200 OK"),
@@ -4530,6 +4605,9 @@ mod tests {
             "expected 200 OK for lease renew, got {renew_resp}"
         );
 
+        assert!(splice_resp.contains("@+20deg"), "{splice_resp}");
+        assert!(renew_resp.contains("@+20deg"), "{renew_resp}");
+
         let motion_q = http_get(http_addr, "/motion");
         assert!(
             motion_q.contains("\"path_waypoints_remaining\": 2"),
@@ -4544,17 +4622,16 @@ mod tests {
         thread::sleep(Duration::from_millis(60));
         let stop_path = http_post(http_addr, "/stop", "");
         assert!(stop_path.starts_with("HTTP/1.1 200 OK"), "{stop_path}");
-        let settle_deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < settle_deadline {
-            if http_get(http_addr, "/motion").contains("\"mode\": \"idle\"") {
-                break;
+        // /stop returns at the zero command. The next step must wait for
+        // verified rest, including in replay mode.
+        let wait_for_idle = || {
+            let until = Instant::now() + Duration::from_secs(2);
+            while !http_get(http_addr, "/motion").contains("\"mode\": \"idle\"") {
+                assert!(Instant::now() < until, "path did not finish settling");
+                thread::sleep(Duration::from_millis(20));
             }
-            thread::sleep(Duration::from_millis(25));
-        }
-        assert!(
-            http_get(http_addr, "/motion").contains("\"mode\": \"idle\""),
-            "expected step #2 to settle to idle before testing /drive and /goto"
-        );
+        };
+        wait_for_idle();
         let append_idle = http_post(
             http_addr,
             "/path/queue",
@@ -4564,6 +4641,24 @@ mod tests {
             append_idle.starts_with("HTTP/1.1 409 Conflict"),
             "append while idle must return 409, got {append_idle}"
         );
+
+        let invalid_heading = http_post(
+            http_addr,
+            "/path",
+            r#"{"waypoints":[{"dx_m":0.20,"dy_m":0},{"dx_m":0.4,"dy_m":0}],"final_heading_deg":181}"#,
+        );
+        assert!(
+            invalid_heading.starts_with("HTTP/1.1 400"),
+            "{invalid_heading}"
+        );
+        let with_heading = http_post(http_addr, "/path", heading_path);
+        assert!(
+            with_heading.starts_with("HTTP/1.1 202") && with_heading.contains("@+0deg"),
+            "{with_heading}"
+        );
+        assert!(http_post(http_addr, "/stop", "").starts_with("HTTP/1.1 200"));
+
+        wait_for_idle();
 
         // Spatial world endpoints (/lidar/sectors, /map, /viewpoints, /landmarks) work live,
         // and pinning a below-LiDAR `low_obstacle` landmark blocks forward /drive with 409!
@@ -5070,6 +5165,15 @@ mod tests {
 
     #[test]
     fn one_shot_replan_starts_replacement_step_before_broadcasting_completion() {
+        check_replan_handoff(false);
+    }
+
+    #[test]
+    fn late_motor_stall_cancels_pending_replan_during_veto_settling() {
+        check_replan_handoff(true);
+    }
+
+    fn check_replan_handoff(inject_stall: bool) {
         let (uart_tx, _uart_rx) = mpsc::sync_channel::<String>(64);
         let started_at = Instant::now() - Duration::from_secs(30);
         let mut hub = HubState::new(
@@ -5172,7 +5276,11 @@ mod tests {
                 l_mps: 0.0,
                 r_mps: 0.0,
                 gz_raw: 0,
-                raw_esp32: None,
+                raw_esp32: inject_stall.then(|| {
+                    // A late stop count edge after the ESP32 has cleared its mask.
+                    json!({"fw":7,"stall":0,"stalls":u32::from(i >= 2),"rec_l":0,"rec_r":0})
+                        .to_string()
+                }),
             });
             let tick_out = hub.motion.tick(t);
             hub.apply_motion_outputs(t, tick_out);
@@ -5181,6 +5289,15 @@ mod tests {
         // Replacement step #2 must ALREADY be active, and the broadcast StreamEvent::Motion for
         // step #1 must explicitly carry `replaced_by_step_id == Some(2)` (never a spurious idle stop).
         let status = hub.motion.status(t_start + 450);
+        if inject_stall {
+            assert_eq!(status.mode, "idle");
+            assert!(status.motor_stall.is_some());
+            let step = status.last_step.unwrap();
+            assert_eq!(step.stop_reason, StopReason::MotorStall);
+            assert_eq!(step.replaced_by_step_id, None);
+            assert!(hub.pending_replan.is_none());
+            return;
+        }
         assert_eq!(
             status.mode, "step",
             "replan step #2 must be actively running"

@@ -25,8 +25,26 @@ and resuming a stock background service on every connection.
     gate) with instant unsmoothed stop on `POST /stop`, lease expiry, obstacle
     veto, stale sensors (`> 300 ms` LiDAR / `> 200 ms` telemetry), or `< 10.50 V`
     battery.
+  - With ESP32 v7, `GET /status` exposes `esp32.stall_mask` (1 left, 2 right,
+    3 both), `stalls_total`, `recoveries_left` and `recoveries_right`. Recovery
+    counts indicate that the PI controller cleared a braking correction. They
+    do not establish that the wheel moved.
+  - A nonzero stall mask or a change in the stop count within a boot ends
+    the move with `motor_stall`. A zero mask on a new stop count means the
+    side is unknown. The Pi retains the triggering report in `motion.motor_stall`
+    after its zero command clears the ESP32 latch. A stall revokes the active
+    path lease and cancels any pending automatic replan. A new move, append,
+    splice or renewal returns HTTP 409 while the Pi has a pending stall.
+    Acknowledging the stall leaves the rover idle. Start a new path to move
+    again. The latch is in memory.
+    A Pi service restart takes the first count as the baseline.
+  - Inspect the wheels and encoder connection after a stall. Once idle with
+    fresh zero speeds and `esp32.stall_mask` clear, use `POST /stop` to
+    acknowledge. Confirm `status.motor_stall` is absent in the reply before
+    issuing a new request. Neither a normal zero-speed lease nor an early
+    stop while the wheels are still moving acknowledges the stall.
   - Supports safe pan/tilt gimbal control (`POST /gimbal` → `T=133`, clamped to
-    `pan ∈ [-160°, 160°]`, `tilt ∈ [-25°, 80°]`) while keeping `module 0` active,
+    `pan ∈ [-90°, 90°]`, `tilt ∈ [-25°, 80°]`) while keeping `module 0` active,
     plus idle-only OLED status updates (`T=3` every 10 s).
 - **Multi-client NDJSON stream (`--listen 0.0.0.0:7420`):** Broadcasts live
   10 Hz `scan`, 20 Hz `telemetry`, `servo_error`, `power`, and `motion` events to
@@ -55,6 +73,7 @@ and resuming a stock background service on every connection.
   - `GET /motion` — Stage 2 motion & gimbal state, active step, LiDAR clearance, last stop reason
   - `GET /motion/last-trace` — Motion Lab JSON trace of the most recent completed step
   - `POST /step` — start one bounded step (`{"move":"forward:0.15"}` or `{"move":"pivot:45"}`) → `202 Accepted`
+  - `POST /path` or `POST /path/queue` — follow blended waypoints with an [optional final approach heading](#final-approach-heading)
   - `POST /drive` — start/renew a leased smooth arc drive (`{"v_mps":0.12,"omega_rps":0.3,"lease_ms":200}`)
   - `POST /stop` — global immediate unsmoothed zero-stop
   - `POST /gimbal` — safe pan/tilt orientation (`{"pan_deg":0,"tilt_deg":0}` or `{"center":true}`)
@@ -63,6 +82,41 @@ and resuming a stock background service on every connection.
     `mouse_host_memory_*`, `mouse_host_net_*`, `mouse_host_wifi_*`, `mouse_esp32_*`,
     `mouse_motion_*`, `mouse_forward_clearance_meters`, `mouse_lidar_scans_total`, etc.)
   - `GET /snapshot.jpg` — on-demand 640×480 hardware-MJPEG stream cache (`X-Frame-Seq` header, ~2 ms cached response, releases `--camera /dev/video0` automatically after 10 s idle)
+
+## Camera use during floor trials
+
+Keep the camera centered by default while the mount and cable harness are fragile.
+Use the LiDAR and a stationary `GET /snapshot.jpg` first. If a specific blind spot
+matters, take one targeted view while parked, staying in the front 180° arc
+(−90° left to +90° right). Avoid routine sweeps, repeated centering commands
+and redundant requests at the pan limits. The daemon clamps pan to this range
+before sending the servo command.
+
+## Final approach heading
+
+Use `final_heading_deg` to request a rolling approach relative to the heading at path launch. Positive angles turn clockwise. This example approaches a point 40 cm ahead and 4 cm right with the original forward heading.
+
+```json
+{
+  "waypoints": [
+    {"dx_m": 0.20, "dy_m": 0.04},
+    {"dx_m": 0.40, "dy_m": 0.04}
+  ],
+  "final_heading_deg": 0
+}
+```
+
+Use a finite value from −180° to +180° and at least two waypoints on the initial request. The requested heading must be less than 90° from the last segment's direction. Omitting it selects ordinary point following.
+
+For rolling paths the heading always uses the **original launch frame**, including for world, rover, anchor and tail waypoints.
+
+- `append` and `splice` replace the endpoint. Supply a new heading in that request or omit it to clear the old one. Validation uses the final segment after projecting the points and removing duplicates. Invalid headings leave the route and lease unchanged.
+- `renew` preserves the endpoint and heading. Supplying a heading on a renewal returns HTTP 400.
+- Include `expected_step_id` on updates to avoid editing a different path after a stop.
+
+The controller blends toward the requested heading over the final 30 cm of the last segment. Position still determines `target_reached`. No alignment pivot follows arrival, and a short approach or high tire slip can leave a residual heading error.
+
+Read `motion.last_step.final_heading_error_deg` or the same field in `GET /motion/last-trace` for the signed, wrapped difference between the estimated heading and the target. Live SLAM corrections contribute to this estimate. Check the stop reason and settled state separately.
 
 ## Deploy & Rollback
 
