@@ -330,6 +330,11 @@ impl LiveWorldState {
         self.tracker.pose()
     }
 
+    #[cfg(test)]
+    pub fn set_pose_for_test(&mut self, pose: Pose) {
+        self.tracker.set_pose(pose);
+    }
+
     pub fn map_revision(&self) -> u64 {
         self.map_revision
     }
@@ -416,12 +421,27 @@ impl LiveWorldState {
     }
 
     pub fn reset_map(&mut self, keep_landmarks: bool) {
+        let prev_pose = self.tracker.pose();
         self.grid.reset();
-        self.tracker.reset(Pose::default());
+        self.tracker.rebase_pose(Pose::default());
         self.map_revision = 0;
         self.trail.clear();
         self.trail.push_back(PoseDto::from(Pose::default()));
-        if !keep_landmarks {
+        if keep_landmarks {
+            // Re-express retained landmarks in the new origin frame (where the rover now sits
+            // at (0, 0, 0°)) so physical obstacle offsets relative to Mouse stay invariant across
+            // map resets.
+            if !self.landmarks.is_empty() {
+                let (sin_h, cos_h) = prev_pose.heading_deg.to_radians().sin_cos();
+                for lm in &mut self.landmarks {
+                    let wx = lm.x_m - prev_pose.x_m;
+                    let wy = lm.y_m - prev_pose.y_m;
+                    lm.x_m = wx * cos_h - wy * sin_h;
+                    lm.y_m = wx * sin_h + wy * cos_h;
+                }
+                self.persist_landmarks();
+            }
+        } else {
             self.landmarks.clear();
             self.persist_landmarks();
         }
@@ -664,6 +684,19 @@ impl LiveWorldState {
             pose.x_m + dx_fwd_m * sin_h + dy_right_m * cos_h,
             pose.y_m + dx_fwd_m * cos_h - dy_right_m * sin_h,
         ])
+    }
+
+    /// Convert an absolute world `(x_m, y_m)` position into rover-local `(dx_fwd_m, dy_right_m)`
+    /// relative to the live SLAM pose. Returns `None` if coordinates are non-finite or map isn't seeded.
+    pub fn world_to_local(&self, wx_m: f64, wy_m: f64) -> Option<(f64, f64)> {
+        if !wx_m.is_finite() || !wy_m.is_finite() || self.map_revision == 0 {
+            return None;
+        }
+        let pose = self.tracker.pose();
+        let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
+        let dwx = wx_m - pose.x_m;
+        let dwy = wy_m - pose.y_m;
+        Some((dwx * sin_h + dwy * cos_h, dwx * cos_h - dwy * sin_h))
     }
 
     /// Plan a clearance-centered route to a rover-local `(dx_m forward, dy_m right)` offset.
@@ -1221,5 +1254,80 @@ mod tests {
             "45 cm radius orbit exceeding single-step path length must be rejected, got: {:?}",
             oversized
         );
+
+        // 5. Large landmark (radius_m > 0.14 m => min_safe_r > 0.36 m) with default radius=None
+        // must return a clean Err rather than panicking inside f64::clamp.
+        world
+            .upsert_landmark(
+                LandmarkUpsert {
+                    name: "big_table".to_owned(),
+                    x_m: Some(-0.55),
+                    y_m: Some(0.0),
+                    dx_m: None,
+                    dy_m: None,
+                    bearing_deg: None,
+                    range_m: None,
+                    kind: "furniture".to_owned(),
+                    note: "Large obstacle".to_owned(),
+                    radius_m: 0.20,
+                    low_obstacle: false,
+                },
+                1_700_000_002,
+            )
+            .unwrap();
+        let big_default = world.plan_orbit(Some("big_table"), None, None, true);
+        assert!(
+            big_default.is_err(),
+            "default orbit on large landmark must return clean Err, got: {:?}",
+            big_default
+        );
+    }
+
+    #[test]
+    fn reset_map_transforms_retained_landmarks_across_translation_and_heading() {
+        // Verify both pure translation (0, 0.40, 0°) and combined translation + rotation (90°).
+        for (pose_x, pose_y, pose_heading, body_right, body_fwd) in [
+            (0.0_f64, 0.40_f64, 0.0_f64, 0.182_f64, 0.0_f64),
+            (1.20_f64, -0.50_f64, 90.0_f64, 0.182_f64, 0.10_f64),
+            (-0.35_f64, 0.65_f64, -135.0_f64, -0.22_f64, 0.30_f64),
+        ] {
+            let mut world = LiveWorldState::new(None);
+            world.tracker.reset(Pose {
+                x_m: pose_x,
+                y_m: pose_y,
+                heading_deg: pose_heading,
+            });
+            world
+                .upsert_landmark(
+                    LandmarkUpsert {
+                        name: "side_box".to_owned(),
+                        x_m: None,
+                        y_m: None,
+                        dx_m: Some(body_fwd),
+                        dy_m: Some(body_right),
+                        bearing_deg: None,
+                        range_m: None,
+                        kind: "low_obstacle".to_owned(),
+                        note: "Side keep-out".to_owned(),
+                        radius_m: 0.04,
+                        low_obstacle: true,
+                    },
+                    1_700_000_010,
+                )
+                .unwrap();
+
+            let before = world.low_obstacle_body_points();
+            assert!(!before.is_empty());
+
+            world.reset_map(true);
+            let after = world.low_obstacle_body_points();
+            assert_eq!(before.len(), after.len());
+            for (b, a) in before.iter().zip(after.iter()) {
+                assert!(
+                    (b.0 - a.0).abs() < 1e-3 && (b.1 - a.1).abs() < 1e-3,
+                    "body-frame virtual obstacle drifted across map reset at pose ({pose_x},{pose_y},{pose_heading}°): before={b:?} after={a:?}"
+                );
+            }
+        }
     }
 }

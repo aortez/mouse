@@ -665,25 +665,73 @@ pub fn run_landmarks(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Poll `/status` until the active step completes and settles at rest.
-fn wait_for_idle_step(rover_http: &str, started: Value) -> Result<Value, String> {
-    let deadline = Instant::now() + Duration::from_secs(36);
+/// Poll `/status` until the submitted step completes and settles at rest (following at most one
+/// 1-shot `replaced_by_step_id` handoff). Fails explicitly if an unrelated step takes over or
+/// completes instead of the requested `step_id`.
+fn wait_for_idle_step_with_timeout(
+    rover_http: &str,
+    started: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let mut expected_step_id = started["step_id"].as_u64();
+    let mut replanned = false;
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         thread::sleep(Duration::from_millis(120));
         let st = rover_get_json(rover_http, "/status", Duration::from_secs(3))?;
-        if st["motion"]["mode"].as_str() == Some("idle") {
+        let mode = st["motion"]["mode"].as_str();
+        let active_id = st["motion"]["active_step_id"].as_u64();
+        let last_step = &st["motion"]["last_step"];
+        let last_id = last_step["step_id"].as_u64();
+
+        if let Some(exp) = expected_step_id {
+            if last_id == Some(exp) {
+                if !replanned
+                    && let Some(next_id) = last_step["replaced_by_step_id"].as_u64()
+                    && next_id != exp
+                    && active_id == Some(next_id)
+                {
+                    expected_step_id = Some(next_id);
+                    replanned = true;
+                    continue;
+                }
+                if mode == Some("idle") || active_id != Some(exp) {
+                    let map = rover_get_json(rover_http, "/map", Duration::from_secs(2)).ok();
+                    return Ok(json!({
+                        "ok": true,
+                        "started": started,
+                        "plan": started.get("plan"),
+                        "last_step": last_step,
+                        "forward_clearance_m": st["motion"]["lidar"]["forward_clearance_m"],
+                        "pose": map.as_ref().map(|m| &m["pose"]),
+                    }));
+                }
+            } else if mode == Some("idle") {
+                return Err(format!(
+                    "step #{exp} did not match completed step (rover is idle with last_step={last_id:?})"
+                ));
+            } else if mode == Some("step") && active_id.is_some() && active_id != Some(exp) {
+                return Err(format!(
+                    "step #{exp} was superseded while waiting (active_step_id={active_id:?}, last_step_id={last_id:?})"
+                ));
+            }
+        } else if mode == Some("idle") {
             let map = rover_get_json(rover_http, "/map", Duration::from_secs(2)).ok();
             return Ok(json!({
                 "ok": true,
                 "started": started,
                 "plan": started.get("plan"),
-                "last_step": st["motion"]["last_step"],
+                "last_step": last_step,
                 "forward_clearance_m": st["motion"]["lidar"]["forward_clearance_m"],
                 "pose": map.as_ref().map(|m| &m["pose"]),
             }));
         }
     }
     Err("timed out waiting for move to settle (send `mouse stop` if needed)".to_owned())
+}
+
+fn wait_for_idle_step(rover_http: &str, started: Value) -> Result<Value, String> {
+    wait_for_idle_step_with_timeout(rover_http, started, Duration::from_secs(40))
 }
 
 /// Dispatch `forward:M`, `pivot:DEG`, `waypoint:DX,DY`, or `path:DX,DY;...` and optionally wait.
@@ -1007,6 +1055,271 @@ pub fn format_go_result(v: &Value) -> String {
         let id = v["step_id"].as_u64().unwrap_or(0);
         format!("Started step #{id}: {mv}\n")
     }
+}
+
+pub fn parse_path_waypoint_pairs(raw: &str) -> Result<Vec<(f64, f64)>, String> {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .strip_prefix("path:")
+        .or_else(|| trimmed.strip_prefix("PATH:"))
+        .unwrap_or(trimmed);
+    let mut pts = Vec::new();
+    for seg in body.split(';') {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let (a_str, b_str) = seg
+            .split_once(',')
+            .ok_or_else(|| format!("invalid waypoint `{seg}` (expected X,Y)"))?;
+        let a: f64 = a_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid coordinate `{a_str}` in `{seg}`"))?;
+        let b: f64 = b_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid coordinate `{b_str}` in `{seg}`"))?;
+        if !a.is_finite() || !b.is_finite() {
+            return Err(format!("non-finite waypoint `{seg}`"));
+        }
+        pts.push((a, b));
+    }
+    if pts.is_empty() {
+        return Err("path requires at least one X,Y waypoint pair".to_owned());
+    }
+    Ok(pts)
+}
+
+pub fn format_path_queue_result(v: &Value) -> String {
+    if let Some(q) = v.get("queue").filter(|x| x.is_object()) {
+        let id = q["step_id"].as_u64().unwrap_or(0);
+        let mode = q["mode"].as_str().unwrap_or("update");
+        let rem_wp = q["waypoints_remaining"].as_u64().unwrap_or(0);
+        let tot_wp = q["waypoints_total"].as_u64().unwrap_or(rem_wp);
+        let seg = q["active_segment"].as_u64().unwrap_or(0);
+        let rem_m = q["remaining_m"].as_f64().unwrap_or(0.0);
+        let splices = q["splices"].as_u64().unwrap_or(0);
+        let lease = q["lease_remaining_ms"]
+            .as_u64()
+            .map_or("none".to_owned(), |ms| format!("{ms}ms"));
+        let mut out = format!(
+            "Path #{id} {mode}: seg={seg}/{tot_wp}  rem={rem_wp}wp ({rem_m:.2}m)  splices={splices}  lease={lease}\n"
+        );
+        if v.get("last_step").is_some_and(|x| x.is_object()) {
+            out.push_str(&format_go_result(v));
+        }
+        out
+    } else {
+        format_go_result(v)
+    }
+}
+
+#[derive(Debug)]
+struct ParsedPathCli {
+    help: bool,
+    rover: Option<String>,
+    endpoint: &'static str,
+    payload: Value,
+    wait: bool,
+    as_json: bool,
+}
+
+fn parse_path_cli_args(args: &[String]) -> Result<ParsedPathCli, String> {
+    let mut rover: Option<String> = None;
+    let mut mode: Option<&'static str> = None;
+    let mut frame: Option<&'static str> = None;
+    let mut lease_ms: Option<u64> = None;
+    let mut expected_step_id: Option<u64> = None;
+    let mut explicit_wait: Option<bool> = None;
+    let mut as_json = false;
+    let mut raw_points: Option<String> = None;
+
+    let set_mode = |slot: &mut Option<&'static str>, val: &'static str| -> Result<(), String> {
+        if let Some(prev) = *slot {
+            return Err(format!(
+                "conflicting path mode flags: cannot combine --{prev} with --{val}"
+            ));
+        }
+        *slot = Some(val);
+        Ok(())
+    };
+    let set_frame = |slot: &mut Option<&'static str>, val: &'static str| -> Result<(), String> {
+        if let Some(prev) = *slot {
+            return Err(format!(
+                "conflicting path frame flags: cannot combine '{prev}' with '{val}'"
+            ));
+        }
+        *slot = Some(val);
+        Ok(())
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(args.get(i).cloned().ok_or("--rover requires HOST[:7421]")?);
+            }
+            "--append" => set_mode(&mut mode, "append")?,
+            "--splice" => set_mode(&mut mode, "splice")?,
+            "--renew" => set_mode(&mut mode, "renew")?,
+            "--replace" => set_mode(&mut mode, "replace")?,
+            "--world" => set_frame(&mut frame, "world")?,
+            "--tail" => set_frame(&mut frame, "tail")?,
+            "--rover-frame" => set_frame(&mut frame, "rover")?,
+            "--anchor" => set_frame(&mut frame, "anchor")?,
+            "--lease-ms" => {
+                i += 1;
+                let s = args.get(i).ok_or("--lease-ms requires integer ms")?;
+                lease_ms = Some(
+                    s.parse::<u64>()
+                        .map_err(|_| format!("invalid --lease-ms: {s}"))?,
+                );
+            }
+            "--step-id" => {
+                i += 1;
+                let s = args.get(i).ok_or("--step-id requires integer step id")?;
+                expected_step_id = Some(
+                    s.parse::<u64>()
+                        .map_err(|_| format!("invalid --step-id: {s}"))?,
+                );
+            }
+            "--wait" => {
+                if explicit_wait == Some(false) {
+                    return Err("conflicting --wait and --no-wait flags".to_owned());
+                }
+                explicit_wait = Some(true);
+            }
+            "--no-wait" => {
+                if explicit_wait == Some(true) {
+                    return Err("conflicting --wait and --no-wait flags".to_owned());
+                }
+                explicit_wait = Some(false);
+            }
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                return Ok(ParsedPathCli {
+                    help: true,
+                    rover: None,
+                    endpoint: "/path/queue",
+                    payload: Value::Null,
+                    wait: false,
+                    as_json: false,
+                });
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown path option: {flag}")),
+            pos => {
+                let looks_like_pts = pos.contains(',') || pos.starts_with("path:");
+                if looks_like_pts && raw_points.is_none() {
+                    raw_points = Some(pos.to_owned());
+                } else if rover.is_none() {
+                    rover = Some(pos.to_owned());
+                } else if raw_points.is_none() {
+                    raw_points = Some(pos.to_owned());
+                } else {
+                    return Err(format!("unexpected path argument: {pos}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let mode = mode.unwrap_or("replace");
+    if mode == "replace" && expected_step_id.is_some() {
+        return Err("--step-id is only valid with --append, --splice, or --renew".to_owned());
+    }
+    if mode == "renew" && frame.is_some() {
+        return Err("--renew does not accept frame flags".to_owned());
+    }
+
+    let mut payload = json!({ "mode": mode });
+    if let Some(f) = frame {
+        payload["frame"] = json!(f);
+    }
+    if let Some(ms) = lease_ms {
+        payload["lease_ms"] = json!(ms);
+    }
+    if let Some(step_id) = expected_step_id {
+        payload["expected_step_id"] = json!(step_id);
+    }
+
+    if mode == "renew" {
+        if raw_points.is_some() {
+            return Err("--renew does not accept waypoint coordinates".to_owned());
+        }
+    } else {
+        let raw = raw_points
+            .as_deref()
+            .ok_or("path requires semicolon-separated waypoints (e.g. 0.25,0.0;0.45,0.20)")?;
+        let pts = parse_path_waypoint_pairs(raw)?;
+        if frame == Some("world") {
+            let arr: Vec<Value> = pts
+                .into_iter()
+                .map(|(x_m, y_m)| json!({ "x_m": x_m, "y_m": y_m }))
+                .collect();
+            payload["world_waypoints"] = json!(arr);
+        } else {
+            let arr: Vec<Value> = pts
+                .into_iter()
+                .map(|(dx_m, dy_m)| json!({ "dx_m": dx_m, "dy_m": dy_m }))
+                .collect();
+            payload["waypoints"] = json!(arr);
+        }
+    }
+
+    // Always route `mouse path` through the dedicated `/path/queue` endpoint so rolling/leased/
+    // framed operations fail closed with HTTP 404 against older daemons instead of starting
+    // unintended unleased replacement motion on legacy `/path`.
+    Ok(ParsedPathCli {
+        help: false,
+        rover,
+        endpoint: "/path/queue",
+        payload,
+        wait: explicit_wait.unwrap_or(mode == "replace"),
+        as_json,
+    })
+}
+
+/// `mouse path [HOST[:7421]] [--append|--splice|--renew] [--world|--tail|--rover-frame|--anchor] [--lease-ms MS] [--step-id N] [--wait|--no-wait] [--json] [DX,DY;... | X,Y;...]`
+pub fn run_path(args: &[String]) -> Result<(), String> {
+    let parsed = parse_path_cli_args(args)?;
+    if parsed.help {
+        println!(
+            "Usage: mouse path [HOST[:7421]] [--append|--splice|--renew] [--world|--tail|--rover-frame|--anchor] [--lease-ms MS] [--step-id N] [--wait|--no-wait] [--json] [DX,DY;... | X,Y;...]"
+        );
+        return Ok(());
+    }
+
+    let rover_http = resolve_rover_mutating(parsed.rover)?;
+    let (code, started) = rover_post_json(
+        &rover_http,
+        parsed.endpoint,
+        &parsed.payload,
+        Duration::from_secs(4),
+    )?;
+    if code != 202 && code != 200 {
+        let msg = started["error"]
+            .as_str()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| started.to_string());
+        return Err(format!("path refused (HTTP {code}): {msg}"));
+    }
+    let result = if parsed.wait {
+        // Rolling paths can run up to the 90 s daemon duration cap plus settle overhead.
+        wait_for_idle_step_with_timeout(&rover_http, started, Duration::from_secs(95))?
+    } else {
+        started
+    };
+    if parsed.as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", format_path_queue_result(&result));
+    }
+    Ok(())
 }
 
 /// `mouse go [HOST[:7421]] <forward:M|pivot:DEG|waypoint:DX,DY|path:DX,DY;...> [--no-wait] [--json]`
@@ -1440,5 +1753,88 @@ mod tests {
         assert!(text.contains("min_clr=0.25m"));
         assert!(text.contains("path:+0.30,+0.15;+0.60,+0.00"));
         assert!(!text.contains("Started step"));
+
+        let pts = parse_path_waypoint_pairs("0.25,0.0; 0.45,-0.20").unwrap();
+        assert_eq!(pts, vec![(0.25, 0.0), (0.45, -0.20)]);
+        let q = json!({
+            "ok": true,
+            "queue": {
+                "step_id": 4,
+                "mode": "append",
+                "waypoints_remaining": 6,
+                "waypoints_total": 7,
+                "active_segment": 1,
+                "remaining_m": 1.32,
+                "splices": 2,
+                "lease_remaining_ms": 4000
+            }
+        });
+        let q_text = format_path_queue_result(&q);
+        assert!(q_text.contains("Path #4 append"));
+        assert!(q_text.contains("rem=6wp (1.32m)"));
+        assert!(q_text.contains("splices=2"));
+        assert!(q_text.contains("lease=4000ms"));
+    }
+
+    #[test]
+    fn path_cli_rejects_conflicting_flags_and_targets_queue_endpoint() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert!(parse_path_cli_args(&s(&["--append", "--replace", "0.2,0"])).is_err());
+        assert!(parse_path_cli_args(&s(&["--world", "--tail", "0.2,0"])).is_err());
+        assert!(parse_path_cli_args(&s(&["--wait", "--no-wait", "0.2,0"])).is_err());
+        assert!(parse_path_cli_args(&s(&["--step-id", "5", "0.2,0"])).is_err());
+        assert!(parse_path_cli_args(&s(&["--renew", "--tail"])).is_err());
+
+        let parsed = parse_path_cli_args(&s(&[
+            "127.0.0.1:7421",
+            "--append",
+            "--tail",
+            "--lease-ms",
+            "1500",
+            "--step-id",
+            "7",
+            "0.25,0;0.5,0",
+        ]))
+        .expect("valid append args");
+        assert_eq!(parsed.endpoint, "/path/queue");
+        assert_eq!(parsed.payload["mode"], "append");
+        assert_eq!(parsed.payload["frame"], "tail");
+        assert_eq!(parsed.payload["lease_ms"], 1500);
+        assert_eq!(parsed.payload["expected_step_id"], 7);
+        assert!(!parsed.wait);
+    }
+
+    #[test]
+    fn wait_for_idle_step_rejects_mismatched_completed_step_id() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"motion":{"mode":"idle","last_step":{"step_id":18,"move_spec":"pivot:45","stop_reason":"target_reached","settled_at_rest":true}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let err = wait_for_idle_step_with_timeout(
+            &format!("http://{addr}"),
+            json!({"ok": true, "step_id": 17, "move": "path:1(+0.40,+0.00)"}),
+            Duration::from_secs(2),
+        )
+        .expect_err("must reject idle completion for unrelated step #18");
+        assert!(
+            err.contains("step #17") && err.contains("18"),
+            "unexpected error message: {err}"
+        );
+        handle.join().unwrap();
     }
 }

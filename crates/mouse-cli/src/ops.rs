@@ -403,6 +403,18 @@ pub fn format_status_report(rover: &str, v: &Value) -> String {
     out.push_str(&format!(
         "  Motion:  mode={mode}  enabled={enabled}  gimbal=(pan={pan:+.1}°, tilt={tilt:+.1}°)  fwd_clr={clr}\n"
     ));
+    if let Some(rem_wps) = mot["path_waypoints_remaining"].as_u64() {
+        let tot_wps = mot["path_waypoints_total"].as_u64().unwrap_or(rem_wps);
+        let seg = mot["path_active_segment"].as_u64().unwrap_or(0);
+        let rem_m = mot["path_remaining_m"].as_f64().unwrap_or(0.0);
+        let splices = mot["path_splices"].as_u64().unwrap_or(0);
+        let lease = mot["path_lease_remaining_ms"]
+            .as_u64()
+            .map_or("none".to_owned(), |ms| format!("{ms}ms"));
+        out.push_str(&format!(
+            "  Queue:   seg={seg}/{tot_wps}  rem={rem_wps}wp ({rem_m:.2}m)  splices={splices}  lease={lease}\n"
+        ));
+    }
 
     let host = &v["host"];
     if host.is_object() {

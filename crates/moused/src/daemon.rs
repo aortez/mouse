@@ -26,8 +26,9 @@ use crate::devices::{CameraHealth, DeviceEvalInput, DeviceHealthTracker, Devices
 use crate::host::HostMetricsTracker;
 use crate::log::{self, LogLevel, RateLimitedCounter};
 use crate::motion::{
-    DEFAULT_DRIVE_LEASE_MS, DriveRequest, GimbalRequest, MotionSupervisor, OledStatus, StepMove,
-    StopReason, SupervisorOutputs, TelemetryInput, WorldPoseSample,
+    DEFAULT_DRIVE_LEASE_MS, DriveRequest, GimbalRequest, MotionSupervisor, OledStatus,
+    PathQueueMode, PathWaypointFrame, StepMove, StopReason, SupervisorOutputs, TelemetryInput,
+    WorldPoseSample,
 };
 #[cfg(unix)]
 use crate::motion::{ESP32_INIT_COMMANDS, ESP32_RESTORE_WATCHDOG_CMD, ESP32_ZERO_CMD};
@@ -507,6 +508,11 @@ impl HubState {
             } else {
                 String::new()
             };
+            let splice_suffix = if step.path_splices > 0 {
+                format!(" splices={}", step.path_splices)
+            } else {
+                String::new()
+            };
             let detail_suffix = step
                 .veto_detail
                 .as_deref()
@@ -514,7 +520,7 @@ impl HubState {
             log::info(
                 "motion",
                 &format!(
-                    "step #{} {} done reason={} settled={} travel={:.2}cm gyro={:+.1}deg writes={} ({}ms){}{}{}",
+                    "step #{} {} done reason={} settled={} travel={:.2}cm gyro={:+.1}deg writes={} ({}ms){}{}{}{}",
                     step.step_id,
                     step.move_spec,
                     step.stop_reason.as_str(),
@@ -525,6 +531,7 @@ impl HubState {
                     step.duration_ms,
                     slam_suffix,
                     nudge_suffix,
+                    splice_suffix,
                     detail_suffix,
                 ),
             );
@@ -2456,14 +2463,34 @@ struct StepHttpBody {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WaypointHttpBody {
     dx_m: f64,
     dy_m: f64,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorldWaypointHttpBody {
+    x_m: f64,
+    y_m: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PathHttpBody {
+    #[serde(default)]
     waypoints: Vec<WaypointHttpBody>,
+    #[serde(default)]
+    world_waypoints: Vec<WorldWaypointHttpBody>,
+    #[serde(default)]
+    mode: PathQueueMode,
+    #[serde(default)]
+    frame: Option<PathWaypointFrame>,
+    #[serde(default)]
+    lease_ms: Option<u64>,
+    #[serde(default)]
+    expected_step_id: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -2627,10 +2654,19 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn start_step_http(hub: &Arc<Mutex<HubState>>, mv: StepMove) -> (u16, Vec<u8>) {
+    start_step_http_with_lease(hub, mv, None)
+}
+
+fn start_step_http_with_lease(
+    hub: &Arc<Mutex<HubState>>,
+    mv: StepMove,
+    lease_ms: Option<u64>,
+) -> (u16, Vec<u8>) {
     match hub.lock() {
         Ok(mut g) => {
             g.refresh_tether_gpio(true);
             let now_ms = g.mono_ms();
+            g.enforce_tether_motion_veto(now_ms);
             let p = g.power.snapshot();
             if g.motion.status(now_ms).motion_enabled
                 && (!p.tether_state.is_safe_for_motion() || p.state.is_on_charger())
@@ -2651,7 +2687,7 @@ fn start_step_http(hub: &Arc<Mutex<HubState>>, mv: StepMove) -> (u16, Vec<u8>) {
                 )
             } else {
                 let spec = mv.spec_string();
-                match g.motion.start_step(now_ms, mv) {
+                match g.motion.start_step_with_lease(now_ms, mv, lease_ms) {
                     Ok((step_id, out)) => {
                         g.pending_replan = None;
                         g.apply_motion_outputs(now_ms, out);
@@ -2670,6 +2706,222 @@ fn start_step_http(hub: &Arc<Mutex<HubState>>, mv: StepMove) -> (u16, Vec<u8>) {
                     }
                     Err((code, msg)) => (code, json!({"error": msg}).to_string().into_bytes()),
                 }
+            }
+        }
+        Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+    }
+}
+
+fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<u8>) {
+    if !req.waypoints.is_empty() && !req.world_waypoints.is_empty() {
+        return (
+            400u16,
+            json!({"error": "provide either waypoints or world_waypoints, not both"})
+                .to_string()
+                .into_bytes(),
+        );
+    }
+
+    let (raw_pts, frame) = if !req.world_waypoints.is_empty() {
+        if let Some(explicit) = req.frame
+            && explicit != PathWaypointFrame::World
+        {
+            return (
+                400u16,
+                json!({"error": "world_waypoints requires frame=world"})
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+        let pts = req
+            .world_waypoints
+            .into_iter()
+            .map(|w| (w.x_m, w.y_m))
+            .collect::<Vec<_>>();
+        (pts, PathWaypointFrame::World)
+    } else {
+        let pts = req
+            .waypoints
+            .into_iter()
+            .map(|w| (w.dx_m, w.dy_m))
+            .collect::<Vec<_>>();
+        let default_frame = match req.mode {
+            PathQueueMode::Append => PathWaypointFrame::Tail,
+            _ => PathWaypointFrame::Rover,
+        };
+        (pts, req.frame.unwrap_or(default_frame))
+    };
+
+    if matches!(req.mode, PathQueueMode::Replace) {
+        if req.expected_step_id.is_some() {
+            return (
+                400u16,
+                json!({"error": "expected_step_id is only valid for append, splice, or renew mode"})
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+        if frame == PathWaypointFrame::Tail {
+            return (
+                400u16,
+                json!({"error": "tail frame requires mode=append on an active path"})
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+        if frame == PathWaypointFrame::World {
+            return match hub.lock() {
+                Ok(mut g) => {
+                    if !g.motion.is_enabled() {
+                        return (
+                            403u16,
+                            json!({"error": "motion disabled (start moused with --enable-motion)"})
+                                .to_string()
+                                .into_bytes(),
+                        );
+                    }
+                    let mut local_pts = Vec::with_capacity(raw_pts.len());
+                    for (wx, wy) in raw_pts {
+                        if !wx.is_finite() || !wy.is_finite() {
+                            return (
+                                400u16,
+                                json!({"error": "world_waypoints must be finite"})
+                                    .to_string()
+                                    .into_bytes(),
+                            );
+                        }
+                        let Some(lp) = g.world.world_to_local(wx, wy) else {
+                            return (
+                                409u16,
+                                json!({"error": "world-frame path requires a seeded SLAM map pose"})
+                                    .to_string()
+                                    .into_bytes(),
+                            );
+                        };
+                        local_pts.push(lp);
+                    }
+                    let mv = match StepMove::explicit_path(local_pts) {
+                        Ok(mv) => mv,
+                        Err(msg) => {
+                            return (400u16, json!({"error": msg}).to_string().into_bytes());
+                        }
+                    };
+                    g.refresh_tether_gpio(true);
+                    let now_ms = g.mono_ms();
+                    g.enforce_tether_motion_veto(now_ms);
+                    let p = g.power.snapshot();
+                    if g.motion.status(now_ms).motion_enabled
+                        && (!p.tether_state.is_safe_for_motion() || p.state.is_on_charger())
+                    {
+                        return (
+                            409u16,
+                            json!({
+                                "error": format!(
+                                    "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
+                                    p.tether_state.as_str(),
+                                    p.state.as_str()
+                                ),
+                                "tether_state": p.tether_state,
+                                "charging_estimate": p.state,
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        );
+                    }
+                    let spec = mv.spec_string();
+                    match g.motion.start_step_with_lease(now_ms, mv, req.lease_ms) {
+                        Ok((step_id, out)) => {
+                            g.pending_replan = None;
+                            g.apply_motion_outputs(now_ms, out);
+                            let status = g.motion.status(now_ms);
+                            log::info("motion", &format!("step #{step_id} started: {spec}"));
+                            (
+                                202u16,
+                                serde_json::to_vec(&json!({
+                                    "ok": true,
+                                    "step_id": step_id,
+                                    "move": spec,
+                                    "status": status,
+                                }))
+                                .unwrap_or_default(),
+                            )
+                        }
+                        Err((code, msg)) => (code, json!({"error": msg}).to_string().into_bytes()),
+                    }
+                }
+                Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+            };
+        }
+        return match StepMove::explicit_path(raw_pts) {
+            Err(msg) => (400u16, json!({"error": msg}).to_string().into_bytes()),
+            Ok(mv) => start_step_http_with_lease(hub, mv, req.lease_ms),
+        };
+    }
+
+    // In-flight `append`, `splice`, or `renew` on an active rolling `Path`.
+    match hub.lock() {
+        Ok(mut g) => {
+            g.refresh_tether_gpio(true);
+            let now_ms = g.mono_ms();
+            g.enforce_tether_motion_veto(now_ms);
+            let p = g.power.snapshot();
+            if g.motion.status(now_ms).motion_enabled
+                && (!p.tether_state.is_safe_for_motion() || p.state.is_on_charger())
+            {
+                return (
+                    409u16,
+                    json!({
+                        "error": format!(
+                            "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
+                            p.tether_state.as_str(),
+                            p.state.as_str()
+                        ),
+                        "tether_state": p.tether_state,
+                        "charging_estimate": p.state,
+                    })
+                    .to_string()
+                    .into_bytes(),
+                );
+            }
+            let (res, out) = g.motion.modify_active_path(
+                now_ms,
+                req.mode,
+                frame,
+                &raw_pts,
+                req.lease_ms,
+                req.expected_step_id,
+            );
+            g.apply_motion_outputs(now_ms, out);
+            match res {
+                Ok(update) => {
+                    g.pending_replan = None;
+                    let status = g.motion.status(now_ms);
+                    log::info(
+                        "motion",
+                        &format!(
+                            "path #{} {} -> rem={}wp ({:.2}m) splices={} lease={:?}ms",
+                            update.step_id,
+                            update.mode.as_str(),
+                            update.waypoints_remaining,
+                            update.remaining_m,
+                            update.splices,
+                            update.lease_remaining_ms,
+                        ),
+                    );
+                    (
+                        200u16,
+                        serde_json::to_vec(&json!({
+                            "ok": true,
+                            "mode": update.mode,
+                            "step_id": update.step_id,
+                            "move": update.move_spec,
+                            "queue": update,
+                            "status": status,
+                        }))
+                        .unwrap_or_default(),
+                    )
+                }
+                Err((code, msg)) => (code, json!({"error": msg}).to_string().into_bytes()),
             }
         }
         Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
@@ -2836,7 +3088,7 @@ fn handle_http_conn(
                     false,
                 );
             }
-            "/path" => {
+            "/path" | "/path/queue" => {
                 let parsed: Result<PathHttpBody, _> = serde_json::from_slice(&req_body);
                 let (code, body) = match parsed {
                     Err(e) => (
@@ -2845,17 +3097,7 @@ fn handle_http_conn(
                             .to_string()
                             .into_bytes(),
                     ),
-                    Ok(req) => {
-                        let pts: Vec<(f64, f64)> = req
-                            .waypoints
-                            .into_iter()
-                            .map(|w| (w.dx_m, w.dy_m))
-                            .collect();
-                        match StepMove::path(pts) {
-                            Err(msg) => (400u16, json!({"error": msg}).to_string().into_bytes()),
-                            Ok(mv) => start_step_http(hub, mv),
-                        }
-                    }
+                    Ok(req) => handle_http_path(hub, req),
                 };
                 let _ = write_http(
                     &mut stream,
@@ -4214,17 +4456,91 @@ mod tests {
             "{trace}"
         );
 
-        // Blended multi-waypoint POST /path accepts valid S-curve (202) and stops cleanly.
+        // Unknown / misspelled fields must be rejected with 400 rather than defaulting to replace.
+        let typo_resp = http_post(
+            http_addr,
+            "/path/queue",
+            r#"{"mod":"append","leaseMs":500,"waypoints":[{"dx_m":0.22,"dy_m":0.0}]}"#,
+        );
+        assert!(
+            typo_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "unknown JSON fields must fail with 400, got {typo_resp}"
+        );
+
+        // Single-waypoint POST /path/queue preserves Path representation, keeps lease_ms,
+        // enforces expected_step_id, and supports append/splice/renew + clean /stop!
         let path_resp = http_post(
             http_addr,
-            "/path",
-            r#"{"waypoints":[{"dx_m":0.22,"dy_m":0.10},{"dx_m":0.44,"dy_m":0.0}]}"#,
+            "/path/queue",
+            r#"{"waypoints":[{"dx_m":0.40,"dy_m":0.0}],"lease_ms":2500}"#,
         );
         assert!(
             path_resp.starts_with("HTTP/1.1 202 Accepted"),
             "{path_resp}"
         );
-        assert!(path_resp.contains("path:2("), "{path_resp}");
+        assert!(path_resp.contains("path:1("), "{path_resp}");
+        assert!(
+            path_resp.contains("\"path_lease_remaining_ms\":"),
+            "{path_resp}"
+        );
+
+        let wrong_id_resp = http_post(
+            http_addr,
+            "/path/queue",
+            r#"{"mode":"renew","lease_ms":2500,"expected_step_id":999}"#,
+        );
+        assert!(
+            wrong_id_resp.starts_with("HTTP/1.1 409 Conflict"),
+            "mismatched expected_step_id must fail with 409, got {wrong_id_resp}"
+        );
+
+        let append_resp = http_post(
+            http_addr,
+            "/path/queue",
+            r#"{"mode":"append","waypoints":[{"dx_m":0.24,"dy_m":-0.08}],"lease_ms":2500,"expected_step_id":2}"#,
+        );
+        assert!(
+            append_resp.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK for in-flight append, got {append_resp}"
+        );
+        assert!(append_resp.contains("\"splices\":1"), "{append_resp}");
+        assert!(
+            append_resp.contains("\"waypoints_remaining\":2"),
+            "{append_resp}"
+        );
+
+        let splice_resp = http_post(
+            http_addr,
+            "/path/queue",
+            r#"{"mode":"splice","world_waypoints":[{"x_m":0.0,"y_m":0.28},{"x_m":0.12,"y_m":0.52}],"lease_ms":2500,"expected_step_id":2}"#,
+        );
+        assert!(
+            splice_resp.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK for world-frame splice, got {splice_resp}"
+        );
+        assert!(splice_resp.contains("\"splices\":2"), "{splice_resp}");
+
+        let renew_resp = http_post(
+            http_addr,
+            "/path/queue",
+            r#"{"mode":"renew","lease_ms":2500,"expected_step_id":2}"#,
+        );
+        assert!(
+            renew_resp.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK for lease renew, got {renew_resp}"
+        );
+
+        let motion_q = http_get(http_addr, "/motion");
+        assert!(
+            motion_q.contains("\"path_waypoints_remaining\": 2"),
+            "{motion_q}"
+        );
+        assert!(motion_q.contains("\"path_splices\": 2"), "{motion_q}");
+        assert!(
+            motion_q.contains("\"path_lease_remaining_ms\":"),
+            "{motion_q}"
+        );
+
         thread::sleep(Duration::from_millis(60));
         let stop_path = http_post(http_addr, "/stop", "");
         assert!(stop_path.starts_with("HTTP/1.1 200 OK"), "{stop_path}");
@@ -4238,6 +4554,15 @@ mod tests {
         assert!(
             http_get(http_addr, "/motion").contains("\"mode\": \"idle\""),
             "expected step #2 to settle to idle before testing /drive and /goto"
+        );
+        let append_idle = http_post(
+            http_addr,
+            "/path/queue",
+            r#"{"mode":"append","waypoints":[{"dx_m":0.20,"dy_m":0.0}]}"#,
+        );
+        assert!(
+            append_idle.starts_with("HTTP/1.1 409 Conflict"),
+            "append while idle must return 409, got {append_idle}"
         );
 
         // Spatial world endpoints (/lidar/sectors, /map, /viewpoints, /landmarks) work live,
@@ -4889,5 +5214,213 @@ mod tests {
             saw_handoff,
             "expected StreamEvent::Motion handoff for step #1 -> step #2"
         );
+    }
+
+    #[test]
+    fn map_reset_keeps_side_low_obstacle_vetoing_rearward_splice_on_active_path() {
+        let (uart_tx, _uart_rx) = mpsc::sync_channel::<String>(64);
+        let started_at = Instant::now() - Duration::from_secs(30);
+        let mut hub = HubState::new(
+            "replay".to_owned(),
+            started_at,
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            Some(uart_tx),
+        );
+        let base_ms = hub.mono_ms();
+        let _ = hub.power.set_tether_state(
+            TetherState::Disconnected,
+            "operator",
+            base_ms,
+            now_unix_s(),
+        );
+        let clear = synthetic_ld19();
+        hub.observe_event(StreamEvent::Telemetry {
+            mono_ms: base_ms,
+            v_volts: 11.80,
+            pan_deg: Some(0.0),
+            tilt_deg: Some(0.0),
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: None,
+        });
+        hub.observe_scan_raw(1, base_ms, 0, &clear);
+
+        // Place rover at translated + rotated world pose (0.30, 0.40, 35°) and pin a 4 cm radius
+        // low-obstacle 18.2 cm directly to Mouse's right in body frame!
+        hub.world.set_pose_for_test(mouse_sim::occupancy::Pose {
+            x_m: 0.30,
+            y_m: 0.40,
+            heading_deg: 35.0,
+        });
+        hub.world
+            .upsert_landmark(
+                crate::world::LandmarkUpsert {
+                    name: "side_box".to_owned(),
+                    x_m: None,
+                    y_m: None,
+                    dx_m: Some(0.0),
+                    dy_m: Some(0.182),
+                    bearing_deg: None,
+                    range_m: None,
+                    kind: "low_obstacle".to_owned(),
+                    note: "Right-side box".to_owned(),
+                    radius_m: 0.04,
+                    low_obstacle: true,
+                },
+                now_unix_s(),
+            )
+            .unwrap();
+        hub.sync_world_to_motion();
+
+        let (sid, start_out) = hub
+            .motion
+            .start_step_with_lease(
+                base_ms + 20,
+                StepMove::explicit_path(vec![(0.40, 0.0), (0.80, 0.0)]).unwrap(),
+                Some(3_000),
+            )
+            .unwrap();
+        hub.apply_motion_outputs(base_ms + 20, start_out);
+
+        // Before reset: rearward splice (-0.40, 0) must be vetoed with 409 due to rotational corner sweep.
+        let (before_res, _) = hub.motion.modify_active_path(
+            base_ms + 40,
+            crate::motion::PathQueueMode::Splice,
+            crate::motion::PathWaypointFrame::Rover,
+            &[(-0.40, 0.0)],
+            Some(3_000),
+            Some(sid),
+        );
+        assert_eq!(before_res.unwrap_err().0, 409);
+
+        // Simulate map reset with keep_landmarks=true after pose moved away from origin ->
+        // transformed landmark keeps exact body-frame offset, so identical splice is STILL 409!
+        hub.world.reset_map(true);
+        hub.sync_world_to_motion();
+
+        let (after_res, _) = hub.motion.modify_active_path(
+            base_ms + 60,
+            crate::motion::PathQueueMode::Splice,
+            crate::motion::PathWaypointFrame::Rover,
+            &[(-0.40, 0.0)],
+            Some(3_000),
+            Some(sid),
+        );
+        assert_eq!(
+            after_res.unwrap_err().0,
+            409,
+            "map reset must preserve body-frame keep-out and keep vetoing unsafe rearward splice"
+        );
+
+        // Moving map-reset check (B6 / Q2): verify signed yaw delta matches an identical no-reset
+        // control across BOTH CW (+60 deg/s) and CCW (-60 deg/s) turns with a nonzero gyro bias
+        // and already-moving telemetry prior to `reset_map(true)` (catching direction inversions
+        // or dropped first-interval integration).
+        const NONZERO_GZ_BIAS: i64 = 120;
+        for turn_dps in [60.0_f64, -60.0_f64] {
+            let make_hub = || {
+                let (tx, _rx) = mpsc::sync_channel::<String>(32);
+                HubState::new(
+                    "replay".to_owned(),
+                    Instant::now() - Duration::from_secs(30),
+                    None,
+                    None,
+                    0,
+                    None,
+                    false,
+                    None,
+                    true,
+                    Some(tx),
+                )
+            };
+            let mut reset_hub = make_hub();
+            let mut ctrl_hub = make_hub();
+            let t0 = reset_hub.mono_ms();
+            // Calibrate nonzero gyro bias with stationary frames, then start moving before reset.
+            for k in 0..3u64 {
+                let t = t0 + k * 50;
+                for h in [&mut reset_hub, &mut ctrl_hub] {
+                    h.observe_event(StreamEvent::Telemetry {
+                        mono_ms: t,
+                        v_volts: 11.80,
+                        pan_deg: Some(0.0),
+                        tilt_deg: Some(0.0),
+                        odl_cm: 0.0,
+                        odr_cm: 0.0,
+                        el_ticks: Some(0),
+                        er_ticks: Some(0),
+                        l_mps: 0.0,
+                        r_mps: 0.0,
+                        gz_raw: NONZERO_GZ_BIAS,
+                        raw_esp32: None,
+                    });
+                }
+            }
+            let gz_turn =
+                NONZERO_GZ_BIAS + (turn_dps * crate::motion::GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+            let sign = turn_dps.signum();
+            // Two already-moving telemetry packets before map reset.
+            for step in 1..=2u64 {
+                let t = t0 + 150 + step * 50;
+                for h in [&mut reset_hub, &mut ctrl_hub] {
+                    h.observe_event(StreamEvent::Telemetry {
+                        mono_ms: t,
+                        v_volts: 11.80,
+                        pan_deg: Some(0.0),
+                        tilt_deg: Some(0.0),
+                        odl_cm: sign * step as f64 * 0.7,
+                        odr_cm: -sign * step as f64 * 0.7,
+                        el_ticks: Some((sign * (step * 60) as f64) as i64),
+                        er_ticks: Some((-sign * (step * 60) as f64) as i64),
+                        l_mps: sign * 0.14,
+                        r_mps: -sign * 0.14,
+                        gz_raw: gz_turn,
+                        raw_esp32: None,
+                    });
+                }
+            }
+            reset_hub.world.reset_map(true);
+            reset_hub.sync_world_to_motion();
+            let ctrl_before = ctrl_hub.world.pose().heading_deg;
+            let reset_before = reset_hub.world.pose().heading_deg;
+
+            for step in 3..=8u64 {
+                let t = t0 + 150 + step * 50;
+                for h in [&mut reset_hub, &mut ctrl_hub] {
+                    h.observe_event(StreamEvent::Telemetry {
+                        mono_ms: t,
+                        v_volts: 11.80,
+                        pan_deg: Some(0.0),
+                        tilt_deg: Some(0.0),
+                        odl_cm: sign * step as f64 * 0.7,
+                        odr_cm: -sign * step as f64 * 0.7,
+                        el_ticks: Some((sign * (step * 60) as f64) as i64),
+                        er_ticks: Some((-sign * (step * 60) as f64) as i64),
+                        l_mps: sign * 0.14,
+                        r_mps: -sign * 0.14,
+                        gz_raw: gz_turn,
+                        raw_esp32: None,
+                    });
+                }
+            }
+            let wrap = |d: f64| (d + 180.0).rem_euclid(360.0) - 180.0;
+            let ctrl_delta = wrap(ctrl_hub.world.pose().heading_deg - ctrl_before);
+            let reset_delta = wrap(reset_hub.world.pose().heading_deg - reset_before);
+            assert!(
+                (reset_delta - ctrl_delta).abs() < 0.15 && reset_delta * turn_dps > 0.0,
+                "moving map reset signed yaw diverged for {turn_dps:+.0} dps: reset={reset_delta:+.2}° vs ctrl={ctrl_delta:+.2}°"
+            );
+        }
     }
 }

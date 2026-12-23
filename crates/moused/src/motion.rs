@@ -45,6 +45,13 @@ pub const MAX_WAYPOINT_M: f64 = 0.60;
 pub const MAX_PATH_WAYPOINTS: usize = 12;
 pub const MAX_PATH_TOTAL_M: f64 = 2.40;
 pub const MAX_PATH_RADIUS_M: f64 = 1.20;
+/// Rolling / spliceable path queue safety caps (`POST /path` with `mode=append|splice|renew`).
+pub const MAX_QUEUED_WAYPOINTS: usize = 24;
+pub const MAX_QUEUED_REMAINING_M: f64 = 3.60;
+pub const MAX_ROLLING_PATH_DURATION_MS: u64 = 90_000;
+pub const MIN_PATH_LEASE_MS: u64 = 500;
+pub const DEFAULT_PATH_LEASE_MS: u64 = 4_000;
+pub const MAX_PATH_LEASE_MS: u64 = 10_000;
 pub const MAX_STEP_DURATION_MS: u64 = 3_500;
 pub const MAX_WAYPOINT_DURATION_MS: u64 = 6_500;
 pub const MAX_PATH_DURATION_MS: u64 = 26_000;
@@ -233,7 +240,7 @@ impl StepMove {
         Ok(Self::Waypoint { dx_m, dy_m })
     }
 
-    pub fn path(waypoints: Vec<(f64, f64)>) -> Result<Self, String> {
+    pub fn explicit_path(waypoints: Vec<(f64, f64)>) -> Result<Self, String> {
         if waypoints.is_empty() || waypoints.len() > MAX_PATH_WAYPOINTS {
             return Err(format!(
                 "path requires 1..={MAX_PATH_WAYPOINTS} waypoints, got {}",
@@ -266,9 +273,18 @@ impl StepMove {
                 "path total length {total:.3} m exceeds {MAX_PATH_TOTAL_M:.2} m limit"
             ));
         }
-        if waypoints.len() == 1 && total <= MAX_WAYPOINT_M {
+        Ok(Self::Path { waypoints })
+    }
+
+    pub fn path(waypoints: Vec<(f64, f64)>) -> Result<Self, String> {
+        let Self::Path { waypoints } = Self::explicit_path(waypoints)? else {
+            unreachable!();
+        };
+        if waypoints.len() == 1 {
             let (dx_m, dy_m) = waypoints[0];
-            return Ok(Self::Waypoint { dx_m, dy_m });
+            if dx_m.hypot(dy_m) <= MAX_WAYPOINT_M {
+                return Ok(Self::Waypoint { dx_m, dy_m });
+            }
         }
         Ok(Self::Path { waypoints })
     }
@@ -358,11 +374,14 @@ impl StepMove {
             Self::Waypoint { dx_m, dy_m } => format!("waypoint:{dx_m:+.2},{dy_m:+.2}"),
             Self::Path { waypoints } => {
                 let mut s = format!("path:{}(", waypoints.len());
-                for (i, (dx, dy)) in waypoints.iter().enumerate() {
+                for (i, (dx, dy)) in waypoints.iter().take(12).enumerate() {
                     if i > 0 {
                         s.push(';');
                     }
                     let _ = write!(s, "{dx:+.2},{dy:+.2}");
+                }
+                if waypoints.len() > 12 {
+                    s.push_str(";...");
                 }
                 s.push(')');
                 s
@@ -711,6 +730,113 @@ fn curved_arc_margin_horizon(
     if min_corroborating >= 2 { min2 } else { min1 }
 }
 
+/// Minimum approaching or penetrating chassis-corner margin across an in-place rotational sweep
+/// of `sweep_deg` (clockwise positive) around Mouse's turning center.
+fn pivot_sweep_margin_detail(
+    near_points: &[(f32, f32)],
+    sweep_deg: f64,
+    min_corroborating: usize,
+) -> Option<(f64, f32, f32)> {
+    if sweep_deg.abs() < 1.0 || near_points.is_empty() {
+        return None;
+    }
+    let steps = ((sweep_deg.abs() / 5.0).ceil() as usize).clamp(2, 36);
+    let mut stations = Vec::with_capacity(steps);
+    for idx in 1..=steps {
+        let th = (sweep_deg * (idx as f64 / steps as f64)).to_radians();
+        let (sin_th, cos_th) = th.sin_cos();
+        stations.push((cos_th, sin_th));
+    }
+
+    let mut min1: Option<(f64, f32, f32)> = None;
+    let mut min2: Option<(f64, f32, f32)> = None;
+    for &(ox_f, oy_f) in near_points {
+        let ox = f64::from(ox_f);
+        let oy = f64::from(oy_f);
+        let d0 = point_to_chassis_box_dist(ox, oy);
+        let mut pt_min = f64::INFINITY;
+        for &(cos_th, sin_th) in &stations {
+            let lx = ox * cos_th - oy * sin_th;
+            let ly = ox * sin_th + oy * cos_th;
+            let d = point_to_chassis_box_dist(lx, ly);
+            if (d < d0 - 0.002 || d < 0.0) && d < pt_min {
+                pt_min = d;
+            }
+        }
+        if pt_min.is_finite() {
+            let entry = (pt_min, ox_f, oy_f);
+            if min1.is_none_or(|cur| pt_min < cur.0) {
+                min2 = min1;
+                min1 = Some(entry);
+            } else if min2.is_none_or(|cur| pt_min < cur.0) {
+                min2 = Some(entry);
+            }
+        }
+    }
+    if min_corroborating >= 2 { min2 } else { min1 }
+}
+
+fn alignment_pivot_sweep_deg(err_deg: f64, align_exit_deg: f64) -> f64 {
+    let sign = if err_deg >= 0.0 { 1.0 } else { -1.0 };
+    let mag = (err_deg.abs() - align_exit_deg)
+        .max(15.0)
+        .min(err_deg.abs());
+    sign * mag
+}
+
+fn check_pivot_clearance_for(
+    scan: &LastLidarScan,
+    virtual_obstacles: &[(f32, f32)],
+    sweep_deg: f64,
+) -> Result<(), (StopReason, String)> {
+    if !scan.clearance.forward_coverage_ok {
+        return Err((
+            StopReason::ObstacleVeto,
+            "forward LiDAR coverage incomplete".to_owned(),
+        ));
+    }
+    let a = pivot_sweep_margin_detail(&scan.near_points, sweep_deg, 2)
+        .map(|(m, x, y)| (m, "lidar", x, y));
+    let b = pivot_sweep_margin_detail(virtual_obstacles, sweep_deg, 1)
+        .map(|(m, x, y)| (m, "virtual", x, y));
+    let worst = match (a, b) {
+        (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    };
+    if let Some((margin, source, ox, oy)) = worst
+        && margin < CURVED_ARC_MIN_MARGIN_M
+    {
+        return Err((
+            StopReason::ObstacleVeto,
+            format!(
+                "pivot rotational clearance veto ({source} margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m at R={ox:+.3},F={oy:+.3} sweep={sweep_deg:+.1}deg)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_final_pivot_cmd_clearance(
+    last_lidar: Option<&LastLidarScan>,
+    virtual_obstacles: &[(f32, f32)],
+    now_ms: u64,
+    sweep_deg: f64,
+) -> Result<(), (StopReason, String)> {
+    let Some(scan) = last_lidar else {
+        return Err((StopReason::StaleLidar, "no LiDAR scan yet".to_owned()));
+    };
+    let age_ms = now_ms.saturating_sub(scan.mono_ms);
+    if age_ms > MAX_LIDAR_AGE_MS {
+        return Err((
+            StopReason::StaleLidar,
+            format!("LiDAR scan stale ({age_ms} ms > {MAX_LIDAR_AGE_MS} ms)"),
+        ));
+    }
+    check_pivot_clearance_for(scan, virtual_obstacles, sweep_deg)
+}
+
 #[derive(Clone, Debug)]
 pub struct TelemetryInput {
     pub mono_ms: u64,
@@ -802,6 +928,61 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
+/// Queue mutation mode for `POST /path`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathQueueMode {
+    /// Start a new path from rest (default one-shot behavior).
+    #[default]
+    Replace,
+    /// Append waypoints onto the tail of an actively driving `Path` without stopping.
+    Append,
+    /// Replace remaining unvisited waypoints ahead of Mouse smoothly from its live pose.
+    Splice,
+    /// Refresh the active rolling path's safety lease without altering queued waypoints.
+    Renew,
+}
+
+impl PathQueueMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Replace => "replace",
+            Self::Append => "append",
+            Self::Splice => "splice",
+            Self::Renew => "renew",
+        }
+    }
+}
+
+/// Coordinate frame of waypoints submitted to `POST /path`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathWaypointFrame {
+    /// Relative to Mouse's current live pose `(dx_m forward, dy_m right)`.
+    Rover,
+    /// Relative to the end and exit tangent of the currently queued path `(dx_m forward, dy_m right)`.
+    Tail,
+    /// Absolute SLAM map world coordinates `(x_m east/right, y_m north/fwd@0°)`.
+    World,
+    /// Already expressed in the active path's step-start local anchor frame.
+    Anchor,
+}
+
+/// Summary returned after an in-flight `append`, `splice`, or `renew` mutation on an active path.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PathQueueUpdate {
+    pub step_id: u64,
+    pub mode: PathQueueMode,
+    pub move_spec: String,
+    pub waypoints_remaining: usize,
+    pub waypoints_total: usize,
+    pub active_segment: usize,
+    pub remaining_m: f64,
+    pub splices: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_remaining_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompletedStep {
     pub step_id: u64,
@@ -816,6 +997,8 @@ pub struct CompletedStep {
     pub slam_corrections: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub nudge_ticks: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub path_splices: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub veto_detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -836,6 +1019,18 @@ pub struct MotionStatus {
     pub active_step_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_move: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_waypoints_remaining: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_waypoints_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_active_segment: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_remaining_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_splices: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_lease_remaining_ms: Option<u64>,
     pub cmd_left_mps: f64,
     pub cmd_right_mps: f64,
     pub lidar_age_ms: Option<u64>,
@@ -1016,6 +1211,9 @@ struct ActiveStep {
     step_id: u64,
     mv: StepMove,
     started_ms: u64,
+    duration_cap_ms: u64,
+    queue_lease_expires_ms: Option<u64>,
+    path_splices: usize,
     last_cmd_ms: Option<u64>,
     start_pos_cm: (f64, f64),
     prev_pos_cm: (f64, f64),
@@ -1044,6 +1242,7 @@ struct ActiveStep {
     yaw_ctrl: YawRateController,
     waypoint_aligning: bool,
     align_exit_deg: f64,
+    final_goal_approached: bool,
     path_idx: usize,
     drive_writes: usize,
     pre_scan_hex: Option<String>,
@@ -1264,16 +1463,42 @@ impl MotionSupervisor {
     }
 
     pub fn status(&self, now_ms: u64) -> MotionStatus {
+        let mut path_waypoints_remaining = None;
+        let mut path_waypoints_total = None;
+        let mut path_active_segment = None;
+        let mut path_remaining_m = None;
+        let mut path_splices = None;
+        let mut path_lease_remaining_ms = None;
+
         let (mode_str, active_step_id, active_move) = match &self.mode {
             Mode::Idle => ("idle", None, None),
-            Mode::Step(st) => (
-                match st.phase {
-                    StepPhase::Driving => "step",
-                    StepPhase::Settling { .. } => "settling",
-                },
-                Some(st.step_id),
-                Some(st.mv.spec_string()),
-            ),
+            Mode::Step(st) => {
+                if let StepMove::Path { waypoints } = &st.mv {
+                    let rem_wps = waypoints.len().saturating_sub(st.path_idx);
+                    let rem_m = path_remaining_distance_m(
+                        waypoints,
+                        st.path_idx,
+                        st.local_x_m,
+                        st.local_y_m,
+                    );
+                    path_waypoints_remaining = Some(rem_wps);
+                    path_waypoints_total = Some(waypoints.len());
+                    path_active_segment = Some(st.path_idx);
+                    path_remaining_m = Some((rem_m * 1000.0).round() / 1000.0);
+                    path_splices = Some(st.path_splices);
+                    path_lease_remaining_ms = st
+                        .queue_lease_expires_ms
+                        .map(|exp| exp.saturating_sub(now_ms));
+                }
+                (
+                    match st.phase {
+                        StepPhase::Driving => "step",
+                        StepPhase::Settling { .. } => "settling",
+                    },
+                    Some(st.step_id),
+                    Some(st.mv.spec_string()),
+                )
+            }
             Mode::Drive(_) => ("drive", None, None),
         };
         MotionStatus {
@@ -1281,6 +1506,12 @@ impl MotionSupervisor {
             mode: mode_str,
             active_step_id,
             active_move,
+            path_waypoints_remaining,
+            path_waypoints_total,
+            path_active_segment,
+            path_remaining_m,
+            path_splices,
+            path_lease_remaining_ms,
             cmd_left_mps: self.cmd_left_mps,
             cmd_right_mps: self.cmd_right_mps,
             lidar_age_ms: self
@@ -1316,6 +1547,18 @@ impl MotionSupervisor {
             {
                 let (nom_v, nom_w) = nominal_curved_targets(st);
                 Some((st.cur_linear_mps, st.cur_omega_rps, true, nom_v, nom_w))
+            }
+            _ => None,
+        };
+        let step_pivot_check = match &self.mode {
+            Mode::Step(st)
+                if matches!(st.phase, StepPhase::Driving)
+                    && matches!(st.mv, StepMove::Waypoint { .. } | StepMove::Path { .. })
+                    && st.waypoint_aligning =>
+            {
+                curved_step_align_err_deg(st)
+                    .filter(|err| err.abs() > st.align_exit_deg)
+                    .map(|err| alignment_pivot_sweep_deg(err, st.align_exit_deg))
             }
             _ => None,
         };
@@ -1358,6 +1601,11 @@ impl MotionSupervisor {
             } else {
                 veto_step_detail = Some(msg);
             }
+        } else if let Some(sweep_deg) = step_pivot_check
+            && let Err((_, msg)) =
+                check_pivot_clearance_for(&scan_snapshot, &self.virtual_obstacles, sweep_deg)
+        {
+            veto_step_detail = Some(msg);
         }
         if let Some((cv, cw, tv, tw)) = drive_arc_check {
             let cur_err = self
@@ -1573,7 +1821,11 @@ impl MotionSupervisor {
                                     let rem_m = gx.hypot(gy);
                                     let err_deg =
                                         wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
-                                    let passed_goal = rem_m <= WAYPOINT_PASS_RADIUS_M
+                                    if err_deg.to_radians().cos() > 0.15 {
+                                        st.final_goal_approached = true;
+                                    }
+                                    let passed_goal = st.final_goal_approached
+                                        && rem_m <= WAYPOINT_PASS_RADIUS_M
                                         && err_deg.to_radians().cos() < 0.0;
                                     if rem_m <= WAYPOINT_ARRIVE_RADIUS_M || passed_goal {
                                         action = TelAction::BeginSettle(StopReason::TargetReached);
@@ -1597,7 +1849,11 @@ impl MotionSupervisor {
                                         let err_deg = wrap_deg(
                                             gy.atan2(gx).to_degrees() - st.integrated_yaw_deg,
                                         );
-                                        let passed_goal = rem_m <= WAYPOINT_PASS_RADIUS_M
+                                        if err_deg.to_radians().cos() > 0.15 {
+                                            st.final_goal_approached = true;
+                                        }
+                                        let passed_goal = st.final_goal_approached
+                                            && rem_m <= WAYPOINT_PASS_RADIUS_M
                                             && err_deg.to_radians().cos() < 0.0;
                                         if rem_m <= WAYPOINT_ARRIVE_RADIUS_M || passed_goal {
                                             action =
@@ -1643,11 +1899,23 @@ impl MotionSupervisor {
         out
     }
 
-    /// Start one bounded step (`forward:M` or `pivot:DEG`).
+    /// Start one bounded step (`forward:M`, `pivot:DEG`, `waypoint:DX,DY`, or `path:...`).
     pub fn start_step(
         &mut self,
         now_ms: u64,
         mv: StepMove,
+    ) -> Result<(u64, SupervisorOutputs), (u16, String)> {
+        self.start_step_with_lease(now_ms, mv, None)
+    }
+
+    /// Start one bounded step, optionally arming a rolling safety lease (in ms) on `StepMove::Path`
+    /// so multi-maneuver hosts can extend/splice the active queue while retaining automatic timeout
+    /// stops if the host disconnects.
+    pub fn start_step_with_lease(
+        &mut self,
+        now_ms: u64,
+        mv: StepMove,
+        lease_ms: Option<u64>,
     ) -> Result<(u64, SupervisorOutputs), (u16, String)> {
         if !self.enabled {
             return Err((
@@ -1680,24 +1948,33 @@ impl MotionSupervisor {
                 ),
             ));
         }
+        if lease_ms.is_some() && !matches!(mv, StepMove::Path { .. }) {
+            return Err((
+                400,
+                "rolling lease_ms is only supported for Path steps".to_owned(),
+            ));
+        }
         if tel.l_mps != 0.0 || tel.r_mps != 0.0 {
             return Err((409, "rover is not stationary".to_owned()));
         }
 
-        let init_bearing_deg = match &mv {
-            StepMove::Waypoint { dx_m, dy_m } => dy_m.atan2(*dx_m).to_degrees().abs(),
+        let signed_init_bearing_deg = match &mv {
+            StepMove::Waypoint { dx_m, dy_m } => dy_m.atan2(*dx_m).to_degrees(),
             StepMove::Path { waypoints } => waypoints
                 .first()
-                .map_or(0.0, |&(dx_m, dy_m)| dy_m.atan2(dx_m).to_degrees().abs()),
+                .map_or(0.0, |&(dx_m, dy_m)| dy_m.atan2(dx_m).to_degrees()),
             _ => 0.0,
         };
+        let init_bearing_deg = signed_init_bearing_deg.abs();
+        let is_curved = matches!(mv, StepMove::Waypoint { .. } | StepMove::Path { .. });
         let mut waypoint_aligning = init_bearing_deg > WAYPOINT_PIVOT_ENTER_DEG;
         let mut align_exit_deg = WAYPOINT_PIVOT_EXIT_DEG;
         let mut init_nudge_omega = 0.0;
         let mut init_speed_cap: Option<f64> = None;
+        let needs_lidar = mv.requires_forward_clearance() || is_curved;
         let pre_scan_hex = match &self.last_lidar {
             Some(scan) => {
-                if mv.requires_forward_clearance() {
+                if needs_lidar {
                     let age_ms = now_ms.saturating_sub(scan.mono_ms);
                     if age_ms > MAX_LIDAR_AGE_MS {
                         self.last_stop_reason = Some(StopReason::StaleLidar);
@@ -1707,41 +1984,52 @@ impl MotionSupervisor {
                         self.last_stop_reason = Some(StopReason::ObstacleVeto);
                         return Err((409, "forward LiDAR coverage incomplete".to_owned()));
                     }
-                    let age_s = age_ms as f64 / 1000.0;
-                    let (init_v, init_omega) = mv
-                        .initial_arc_command()
-                        .unwrap_or((STEP_LINEAR_CRUISE_MPS, 0.0));
-                    if let Err((reason, msg)) = self.check_arc_clearance(
-                        scan,
-                        age_s,
-                        init_v,
-                        init_omega,
-                        MIN_FORWARD_CLEARANCE_M,
-                    ) {
-                        let can_nudge =
-                            matches!(mv, StepMove::Waypoint { .. } | StepMove::Path { .. });
-                        if can_nudge
-                            && let Some((cand_v, cand_omega, _margin)) = self.find_best_arc_nudge(
-                                scan,
-                                age_s,
-                                init_v,
-                                init_omega,
-                                init_omega,
-                                MIN_FORWARD_CLEARANCE_M,
-                            )
+                    if mv.requires_forward_clearance() {
+                        let age_s = age_ms as f64 / 1000.0;
+                        let (init_v, init_omega) = mv
+                            .initial_arc_command()
+                            .unwrap_or((STEP_LINEAR_CRUISE_MPS, 0.0));
+                        if let Err((reason, msg)) = self.check_arc_clearance(
+                            scan,
+                            age_s,
+                            init_v,
+                            init_omega,
+                            MIN_FORWARD_CLEARANCE_M,
+                        ) {
+                            if is_curved
+                                && let Some((cand_v, cand_omega, _margin)) = self
+                                    .find_best_arc_nudge(
+                                        scan,
+                                        age_s,
+                                        init_v,
+                                        init_omega,
+                                        init_omega,
+                                        MIN_FORWARD_CLEARANCE_M,
+                                    )
+                            {
+                                init_nudge_omega = cand_omega - init_omega;
+                                init_speed_cap = (cand_v < init_v - 1e-3).then_some(cand_v);
+                            } else if is_curved
+                                && scan.clearance.forward_coverage_ok
+                                && init_bearing_deg >= OBSTACLE_ALIGN_ENTER_DEG
+                            {
+                                // A confirmed geometric obstruction right ahead blocks rolling out
+                                // immediately; pivot in place toward the planned off-axis departure
+                                // bearing first, then re-verify full Reflex clearance before rolling.
+                                waypoint_aligning = true;
+                                align_exit_deg = OBSTACLE_ALIGN_EXIT_DEG;
+                            } else {
+                                self.last_stop_reason = Some(reason);
+                                return Err((409, msg));
+                            }
+                        }
+                    }
+                    if waypoint_aligning {
+                        let sweep_deg =
+                            alignment_pivot_sweep_deg(signed_init_bearing_deg, align_exit_deg);
+                        if let Err((reason, msg)) =
+                            check_pivot_clearance_for(scan, &self.virtual_obstacles, sweep_deg)
                         {
-                            init_nudge_omega = cand_omega - init_omega;
-                            init_speed_cap = (cand_v < init_v - 1e-3).then_some(cand_v);
-                        } else if can_nudge
-                            && scan.clearance.forward_coverage_ok
-                            && init_bearing_deg >= OBSTACLE_ALIGN_ENTER_DEG
-                        {
-                            // A confirmed geometric obstruction right ahead blocks rolling out
-                            // immediately; pivot in place toward the planned off-axis departure
-                            // bearing first, then re-verify full Reflex clearance before rolling.
-                            waypoint_aligning = true;
-                            align_exit_deg = OBSTACLE_ALIGN_EXIT_DEG;
-                        } else {
                             self.last_stop_reason = Some(reason);
                             return Err((409, msg));
                         }
@@ -1749,7 +2037,7 @@ impl MotionSupervisor {
                 }
                 Some(hex_encode(&scan.raw))
             }
-            None if mv.requires_forward_clearance() => {
+            None if needs_lidar => {
                 self.last_stop_reason = Some(StopReason::StaleLidar);
                 return Err((503, "LiDAR scan not yet received".to_owned()));
             }
@@ -1789,10 +2077,19 @@ impl MotionSupervisor {
             None
         };
         let last_slam_revision = start_world_pose.map_or(0, |p| p.map_revision);
+        let duration_cap_ms = mv.duration_cap_ms();
+        let queue_lease_expires_ms = if matches!(mv, StepMove::Path { .. }) {
+            lease_ms.map(|ms| now_ms.saturating_add(ms.clamp(MIN_PATH_LEASE_MS, MAX_PATH_LEASE_MS)))
+        } else {
+            None
+        };
         let active = ActiveStep {
             step_id,
             mv,
             started_ms: now_ms,
+            duration_cap_ms,
+            queue_lease_expires_ms,
+            path_splices: 0,
             last_cmd_ms: None,
             start_pos_cm: start_pos,
             prev_pos_cm: start_pos,
@@ -1825,6 +2122,7 @@ impl MotionSupervisor {
             yaw_ctrl: YawRateController::default(),
             waypoint_aligning,
             align_exit_deg,
+            final_goal_approached: false,
             path_idx: 0,
             drive_writes: 0,
             pre_scan_hex,
@@ -1835,6 +2133,515 @@ impl MotionSupervisor {
         self.mode = Mode::Step(Box::new(active));
         let out = self.tick(now_ms);
         Ok((step_id, out))
+    }
+
+    /// Append to, splice, or renew the lease of an actively driving `StepMove::Path` without
+    /// decelerating to rest. All safety guards (existing lease/duration expiry, fresh telemetry/LiDAR,
+    /// battery, forward coverage, splice nominal + pivot clearance, queue horizon caps, optional
+    /// `expected_step_id` precondition, and independent rolling lease) remain enforced.
+    ///
+    /// Always returns any emitted `SupervisorOutputs` alongside the result so callers deliver
+    /// immediate zero-stops if an already-expired step is caught during a late mutation.
+    pub fn modify_active_path(
+        &mut self,
+        now_ms: u64,
+        mode: PathQueueMode,
+        frame: PathWaypointFrame,
+        raw_waypoints: &[(f64, f64)],
+        lease_ms: Option<u64>,
+        expected_step_id: Option<u64>,
+    ) -> (Result<PathQueueUpdate, (u16, String)>, SupervisorOutputs) {
+        let mut out = SupervisorOutputs::default();
+        if !self.enabled {
+            return (
+                Err((
+                    403,
+                    "motion disabled (start moused with --enable-motion)".to_owned(),
+                )),
+                out,
+            );
+        }
+        if matches!(mode, PathQueueMode::Replace) {
+            return (
+                Err((
+                    400,
+                    "modify_active_path requires append, splice, or renew mode".to_owned(),
+                )),
+                out,
+            );
+        }
+
+        // Atomically enforce existing lease and duration deadlines BEFORE accepting any mutation so
+        // a delayed append/splice/renew can never revive an expired step.
+        let expired_stop = match &self.mode {
+            Mode::Step(st) if matches!(st.phase, StepPhase::Driving) => {
+                if st.queue_lease_expires_ms.is_some_and(|exp| now_ms >= exp) {
+                    Some((
+                        StopReason::LeaseExpired,
+                        Some("path queue lease expired".to_owned()),
+                        "active path queue lease already expired; rover stopped",
+                    ))
+                } else if now_ms.saturating_sub(st.started_ms) >= st.duration_cap_ms {
+                    Some((
+                        StopReason::DurationLimit,
+                        None,
+                        "active path duration limit already reached; rover stopped",
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((reason, detail, err_msg)) = expired_stop {
+            self.begin_step_settle_with_detail(now_ms, reason, detail, &mut out);
+            return (Err((409, err_msg.to_owned())), out);
+        }
+
+        if self.reinit_samples_required > 0 {
+            return (
+                Err((
+                    503,
+                    "ESP32 reinitializing after reset; waiting for fresh telemetry".to_owned(),
+                )),
+                out,
+            );
+        }
+        let Some(tel) = self.last_telemetry.as_ref() else {
+            return (
+                Err((503, "ESP32 telemetry not yet received".to_owned())),
+                out,
+            );
+        };
+        if now_ms.saturating_sub(tel.mono_ms) > MAX_TELEMETRY_AGE_MS {
+            return (Err((503, "ESP32 telemetry is stale".to_owned())), out);
+        }
+        if tel.v_volts < MIN_BATTERY_V {
+            return (
+                Err((
+                    503,
+                    format!(
+                        "battery {:.2} V below {MIN_BATTERY_V:.2} V floor",
+                        tel.v_volts
+                    ),
+                )),
+                out,
+            );
+        }
+        let Some(scan) = self.last_lidar.as_ref() else {
+            return (Err((503, "LiDAR scan not yet received".to_owned())), out);
+        };
+        let scan_age_ms = now_ms.saturating_sub(scan.mono_ms);
+        if scan_age_ms > MAX_LIDAR_AGE_MS {
+            return (Err((503, "LiDAR scan is stale".to_owned())), out);
+        }
+        if !scan.clearance.forward_coverage_ok {
+            return (
+                Err((409, "forward LiDAR coverage incomplete".to_owned())),
+                out,
+            );
+        }
+        let scan_age_s = scan_age_ms as f64 / 1000.0;
+
+        let lease_eff = lease_ms
+            .unwrap_or(DEFAULT_PATH_LEASE_MS)
+            .clamp(MIN_PATH_LEASE_MS, MAX_PATH_LEASE_MS);
+
+        // Snapshot active path state for validation before mutating.
+        let (
+            step_id,
+            existing_wps,
+            cur_idx,
+            local_x,
+            local_y,
+            yaw_deg,
+            start_world_pose,
+            started_ms,
+            cur_splices,
+            cur_linear_mps,
+            cur_nudge_ticks,
+            cur_waypoint_aligning,
+            cur_align_exit_deg,
+        ) = match &self.mode {
+            Mode::Step(st) if matches!(st.phase, StepPhase::Driving) => match &st.mv {
+                StepMove::Path { waypoints } => (
+                    st.step_id,
+                    waypoints.clone(),
+                    st.path_idx,
+                    st.local_x_m,
+                    st.local_y_m,
+                    st.integrated_yaw_deg,
+                    st.start_world_pose,
+                    st.started_ms,
+                    st.path_splices,
+                    st.cur_linear_mps,
+                    st.nudge_ticks,
+                    st.waypoint_aligning,
+                    st.align_exit_deg,
+                ),
+                _ => {
+                    return (
+                        Err((
+                            409,
+                            "active step is not a curved path; cannot append/splice/renew"
+                                .to_owned(),
+                        )),
+                        out,
+                    );
+                }
+            },
+            _ => {
+                return (
+                    Err((
+                        409,
+                        "no actively driving path to modify (start a path first)".to_owned(),
+                    )),
+                    out,
+                );
+            }
+        };
+
+        if let Some(expected) = expected_step_id
+            && step_id != expected
+        {
+            return (
+                Err((
+                    409,
+                    format!("active path step is #{step_id}, expected #{expected}"),
+                )),
+                out,
+            );
+        }
+
+        if matches!(mode, PathQueueMode::Renew) {
+            if !raw_waypoints.is_empty() {
+                return (
+                    Err((
+                        400,
+                        "renew mode does not accept waypoints (use append or splice)".to_owned(),
+                    )),
+                    out,
+                );
+            }
+            let new_exp = now_ms.saturating_add(lease_eff);
+            let mut move_spec = String::new();
+            if let Mode::Step(st) = &mut self.mode {
+                st.queue_lease_expires_ms = Some(new_exp);
+                let (rem_wps, rem_m) = if let StepMove::Path { waypoints } = &st.mv {
+                    (
+                        waypoints.len().saturating_sub(st.path_idx),
+                        path_remaining_distance_m(
+                            waypoints,
+                            st.path_idx,
+                            st.local_x_m,
+                            st.local_y_m,
+                        ),
+                    )
+                } else {
+                    (0, 0.0)
+                };
+                move_spec = st.mv.spec_string();
+                st.trace_events.push(json!({
+                    "us": now_ms * 1000,
+                    "kind": "path_renew",
+                    "raw": format!("lease_ms={lease_eff} rem_wp={rem_wps} rem_m={rem_m:.2}"),
+                }));
+            }
+            let tick_out = self.tick(now_ms);
+            let update =
+                self.build_path_queue_update(now_ms, step_id, mode, move_spec, cur_splices);
+            return (Ok(update), tick_out);
+        }
+
+        if raw_waypoints.is_empty() {
+            return (
+                Err((400, "path mutation requires at least 1 waypoint".to_owned())),
+                out,
+            );
+        }
+        for &(a, b) in raw_waypoints {
+            if !a.is_finite() || !b.is_finite() {
+                return (
+                    Err((400, "path waypoint coordinates must be finite".to_owned())),
+                    out,
+                );
+            }
+        }
+
+        // Project submitted waypoints into the active step's anchor frame.
+        let mut projected: Vec<(f64, f64)> = Vec::with_capacity(raw_waypoints.len());
+        match frame {
+            PathWaypointFrame::Rover => {
+                let (s, c) = yaw_deg.to_radians().sin_cos();
+                for &(dx_fwd, dy_right) in raw_waypoints {
+                    projected.push((
+                        local_x + dx_fwd * c - dy_right * s,
+                        local_y + dx_fwd * s + dy_right * c,
+                    ));
+                }
+            }
+            PathWaypointFrame::Tail => {
+                let tail = *existing_wps.last().unwrap_or(&(local_x, local_y));
+                let prev = if existing_wps.len() >= 2 {
+                    existing_wps[existing_wps.len() - 2]
+                } else {
+                    // Single-segment paths start at the anchor origin (0, 0); using the origin
+                    // keeps the exit tangent invariant to mid-segment SLAM tracking corrections.
+                    (0.0, 0.0)
+                };
+                let (tdx, tdy) = (tail.0 - prev.0, tail.1 - prev.1);
+                let tail_yaw = if tdx.hypot(tdy) > 1e-4 {
+                    tdy.atan2(tdx)
+                } else {
+                    yaw_deg.to_radians()
+                };
+                let (s, c) = tail_yaw.sin_cos();
+                for &(dx_fwd, dy_right) in raw_waypoints {
+                    projected.push((
+                        tail.0 + dx_fwd * c - dy_right * s,
+                        tail.1 + dx_fwd * s + dy_right * c,
+                    ));
+                }
+            }
+            PathWaypointFrame::World => {
+                let Some(start) = start_world_pose else {
+                    return (
+                        Err((
+                            409,
+                            "world-frame path append/splice requires an active SLAM world pose"
+                                .to_owned(),
+                        )),
+                        out,
+                    );
+                };
+                let (sin_s, cos_s) = start.heading_deg.to_radians().sin_cos();
+                for &(wx_abs, wy_abs) in raw_waypoints {
+                    let wx = wx_abs - start.x_m;
+                    let wy = wy_abs - start.y_m;
+                    projected.push((wx * sin_s + wy * cos_s, wx * cos_s - wy * sin_s));
+                }
+            }
+            PathWaypointFrame::Anchor => {
+                projected.extend_from_slice(raw_waypoints);
+            }
+        }
+
+        // Build candidate updated polyline and deduplicate coincident points (< 3 cm).
+        let (mut next_wps, next_idx, seed_pt) = match mode {
+            PathQueueMode::Append => {
+                let trim = cur_idx.saturating_sub(1);
+                let kept = existing_wps[trim..].to_vec();
+                let seed = *kept.last().unwrap_or(&(local_x, local_y));
+                (kept, cur_idx - trim, seed)
+            }
+            PathQueueMode::Splice => (vec![(local_x, local_y)], 1usize, (local_x, local_y)),
+            PathQueueMode::Replace | PathQueueMode::Renew => unreachable!(),
+        };
+
+        let mut prev_pt = seed_pt;
+        let mut added = 0usize;
+        for pt in projected {
+            let seg = (pt.0 - prev_pt.0).hypot(pt.1 - prev_pt.1);
+            if seg < 0.03 {
+                continue;
+            }
+            if seg > MAX_PATH_RADIUS_M {
+                return (
+                    Err((
+                        400,
+                        format!(
+                            "path segment length {seg:.2} m exceeds {MAX_PATH_RADIUS_M:.2} m cap"
+                        ),
+                    )),
+                    out,
+                );
+            }
+            next_wps.push(pt);
+            prev_pt = pt;
+            added += 1;
+        }
+        if added == 0 {
+            return (
+                Err((
+                    400,
+                    "submitted waypoints are all within 3 cm of the anchor/tail".to_owned(),
+                )),
+                out,
+            );
+        }
+
+        let rem_wps = next_wps.len().saturating_sub(next_idx);
+        if rem_wps == 0 || rem_wps > MAX_QUEUED_WAYPOINTS {
+            return (
+                Err((
+                    400,
+                    format!(
+                        "queued path requires 1..={MAX_QUEUED_WAYPOINTS} remaining waypoints (got {rem_wps})"
+                    ),
+                )),
+                out,
+            );
+        }
+        let rem_m = path_remaining_distance_m(&next_wps, next_idx, local_x, local_y);
+        if rem_m > MAX_QUEUED_REMAINING_M {
+            return (
+                Err((
+                    400,
+                    format!(
+                        "queued remaining path length {rem_m:.2} m exceeds {MAX_QUEUED_REMAINING_M:.2} m cap"
+                    ),
+                )),
+                out,
+            );
+        }
+
+        // For in-flight `splice`, reject already-arrived effective goals atomically, then evaluate
+        // the candidate polyline with the exact blend advancement, adaptive lookahead, alignment
+        // pivot decision, and nominal velocity used by the controller.
+        let post_nom = compute_path_nominal_state(
+            &next_wps,
+            next_idx,
+            local_x,
+            local_y,
+            yaw_deg,
+            cur_nudge_ticks > 0,
+        );
+        if matches!(mode, PathQueueMode::Splice) {
+            let mut eff_idx = next_idx.min(next_wps.len().saturating_sub(1));
+            advance_blended_path_index(
+                &next_wps,
+                local_x,
+                local_y,
+                cur_nudge_ticks > 0,
+                &mut eff_idx,
+            );
+            if eff_idx + 1 >= next_wps.len()
+                && let Some(&(fx, fy)) = next_wps.last()
+                && (fx - local_x).hypot(fy - local_y) <= WAYPOINT_ARRIVE_RADIUS_M + 1e-6
+            {
+                return (
+                    Err((
+                        400,
+                        "spliced final waypoint is already within 3 cm arrival radius".to_owned(),
+                    )),
+                    out,
+                );
+            }
+            let nom = &post_nom;
+            let will_align = if cur_waypoint_aligning {
+                nom.err_deg.abs() > cur_align_exit_deg
+            } else {
+                // Freshly spliced routes have not yet approached their new goal, so any rearward
+                // target outside arrival radius (> 3 cm) enters alignment pivot rather than rolling
+                // away from the goal.
+                nom.err_deg.abs() > PATH_PIVOT_ENTER_DEG
+                    && nom.look_dist_m > WAYPOINT_ARRIVE_RADIUS_M
+            };
+            if will_align {
+                let sweep_deg = alignment_pivot_sweep_deg(nom.err_deg, cur_align_exit_deg);
+                if let Err((_, msg)) =
+                    check_pivot_clearance_for(scan, &self.virtual_obstacles, sweep_deg)
+                {
+                    return (Err((409, format!("spliced path obstructed: {msg}"))), out);
+                }
+            } else {
+                let min_fwd = STOP_CLEARANCE_M + BRAKING_MARGIN_M;
+                if let Err((_, msg)) = self.check_arc_clearance(
+                    scan,
+                    scan_age_s,
+                    nom.nom_v_mps,
+                    nom.nom_omega_rps,
+                    min_fwd,
+                ) {
+                    return (Err((409, format!("spliced path obstructed: {msg}"))), out);
+                }
+                let (v_real, w_real) = realizable_arc_for_wheels(nom.nom_v_mps, nom.nom_omega_rps);
+                if v_real > 1e-4
+                    && let Err((_, msg)) =
+                        self.check_arc_clearance(scan, scan_age_s, v_real, w_real, min_fwd)
+                {
+                    return (Err((409, format!("spliced path obstructed: {msg}"))), out);
+                }
+                if cur_linear_mps > WAYPOINT_MIN_MPS
+                    && cur_linear_mps < nom.nom_v_mps - 1e-3
+                    && let Err((_, msg)) = self.check_arc_clearance(
+                        scan,
+                        scan_age_s,
+                        cur_linear_mps,
+                        nom.nom_omega_rps,
+                        min_fwd,
+                    )
+                {
+                    return (Err((409, format!("spliced path obstructed: {msg}"))), out);
+                }
+            }
+        }
+
+        // Commit updated rolling path atomically without resetting SLAM pose, velocity, or yaw PI.
+        let elapsed_ms = now_ms.saturating_sub(started_ms);
+        let pivot_speed = 0.5 * (STEP_PIVOT_MIN_MPS + STEP_PIVOT_CRUISE_MPS);
+        let turn_ms = ((post_nom.err_deg.abs().to_radians()
+            * (EFFECTIVE_PIVOT_TRACK_WIDTH_M * 0.5)
+            / pivot_speed)
+            * 1000.0)
+            .ceil() as u64;
+        let rem_cap_ms = ((rem_m / WAYPOINT_MIN_MPS) * 1000.0).ceil() as u64 + turn_ms + 2_200;
+        let new_duration_cap = elapsed_ms
+            .saturating_add(rem_cap_ms)
+            .min(MAX_ROLLING_PATH_DURATION_MS);
+        let new_lease_exp = now_ms.saturating_add(lease_eff);
+        let new_splices = cur_splices + 1;
+
+        let mut move_spec = String::new();
+        if let Mode::Step(st) = &mut self.mode {
+            st.mv = StepMove::Path {
+                waypoints: next_wps,
+            };
+            st.path_idx = next_idx;
+            st.path_splices = new_splices;
+            st.final_goal_approached = false;
+            st.duration_cap_ms = new_duration_cap;
+            st.queue_lease_expires_ms = Some(new_lease_exp);
+            move_spec = st.mv.spec_string();
+            let kind = match mode {
+                PathQueueMode::Append => "path_append",
+                PathQueueMode::Splice => "path_splice",
+                _ => "path_update",
+            };
+            st.trace_events.push(json!({
+                "us": now_ms * 1000,
+                "kind": kind,
+                "raw": format!(
+                    "added={added} rem_wp={rem_wps} rem_m={rem_m:.2} lease_ms={lease_eff} splices={new_splices}"
+                ),
+            }));
+        }
+
+        let tick_out = self.tick(now_ms);
+        let update = self.build_path_queue_update(now_ms, step_id, mode, move_spec, new_splices);
+        (Ok(update), tick_out)
+    }
+
+    fn build_path_queue_update(
+        &self,
+        now_ms: u64,
+        step_id: u64,
+        mode: PathQueueMode,
+        fallback_move_spec: String,
+        fallback_splices: usize,
+    ) -> PathQueueUpdate {
+        let st = self.status(now_ms);
+        PathQueueUpdate {
+            step_id,
+            mode,
+            move_spec: st.active_move.unwrap_or(fallback_move_spec),
+            waypoints_remaining: st.path_waypoints_remaining.unwrap_or(0),
+            waypoints_total: st.path_waypoints_total.unwrap_or(0),
+            active_segment: st.path_active_segment.unwrap_or(0),
+            remaining_m: st.path_remaining_m.unwrap_or(0.0),
+            splices: st.path_splices.unwrap_or(fallback_splices),
+            lease_remaining_ms: st.path_lease_remaining_ms,
+        }
     }
 
     /// Start or renew a leased continuous smooth velocity/arc drive.
@@ -2233,7 +3040,12 @@ impl MotionSupervisor {
                         TickPreAction::BeginSettle(StopReason::LowBattery, None)
                     } else if tel_stale {
                         TickPreAction::BeginSettle(StopReason::StaleTelemetry, None)
-                    } else if now_ms.saturating_sub(st.started_ms) >= st.mv.duration_cap_ms() {
+                    } else if st.queue_lease_expires_ms.is_some_and(|exp| now_ms >= exp) {
+                        TickPreAction::BeginSettle(
+                            StopReason::LeaseExpired,
+                            Some("path queue lease expired".to_owned()),
+                        )
+                    } else if now_ms.saturating_sub(st.started_ms) >= st.duration_cap_ms {
                         TickPreAction::BeginSettle(StopReason::DurationLimit, None)
                     } else if matches!(st.mv, StepMove::Forward { .. }) {
                         if let Some((reason, msg)) = self.check_lidar_for_arc_detail(
@@ -2271,6 +3083,21 @@ impl MotionSupervisor {
                                 active_trace: decision.active_trace,
                             },
                             Err((reason, msg)) => TickPreAction::BeginSettle(reason, Some(msg)),
+                        }
+                    } else if matches!(st.mv, StepMove::Waypoint { .. } | StepMove::Path { .. })
+                        && st.waypoint_aligning
+                    {
+                        let sweep_deg = curved_step_align_err_deg(st)
+                            .map_or(0.0, |err| alignment_pivot_sweep_deg(err, st.align_exit_deg));
+                        if let Err((reason, msg)) = check_final_pivot_cmd_clearance(
+                            self.last_lidar.as_ref(),
+                            &self.virtual_obstacles,
+                            now_ms,
+                            sweep_deg,
+                        ) {
+                            TickPreAction::BeginSettle(reason, Some(msg))
+                        } else {
+                            TickPreAction::Continue
                         }
                     } else {
                         TickPreAction::Continue
@@ -2444,12 +3271,24 @@ impl MotionSupervisor {
                         (now_ms.saturating_sub(prev) as f64 / 1000.0).clamp(0.01, 0.15)
                     });
                 let (mut left, mut right) = compute_step_speeds(st, dt_s);
+                let is_curved = matches!(st.mv, StepMove::Waypoint { .. } | StepMove::Path { .. });
                 let needs_final_check = match &st.mv {
                     StepMove::Forward { .. } => true,
                     StepMove::Waypoint { .. } | StepMove::Path { .. } => !st.waypoint_aligning,
                     StepMove::Pivot { .. } => false,
                 };
-                if needs_final_check {
+                if is_curved && st.waypoint_aligning {
+                    let sweep_deg = curved_step_align_err_deg(st)
+                        .map_or(0.0, |err| alignment_pivot_sweep_deg(err, st.align_exit_deg));
+                    if let Err((reason, msg)) = check_final_pivot_cmd_clearance(
+                        self.last_lidar.as_ref(),
+                        &self.virtual_obstacles,
+                        now_ms,
+                        sweep_deg,
+                    ) {
+                        post_veto = PostCmdVeto::BeginSettle(reason, msg);
+                    }
+                } else if needs_final_check {
                     let check_v = st.cur_linear_mps.max(0.0);
                     let check_w = if matches!(st.mv, StepMove::Forward { .. }) {
                         0.0
@@ -2824,6 +3663,7 @@ impl MotionSupervisor {
             gyro_deg: (st.integrated_yaw_deg * 100.0).round() / 100.0,
             slam_corrections: st.slam_corrections,
             nudge_ticks: st.nudge_ticks,
+            path_splices: st.path_splices,
             veto_detail: st.veto_detail.clone(),
             replaced_by_step_id: None,
             replaced_by_move: None,
@@ -2836,6 +3676,7 @@ impl MotionSupervisor {
             "stop_reason": reason.as_str(),
             "slam_corrections": completed.slam_corrections,
             "nudge_ticks": completed.nudge_ticks,
+            "path_splices": completed.path_splices,
             "veto_detail": completed.veto_detail,
             "settled_at_rest": settled_at_rest,
             "paused_service": "none",
@@ -2973,6 +3814,24 @@ fn wrap_deg(mut deg: f64) -> f64 {
     deg
 }
 
+fn path_remaining_distance_m(
+    waypoints: &[(f64, f64)],
+    path_idx: usize,
+    local_x_m: f64,
+    local_y_m: f64,
+) -> f64 {
+    if path_idx >= waypoints.len() {
+        return 0.0;
+    }
+    let mut prev = (local_x_m, local_y_m);
+    let mut total = 0.0;
+    for &wp in &waypoints[path_idx..] {
+        total += (wp.0 - prev.0).hypot(wp.1 - prev.1);
+        prev = wp;
+    }
+    total
+}
+
 fn advance_blended_path_index(
     waypoints: &[(f64, f64)],
     local_x_m: f64,
@@ -3057,12 +3916,14 @@ fn path_lookahead_point(
     lookahead_m: f64,
 ) -> (f64, f64) {
     let mut idx = path_idx.min(waypoints.len() - 1);
-    let mut cur = waypoints[idx];
+    let active_wp = waypoints[idx];
+    let mut cur = active_wp;
     let rem_cur = (cur.0 - local_x_m).hypot(cur.1 - local_y_m);
     if rem_cur >= lookahead_m || idx + 1 >= waypoints.len() {
         return cur;
     }
     let mut extra = lookahead_m - rem_cur;
+    let mut candidate = cur;
     while idx + 1 < waypoints.len() {
         let next = waypoints[idx + 1];
         let seg_x = next.0 - cur.0;
@@ -3070,13 +3931,22 @@ fn path_lookahead_point(
         let seg_len = seg_x.hypot(seg_y).max(1e-4);
         if extra <= seg_len {
             let t = (extra / seg_len).clamp(0.0, 1.0);
-            return (cur.0 + t * seg_x, cur.1 + t * seg_y);
+            candidate = (cur.0 + t * seg_x, cur.1 + t * seg_y);
+            break;
         }
         extra -= seg_len;
         cur = next;
+        candidate = cur;
         idx += 1;
     }
-    cur
+    // If a non-final reversing polyline folds its lookahead back within arrival radius of the
+    // rover, fall back to the active unvisited waypoint so alignment pivots and clearance checks
+    // engage immediately instead of emitting forward commands.
+    if (candidate.0 - local_x_m).hypot(candidate.1 - local_y_m) <= WAYPOINT_ARRIVE_RADIUS_M {
+        active_wp
+    } else {
+        candidate
+    }
 }
 
 fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
@@ -3126,12 +3996,17 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
             let err_deg = wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
 
             // Hysteresis between in-place alignment (for targets behind Mouse) and rolling arc.
+            let min_align_dist = if st.final_goal_approached {
+                WAYPOINT_PASS_RADIUS_M
+            } else {
+                WAYPOINT_ARRIVE_RADIUS_M
+            };
             if st.waypoint_aligning {
                 if err_deg.abs() <= st.align_exit_deg {
                     st.waypoint_aligning = false;
                     st.align_exit_deg = WAYPOINT_PIVOT_EXIT_DEG;
                 }
-            } else if err_deg.abs() > WAYPOINT_PIVOT_ENTER_DEG && rem_m > WAYPOINT_PASS_RADIUS_M {
+            } else if err_deg.abs() > WAYPOINT_PIVOT_ENTER_DEG && rem_m > min_align_dist {
                 st.waypoint_aligning = true;
             }
 
@@ -3203,12 +4078,17 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
             let look_dist = gx.hypot(gy);
             let err_deg = wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
 
+            let min_align_dist = if st.final_goal_approached {
+                WAYPOINT_PASS_RADIUS_M
+            } else {
+                WAYPOINT_ARRIVE_RADIUS_M
+            };
             if st.waypoint_aligning {
                 if err_deg.abs() <= st.align_exit_deg {
                     st.waypoint_aligning = false;
                     st.align_exit_deg = WAYPOINT_PIVOT_EXIT_DEG;
                 }
-            } else if err_deg.abs() > PATH_PIVOT_ENTER_DEG && look_dist > WAYPOINT_PASS_RADIUS_M {
+            } else if err_deg.abs() > PATH_PIVOT_ENTER_DEG && look_dist > min_align_dist {
                 st.waypoint_aligning = true;
             }
 
@@ -3278,6 +4158,70 @@ fn compute_step_speeds(st: &mut ActiveStep, dt_s: f64) -> (f64, f64) {
     (round_5mmps(left), round_5mmps(right))
 }
 
+struct PathNominalState {
+    err_deg: f64,
+    look_dist_m: f64,
+    nom_v_mps: f64,
+    nom_omega_rps: f64,
+}
+
+/// Shared pure evaluation of blended polyline progress, adaptive lookahead, heading error,
+/// and nominal pure-pursuit velocity `(v, omega)` used by both live execution and splice admission.
+fn compute_path_nominal_state(
+    waypoints: &[(f64, f64)],
+    path_idx: usize,
+    local_x_m: f64,
+    local_y_m: f64,
+    yaw_deg: f64,
+    allow_nudge_bypass: bool,
+) -> PathNominalState {
+    let mut idx = path_idx.min(waypoints.len().saturating_sub(1));
+    advance_blended_path_index(
+        waypoints,
+        local_x_m,
+        local_y_m,
+        allow_nudge_bypass,
+        &mut idx,
+    );
+    let final_leg = idx + 1 >= waypoints.len();
+    let kappa_preview = path_upcoming_curvature(waypoints, idx, local_x_m, local_y_m);
+    let lookahead_m = (PATH_LOOKAHEAD_MAX_M / (1.0 + 0.09 * kappa_preview))
+        .clamp(PATH_LOOKAHEAD_MIN_M, PATH_LOOKAHEAD_MAX_M);
+    let (tx, ty) = path_lookahead_point(waypoints, idx, local_x_m, local_y_m, lookahead_m);
+    let gx = tx - local_x_m;
+    let gy = ty - local_y_m;
+    let look_dist_m = gx.hypot(gy);
+    let err_deg = wrap_deg(gy.atan2(gx).to_degrees() - yaw_deg);
+    let lookahead = look_dist_m.max(0.11);
+    let curvature = 2.0 * err_deg.to_radians().sin() / lookahead;
+    let kappa_eff = curvature.abs().max(kappa_preview);
+    let curve_v = if kappa_eff > 0.25 {
+        (PATH_CURVE_OMEGA_BUDGET_RPS / kappa_eff).clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS)
+    } else {
+        WAYPOINT_CRUISE_MPS
+    };
+    let excess_err_rad = (err_deg.abs() - 25.0).max(0.0).to_radians();
+    let align = excess_err_rad.cos().clamp(0.45, 1.0);
+    let v = if final_leg {
+        let &(fx, fy) = waypoints.last().unwrap();
+        let rem_final = (fx - local_x_m).hypot(fy - local_y_m);
+        let decel = (rem_final / WAYPOINT_DECEL_DIST_M).clamp(0.0, 1.0);
+        let goal_cap = WAYPOINT_MIN_MPS + (WAYPOINT_CRUISE_MPS - WAYPOINT_MIN_MPS) * decel;
+        curve_v.min(goal_cap) * align
+    } else {
+        curve_v * align
+    };
+    let nom_v_mps = v.clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS);
+    let nom_omega_rps =
+        (nom_v_mps * curvature).clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
+    PathNominalState {
+        err_deg,
+        look_dist_m,
+        nom_v_mps,
+        nom_omega_rps,
+    }
+}
+
 /// Heading error (`deg`) toward the active target/lookahead point for `Waypoint`/`Path` steps.
 fn curved_step_align_err_deg(st: &ActiveStep) -> Option<f64> {
     match &st.mv {
@@ -3286,24 +4230,17 @@ fn curved_step_align_err_deg(st: &ActiveStep) -> Option<f64> {
             let gy = dy_m - st.local_y_m;
             Some(wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg))
         }
-        StepMove::Path { waypoints } => {
-            let mut idx = st.path_idx;
-            advance_blended_path_index(
+        StepMove::Path { waypoints } => Some(
+            compute_path_nominal_state(
                 waypoints,
+                st.path_idx,
                 st.local_x_m,
                 st.local_y_m,
+                st.integrated_yaw_deg,
                 st.nudge_ticks > 0,
-                &mut idx,
-            );
-            let kappa_preview = path_upcoming_curvature(waypoints, idx, st.local_x_m, st.local_y_m);
-            let lookahead_m = (PATH_LOOKAHEAD_MAX_M / (1.0 + 0.09 * kappa_preview))
-                .clamp(PATH_LOOKAHEAD_MIN_M, PATH_LOOKAHEAD_MAX_M);
-            let (tx, ty) =
-                path_lookahead_point(waypoints, idx, st.local_x_m, st.local_y_m, lookahead_m);
-            let gx = tx - st.local_x_m;
-            let gy = ty - st.local_y_m;
-            Some(wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg))
-        }
+            )
+            .err_deg,
+        ),
         _ => None,
     }
 }
@@ -3327,47 +4264,15 @@ fn nominal_curved_targets(st: &ActiveStep) -> (f64, f64) {
             (v, omega)
         }
         StepMove::Path { waypoints } => {
-            let mut idx = st.path_idx;
-            advance_blended_path_index(
+            let nom = compute_path_nominal_state(
                 waypoints,
+                st.path_idx,
                 st.local_x_m,
                 st.local_y_m,
+                st.integrated_yaw_deg,
                 st.nudge_ticks > 0,
-                &mut idx,
             );
-            let final_leg = idx + 1 >= waypoints.len();
-            let kappa_preview = path_upcoming_curvature(waypoints, idx, st.local_x_m, st.local_y_m);
-            let lookahead_m = (PATH_LOOKAHEAD_MAX_M / (1.0 + 0.09 * kappa_preview))
-                .clamp(PATH_LOOKAHEAD_MIN_M, PATH_LOOKAHEAD_MAX_M);
-            let (tx, ty) =
-                path_lookahead_point(waypoints, idx, st.local_x_m, st.local_y_m, lookahead_m);
-            let gx = tx - st.local_x_m;
-            let gy = ty - st.local_y_m;
-            let look_dist = gx.hypot(gy);
-            let err_deg = wrap_deg(gy.atan2(gx).to_degrees() - st.integrated_yaw_deg);
-            let lookahead = look_dist.max(0.11);
-            let curvature = 2.0 * err_deg.to_radians().sin() / lookahead;
-            let kappa_eff = curvature.abs().max(kappa_preview);
-            let curve_v = if kappa_eff > 0.25 {
-                (PATH_CURVE_OMEGA_BUDGET_RPS / kappa_eff)
-                    .clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS)
-            } else {
-                WAYPOINT_CRUISE_MPS
-            };
-            let excess_err_rad = (err_deg.abs() - 25.0).max(0.0).to_radians();
-            let align = excess_err_rad.cos().clamp(0.45, 1.0);
-            let v = if final_leg {
-                let &(fx, fy) = waypoints.last().unwrap();
-                let rem_final = (fx - st.local_x_m).hypot(fy - st.local_y_m);
-                let decel = (rem_final / WAYPOINT_DECEL_DIST_M).clamp(0.0, 1.0);
-                let goal_cap = WAYPOINT_MIN_MPS + (WAYPOINT_CRUISE_MPS - WAYPOINT_MIN_MPS) * decel;
-                curve_v.min(goal_cap) * align
-            } else {
-                curve_v * align
-            };
-            let v = v.clamp(WAYPOINT_MIN_MPS, WAYPOINT_CRUISE_MPS);
-            let omega = (v * curvature).clamp(-WAYPOINT_MAX_OMEGA_RPS, WAYPOINT_MAX_OMEGA_RPS);
-            (v, omega)
+            (nom.nom_v_mps, nom.nom_omega_rps)
         }
         _ => (st.cur_linear_mps, st.cur_omega_rps),
     }
@@ -4955,5 +5860,801 @@ mod tests {
         );
         assert_eq!(sup.cmd_left_mps, 0.0);
         assert_eq!(sup.cmd_right_mps, 0.0);
+    }
+
+    #[test]
+    fn rolling_path_append_and_splice_transition_smoothly_without_stopping_or_slam_jump() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1800);
+        let start_world = WorldPoseSample {
+            x_m: 1.0,
+            y_m: -0.5,
+            heading_deg: 25.0,
+            map_revision: 10,
+        };
+        sup.set_world_pose(Some(start_world));
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        // Start a curving half-orbit arc with an active 4 s rolling lease.
+        let initial_wps = vec![(0.20, 0.06), (0.36, 0.22), (0.42, 0.44)];
+        let (step_id, _) = sup
+            .start_step_with_lease(110, StepMove::path(initial_wps).unwrap(), Some(4_000))
+            .unwrap();
+        assert_eq!(step_id, 1);
+
+        let (sin_s, cos_s) = start_world.heading_deg.to_radians().sin_cos();
+        let local_to_world = |lx: f64, ly: f64| -> (f64, f64) {
+            (
+                start_world.x_m + lx * sin_s + ly * cos_s,
+                start_world.y_m + lx * cos_s - ly * sin_s,
+            )
+        };
+
+        let (mut rx, mut ry, mut yaw_deg) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut el, mut er) = (0.0_f64, 0.0_f64);
+        let mut appended = false;
+        let mut spliced = false;
+        let mut min_v_after_launch = f64::INFINITY;
+        let mut slam_rev = start_world.map_revision;
+        let mut finished = None;
+        let mut splice_goal_local = (0.0_f64, 0.0_f64);
+
+        for tick_i in 1..=360_u64 {
+            let t = 110 + tick_i * 50;
+            let (l, r) = (sup.cmd_left_mps, sup.cmd_right_mps);
+            let v = 0.5 * (l + r);
+            if tick_i >= 8 && finished.is_none() {
+                // Only inspect cruise/boundary velocity prior to the final arrival taper.
+                let st_now = sup.status(t);
+                if st_now.path_remaining_m.unwrap_or(0.0) > 0.18 {
+                    min_v_after_launch = min_v_after_launch.min(v);
+                }
+            }
+            // Simulate mild 12% carpet yaw scrub corrected continuously by 5 Hz SLAM updates.
+            let omega_rps = 0.88 * (l - r) / EFFECTIVE_ARC_TRACK_WIDTH_M;
+            let mid_yaw = (yaw_deg + 0.5 * omega_rps.to_degrees() * 0.05).to_radians();
+            rx += v * 0.05 * mid_yaw.cos();
+            ry += v * 0.05 * mid_yaw.sin();
+            yaw_deg += omega_rps.to_degrees() * 0.05;
+            el += (l * 0.05 * 100.0) / CM_PER_TICK;
+            er += (r * 0.05 * 100.0) / CM_PER_TICK;
+
+            if tick_i % 2 == 0 {
+                let _ = sup.observe_lidar(t, &clear);
+            }
+            if tick_i % 4 == 0 {
+                slam_rev += 1;
+                let (wx, wy) = local_to_world(rx, ry);
+                sup.set_world_pose(Some(WorldPoseSample {
+                    x_m: wx,
+                    y_m: wy,
+                    heading_deg: start_world.heading_deg + yaw_deg,
+                    map_revision: slam_rev,
+                }));
+            }
+            let gz_raw = (omega_rps.to_degrees() * GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+            let out_tel = sup.observe_telemetry(tel(
+                t,
+                11.80,
+                l,
+                r,
+                el.round() as i64,
+                er.round() as i64,
+                gz_raw,
+            ));
+            let out_tick = sup.tick(t);
+            if let Some(done) = out_tel.completed_step.or(out_tick.completed_step) {
+                finished = Some(done);
+                break;
+            }
+
+            // Mid-orbit: append a smooth tangent exit + corner in tail frame without stopping.
+            if !appended && tick_i == 30 {
+                let (res, _) = sup.modify_active_path(
+                    t,
+                    PathQueueMode::Append,
+                    PathWaypointFrame::Tail,
+                    &[(0.26, 0.0), (0.48, -0.18)],
+                    Some(4_000),
+                    Some(step_id),
+                );
+                let upd = res.expect("append tangent exit onto active orbit");
+                assert_eq!(upd.splices, 1);
+                assert!(upd.waypoints_remaining >= 3);
+                appended = true;
+            }
+
+            // During the exit leg: splice a world-frame corner turn seamlessly via SLAM anchor!
+            if appended && !spliced && tick_i == 75 {
+                let (s_y, c_y) = yaw_deg.to_radians().sin_cos();
+                let wp1_local = (rx + 0.24 * c_y - 0.06 * s_y, ry + 0.24 * s_y + 0.06 * c_y);
+                let wp2_local = (rx + 0.44 * c_y + 0.16 * s_y, ry + 0.44 * s_y - 0.16 * c_y);
+                splice_goal_local = wp2_local;
+                let w1 = local_to_world(wp1_local.0, wp1_local.1);
+                let w2 = local_to_world(wp2_local.0, wp2_local.1);
+                let (res, _) = sup.modify_active_path(
+                    t,
+                    PathQueueMode::Splice,
+                    PathWaypointFrame::World,
+                    &[w1, w2],
+                    Some(5_000),
+                    Some(step_id),
+                );
+                let upd = res.expect("world-frame splice mid-motion");
+                assert_eq!(upd.splices, 2);
+                assert_eq!(upd.waypoints_remaining, 2);
+                spliced = true;
+            }
+        }
+
+        assert!(appended && spliced, "both append and splice must run");
+        let done = finished.expect("chained orbit + append + world splice should complete");
+        assert_eq!(done.stop_reason, StopReason::TargetReached);
+        assert!(done.settled_at_rest);
+        assert_eq!(done.path_splices, 2);
+        assert!(
+            done.slam_corrections >= 5,
+            "SLAM updates must stay continuous across spliced segments, got {}",
+            done.slam_corrections
+        );
+        assert!(
+            min_v_after_launch > 0.06,
+            "rover must glide continuously across append/splice boundaries without stopping (min_v={min_v_after_launch:.3} m/s)"
+        );
+        let final_err = (rx - splice_goal_local.0).hypot(ry - splice_goal_local.1);
+        assert!(
+            final_err <= 0.07,
+            "rover missed spliced world goal by {final_err:.3} m"
+        );
+    }
+
+    #[test]
+    fn rolling_path_lease_expiry_and_obstructed_splice_fail_safe() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1800);
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        let _ = sup
+            .start_step_with_lease(
+                110,
+                StepMove::path(vec![(0.40, 0.0), (0.80, 0.0)]).unwrap(),
+                Some(1_000),
+            )
+            .unwrap();
+
+        // Obstructed splice directly into a virtual obstacle must be rejected with 409 without
+        // disturbing the active path.
+        let _ = sup.observe_lidar(250, &clear);
+        let _ = sup.observe_telemetry(tel(250, 11.80, 0.12, 0.12, 40, 40, 0));
+        sup.set_virtual_obstacles(vec![(0.20, 0.14), (0.22, 0.16), (0.18, 0.16)]);
+        let (bad_splice, _) = sup.modify_active_path(
+            300,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(0.18, 0.22), (0.35, 0.35)],
+            Some(1_000),
+            None,
+        );
+        assert_eq!(
+            bad_splice.unwrap_err().0,
+            409,
+            "obstructed splice must fail with 409"
+        );
+        // Prepending a short waypoint inside the 5.5 cm blend radius must NOT bypass validation!
+        for lead in [(0.04, 0.0), (-0.04, 0.0)] {
+            let (bypass_splice, _) = sup.modify_active_path(
+                305,
+                PathQueueMode::Splice,
+                PathWaypointFrame::Rover,
+                &[lead, (0.18, 0.22), (0.35, 0.35)],
+                Some(1_000),
+                None,
+            );
+            assert_eq!(
+                bypass_splice.unwrap_err().0,
+                409,
+                "short leading waypoint {lead:?} must not bypass obstructed splice clearance"
+            );
+        }
+        sup.set_virtual_obstacles(Vec::new());
+
+        // Renew the lease at t=800 ms for +1000 ms (to t=1800 ms) with healthy sensors.
+        let _ = sup.observe_lidar(750, &clear);
+        let _ = sup.observe_telemetry(tel(750, 11.80, 0.12, 0.12, 100, 100, 0));
+        let (renewed_res, _) = sup.modify_active_path(
+            800,
+            PathQueueMode::Renew,
+            PathWaypointFrame::Rover,
+            &[],
+            Some(1_000),
+            None,
+        );
+        let renewed = renewed_res.expect("lease renewal with healthy sensors should succeed");
+        assert_eq!(renewed.lease_remaining_ms, Some(1_000));
+
+        // At t=1200 ms (past original 1110 ms lease, before renewed 1800 ms expiry), still driving!
+        let _ = sup.observe_lidar(1150, &clear);
+        let _ = sup.observe_telemetry(tel(1150, 11.80, 0.12, 0.12, 180, 180, 0));
+        let _ = sup.tick(1200);
+        assert_eq!(sup.status(1200).mode, "step");
+
+        // Advance past t=1800 ms without further renewal -> lease expires and halts cleanly!
+        let _ = sup.observe_lidar(1750, &clear);
+        let _ = sup.observe_telemetry(tel(1750, 11.80, 0.12, 0.12, 260, 260, 0));
+        let exp_out = sup.tick(1850);
+        assert!(
+            exp_out.uart_lines.iter().any(|l| l == ESP32_ZERO_CMD),
+            "expired rolling path lease must emit ESP32_ZERO_CMD"
+        );
+        assert_eq!(
+            sup.status(1850).last_stop_reason,
+            Some(StopReason::LeaseExpired)
+        );
+
+        // Settle at rest (5 quiet telemetry packets), then confirm append while idle is rejected.
+        let mut finished = None;
+        for i in 1..=7_u64 {
+            let t = 1850 + i * 50;
+            let _ = sup.observe_lidar(t, &clear);
+            let out = sup.observe_telemetry(tel(t, 11.80, 0.0, 0.0, 260, 260, 0));
+            if let Some(done) = out.completed_step {
+                finished = Some(done);
+                break;
+            }
+        }
+        let done = finished.expect("expired path must settle cleanly to rest");
+        assert_eq!(done.stop_reason, StopReason::LeaseExpired);
+        assert!(done.settled_at_rest);
+
+        let _ = sup.observe_lidar(2280, &clear);
+        let _ = sup.observe_telemetry(tel(2280, 11.80, 0.0, 0.0, 260, 260, 0));
+        let (late_append, _) = sup.modify_active_path(
+            2300,
+            PathQueueMode::Append,
+            PathWaypointFrame::Tail,
+            &[(0.20, 0.0)],
+            Some(1_000),
+            None,
+        );
+        assert_eq!(
+            late_append.unwrap_err().0,
+            409,
+            "append after lease-expired stop must return 409 rather than restarting motion"
+        );
+
+        // Missing forward LiDAR coverage must also reject renew/append/splice with 409.
+        let _ = sup
+            .start_step_with_lease(
+                2320,
+                StepMove::path(vec![(0.40, 0.0), (0.80, 0.0)]).unwrap(),
+                Some(2_000),
+            )
+            .unwrap();
+        let _ = sup.observe_telemetry(tel(2350, 11.80, 0.10, 0.10, 280, 280, 0));
+        let _ = sup.observe_lidar(2350, &[]);
+        let (blind_renew, _) = sup.modify_active_path(
+            2360,
+            PathQueueMode::Renew,
+            PathWaypointFrame::Rover,
+            &[],
+            Some(1_000),
+            None,
+        );
+        assert_eq!(
+            blind_renew.unwrap_err().0,
+            409,
+            "missing forward LiDAR coverage must refuse lease renewal with 409"
+        );
+    }
+
+    #[test]
+    fn expired_lease_or_duration_cannot_be_revived_by_late_mutation() {
+        let clear = synth_ld19_rev(1800);
+        for (mode, pts) in [
+            (PathQueueMode::Renew, vec![]),
+            (PathQueueMode::Append, vec![(0.25, 0.0)]),
+            (PathQueueMode::Splice, vec![(0.30, 0.0)]),
+        ] {
+            // Test exact expiry boundary (dt == 0 ms) and 1 ms past expiry (dt == 1 ms).
+            for past_ms in [0_u64, 1_u64] {
+                let mut sup = MotionSupervisor::new(true);
+                let _ = sup.observe_lidar(100, &clear);
+                let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+                let _ = sup
+                    .start_step_with_lease(
+                        110,
+                        StepMove::explicit_path(vec![(0.40, 0.0)]).unwrap(),
+                        Some(500),
+                    )
+                    .unwrap();
+                // Lease expires at 110 + 500 = 610 ms. Keep sensors fresh up to t_late without
+                // calling tick() at 610 ms first.
+                let t_late = 610 + past_ms;
+                let _ = sup.observe_lidar(t_late - 20, &clear);
+                let _ = sup.observe_telemetry(tel(t_late - 20, 11.80, 0.14, 0.14, 100, 100, 0));
+                let (res, out) = sup.modify_active_path(
+                    t_late,
+                    mode,
+                    PathWaypointFrame::Rover,
+                    &pts,
+                    Some(2_000),
+                    None,
+                );
+                assert_eq!(
+                    res.unwrap_err().0,
+                    409,
+                    "{mode:?} at +{past_ms}ms past lease expiry must fail with 409"
+                );
+                assert!(
+                    out.uart_lines.iter().any(|l| l == ESP32_ZERO_CMD),
+                    "{mode:?} at +{past_ms}ms past lease expiry must emit ESP32_ZERO_CMD"
+                );
+                assert_eq!(sup.cmd_left_mps, 0.0);
+                assert_eq!(sup.cmd_right_mps, 0.0);
+                assert_eq!(
+                    sup.status(t_late).last_stop_reason,
+                    Some(StopReason::LeaseExpired)
+                );
+            }
+        }
+
+        // Also verify original duration limit cannot be revived by append/splice/renew at +0/+1 ms.
+        for (mode, pts) in [
+            (PathQueueMode::Append, vec![(0.25, 0.0)]),
+            (PathQueueMode::Splice, vec![(0.30, 0.0)]),
+            (PathQueueMode::Renew, vec![]),
+        ] {
+            let mut sup = MotionSupervisor::new(true);
+            let _ = sup.observe_lidar(100, &clear);
+            let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+            let mv = StepMove::explicit_path(vec![(0.20, 0.0)]).unwrap();
+            let cap_ms = mv.duration_cap_ms();
+            let _ = sup.start_step_with_lease(110, mv, Some(10_000)).unwrap();
+            let t_late = 110 + cap_ms + 1;
+            let _ = sup.observe_lidar(t_late - 20, &clear);
+            let _ = sup.observe_telemetry(tel(t_late - 20, 11.80, 0.14, 0.14, 50, 50, 0));
+            let (res, out) = sup.modify_active_path(
+                t_late,
+                mode,
+                PathWaypointFrame::Rover,
+                &pts,
+                Some(5_000),
+                None,
+            );
+            assert_eq!(
+                res.unwrap_err().0,
+                409,
+                "{mode:?} past original duration_cap_ms must fail with 409"
+            );
+            assert!(out.uart_lines.iter().any(|l| l == ESP32_ZERO_CMD));
+            assert_eq!(
+                sup.status(t_late).last_stop_reason,
+                Some(StopReason::DurationLimit)
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_single_waypoint_path_retains_lease_and_rejects_non_path_lease() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1800);
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        // Non-Path steps with a lease must fail closed with 400.
+        let non_path =
+            sup.start_step_with_lease(110, StepMove::waypoint(0.40, 0.0).unwrap(), Some(500));
+        assert_eq!(non_path.unwrap_err().0, 400);
+
+        // Explicit single-waypoint Path retains StepMove::Path, enforces 500 ms lease, and supports renew.
+        let (sid, _) = sup
+            .start_step_with_lease(
+                110,
+                StepMove::explicit_path(vec![(0.40, 0.0)]).unwrap(),
+                Some(500),
+            )
+            .unwrap();
+        let st = sup.status(110);
+        assert!(
+            st.active_move
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("path:1("),
+            "expected Path move spec, got {:?}",
+            st.active_move
+        );
+        assert_eq!(st.path_lease_remaining_ms, Some(500));
+
+        // Wrong expected_step_id returns 409 without disturbing active step.
+        let _ = sup.observe_lidar(300, &clear);
+        let _ = sup.observe_telemetry(tel(300, 11.80, 0.12, 0.12, 40, 40, 0));
+        let (wrong_id, _) = sup.modify_active_path(
+            310,
+            PathQueueMode::Renew,
+            PathWaypointFrame::Rover,
+            &[],
+            Some(500),
+            Some(sid + 99),
+        );
+        assert_eq!(wrong_id.unwrap_err().0, 409);
+
+        // Matching expected_step_id renews cleanly, then letting 500 ms lapse stops the rover.
+        let (ok_renew, _) = sup.modify_active_path(
+            320,
+            PathQueueMode::Renew,
+            PathWaypointFrame::Rover,
+            &[],
+            Some(500),
+            Some(sid),
+        );
+        assert_eq!(ok_renew.unwrap().lease_remaining_ms, Some(500));
+
+        let _ = sup.observe_lidar(810, &clear);
+        let _ = sup.observe_telemetry(tel(810, 11.80, 0.12, 0.12, 120, 120, 0));
+        let exp_out = sup.tick(830);
+        assert!(exp_out.uart_lines.iter().any(|l| l == ESP32_ZERO_CMD));
+        assert_eq!(
+            sup.status(830).last_stop_reason,
+            Some(StopReason::LeaseExpired)
+        );
+    }
+
+    #[test]
+    fn rearward_splice_vetoes_when_pivot_corners_sweep_into_nearby_obstacle() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1800);
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        let _ = sup
+            .start_step_with_lease(
+                110,
+                StepMove::explicit_path(vec![(0.40, 0.0), (0.80, 0.0)]).unwrap(),
+                Some(2_000),
+            )
+            .unwrap();
+        let _ = sup.observe_lidar(200, &clear);
+        let _ = sup.observe_telemetry(tel(200, 11.80, 0.14, 0.14, 30, 30, 0));
+
+        // 4 cm radius low-obstacle centered 18.2 cm to Mouse's right (perimeter at 14.2 cm right).
+        // Rotating in place sweeps the chassis corner (16.3 cm diagonal) straight through it!
+        let mut right_box = vec![(0.182_f32, 0.0_f32)];
+        for i in 0..8 {
+            let ang = (i as f64 / 8.0) * std::f64::consts::TAU;
+            right_box.push(((0.182 + 0.04 * ang.cos()) as f32, (0.04 * ang.sin()) as f32));
+        }
+        sup.set_virtual_obstacles(right_box.clone());
+
+        let (rear_splice, _) = sup.modify_active_path(
+            220,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(-0.40, 0.0)],
+            Some(2_000),
+            None,
+        );
+        assert_eq!(
+            rear_splice.unwrap_err().0,
+            409,
+            "rearward splice whose alignment pivot sweeps through side obstacle must return 409"
+        );
+
+        // Also confirm an already-clear rearward splice that later discovers a side obstacle during
+        // alignment immediately vetoes and emits zero-stop instead of commanding opposing wheels!
+        sup.set_virtual_obstacles(Vec::new());
+        let (ok_rear, _) = sup.modify_active_path(
+            230,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(-0.40, 0.0)],
+            Some(2_000),
+            None,
+        );
+        assert!(ok_rear.is_ok(), "clear open-floor rearward splice succeeds");
+
+        sup.set_virtual_obstacles(right_box);
+        let _ = sup.observe_lidar(280, &clear);
+        let _ = sup.observe_telemetry(tel(280, 11.80, 0.0, 0.0, 30, 30, 0));
+        let stop_out = sup.tick(290);
+        assert!(
+            stop_out.uart_lines.iter().any(|l| l == ESP32_ZERO_CMD)
+                || sup.status(290).last_stop_reason == Some(StopReason::ObstacleVeto),
+            "side obstacle appearing during alignment pivot must veto immediately"
+        );
+        assert_eq!(sup.cmd_left_mps, 0.0);
+        assert_eq!(sup.cmd_right_mps, 0.0);
+    }
+
+    #[test]
+    fn single_segment_tail_append_uses_original_segment_tangent() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1800);
+        let start_world = WorldPoseSample {
+            x_m: 0.0,
+            y_m: 0.0,
+            heading_deg: 0.0,
+            map_revision: 1,
+        };
+        sup.set_world_pose(Some(start_world));
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        // Start a single-waypoint path straight ahead to (0.80, 0.0).
+        let _ = sup
+            .start_step_with_lease(
+                110,
+                StepMove::explicit_path(vec![(0.80, 0.0)]).unwrap(),
+                Some(4_000),
+            )
+            .unwrap();
+
+        // Inject a SLAM lateral offset to local (0.20, +0.10): world (x=+0.10, y=+0.20) at heading 0.
+        sup.set_world_pose(Some(WorldPoseSample {
+            x_m: 0.10,
+            y_m: 0.20,
+            heading_deg: 0.0,
+            map_revision: 2,
+        }));
+        let _ = sup.observe_lidar(160, &clear);
+        let _ = sup.observe_telemetry(tel(160, 11.80, 0.14, 0.14, 20, 20, 0));
+
+        // Append (0.60, 0.0) in Tail frame -> must extend along original +X tangent to (1.40, 0.00)!
+        let (res, _) = sup.modify_active_path(
+            180,
+            PathQueueMode::Append,
+            PathWaypointFrame::Tail,
+            &[(0.60, 0.0)],
+            Some(4_000),
+            None,
+        );
+        let upd = res.expect("tail append on single-segment path");
+        assert!(
+            upd.move_spec.contains("+1.40,+0.00"),
+            "single-segment tail append should extend to (+1.40,+0.00), got {}",
+            upd.move_spec
+        );
+    }
+
+    #[test]
+    fn short_rearward_splice_pivots_toward_goal_and_queue_update_matches_post_tick_status() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1800);
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+
+        let (sid, _) = sup
+            .start_step_with_lease(
+                110,
+                StepMove::explicit_path(vec![(0.40, 0.0), (0.80, 0.0)]).unwrap(),
+                Some(4_000),
+            )
+            .unwrap();
+        let _ = sup.observe_lidar(160, &clear);
+        let _ = sup.observe_telemetry(tel(160, 11.80, 0.14, 0.14, 25, 25, 0));
+
+        // N5: Splice with a short leading waypoint (-0.04, 0.0) that tick() immediately blends past
+        // onto (0.40, 0.0). `PathQueueUpdate` must match post-tick `status(now_ms)` exactly!
+        let (res_blend, _) = sup.modify_active_path(
+            180,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(-0.04, 0.0), (0.40, 0.0)],
+            Some(4_000),
+            Some(sid),
+        );
+        let upd_blend = res_blend.expect("blend splice succeeds");
+        let st_blend = sup.status(180);
+        assert_eq!(
+            Some(upd_blend.active_segment),
+            st_blend.path_active_segment,
+            "queue.active_segment must match post-tick status"
+        );
+        assert_eq!(
+            Some(upd_blend.waypoints_remaining),
+            st_blend.path_waypoints_remaining,
+            "queue.waypoints_remaining must match post-tick status"
+        );
+        assert_eq!(
+            Some(upd_blend.remaining_m),
+            st_blend.path_remaining_m,
+            "queue.remaining_m must match post-tick status"
+        );
+
+        // N4: Short rearward splice (-0.08, 0.0) within 8.5 cm pass radius must pivot in place
+        // toward the target rather than commanding forward motion or falsely reporting TargetReached!
+        let _ = sup.observe_lidar(220, &clear);
+        let _ = sup.observe_telemetry(tel(220, 11.80, 0.10, 0.10, 40, 40, 0));
+        let (res_rear, out_rear) = sup.modify_active_path(
+            240,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(-0.08, 0.0)],
+            Some(4_000),
+            Some(sid),
+        );
+        assert!(
+            res_rear.is_ok(),
+            "open-floor short rearward splice succeeds"
+        );
+        // Verify emitted command is an in-place pivot (opposing wheel signs), never forward +v.
+        let mut saw_pivot_cmd = false;
+        for line in &out_rear.uart_lines {
+            let v: Value = serde_json::from_str(line.trim()).unwrap();
+            if v["T"].as_i64() == Some(1) {
+                let l = v["L"].as_f64().unwrap();
+                let r = v["R"].as_f64().unwrap();
+                assert!(
+                    l * r <= 0.0,
+                    "short rearward splice must not drive forward away from goal: L={l}, R={r}"
+                );
+                if l.abs() > 0.01 && r.abs() > 0.01 {
+                    saw_pivot_cmd = true;
+                }
+            }
+        }
+        assert!(saw_pivot_cmd, "expected opposing-wheel alignment command");
+
+        // Moving 4 mm farther forward (away from newly spliced rearward goal) must NOT trigger
+        // TargetReached!
+        let out_tel = sup.observe_telemetry(tel(260, 11.80, 0.0, 0.0, 74, 74, 0));
+        assert!(
+            out_tel.uart_lines.is_empty(),
+            "moving away from freshly spliced rearward goal must not falsely settle as TargetReached"
+        );
+        assert_eq!(sup.status(260).mode, "step");
+        assert_ne!(
+            sup.status(260).last_stop_reason,
+            Some(StopReason::TargetReached)
+        );
+
+        // N4a: Already-arrived splice goals (both direct (-0.03,0) and blended (0.04,0),(-0.02,0))
+        // must be rejected atomically with 400 without emitting any forward wheel command.
+        let (arrived_direct, out_d) = sup.modify_active_path(
+            270,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(-0.03, 0.0)],
+            Some(4_000),
+            Some(sid),
+        );
+        assert_eq!(arrived_direct.unwrap_err().0, 400);
+        assert!(out_d.uart_lines.is_empty());
+
+        let (arrived_blended, out_b) = sup.modify_active_path(
+            275,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(0.04, 0.0), (-0.02, 0.0)],
+            Some(4_000),
+            Some(sid),
+        );
+        assert_eq!(arrived_blended.unwrap_err().0, 400);
+        assert!(out_b.uart_lines.is_empty());
+
+        // N4b: A short 5 cm directly rearward splice budgets alignment-pivot time and completes
+        // TargetReached cleanly in closed-loop simulation rather than hitting DurationLimit!
+        let mut sup2 = MotionSupervisor::new(true);
+        let _ = sup2.observe_lidar(100, &clear);
+        let _ = sup2.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+        let (sid2, _) = sup2
+            .start_step_with_lease(
+                110,
+                StepMove::explicit_path(vec![(0.40, 0.0), (0.80, 0.0)]).unwrap(),
+                Some(9_000),
+            )
+            .unwrap();
+        let _ = sup2.observe_lidar(160, &clear);
+        let _ = sup2.observe_telemetry(tel(160, 11.80, 0.14, 0.14, 25, 25, 0));
+        let (ok_short, _) = sup2.modify_active_path(
+            180,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(-0.05, 0.0)],
+            Some(9_000),
+            Some(sid2),
+        );
+        assert!(ok_short.is_ok(), "5 cm rearward splice should succeed");
+        let (mut rx, mut ry, mut yaw_deg) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut el, mut er) = (25.0_f64, 25.0_f64);
+        let mut done_short = None;
+        for step_i in 1..=200_u64 {
+            let t = 180 + step_i * 50;
+            let (l, r) = (sup2.cmd_left_mps, sup2.cmd_right_mps);
+            let v = 0.5 * (l + r);
+            let track = if l * r < 0.0 {
+                EFFECTIVE_PIVOT_TRACK_WIDTH_M
+            } else {
+                EFFECTIVE_ARC_TRACK_WIDTH_M
+            };
+            let omega_rps = (l - r) / track;
+            let mid_yaw = (yaw_deg + 0.5 * omega_rps.to_degrees() * 0.05).to_radians();
+            rx += v * 0.05 * mid_yaw.cos();
+            ry += v * 0.05 * mid_yaw.sin();
+            yaw_deg += omega_rps.to_degrees() * 0.05;
+            el += (l * 0.05 * 100.0) / CM_PER_TICK;
+            er += (r * 0.05 * 100.0) / CM_PER_TICK;
+            if step_i % 2 == 0 {
+                let _ = sup2.observe_lidar(t, &clear);
+            }
+            let gz_raw = (omega_rps.to_degrees() * GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+            let out_t = sup2.observe_telemetry(tel(
+                t,
+                11.80,
+                l,
+                r,
+                el.round() as i64,
+                er.round() as i64,
+                gz_raw,
+            ));
+            let out_k = sup2.tick(t);
+            if let Some(d) = out_t.completed_step.or(out_k.completed_step) {
+                done_short = Some(d);
+                break;
+            }
+        }
+        let d = done_short.expect("5 cm rearward splice must complete");
+        assert_eq!(
+            d.stop_reason,
+            StopReason::TargetReached,
+            "5 cm rearward splice should reach target rather than hitting DurationLimit (rx={rx:.3}, ry={ry:.3}, yaw={yaw_deg:.1})"
+        );
+
+        // N4c: Short reversing polyline (-0.06, 0), (-0.02, 0) where lookahead folds back within
+        // 3 cm must pivot immediately on clear floor and fail closed with 409 when side-obstructed!
+        let mut sup3 = MotionSupervisor::new(true);
+        let _ = sup3.observe_lidar(100, &clear);
+        let _ = sup3.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+        let (sid3, _) = sup3
+            .start_step_with_lease(
+                110,
+                StepMove::explicit_path(vec![(0.40, 0.0), (0.80, 0.0)]).unwrap(),
+                Some(4_000),
+            )
+            .unwrap();
+        let _ = sup3.observe_lidar(160, &clear);
+        let _ = sup3.observe_telemetry(tel(160, 11.80, 0.14, 0.14, 25, 25, 0));
+
+        // With side obstacle at 14.2 cm right, splice must reject atomically with 409 (zero TX).
+        sup3.set_virtual_obstacles(vec![(0.142_f32, 0.0_f32)]);
+        let (obs_rev, obs_out) = sup3.modify_active_path(
+            180,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(-0.06, 0.0), (-0.02, 0.0)],
+            Some(800),
+            Some(sid3),
+        );
+        assert_eq!(obs_rev.unwrap_err().0, 409);
+        assert!(obs_out.uart_lines.is_empty());
+
+        // On clear floor, splice must emit an opposing-wheel pivot immediately (never forward +v).
+        sup3.set_virtual_obstacles(Vec::new());
+        let (clr_rev, clr_out) = sup3.modify_active_path(
+            200,
+            PathQueueMode::Splice,
+            PathWaypointFrame::Rover,
+            &[(-0.06, 0.0), (-0.02, 0.0)],
+            Some(800),
+            Some(sid3),
+        );
+        assert!(clr_rev.is_ok());
+        let mut saw_pivot = false;
+        for line in &clr_out.uart_lines {
+            let v: Value = serde_json::from_str(line.trim()).unwrap();
+            if v["T"].as_i64() == Some(1) {
+                let l = v["L"].as_f64().unwrap();
+                let r = v["R"].as_f64().unwrap();
+                assert!(
+                    l * r <= 0.0,
+                    "reversing splice must pivot immediately rather than driving forward: L={l}, R={r}"
+                );
+                if l.abs() > 0.01 && r.abs() > 0.01 {
+                    saw_pivot = true;
+                }
+            }
+        }
+        assert!(saw_pivot, "expected immediate opposing-wheel pivot command");
     }
 }
