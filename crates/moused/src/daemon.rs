@@ -1,9 +1,9 @@
 //! Persistent multi-client `moused` daemon hub with continuous power monitoring,
 //! opt-in Stage 2 supervised motion/gimbal control (`--enable-motion`), live Pi-side
 //! 2D SLAM map / landmark / viewpoint endpoints, and built-in HTTP endpoints (`/health`,
-//! `/status`, `/events`, `/logs`, `/chat`, `/metrics`, `/snapshot.jpg`, `/motion`, `/step`,
-//! `/waypoint`, `/path`, `/drive`, `/stop`, `/gimbal`, `/tether`, `/lidar/sectors`, `/perception`, `/terrain`, `/map`,
-//! `/map/reset`, `/viewpoints`, `/landmarks`).
+//! `/status`, `/events`, `/logs`, `/chat`, `/metrics`, `/snapshot.jpg`, `/standby`, `/wake`,
+//! `/motion`, `/step`, `/waypoint`, `/path`, `/drive`, `/stop`, `/gimbal`, `/tether`,
+//! `/lidar/sectors`, `/perception`, `/terrain`, `/map`, `/map/reset`, `/viewpoints`, `/landmarks`).
 
 #[cfg(target_os = "linux")]
 mod depth;
@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 #[cfg(unix)]
-use crate::acoustic::run_live_acoustic_worker;
+use crate::acoustic::run_live_acoustic_worker_with_standby;
 use crate::acoustic::{
     AcousticConfig, AcousticFrameEvent, AcousticTracker, AcousticWorkerEvent,
     run_replay_acoustic_worker,
@@ -47,6 +47,7 @@ use crate::power::{
     PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker, TetherState, append_jsonl_rotating,
     read_tether_gpio,
 };
+use crate::standby::{StandbyCoordinator, UsbPortPowerControl};
 use crate::world::{LandmarkUpsert, Navigation};
 use crate::{PROTOCOL_VERSION, RevolutionFramer, StreamEvent, hex_decode, hex_encode};
 #[cfg(unix)]
@@ -81,6 +82,9 @@ pub struct DaemonConfig {
     pub replay_bytes: Option<Vec<u8>>,
     pub status_interval_secs: u64,
     pub critical_shutdown_secs: u64,
+    pub idle_standby_secs: u64,
+    pub usb_power_control: bool,
+    pub usb_port_disable_paths: Option<Vec<PathBuf>>,
     pub tether_gpio_file: Option<PathBuf>,
     pub tether_gpio_active_low: bool,
     pub enable_motion: bool,
@@ -105,6 +109,9 @@ impl Default for DaemonConfig {
             replay_bytes: None,
             status_interval_secs: DEFAULT_STATUS_INTERVAL_SECS,
             critical_shutdown_secs: 0,
+            idle_standby_secs: 0,
+            usb_power_control: true,
+            usb_port_disable_paths: None,
             tether_gpio_file: None,
             tether_gpio_active_low: false,
             enable_motion: false,
@@ -290,6 +297,7 @@ struct HubState {
     next_chat_seq: u64,
     host: HostMetricsTracker,
     devices: DeviceHealthTracker,
+    standby: Arc<StandbyCoordinator>,
     acoustic: Option<AcousticTracker>,
     gimbal_quiet_after_ms: u64,
     last_motion_active_ms: Option<u64>,
@@ -395,6 +403,13 @@ impl HubState {
             }
         }
         let devices = DeviceHealthTracker::new(None, None, source == "replay");
+        let standby = Arc::new(StandbyCoordinator::new(
+            0,
+            UsbPortPowerControl::disabled(),
+            false,
+            false,
+            false,
+        ));
         Self {
             source,
             started_at,
@@ -407,6 +422,7 @@ impl HubState {
             next_chat_seq,
             host: HostMetricsTracker::new(),
             devices,
+            standby,
             acoustic: None,
             gimbal_quiet_after_ms: 0,
             last_motion_active_ms: None,
@@ -531,6 +547,10 @@ impl HubState {
 
     fn mono_us(&self) -> u64 {
         self.started_at.elapsed().as_micros() as u64
+    }
+
+    fn is_busy(&self, camera_active: bool) -> bool {
+        !self.clients.is_empty() || !self.motion.is_idle() || camera_active
     }
 
     fn queue_uart_line(&self, line: String) {
@@ -811,6 +831,7 @@ impl HubState {
             cpu_temp_c: host.as_ref().and_then(|h| h.cpu_temp_c),
             fw_ver: self.esp32_diag.as_ref().and_then(|d| d.fw),
             critical_shutdown_in_s: p.critical_shutdown_in_s,
+            standby: self.standby.is_standby(),
         };
         for line in MotionSupervisor::format_oled_lines(&status) {
             self.queue_uart_line(line);
@@ -1304,11 +1325,15 @@ impl HubState {
                 d.ctrl_missed_deadlines.unwrap_or(0)
             );
         }
+        if self.standby.is_standby() {
+            line.push_str(" standby=1");
+        }
         line
     }
 
     fn health_json(&self) -> serde_json::Value {
         let p = self.power.snapshot();
+        let standby = self.standby.snapshot(false);
         let uptime_s = self.started_at.elapsed().as_secs_f64();
         let now_ms = self.started_at.elapsed().as_millis() as u64;
         let scan_age_ms = self.last_scan_mono_ms.map(|m| now_ms.saturating_sub(m));
@@ -1318,6 +1343,7 @@ impl HubState {
             "ok": true,
             "version": PROTOCOL_VERSION,
             "source": self.source,
+            "power_mode": standby.mode,
             "uptime_s": (uptime_s * 10.0).round() / 10.0,
             "clients": self.clients.len(),
             "scans_total": self.scans_total,
@@ -1374,9 +1400,10 @@ impl HubState {
         })
     }
 
-    fn status_json(&mut self) -> serde_json::Value {
+    fn status_json(&mut self, camera_active: bool) -> serde_json::Value {
         let p = self.power.snapshot();
         let host = self.host.sample();
+        let standby = self.standby.snapshot(self.is_busy(camera_active));
         let uptime_s = self.started_at.elapsed().as_secs_f64();
         let now_ms = self.mono_ms();
         let motion = self.motion.status(now_ms);
@@ -1392,6 +1419,7 @@ impl HubState {
             "crc_errors_total": self.crc_errors_total,
             "telemetry_total": self.telemetry_total,
             "servo_errors_total": self.servo_errors_total,
+            "standby": standby,
             "motion": motion,
             "power": p,
             "host": host,
@@ -1429,6 +1457,37 @@ impl HubState {
         );
         let _ = writeln!(out, "# TYPE mouse_connected_clients gauge");
         let _ = writeln!(out, "mouse_connected_clients {}", self.clients.len());
+        let sb = self.standby.snapshot(false);
+        let _ = writeln!(
+            out,
+            "# HELP mouse_power_standby 1 when rover is in low-power standby mode, 0 when active."
+        );
+        let _ = writeln!(out, "# TYPE mouse_power_standby gauge");
+        let _ = writeln!(
+            out,
+            "mouse_power_standby {}",
+            if self.standby.is_standby() { 1 } else { 0 }
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mouse_power_usb_vbus_off 1 when Pi 5 root-hub USB VBUS ports are disabled for standby."
+        );
+        let _ = writeln!(out, "# TYPE mouse_power_usb_vbus_off gauge");
+        let _ = writeln!(
+            out,
+            "mouse_power_usb_vbus_off {}",
+            if sb.usb_vbus_off { 1 } else { 0 }
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mouse_power_standby_entries_total Total low-power standby entries since daemon start."
+        );
+        let _ = writeln!(out, "# TYPE mouse_power_standby_entries_total counter");
+        let _ = writeln!(
+            out,
+            "mouse_power_standby_entries_total {}",
+            sb.entries_total
+        );
         let _ = writeln!(
             out,
             "# HELP mouse_lidar_scans_total Total LiDAR revolutions received."
@@ -2267,10 +2326,31 @@ pub fn run_daemon_with_listeners(
         .as_ref()
         .and_then(|l| l.local_addr().ok())
         .map_or_else(|| "off".to_owned(), |a| a.to_string());
+    let usb_control = if !config.usb_power_control {
+        UsbPortPowerControl::disabled()
+    } else if let Some(paths) = config.usb_port_disable_paths.clone() {
+        UsbPortPowerControl::from_paths(paths)
+    } else if source == "live" {
+        UsbPortPowerControl::discover_linux_root_ports()
+    } else {
+        UsbPortPowerControl::disabled()
+    };
+    let usb_ports_n = usb_control.port_count();
+    let has_lidar = source == "live" && !config.lidar_dev.is_empty();
+    let has_depth = config.tof_dev.is_some();
+    let has_acoustic = config.acoustic.is_some() && config.acoustic_replay_pcm.is_none();
+    let standby = Arc::new(StandbyCoordinator::new(
+        config.idle_standby_secs,
+        usb_control,
+        has_lidar,
+        has_depth,
+        has_acoustic,
+    ));
+
     log::info(
         "boot",
         &format!(
-            "moused v{PROTOCOL_VERSION} starting source={source} motion={} tcp={listen_desc} http={http_desc} lidar={} uart={} status_every={}s log={}",
+            "moused v{PROTOCOL_VERSION} starting source={source} motion={} tcp={listen_desc} http={http_desc} lidar={} uart={} idle_standby={}s usb_ports={usb_ports_n} status_every={}s log={}",
             if config.enable_motion {
                 "enabled"
             } else {
@@ -2278,6 +2358,7 @@ pub fn run_daemon_with_listeners(
             },
             config.lidar_dev,
             config.uart_dev.as_deref().unwrap_or("none"),
+            config.idle_standby_secs,
             config.status_interval_secs,
             log::max_level().as_str()
         ),
@@ -2322,6 +2403,7 @@ pub fn run_daemon_with_listeners(
         config.uart_dev.clone(),
         source == "replay",
     );
+    hub_init.standby = Arc::clone(&standby);
     hub_init.terrain = config.tof_dev.as_ref().map(|_| Terrain {
         alignment: config.terrain_alignment,
     });
@@ -2339,13 +2421,15 @@ pub fn run_daemon_with_listeners(
     let depth_handle = config.tof_dev.map(|device| {
         let hub = Arc::clone(&hub);
         let stop = Arc::clone(&stop);
-        thread::spawn(move || depth::run(&device, started_at, hub, stop))
+        let standby = Arc::clone(&standby);
+        thread::spawn(move || depth::run(&device, started_at, hub, stop, standby))
     });
 
     // 1b. Optional live (or mock replay) USB acoustic capture + STFT worker thread.
     let acoustic_handle = config.acoustic.map(|acfg| {
         let hub_ac = Arc::clone(&hub);
         let stop_ac = Arc::clone(&stop);
+        let standby_ac = Arc::clone(&standby);
         let replay_pcm = config.acoustic_replay_pcm;
         thread::spawn(move || {
             let on_event = |ev: AcousticWorkerEvent| {
@@ -2362,10 +2446,12 @@ pub fn run_daemon_with_listeners(
                 run_replay_acoustic_worker(acfg, pcm, started_at, stop_ac, on_event, on_frame);
             } else {
                 #[cfg(unix)]
-                run_live_acoustic_worker(acfg, started_at, stop_ac, on_event, on_frame);
+                run_live_acoustic_worker_with_standby(
+                    acfg, started_at, stop_ac, standby_ac, on_event, on_frame,
+                );
                 #[cfg(not(unix))]
                 {
-                    let _ = (acfg, on_event, on_frame);
+                    let _ = (acfg, standby_ac, on_event, on_frame);
                 }
             }
         })
@@ -2374,12 +2460,14 @@ pub fn run_daemon_with_listeners(
     // 1. Sensor reader & motion writer thread (continuous even when 0 TCP clients are attached).
     let hub_sensor = Arc::clone(&hub);
     let stop_sensor = Arc::clone(&stop);
+    let standby_sensor = Arc::clone(&standby);
     let lidar_dev = config.lidar_dev;
     let uart_dev = config.uart_dev;
     let replay_bytes = config.replay_bytes;
     let enable_motion = config.enable_motion;
     let sensor_handle = thread::spawn(move || {
         if let Some(bytes) = replay_bytes {
+            let _ = standby_sensor;
             run_replay_feed(
                 &hub_sensor,
                 started_at,
@@ -2397,42 +2485,68 @@ pub fn run_daemon_with_listeners(
                 enable_motion,
                 uart_rx.as_ref(),
                 uart_wake_rx.as_ref(),
+                &standby_sensor,
                 &stop_sensor,
             );
             #[cfg(not(unix))]
             {
-                let _ = (lidar_dev, uart_dev, enable_motion, uart_rx);
+                let _ = (lidar_dev, uart_dev, enable_motion, uart_rx, standby_sensor);
             }
         }
     });
 
-    // 2. Optional periodic ship's-log status heartbeat thread (default every 15 minutes).
-    let status_handle = (config.status_interval_secs > 0).then(|| {
-        let hub_status = Arc::clone(&hub);
-        let stop_status = Arc::clone(&stop);
-        let interval = Duration::from_secs(config.status_interval_secs);
-        thread::spawn(move || {
-            let mut last_emit = Instant::now();
-            while !stop_status.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(250));
-                if last_emit.elapsed() >= interval {
-                    last_emit = Instant::now();
-                    if let Ok(mut guard) = hub_status.lock() {
-                        let summary = guard.format_status_line();
-                        log::info("status", &summary);
+    // 2. Maintenance thread: periodic ship's-log status heartbeat + automatic idle standby timer.
+    let status_handle =
+        (config.status_interval_secs > 0 || config.idle_standby_secs > 0).then(|| {
+            let hub_status = Arc::clone(&hub);
+            let cam_status = Arc::clone(&camera);
+            let standby_status = Arc::clone(&standby);
+            let stop_status = Arc::clone(&stop);
+            let status_interval = (config.status_interval_secs > 0)
+                .then(|| Duration::from_secs(config.status_interval_secs));
+            let auto_standby_enabled = config.idle_standby_secs > 0;
+            thread::spawn(move || {
+                let mut last_emit = Instant::now();
+                while !stop_status.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(250));
+                    if auto_standby_enabled {
+                        let cam_active = cam_status.is_active();
+                        let busy = hub_status
+                            .lock()
+                            .map_or(true, |guard| guard.is_busy(cam_active));
+                        if standby_status.should_auto_standby(busy) {
+                            let _ = standby_status.enter_standby(
+                                "idle_timeout",
+                                || cam_status.force_stop(),
+                                || cam_status.is_active(),
+                                &stop_status,
+                            );
+                            if let Ok(mut guard) = hub_status.lock() {
+                                guard.force_refresh_oled();
+                            }
+                        }
+                    }
+                    if let Some(interval) = status_interval
+                        && last_emit.elapsed() >= interval
+                    {
+                        last_emit = Instant::now();
+                        if let Ok(mut guard) = hub_status.lock() {
+                            let summary = guard.format_status_line();
+                            log::info("status", &summary);
+                        }
                     }
                 }
-            }
-        })
-    });
+            })
+        });
 
     // 3. Optional HTTP status/metrics/snapshot server thread.
     let http_handle = http_listener.map(|listener| {
         let hub_http = Arc::clone(&hub);
         let stop_http = Arc::clone(&stop);
         let cam_http = Arc::clone(&camera);
+        let standby_http = Arc::clone(&standby);
         thread::spawn(move || {
-            let _ = serve_http(listener, hub_http, cam_http, stop_http);
+            let _ = serve_http(listener, hub_http, cam_http, standby_http, stop_http);
         })
     });
 
@@ -2444,8 +2558,9 @@ pub fn run_daemon_with_listeners(
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
                 let hub_c = Arc::clone(&hub);
+                let standby_c = Arc::clone(&standby);
                 let stop_c = Arc::clone(&stop);
-                thread::spawn(move || handle_stream_client(stream, hub_c, stop_c));
+                thread::spawn(move || handle_stream_client(stream, hub_c, standby_c, stop_c));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -2472,6 +2587,7 @@ pub fn run_daemon_with_listeners(
     if let Some(h) = http_handle {
         let _ = h.join();
     }
+    standby.restore_on_shutdown();
     if let Ok(mut guard) = hub.lock() {
         guard.power.save_state();
         let summary = guard.format_status_line();
@@ -2483,7 +2599,12 @@ pub fn run_daemon_with_listeners(
     }
 }
 
-fn handle_stream_client(mut stream: TcpStream, hub: Arc<Mutex<HubState>>, stop: Arc<AtomicBool>) {
+fn handle_stream_client(
+    mut stream: TcpStream,
+    hub: Arc<Mutex<HubState>>,
+    standby: Arc<StandbyCoordinator>,
+    stop: Arc<AtomicBool>,
+) {
     let peer_desc = stream
         .peer_addr()
         .map_or_else(|_| "unknown".to_owned(), |a| a.to_string());
@@ -2491,6 +2612,10 @@ fn handle_stream_client(mut stream: TcpStream, hub: Arc<Mutex<HubState>>, stop: 
         Ok(mut guard) => guard.add_client(),
         Err(_) => return,
     };
+    let (woke, _) = standby.wake("tcp_client");
+    if woke && let Ok(mut guard) = hub.lock() {
+        guard.force_refresh_oled();
+    }
     log::debug(
         "stream",
         &format!("client #{id} connected from {peer_desc}"),
@@ -2504,6 +2629,7 @@ fn handle_stream_client(mut stream: TcpStream, hub: Arc<Mutex<HubState>>, stop: 
             if let Ok(mut guard) = hub.lock() {
                 guard.remove_client(id);
             }
+            standby.note_activity();
             log::debug("stream", &format!("client #{id} write failed during init"));
             return;
         }
@@ -2524,6 +2650,7 @@ fn handle_stream_client(mut stream: TcpStream, hub: Arc<Mutex<HubState>>, stop: 
     if let Ok(mut guard) = hub.lock() {
         guard.remove_client(id);
     }
+    standby.note_activity();
     log::debug("stream", &format!("client #{id} disconnected"));
 }
 
@@ -2752,12 +2879,14 @@ fn run_live_serial_feed(
     enable_motion: bool,
     uart_rx: Option<&Receiver<String>>,
     uart_wake_rx: Option<&UartWakeRx>,
+    standby: &StandbyCoordinator,
     stop: &AtomicBool,
 ) {
     let mut lidar: Option<ReadOnlySerial> = None;
     let mut uart: Option<UartPort> = None;
     let mut last_lidar_retry = Instant::now() - Duration::from_secs(10);
     let mut last_uart_retry = Instant::now() - Duration::from_secs(10);
+    let mut lidar_standby_marked = false;
     let mut framer = RevolutionFramer::default();
     let mut uart_buf = Vec::with_capacity(1024);
     let mut uart_synced = false;
@@ -2766,24 +2895,58 @@ fn run_live_serial_feed(
     let poll_ms: libc::c_int = if enable_motion { 10 } else { 50 };
 
     while !stop.load(Ordering::Relaxed) {
-        // LiDAR is always opened strictly O_RDONLY.
-        if lidar.is_none() && last_lidar_retry.elapsed() >= Duration::from_secs(2) {
-            last_lidar_retry = Instant::now();
-            match ReadOnlySerial::open(lidar_dev, libc::B230400) {
-                Ok(dev) => {
-                    log::info(
-                        "serial",
-                        &format!("opened lidar {lidar_dev} @ 230400 (O_RDONLY)"),
-                    );
-                    if let Ok(mut guard) = hub.lock() {
-                        guard.devices.record_lidar_open();
-                    }
-                    lidar = Some(dev);
-                    framer = RevolutionFramer::default();
+        // Pause USB LiDAR cleanly during low-power standby while keeping GPIO UART alive.
+        if standby.is_standby() {
+            if lidar.is_some() {
+                lidar = None;
+                framer = RevolutionFramer::default();
+                log::info(
+                    "serial",
+                    &format!("paused lidar {lidar_dev} for low-power standby"),
+                );
+            }
+            if !lidar_standby_marked {
+                lidar_standby_marked = true;
+                if let Ok(mut guard) = hub.lock() {
+                    guard.devices.record_lidar_standby();
                 }
-                Err(err) => {
-                    if let Ok(mut guard) = hub.lock() {
-                        guard.devices.record_lidar_error(err.to_string(), false);
+            }
+            standby.set_lidar_paused(true);
+        } else {
+            if lidar_standby_marked {
+                lidar_standby_marked = false;
+                standby.set_lidar_paused(false);
+                last_lidar_retry = Instant::now() - Duration::from_secs(10);
+            }
+            let retry_interval = if standby.in_wake_grace() {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(2)
+            };
+            // LiDAR is always opened strictly O_RDONLY.
+            if lidar.is_none()
+                && !lidar_dev.is_empty()
+                && last_lidar_retry.elapsed() >= retry_interval
+            {
+                last_lidar_retry = Instant::now();
+                match ReadOnlySerial::open(lidar_dev, libc::B230400) {
+                    Ok(dev) => {
+                        log::info(
+                            "serial",
+                            &format!("opened lidar {lidar_dev} @ 230400 (O_RDONLY)"),
+                        );
+                        if let Ok(mut guard) = hub.lock() {
+                            guard.devices.record_lidar_open();
+                        }
+                        lidar = Some(dev);
+                        framer = RevolutionFramer::default();
+                    }
+                    Err(err) => {
+                        if !standby.in_wake_grace()
+                            && let Ok(mut guard) = hub.lock()
+                        {
+                            guard.devices.record_lidar_error(err.to_string(), false);
+                        }
                     }
                 }
             }
@@ -2893,16 +3056,26 @@ fn run_live_serial_feed(
                     }
                 }
                 if drop_lidar {
-                    log::warn(
-                        "serial",
-                        &format!("lidar {lidar_dev} disconnected, will retry"),
-                    );
-                    if let Ok(mut guard) = hub.lock() {
-                        guard
-                            .devices
-                            .record_lidar_error("disconnected".to_owned(), true);
-                    }
                     lidar = None;
+                    if standby.is_standby() {
+                        if !lidar_standby_marked {
+                            lidar_standby_marked = true;
+                            if let Ok(mut guard) = hub.lock() {
+                                guard.devices.record_lidar_standby();
+                            }
+                        }
+                        standby.set_lidar_paused(true);
+                    } else {
+                        log::warn(
+                            "serial",
+                            &format!("lidar {lidar_dev} disconnected, will retry"),
+                        );
+                        if let Ok(mut guard) = hub.lock() {
+                            guard
+                                .devices
+                                .record_lidar_error("disconnected".to_owned(), true);
+                        }
+                    }
                 }
             }
 
@@ -2980,6 +3153,7 @@ fn serve_http(
     listener: TcpListener,
     hub: Arc<Mutex<HubState>>,
     camera: Arc<CameraStream>,
+    standby: Arc<StandbyCoordinator>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
@@ -2988,8 +3162,11 @@ fn serve_http(
             Ok((stream, _peer)) => {
                 let hub_h = Arc::clone(&hub);
                 let cam_h = Arc::clone(&camera);
+                let standby_h = Arc::clone(&standby);
                 let stop_h = Arc::clone(&stop);
-                thread::spawn(move || handle_http_conn(stream, &hub_h, &cam_h, &stop_h));
+                thread::spawn(move || {
+                    handle_http_conn(stream, &hub_h, &cam_h, &standby_h, &stop_h)
+                });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -3119,6 +3296,12 @@ fn default_http_lease_ms() -> u64 {
 #[derive(Deserialize)]
 struct TetherHttpBody {
     state: TetherState,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandbyHttpBody {
+    enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -3489,10 +3672,45 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
     }
 }
 
+fn wake_from_standby_if_needed(
+    standby: &StandbyCoordinator,
+    hub: &Arc<Mutex<HubState>>,
+    reason: &str,
+) -> bool {
+    if standby.is_standby() {
+        let (woke, _) = standby.wake(reason);
+        if woke && let Ok(mut g) = hub.lock() {
+            g.force_refresh_oled();
+        }
+        true
+    } else {
+        standby.note_activity();
+        false
+    }
+}
+
+fn write_waking_503(stream: &mut TcpStream, standby: &StandbyCoordinator, head_only: bool) {
+    let snap = standby.snapshot(false);
+    let body = serde_json::to_vec(&json!({
+        "error": "rover waking from low-power standby; retry in ~3s",
+        "waking": true,
+        "standby": snap,
+    }))
+    .unwrap_or_default();
+    let _ = write_http(
+        stream,
+        http_status_text(503),
+        "application/json",
+        &body,
+        head_only,
+    );
+}
+
 fn handle_http_conn(
     mut stream: TcpStream,
     hub: &Arc<Mutex<HubState>>,
     camera: &CameraStream,
+    standby: &Arc<StandbyCoordinator>,
     stop: &Arc<AtomicBool>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -3502,7 +3720,127 @@ fn handle_http_conn(
     };
 
     if method == "POST" {
+        if matches!(
+            path.as_str(),
+            "/step"
+                | "/waypoint"
+                | "/path"
+                | "/path/queue"
+                | "/goto"
+                | "/orbit"
+                | "/drive"
+                | "/gimbal"
+        ) {
+            let motion_enabled = hub.lock().is_ok_and(|g| g.motion.is_enabled());
+            if motion_enabled && wake_from_standby_if_needed(standby, hub, "motion_request") {
+                write_waking_503(&mut stream, standby, false);
+                return;
+            }
+        }
         match path.as_str() {
+            "/standby" => {
+                let parsed: Result<StandbyHttpBody, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) if req.enabled => {
+                        let motion_busy = hub.lock().is_ok_and(|g| !g.motion.is_idle());
+                        if motion_busy {
+                            (
+                                409u16,
+                                json!({"error": "cannot enter standby while motion is active; POST /stop first"})
+                                    .to_string()
+                                    .into_bytes(),
+                            )
+                        } else {
+                            match standby.enter_standby(
+                                "operator",
+                                || camera.force_stop(),
+                                || camera.is_active(),
+                                stop,
+                            ) {
+                                Ok(_) => {
+                                    let cam_active = camera.is_active();
+                                    let busy = if let Ok(mut g) = hub.lock() {
+                                        g.force_refresh_oled();
+                                        g.is_busy(cam_active)
+                                    } else {
+                                        false
+                                    };
+                                    (
+                                        200u16,
+                                        serde_json::to_vec(&json!({
+                                            "ok": true,
+                                            "standby": standby.snapshot(busy),
+                                        }))
+                                        .unwrap_or_default(),
+                                    )
+                                }
+                                Err(err) => {
+                                    (500u16, json!({"error": err}).to_string().into_bytes())
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        let (woke, _) = standby.wake("operator");
+                        let cam_active = camera.is_active();
+                        let busy = if let Ok(mut g) = hub.lock() {
+                            if woke {
+                                g.force_refresh_oled();
+                            }
+                            g.is_busy(cam_active)
+                        } else {
+                            false
+                        };
+                        (
+                            200u16,
+                            serde_json::to_vec(&json!({
+                                "ok": true,
+                                "woke": woke,
+                                "standby": standby.snapshot(busy),
+                            }))
+                            .unwrap_or_default(),
+                        )
+                    }
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
+            "/wake" => {
+                let (woke, _) = standby.wake("operator");
+                let cam_active = camera.is_active();
+                let busy = if let Ok(mut g) = hub.lock() {
+                    if woke {
+                        g.force_refresh_oled();
+                    }
+                    g.is_busy(cam_active)
+                } else {
+                    false
+                };
+                let body = serde_json::to_vec(&json!({
+                    "ok": true,
+                    "woke": woke,
+                    "standby": standby.snapshot(busy),
+                }))
+                .unwrap_or_default();
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(200),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
             "/stop" => {
                 let (code, body) = match hub.lock() {
                     Ok(mut g) => {
@@ -4266,11 +4604,12 @@ fn handle_http_conn(
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
         }
         "/status" | "/" => {
+            let cam_active = camera.is_active();
             let body = hub
                 .lock()
                 .map(|mut g| {
                     g.refresh_tether_gpio(true);
-                    serde_json::to_vec_pretty(&g.status_json()).unwrap_or_default()
+                    serde_json::to_vec_pretty(&g.status_json(cam_active)).unwrap_or_default()
                 })
                 .unwrap_or_else(|_| b"{}".to_vec());
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
@@ -4498,28 +4837,34 @@ fn handle_http_conn(
                 .unwrap_or_else(|_| br#"{"ok":false,"landmarks":[]}"#.to_vec());
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
         }
-        "/snapshot.jpg" => match camera.grab(stop) {
-            Ok((seq, jpeg)) => {
-                let _ = write_http_with_extra(
-                    &mut stream,
-                    "200 OK",
-                    "image/jpeg",
-                    &jpeg,
-                    head_only,
-                    &format!("X-Frame-Seq: {seq}\r\n"),
-                );
+        "/snapshot.jpg" => {
+            if wake_from_standby_if_needed(standby, hub, "snapshot_request") {
+                write_waking_503(&mut stream, standby, head_only);
+                return;
             }
-            Err(err) => {
-                let body = json!({"error": err}).to_string().into_bytes();
-                let _ = write_http(
-                    &mut stream,
-                    "503 Service Unavailable",
-                    "application/json",
-                    &body,
-                    head_only,
-                );
+            match camera.grab(stop) {
+                Ok((seq, jpeg)) => {
+                    let _ = write_http_with_extra(
+                        &mut stream,
+                        "200 OK",
+                        "image/jpeg",
+                        &jpeg,
+                        head_only,
+                        &format!("X-Frame-Seq: {seq}\r\n"),
+                    );
+                }
+                Err(err) => {
+                    let body = json!({"error": err}).to_string().into_bytes();
+                    let _ = write_http(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "application/json",
+                        &body,
+                        head_only,
+                    );
+                }
             }
-        },
+        }
         _ => {
             let _ = write_http(
                 &mut stream,
@@ -4574,6 +4919,7 @@ struct CameraState {
     last_demand: Option<Instant>,
     last_error: Option<String>,
     worker_active: bool,
+    force_stop: bool,
 }
 
 /// On-demand V4L2 hardware-MJPEG frame cache: spawns one lightweight `ffmpeg`
@@ -4590,6 +4936,20 @@ impl CameraStream {
         Self {
             device,
             inner: Arc::new((Mutex::new(CameraState::default()), Condvar::new())),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        lock.lock().is_ok_and(|st| st.worker_active)
+    }
+
+    fn force_stop(&self) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut st) = lock.lock() {
+            st.force_stop = true;
+            st.last_demand = None;
+            cvar.notify_all();
         }
     }
 
@@ -4647,6 +5007,7 @@ impl CameraStream {
         let mut st = lock
             .lock()
             .map_err(|_| "camera state lock poisoned".to_owned())?;
+        st.force_stop = false;
         st.last_demand = Some(Instant::now());
 
         if let Some((seq, ts, ref bytes)) = st.latest
@@ -4785,12 +5146,13 @@ fn run_camera_worker(
     let mut err_msg: Option<String> = None;
 
     while !stop.load(Ordering::Relaxed) {
-        let idle_expired = lock
-            .lock()
-            .ok()
-            .and_then(|st| st.last_demand)
-            .is_some_and(|t| t.elapsed() >= CAMERA_IDLE_TIMEOUT);
-        if idle_expired {
+        let should_stop = lock.lock().ok().is_some_and(|st| {
+            st.force_stop
+                || st
+                    .last_demand
+                    .is_some_and(|t| t.elapsed() >= CAMERA_IDLE_TIMEOUT)
+        });
+        if should_stop {
             break;
         }
         match stdout.read(&mut chunk) {
@@ -4824,6 +5186,10 @@ fn run_camera_worker(
     log::info("camera", &format!("stopped idle MJPEG stream on {dev}"));
     if let Ok(mut st) = lock.lock() {
         st.worker_active = false;
+        if st.force_stop {
+            st.force_stop = false;
+            err_msg = None;
+        }
         if let Some(msg) = err_msg {
             st.errors_total += 1;
             if st.latest.is_none() {
@@ -5557,12 +5923,34 @@ mod tests {
             cpu_temp_c: Some(46.2),
             fw_ver: Some(5),
             critical_shutdown_in_s: None,
+            standby: false,
         });
         assert_eq!(normal.len(), 4);
         assert!(normal[0].contains("58% 11.62V 1h25m"), "{}", normal[0]);
         assert!(normal[1].contains("6.4W ARMED"), "{}", normal[1]);
         assert!(normal[2].contains("10.0.0.42 -48"), "{}", normal[2]);
         assert!(normal[3].contains("fw:v5 46C READY"), "{}", normal[3]);
+
+        let nap = MotionSupervisor::format_oled_lines(&OledStatus {
+            v_volts: Some(11.62),
+            soc_pct: Some(58.0),
+            remaining_minutes: Some(85.0),
+            power_state: "discharging",
+            battery_level: "ok",
+            tether_state: "disconnected",
+            power_w: Some(4.1),
+            ipv4: Some("10.0.0.42"),
+            wifi_rssi_dbm: Some(-48.0),
+            cpu_temp_c: Some(42.0),
+            fw_ver: Some(5),
+            critical_shutdown_in_s: None,
+            standby: true,
+        });
+        assert_eq!(nap.len(), 4);
+        assert!(nap[0].contains("MOUSE STANDBY"), "{}", nap[0]);
+        assert!(nap[1].contains("58% 11.62V NAP"), "{}", nap[1]);
+        assert!(nap[2].contains("\"Text\":\"\""), "{}", nap[2]);
+        assert!(nap[3].contains("\"Text\":\"\""), "{}", nap[3]);
 
         let crit = MotionSupervisor::format_oled_lines(&OledStatus {
             v_volts: Some(9.95),
@@ -5577,6 +5965,7 @@ mod tests {
             cpu_temp_c: Some(46.0),
             fw_ver: Some(5),
             critical_shutdown_in_s: Some(12),
+            standby: false,
         });
         assert!(crit[0].contains("CRITICAL BATT"), "{}", crit[0]);
         assert!(crit[2].contains("POWEROFF IN 12s"), "{}", crit[2]);
@@ -6430,8 +6819,9 @@ mod tests {
             let srv = thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
                 let camera = CameraStream::new(None);
+                let standby = hub_bg.lock().unwrap().standby.clone();
                 let stop = Arc::new(AtomicBool::new(false));
-                handle_http_conn(stream, &hub_bg, &camera, &stop);
+                handle_http_conn(stream, &hub_bg, &camera, &standby, &stop);
             });
             let resp = http_post(addr, path, body);
             srv.join().unwrap();
@@ -7749,5 +8139,214 @@ mod tests {
             Some(n2_base),
             "subsequent encoder tick movement (None -> 24 -> 25) must reject stationary baseline update"
         );
+    }
+
+    #[test]
+    fn standby_http_and_tcp_wake_gates_mock_usb_ports_and_protects_motion() {
+        let dir = std::env::temp_dir().join(format!(
+            "mouse-daemon-standby-http-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("usb1_port1_disable");
+        let p2 = dir.join("usb3_port1_disable");
+        std::fs::write(&p1, "0\n").unwrap();
+        std::fs::write(&p2, "0\n").unwrap();
+
+        let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_l.local_addr().unwrap();
+        let http_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_l.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let cfg = DaemonConfig {
+            listen_addr: tcp_addr.to_string(),
+            http_addr: Some(http_addr.to_string()),
+            lidar_dev: String::new(),
+            uart_dev: None,
+            camera_dev: None,
+            replay_bytes: Some(synthetic_ld19()),
+            status_interval_secs: 0,
+            idle_standby_secs: 0,
+            usb_power_control: true,
+            usb_port_disable_paths: Some(vec![p1.clone(), p2.clone()]),
+            enable_motion: true,
+            ..DaemonConfig::default()
+        };
+        let handle = thread::spawn(move || {
+            run_daemon_with_listeners(cfg, tcp_l, Some(http_l), stop_bg).unwrap();
+        });
+
+        thread::sleep(Duration::from_millis(120));
+
+        // Initial active state.
+        let health0 = http_get(http_addr, "/health");
+        assert!(health0.contains("\"power_mode\":\"active\""), "{health0}");
+        let status0 = http_get(http_addr, "/status");
+        assert!(status0.contains("\"usb_ports_controlled\": 2"), "{status0}");
+        assert!(status0.contains("\"usb_vbus_off\": false"), "{status0}");
+
+        // Enter standby via POST /standby.
+        let enter = http_post(http_addr, "/standby", r#"{"enabled":true}"#);
+        assert!(enter.starts_with("HTTP/1.1 200 OK"), "{enter}");
+        assert!(enter.contains("\"mode\":\"standby\""), "{enter}");
+        assert!(enter.contains("\"usb_vbus_off\":true"), "{enter}");
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "1\n");
+        assert_eq!(std::fs::read_to_string(&p2).unwrap(), "1\n");
+
+        // Passive monitoring endpoints + POST /stop must NOT wake standby.
+        let health1 = http_get(http_addr, "/health");
+        assert!(health1.contains("\"power_mode\":\"standby\""), "{health1}");
+        let devices = http_get(http_addr, "/devices");
+        assert!(devices.contains("\"healthy\": true"), "{devices}");
+        let metrics = http_get(http_addr, "/metrics");
+        assert!(metrics.contains("mouse_power_standby 1"), "{metrics}");
+        assert!(metrics.contains("mouse_power_usb_vbus_off 1"), "{metrics}");
+        assert!(
+            metrics.contains("mouse_power_standby_entries_total 1"),
+            "{metrics}"
+        );
+        let stop_passive = http_post(http_addr, "/stop", "");
+        assert!(
+            stop_passive.starts_with("HTTP/1.1 200 OK"),
+            "{stop_passive}"
+        );
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "1\n");
+
+        // Motion request wakes rover AND returns 503 so it never moves without fresh LiDAR.
+        let step_wake = http_post(http_addr, "/step", r#"{"move":"pivot:45"}"#);
+        assert!(
+            step_wake.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{step_wake}"
+        );
+        assert!(step_wake.contains("\"waking\":true"), "{step_wake}");
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "0\n");
+        assert_eq!(std::fs::read_to_string(&p2).unwrap(), "0\n");
+
+        // Snapshot request while in standby wakes rover and returns 503.
+        assert!(
+            http_post(http_addr, "/standby", r#"{"enabled":true}"#).starts_with("HTTP/1.1 200 OK")
+        );
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "1\n");
+        let snap_wake = http_get(http_addr, "/snapshot.jpg");
+        assert!(
+            snap_wake.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{snap_wake}"
+        );
+        assert!(snap_wake.contains("\"waking\":true"), "{snap_wake}");
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "0\n");
+
+        // New TCP stream client auto-wakes standby.
+        assert!(
+            http_post(http_addr, "/standby", r#"{"enabled":true}"#).starts_with("HTTP/1.1 200 OK")
+        );
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "1\n");
+        let mut client = io::BufReader::new(TcpStream::connect(tcp_addr).unwrap());
+        let _ = client
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(2)));
+        let mut hello_line = String::new();
+        client.read_line(&mut hello_line).unwrap();
+        let wake_deadline = Instant::now() + Duration::from_secs(2);
+        while std::fs::read_to_string(&p1).unwrap() != "0\n" {
+            assert!(
+                Instant::now() < wake_deadline,
+                "TCP client did not auto-wake standby"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(client);
+
+        // Explicit POST /wake wakes standby cleanly.
+        assert!(
+            http_post(http_addr, "/standby", r#"{"enabled":true}"#).starts_with("HTTP/1.1 200 OK")
+        );
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "1\n");
+        let wake_resp = http_post(http_addr, "/wake", "");
+        assert!(wake_resp.starts_with("HTTP/1.1 200 OK"), "{wake_resp}");
+        assert!(wake_resp.contains("\"woke\":true"), "{wake_resp}");
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "0\n");
+
+        // Daemon shutdown while in standby must restore USB VBUS ports to "0\n".
+        assert!(
+            http_post(http_addr, "/standby", r#"{"enabled":true}"#).starts_with("HTTP/1.1 200 OK")
+        );
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "1\n");
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "0\n");
+        assert_eq!(std::fs::read_to_string(&p2).unwrap(), "0\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_standby_triggers_after_idle_timeout_and_holds_off_while_client_connected() {
+        let dir = std::env::temp_dir().join(format!(
+            "mouse-daemon-auto-standby-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("usb1_port1_disable");
+        std::fs::write(&p1, "0\n").unwrap();
+
+        let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_l.local_addr().unwrap();
+        let http_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_l.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let cfg = DaemonConfig {
+            listen_addr: tcp_addr.to_string(),
+            http_addr: Some(http_addr.to_string()),
+            lidar_dev: String::new(),
+            uart_dev: None,
+            camera_dev: None,
+            replay_bytes: Some(synthetic_ld19()),
+            status_interval_secs: 0,
+            idle_standby_secs: 1,
+            usb_power_control: true,
+            usb_port_disable_paths: Some(vec![p1.clone()]),
+            enable_motion: false,
+            ..DaemonConfig::default()
+        };
+        let handle = thread::spawn(move || {
+            run_daemon_with_listeners(cfg, tcp_l, Some(http_l), stop_bg).unwrap();
+        });
+
+        // Hold an active TCP client longer than idle_standby_secs (1s) -> must stay active.
+        let client = TcpStream::connect(tcp_addr).unwrap();
+        thread::sleep(Duration::from_millis(1_300));
+        let health_busy = http_get(http_addr, "/health");
+        assert!(
+            health_busy.contains("\"power_mode\":\"active\""),
+            "active TCP client should prevent auto-standby: {health_busy}"
+        );
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "0\n");
+
+        // Disconnect client -> auto-standby should fire after ~1s idle.
+        drop(client);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(&p1).unwrap() != "1\n" {
+            assert!(
+                Instant::now() < deadline,
+                "expected auto-standby to engage after idle timeout"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        let status_sb = http_get(http_addr, "/status");
+        assert!(status_sb.contains("\"mode\": \"standby\""), "{status_sb}");
+        assert!(
+            status_sb.contains("\"last_reason\": \"idle_timeout\""),
+            "{status_sb}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "0\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

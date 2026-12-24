@@ -74,6 +74,17 @@ if [ "\${UDEV_UPDATED}" = "1" ] || [ ! -e /dev/mouse-lidar ] || [ ! -e /dev/mous
 fi
 if [ "\${ENABLE_SERVICE}" = "1" ]; then
   if [ ! -e /dev/mouse-lidar ]; then
+    # Wake moused if it is currently in low-power standby (USB VBUS gated off).
+    curl -fsS -m 2 -X POST http://127.0.0.1:7421/wake >/dev/null 2>&1 || true
+    for p in /sys/bus/usb/devices/*-0:1.0/usb*-port*/disable; do
+      [ -e "\$p" ] && [ "\$(cat "\$p" 2>/dev/null || echo 0)" = "1" ] && echo 0 | sudo tee "\$p" >/dev/null 2>&1 || true
+    done
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      [ -e /dev/mouse-lidar ] && break
+      sleep 0.5
+    done
+  fi
+  if [ ! -e /dev/mouse-lidar ]; then
     echo "ERROR: /dev/mouse-lidar symlink did not materialize after udevadm trigger" >&2
     ls -l /dev/ttyUSB* /dev/ttyACM* /dev/mouse-* 2>/dev/null || true
     exit 1

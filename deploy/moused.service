@@ -9,6 +9,8 @@ Type=simple
 User=__MOUSE_USER__
 WorkingDirectory=__MOUSE_HOME__
 Environment=MOUSE_LOG=info
+# Grant plugdev write access to Pi 5 root-hub USB port disable switches so moused can gate USB VBUS in low-power standby without running as root.
+ExecStartPre=+/bin/sh -c 'chgrp -f plugdev /sys/bus/usb/devices/*-0:1.0/usb*-port*/disable 2>/dev/null || true; chmod -f 660 /sys/bus/usb/devices/*-0:1.0/usb*-port*/disable 2>/dev/null || true'
 ExecStart=__MOUSE_HOME__/.local/bin/moused \
   --daemon \
   --enable-motion \
@@ -18,11 +20,14 @@ ExecStart=__MOUSE_HOME__/.local/bin/moused \
   --uart /dev/ttyAMA0 \
   --camera /dev/mouse-camera \
   --acoustic-device hw:CARD=Camera,DEV=0 \
+  --idle-standby-secs 300 \
   --status-interval-secs 900 \
   --power-log __MOUSE_HOME__/.local/state/mouse/power.jsonl \
   --power-state __MOUSE_HOME__/.local/state/mouse/power_state.json \
   --critical-shutdown-secs 60 \
   --chat-log __MOUSE_HOME__/.local/state/mouse/chat.jsonl
+# Always restore USB VBUS unconditionally on service stop or crash.
+ExecStopPost=+/bin/sh -c 'for p in /sys/bus/usb/devices/*-0:1.0/usb*-port*/disable; do [ -w "$p" ] && echo 0 > "$p" 2>/dev/null || true; done'
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=5

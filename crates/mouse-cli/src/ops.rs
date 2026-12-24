@@ -485,6 +485,10 @@ pub fn format_status_report(rover: &str, v: &Value) -> String {
         ));
     }
 
+    if let Some(sb) = v["standby"].as_object() {
+        out.push_str(&format!("  Standby: {}\n", format_standby_summary(sb)));
+    }
+
     if let Some(events) = v["recent_power_events"].as_array()
         && !events.is_empty()
     {
@@ -577,6 +581,196 @@ pub fn run_doctor(args: &[String]) -> Result<(), String> {
     }
     if !devices["healthy"].as_bool().unwrap_or(false) {
         return Err("mouse doctor found one or more errors".to_owned());
+    }
+    Ok(())
+}
+
+fn format_standby_summary(sb: &serde_json::Map<String, Value>) -> String {
+    let mode = sb.get("mode").and_then(Value::as_str).unwrap_or("active");
+    let vbus_off = sb
+        .get("usb_vbus_off")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ports = sb
+        .get("usb_ports_controlled")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let timeout = sb
+        .get("idle_standby_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let entries = sb.get("entries_total").and_then(Value::as_u64).unwrap_or(0);
+    let reason = sb
+        .get("last_reason")
+        .and_then(Value::as_str)
+        .map_or_else(String::new, |r| format!("  reason={r}"));
+    if mode == "standby" {
+        let dur = sb
+            .get("standby_for_s")
+            .and_then(Value::as_f64)
+            .map_or_else(|| "?".to_owned(), format_uptime);
+        let usb = if vbus_off {
+            format!("USB VBUS off ({ports} ports)")
+        } else {
+            "software pause".to_owned()
+        };
+        format!("STANDBY for {dur} ({usb}, entries={entries}){reason}")
+    } else {
+        let timer = if timeout == 0 {
+            "auto=off".to_owned()
+        } else if let Some(rem) = sb.get("idle_remaining_s").and_then(Value::as_f64) {
+            format!("auto in {} (timeout={}s)", format_uptime(rem), timeout)
+        } else {
+            format!("busy (timeout={}s)", timeout)
+        };
+        let usb = if ports > 0 {
+            format!(", {ports} USB ports armed")
+        } else {
+            String::new()
+        };
+        format!("active ({timer}{usb}, entries={entries}){reason}")
+    }
+}
+
+pub fn run_standby(args: &[String]) -> Result<(), String> {
+    let mut rover: Option<String> = None;
+    let mut action: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(
+                    args.get(i)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .ok_or("--rover requires HOST[:7421]")?,
+                );
+            }
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: mouse standby [on|off|status] [HOST[:7421]] [--rover HOST[:7421]] [--json]"
+                );
+                return Ok(());
+            }
+            tok @ ("on" | "off" | "status" | "enter" | "wake") if action.is_none() => {
+                action = Some(tok.to_owned());
+            }
+            other if !other.starts_with('-') && rover.is_none() => rover = Some(other.to_owned()),
+            other if !other.starts_with('-') && action.is_none() => action = Some(other.to_owned()),
+            other => return Err(format!("unknown standby option: {other}")),
+        }
+        i += 1;
+    }
+
+    let mode = action.as_deref().unwrap_or("status");
+    match mode {
+        "status" => {
+            let resolved = resolve_rover_readonly(rover)?;
+            let rover_http = &resolved.base_url;
+            let val = rover_get_json(rover_http, "/status", Duration::from_secs(3))?;
+            if val.get("version").is_some() {
+                record_verified_rover_host(&resolved);
+            }
+            let sb = &val["standby"];
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(sb).map_err(|e| e.to_string())?
+                );
+            } else if let Some(obj) = sb.as_object() {
+                println!("Mouse @ {rover_http}  {}", format_standby_summary(obj));
+            } else {
+                println!("Mouse @ {rover_http}  standby not reported by daemon");
+            }
+            Ok(())
+        }
+        "on" | "enter" | "off" | "wake" => {
+            let enabled = matches!(mode, "on" | "enter");
+            let rover_http = resolve_rover_mutating(rover)?;
+            let (code, resp) = rover_post_json(
+                &rover_http,
+                "/standby",
+                &json!({ "enabled": enabled }),
+                Duration::from_secs(5),
+            )?;
+            if code != 200 {
+                let err = resp["error"]
+                    .as_str()
+                    .map_or_else(|| format!("HTTP {code}: {resp}"), ToOwned::to_owned);
+                return Err(err);
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+            } else if let Some(obj) = resp["standby"].as_object() {
+                println!("Mouse @ {rover_http}  {}", format_standby_summary(obj));
+            } else {
+                println!(
+                    "Mouse @ {rover_http}  standby {}",
+                    if enabled { "enabled" } else { "disabled" }
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "invalid standby action '{other}': expected on, off, or status"
+        )),
+    }
+}
+
+pub fn run_wake(args: &[String]) -> Result<(), String> {
+    let mut rover: Option<String> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rover" => {
+                i += 1;
+                rover = Some(
+                    args.get(i)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .ok_or("--rover requires HOST[:7421]")?,
+                );
+            }
+            "--json" => as_json = true,
+            "-h" | "--help" => {
+                println!("Usage: mouse wake [HOST[:7421]] [--rover HOST[:7421]] [--json]");
+                return Ok(());
+            }
+            other if !other.starts_with('-') && rover.is_none() => rover = Some(other.to_owned()),
+            other => return Err(format!("unknown wake option: {other}")),
+        }
+        i += 1;
+    }
+
+    let rover_http = resolve_rover_mutating(rover)?;
+    let (code, resp) = rover_post_json(&rover_http, "/wake", &json!({}), Duration::from_secs(5))?;
+    if code != 200 {
+        let err = resp["error"]
+            .as_str()
+            .map_or_else(|| format!("HTTP {code}: {resp}"), ToOwned::to_owned);
+        return Err(err);
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+        );
+    } else if let Some(obj) = resp["standby"].as_object() {
+        let tag = if resp["woke"].as_bool() == Some(true) {
+            "woke -> "
+        } else {
+            ""
+        };
+        println!("Mouse @ {rover_http}  {tag}{}", format_standby_summary(obj));
+    } else {
+        println!("Mouse @ {rover_http}  awake");
     }
     Ok(())
 }
@@ -938,6 +1132,8 @@ pub fn run_attach(args: &[String]) -> Result<(), String> {
   /center                              Center gimbal to (0°, 0°)
   /tether connected|disconnected|unknown
                                        Set physical charger tether state
+  /standby [on|off|status]             Enter/exit or inspect low-power standby
+  /wake                                Wake rover from low-power standby
   /stop                                Send immediate POST /stop
   /pano <question>                     3-view gimbal panorama + VLM question
   /quit                                Detach
@@ -1150,6 +1346,58 @@ pub fn run_attach(args: &[String]) -> Result<(), String> {
             }
             continue;
         }
+        if let Some(rest) = line.strip_prefix("/standby") {
+            let arg = rest.trim();
+            match arg {
+                "" | "status" => {
+                    match rover_get_json(&rover_http, "/status", Duration::from_secs(3)) {
+                        Ok(v) => {
+                            if let Some(obj) = v["standby"].as_object() {
+                                println!("Standby: {}", format_standby_summary(obj));
+                            } else {
+                                println!("Standby status unavailable.");
+                            }
+                        }
+                        Err(e) => eprintln!("error: {e}"),
+                    }
+                }
+                "on" | "off" => {
+                    let enabled = arg == "on";
+                    match rover_post_json(
+                        &rover_http,
+                        "/standby",
+                        &json!({"enabled": enabled}),
+                        Duration::from_secs(5),
+                    ) {
+                        Ok((200, v)) => {
+                            if let Some(obj) = v["standby"].as_object() {
+                                println!("Standby: {}", format_standby_summary(obj));
+                            } else {
+                                println!("Standby set to {arg}.");
+                            }
+                        }
+                        Ok((code, v)) => eprintln!("standby error (HTTP {code}): {v}"),
+                        Err(e) => eprintln!("error: {e}"),
+                    }
+                }
+                _ => eprintln!("usage: /standby [on|off|status]"),
+            }
+            continue;
+        }
+        if line == "/wake" {
+            match rover_post_json(&rover_http, "/wake", &json!({}), Duration::from_secs(5)) {
+                Ok((200, v)) => {
+                    if let Some(obj) = v["standby"].as_object() {
+                        println!("Wake: {}", format_standby_summary(obj));
+                    } else {
+                        println!("Rover awake.");
+                    }
+                }
+                Ok((code, v)) => eprintln!("wake error (HTTP {code}): {v}"),
+                Err(e) => eprintln!("error: {e}"),
+            }
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("/pano") {
             let q = rest.trim();
             let question = if q.is_empty() {
@@ -1345,6 +1593,16 @@ mod tests {
                 "fan": {"rpm": 3586, "pwm": 75, "pwm_ratio": 0.294},
                 "pmic_power": {"total_watts": 2.24, "vdd_core_watts": 0.865, "wifi_watts": 0.179, "ext5v_volts": 5.38},
                 "wifi": [{"iface": "wlan0", "signal_dbm": -47.0}]
+            },
+            "standby": {
+                "mode": "active",
+                "usb_vbus_off": false,
+                "usb_ports_controlled": 6,
+                "idle_standby_secs": 300,
+                "idle_for_s": 60.0,
+                "idle_remaining_s": 240.0,
+                "entries_total": 2,
+                "last_reason": "wake:operator"
             }
         });
         let rendered = format_status_report("http://rover-host:7421", &status);
@@ -1356,5 +1614,27 @@ mod tests {
         assert!(rendered.contains("freq=2400MHz (83% max)"), "{rendered}");
         assert!(rendered.contains("fan=3586rpm"), "{rendered}");
         assert!(rendered.contains("pmic=2.24W"), "{rendered}");
+        assert!(
+            rendered.contains("Standby: active (auto in 4m00s (timeout=300s), 6 USB ports armed"),
+            "{rendered}"
+        );
+
+        let nap_summary = format_standby_summary(
+            json!({
+                "mode": "standby",
+                "usb_vbus_off": true,
+                "usb_ports_controlled": 6,
+                "idle_standby_secs": 300,
+                "standby_for_s": 135.0,
+                "entries_total": 3,
+                "last_reason": "idle_timeout"
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert!(
+            nap_summary.contains("STANDBY for 2m15s (USB VBUS off (6 ports), entries=3)"),
+            "{nap_summary}"
+        );
     }
 }

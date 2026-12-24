@@ -259,13 +259,14 @@ fn listen(
     port: &mut Port,
     started_at: Instant,
     stop: &AtomicBool,
+    standby: Option<&crate::standby::StandbyCoordinator>,
     hub: &Mutex<HubState>,
 ) -> io::Result<()> {
     let mut decoder = Decoder::default();
     let mut pending = Pending::default();
     let mut data = [0u8; 2048];
     let mut last = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && !standby.is_some_and(|s| s.is_standby()) {
         pending.flush(hub);
         match port.file.read(&mut data) {
             Ok(0) => return Err(io::Error::other("depth port disconnected")),
@@ -296,15 +297,32 @@ pub(super) fn run(
     started_at: Instant,
     hub: Arc<Mutex<HubState>>,
     stop: Arc<AtomicBool>,
+    standby: Arc<crate::standby::StandbyCoordinator>,
 ) {
     let mut warned = false;
     while !stop.load(Ordering::Relaxed) {
+        if standby.is_standby() {
+            standby.set_depth_paused(true);
+            while !stop.load(Ordering::Relaxed) && standby.is_standby() {
+                thread::sleep(Duration::from_millis(50));
+            }
+            standby.set_depth_paused(false);
+            warned = false;
+            continue;
+        }
         let result = Port::open(name).and_then(|mut port| {
             warned = false;
             log::info("tof", "opened 8x8 depth bridge read-only");
-            listen(&mut port, started_at, &stop, &hub)
+            listen(&mut port, started_at, &stop, Some(&standby), &hub)
         });
+        if standby.is_standby() || stop.load(Ordering::Relaxed) {
+            continue;
+        }
         if let Err(e) = result {
+            if standby.in_wake_grace() {
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
             if !warned {
                 if let Ok(mut g) = hub.lock() {
                     let ms = g.mono_ms();
@@ -316,8 +334,8 @@ pub(super) fn run(
                 warned = true;
             }
             for _ in 0..20 {
-                if stop.load(Ordering::Relaxed) {
-                    return;
+                if stop.load(Ordering::Relaxed) || standby.is_standby() {
+                    break;
                 }
                 thread::sleep(Duration::from_millis(100));
             }

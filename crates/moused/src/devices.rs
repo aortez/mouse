@@ -201,6 +201,12 @@ impl DeviceHealthTracker {
         self.lidar.last_error = None;
     }
 
+    pub fn record_lidar_standby(&mut self) {
+        self.lidar.connected = false;
+        self.lidar.state = "standby";
+        self.lidar.last_error = None;
+    }
+
     pub fn record_lidar_error(&mut self, err: String, was_connected: bool) {
         if was_connected {
             self.lidar.disconnects_total += 1;
@@ -273,6 +279,8 @@ impl DeviceHealthTracker {
                     input.scans_total, input.crc_errors_total
                 ),
             )
+        } else if lidar_link.state == "standby" {
+            ("ok", "standby (low-power mode)".to_owned())
         } else if !lidar_link.connected {
             (
                 "err",
@@ -529,7 +537,12 @@ impl DeviceHealthTracker {
 
         // 6. Optional live USB acoustic stream
         if let Some(ref ac) = input.acoustic {
-            let (ac_status, ac_msg) = if !ac.connected {
+            let (ac_status, ac_msg) = if ac.state == "standby" {
+                (
+                    "ok",
+                    format!("{} ({}) · standby (low-power mode)", ac.sensor, ac.device),
+                )
+            } else if !ac.connected {
                 (
                     "warn",
                     ac.last_error

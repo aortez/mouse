@@ -2331,6 +2331,61 @@ impl MouseApp {
             .on_hover_text(&ev.detail);
         }
 
+        if let Some(sb) = self.live.standby.clone() {
+            ui.horizontal_wrapped(|ui| {
+                let (label, col) = if sb.is_standby() {
+                    let dur = sb
+                        .standby_for_s
+                        .map_or_else(String::new, |s| format!(" ({:.0}s)", s));
+                    let usb = if sb.usb_vbus_off {
+                        " · USB VBUS off"
+                    } else {
+                        ""
+                    };
+                    (
+                        format!("Power: STANDBY{dur}{usb}"),
+                        Color32::from_rgb(138, 198, 255),
+                    )
+                } else {
+                    let timer = if sb.idle_standby_secs == 0 {
+                        "auto off".to_owned()
+                    } else if let Some(rem) = sb.idle_remaining_s {
+                        format!("auto in {:.0}s", rem)
+                    } else {
+                        format!("auto {}s", sb.idle_standby_secs)
+                    };
+                    (
+                        format!("Power: active ({timer})"),
+                        Color32::from_rgb(142, 162, 180),
+                    )
+                };
+                ui.label(
+                    RichText::new(label)
+                        .font(FontId::monospace(10.5))
+                        .color(col),
+                );
+                if sb.is_standby() {
+                    if ui
+                        .small_button("Wake")
+                        .on_hover_text(
+                            "Restore USB VBUS and resume LiDAR, depth, acoustic, and camera (~3s)",
+                        )
+                        .clicked()
+                    {
+                        self.live.set_standby(false);
+                    }
+                } else if ui
+                    .small_button("Standby")
+                    .on_hover_text(
+                        "Pause USB sensors and gate Pi 5 USB VBUS to save ~1.5-2.0 W while keeping battery monitor & Wi-Fi online",
+                    )
+                    .clicked()
+                {
+                    self.live.set_standby(true);
+                }
+            });
+        }
+
         if let Some(h) = &self.live.host_health {
             let mut host_parts = Vec::new();
             if let Some(mhz) = h.cpu_freq_mhz {

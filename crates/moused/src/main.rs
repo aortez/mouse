@@ -50,6 +50,8 @@ Options:
   --power-log FILE.jsonl       Append power/charger events to JSONL log (daemon mode)
   --power-state FILE.json      Persist hybrid battery fuel-gauge state across restarts
   --critical-shutdown-secs N   Safely power off host after N seconds at critical battery (0=off)
+  --idle-standby-secs N        Auto-enter low-power standby after N idle seconds (daemon mode, 0=off)
+  --usb-power-control MODE     Standby USB root-hub VBUS gating: auto (default) or none
   --tether-gpio-file PATH      Optional physical barrel-jack GPIO value file ('0'/'1')
   --tether-gpio-active-low     Treat GPIO '0' as cord connected instead of '1'
   --chat-log FILE.jsonl        Append VLM chat turns to rotating JSONL log (daemon mode)
@@ -117,6 +119,8 @@ fn main() -> ExitCode {
     let mut power_log: Option<PathBuf> = None;
     let mut power_state: Option<PathBuf> = None;
     let mut critical_shutdown_secs: u64 = 0;
+    let mut idle_standby_secs: u64 = 0;
+    let mut usb_power_control = true;
     let mut tether_gpio_file: Option<PathBuf> = None;
     let mut tether_gpio_active_low = false;
     let mut chat_log: Option<PathBuf> = None;
@@ -210,6 +214,22 @@ fn main() -> ExitCode {
                     critical_shutdown_secs = val()?
                         .parse::<u64>()
                         .map_err(|_| "--critical-shutdown-secs requires a non-negative integer")?;
+                }
+                "--idle-standby-secs" => {
+                    idle_standby_secs = val()?
+                        .parse::<u64>()
+                        .map_err(|_| "--idle-standby-secs requires a non-negative integer")?;
+                }
+                "--usb-power-control" => {
+                    usb_power_control = match val()? {
+                        "auto" => true,
+                        "none" => false,
+                        _ => {
+                            return Err(
+                                "--usb-power-control requires one of: auto, none".to_owned()
+                            );
+                        }
+                    };
                 }
                 "--tether-gpio-file" => tether_gpio_file = Some(PathBuf::from(val()?)),
                 "--tether-gpio-active-low" => tether_gpio_active_low = true,
@@ -343,6 +363,9 @@ fn main() -> ExitCode {
             replay_bytes,
             status_interval_secs,
             critical_shutdown_secs,
+            idle_standby_secs,
+            usb_power_control,
+            usb_port_disable_paths: None,
             tether_gpio_file,
             tether_gpio_active_low,
             enable_motion,

@@ -38,6 +38,8 @@ const HELP: &str = "Usage: mouse status [HOST[:7421]] [--rover HOST[:7421]] [--j
        mouse goto [HOST[:7421]] (--x M --y M | --dx M --dy M | --landmark NAME) [--standoff M] [--no-replan] [--dry-run] [--no-wait] [--json]
        mouse orbit [HOST[:7421]] (LANDMARK | --x M --y M) [--radius M] [--cw | --ccw] [--dry-run] [--no-wait] [--json]
        mouse stop [HOST[:7421]] [--rover HOST[:7421]] [--json]
+       mouse standby [on|off|status] [HOST[:7421]] [--rover HOST[:7421]] [--json]
+       mouse wake [HOST[:7421]] [--rover HOST[:7421]] [--json]
        mouse tether [HOST[:7421]] [connected|disconnected|unknown] [--json]
        mouse look [HOST[:7421]] [PAN [TILT] | center] [--speed N] [--acc N] [--save FILE.jpg] [--no-wait] [--json]
        mouse gym one-more-scan
@@ -188,6 +190,18 @@ fn main() -> ExitCode {
         }
         [cmd, rest @ ..] if cmd == "stop" => {
             if let Err(message) = rover_cmd::run_stop(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "standby" => {
+            if let Err(message) = ops::run_standby(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "wake" => {
+            if let Err(message) = ops::run_wake(rest) {
                 eprintln!("{message}");
                 return ExitCode::from(2);
             }

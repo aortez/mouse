@@ -111,12 +111,13 @@ gap to prevent extrapolating wheel travel across a lost connection.
   (pausing automatically when folded or collapsed) and draws the 8×8 depth
   heatmap with per-cell `floor` / `low` / `raised` / `drop` classification
   borders and IMU pitch/roll tilt.
-- **Fault latches, effectiveness feed & Pi 5 health:** **Rover status**
-  surfaces latched Stage 2 `motion_fault` (`#19`) and ESP32 v7 `motor_stall`
-  (`#20`) banners with a one-click **Acknowledge & Clear (`POST /stop`)**
-  action, recent `StreamEvent::Effectiveness` detections, Pi 5 `schedutil`
-  frequency / CPU / temperature / fan / PMIC + 5V INA219 power telemetry, and
-  the `/devices` subsystem health summary.
+- **Fault latches, effectiveness feed, low-power standby & Pi 5 health:**
+  **Rover status** surfaces latched Stage 2 `motion_fault` (`#19`) and ESP32 v7
+  `motor_stall` (`#20`) banners with a one-click **Acknowledge & Clear
+  (`POST /stop`)** action, recent `StreamEvent::Effectiveness` detections,
+  low-power standby status with a **Standby** / **Wake** control (`POST /standby`),
+  Pi 5 `schedutil` frequency / CPU / temperature / fan / PMIC + 5V INA219 power
+  telemetry, and the `/devices` subsystem health summary.
 - **Motion Lab:** Inspect recorded `step_guard.py` or `GET /motion/last-trace`
   JSON traces (loaded from `work/floor-test`, passed via `--trace FILE.json`, or
   captured live from **Live Rover**) across three time-synchronized plots—commanded
