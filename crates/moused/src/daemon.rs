@@ -6610,5 +6610,45 @@ mod tests {
             .starts_with("HTTP/1.1 409 Conflict")
         );
         assert!(rx_lgap.try_recv().is_err());
+
+        // Case 10 (followup-6 B2/B4 HTTP + zero-UART check): First replug frame must reject
+        // POST /tether disconnected with 409, and single overflow during mild loaded replug must
+        // keep /drive at 409 with zero UART writes.
+        let (hub_first_fr, rx_first_fr) = make_hub();
+        {
+            let mut g = hub_first_fr.lock().unwrap();
+            for t in (0..24_000u64).step_by(50) {
+                let v = if t < 7_000 {
+                    1140
+                } else if t < 17_000 {
+                    1190
+                } else {
+                    1175
+                };
+                g.observe_event(make_tel_event(t, v, 450, false));
+            }
+            g.observe_event(make_tel_event(24_000, 1190, 450, false));
+            g.started_at = Instant::now() - Duration::from_millis(24_000);
+        }
+        assert!(
+            post_to_hub(&hub_first_fr, "/tether", r#"{"state":"disconnected"}"#)
+                .starts_with("HTTP/1.1 409 Conflict")
+        );
+        {
+            let mut g = hub_first_fr.lock().unwrap();
+            for t in (24_050..32_000u64).step_by(50) {
+                g.observe_event(make_tel_event(t, 1190, 450, false));
+            }
+            g.started_at = Instant::now() - Duration::from_millis(31_950);
+        }
+        assert!(
+            post_to_hub(
+                &hub_first_fr,
+                "/drive",
+                r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#
+            )
+            .starts_with("HTTP/1.1 409 Conflict")
+        );
+        assert!(rx_first_fr.try_recv().is_err());
     }
 }
