@@ -145,7 +145,11 @@ impl Drop for Port {
 }
 
 fn row(bytes: &[u8]) -> Option<(usize, [u16; 8])> {
-    let line = std::str::from_utf8(bytes).ok()?.trim_end_matches('\r');
+    // The Pico pads the final comma with an ASCII space before CRLF.
+    // Keep the comma and every field mandatory, including the eighth.
+    let line = std::str::from_utf8(bytes)
+        .ok()?
+        .trim_end_matches([' ', '\r']);
     let (n, data) = line.strip_prefix('y')?.split_once(':')?;
     if n.len() != 1 {
         return None;
@@ -282,6 +286,21 @@ mod tests {
         (0..8)
             .map(|i| format!("y{i}:0,1,2,3,4,5,6,{i},\r\n"))
             .collect()
+    }
+
+    #[test]
+    fn pico_padding_after_the_last_comma_preserves_all_eight_rows() {
+        let mut decoder = Decoder::default();
+        let mut events = vec![];
+        let padded = frame().replace(",\r\n", ", \r\n");
+        for chunk in padded.as_bytes().chunks(3) {
+            decoder.send(chunk, |v| events.push(v));
+        }
+        let expected: Grid = std::array::from_fn(|i| [0, 1, 2, 3, 4, 5, 6, i as u16]);
+        assert_eq!(events, [Some(expected)]);
+        assert!(row(b"y0:0,1,2,3,4,5,6,7 \r").is_none());
+        assert!(row(b"y0:0,1,2,3,4,5,6, \r").is_none());
+        assert!(row(b"y0:0,1,2,3,4,5,6, 7, \r").is_none());
     }
 
     #[test]
