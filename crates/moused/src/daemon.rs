@@ -286,7 +286,6 @@ struct HubState {
     last_telemetry: Option<StreamEvent>,
     esp32_diag: Option<Esp32Diag>,
     last_scan_mono_ms: Option<u64>,
-    last_slam_pose_mono_ms: Option<u64>,
     scans_total: u64,
     crc_errors_total: u64,
     telemetry_total: u64,
@@ -393,7 +392,6 @@ impl HubState {
             last_telemetry: None,
             esp32_diag: None,
             last_scan_mono_ms: None,
-            last_slam_pose_mono_ms: None,
             scans_total: 0,
             crc_errors_total: 0,
             telemetry_total: 0,
@@ -811,23 +809,19 @@ impl HubState {
             .set_virtual_obstacles(self.world.low_obstacle_body_points());
         let p = self.world.pose();
         let rev = self.world.map_revision();
-        let pose_ms = (rev > 0).then_some(self.last_slam_pose_mono_ms).flatten();
-        self.motion.set_world_pose_at(
-            pose_ms,
-            Some(WorldPoseSample {
-                x_m: p.x_m,
-                y_m: p.y_m,
-                heading_deg: p.heading_deg,
-                map_revision: rev,
-            }),
-        );
+        self.motion.set_world_pose(Some(WorldPoseSample {
+            x_m: p.x_m,
+            y_m: p.y_m,
+            heading_deg: p.heading_deg,
+            map_revision: rev,
+        }));
+        self.motion.set_lidar_fix(self.world.last_lidar_fix());
     }
 
     fn observe_scan_raw(&mut self, seq: u64, mono_ms: u64, crc_errors: u64, raw: &[u8]) {
-        self.world.observe_lidar(mono_ms, raw);
-        if self.world.map_revision() > 0 {
-            self.last_slam_pose_mono_ms = Some(mono_ms);
-        }
+        let actively_driving = !self.motion.is_idle();
+        self.world
+            .observe_lidar_with_activity(mono_ms, raw, actively_driving);
         self.sync_world_to_motion();
         let out = self.motion.observe_lidar(mono_ms, raw);
         self.apply_motion_outputs(mono_ms, out);
@@ -874,10 +868,9 @@ impl HubState {
                 ..
             } => {
                 if let Some(raw) = hex_decode(raw_hex) {
-                    self.world.observe_lidar(*mono_ms, &raw);
-                    if self.world.map_revision() > 0 {
-                        self.last_slam_pose_mono_ms = Some(*mono_ms);
-                    }
+                    let actively_driving = !self.motion.is_idle();
+                    self.world
+                        .observe_lidar_with_activity(*mono_ms, &raw, actively_driving);
                     self.sync_world_to_motion();
                     let out = self.motion.observe_lidar(*mono_ms, &raw);
                     motion_out = Some((*mono_ms, out));
@@ -5973,5 +5966,121 @@ mod tests {
             saw_eff_stream,
             "expected StreamEvent::Effectiveness broadcast"
         );
+    }
+
+    #[test]
+    fn suspended_wheel_spin_emits_observational_low_translation_from_accepted_lidar_fixes() {
+        let (tx, _rx) = mpsc::sync_channel::<String>(64);
+        let mut hub = HubState::new(
+            "replay".to_owned(),
+            Instant::now() - Duration::from_secs(30),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            Some(tx),
+        );
+        let clear = crate::motion::tests_helper_clear_scan();
+        let t0 = hub.mono_ms();
+        hub.power
+            .set_tether_state(TetherState::Disconnected, "operator", t0, now_unix_s());
+        // Seed the map and lock an initial accepted LiDAR scan match before driving.
+        hub.observe_scan_raw(1, t0, 0, &clear);
+        hub.observe_scan_raw(2, t0 + 100, 0, &clear);
+        hub.observe_event(StreamEvent::Telemetry {
+            mono_ms: t0 + 100,
+            v_volts: 11.80,
+            pan_deg: Some(0.0),
+            tilt_deg: Some(0.0),
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: Some(format!(
+                "{{\"T\":1001,\"L\":0,\"R\":0,\"odl\":0,\"odr\":0,\"el\":0,\"er\":0,\"pl\":0,\"pr\":0,\"gz\":0,\"v\":1180,\"fw\":7,\"ms\":{},\"stall\":0,\"stalls\":0,\"rec_l\":0,\"rec_r\":0}}\r\n",
+                t0 + 100
+            )),
+        });
+
+        let (_sid, start_out) = hub
+            .motion
+            .start_step(
+                t0 + 100,
+                StepMove::Forward {
+                    distance_m: 0.25,
+                    speed_mps: Some(0.10),
+                },
+            )
+            .unwrap();
+        hub.apply_motion_outputs(t0 + 100, start_out);
+
+        // Simulate Mouse suspended in air: wheels spin cleanly at commanded speed while LiDAR
+        // continues seeing the exact same stationary room walls at 10 Hz.
+        let mut el = 0.0_f64;
+        let mut er = 0.0_f64;
+        for step in 1..=35_u64 {
+            let t = t0 + 100 + step * 50;
+            if step % 2 == 0 {
+                hub.observe_scan_raw(2 + step, t, 0, &clear);
+            }
+            let st = hub.motion.status(t);
+            el += (st.cmd_left_mps * 0.05 * 100.0) / crate::motion::CM_PER_TICK;
+            er += (st.cmd_right_mps * 0.05 * 100.0) / crate::motion::CM_PER_TICK;
+            hub.observe_event(StreamEvent::Telemetry {
+                mono_ms: t,
+                v_volts: 11.80,
+                pan_deg: Some(0.0),
+                tilt_deg: Some(0.0),
+                odl_cm: el * crate::motion::CM_PER_TICK,
+                odr_cm: er * crate::motion::CM_PER_TICK,
+                el_ticks: Some(el.round() as i64),
+                er_ticks: Some(er.round() as i64),
+                l_mps: st.cmd_left_mps,
+                r_mps: st.cmd_right_mps,
+                gz_raw: 0,
+                raw_esp32: Some(format!(
+                    "{{\"T\":1001,\"L\":{:.3},\"R\":{:.3},\"odl\":{:.1},\"odr\":{:.1},\"el\":{},\"er\":{},\"pl\":38,\"pr\":38,\"gz\":0,\"v\":1180,\"fw\":7,\"ms\":{t},\"stall\":0,\"stalls\":0,\"rec_l\":0,\"rec_r\":0}}\r\n",
+                    st.cmd_left_mps,
+                    st.cmd_right_mps,
+                    el * crate::motion::CM_PER_TICK,
+                    er * crate::motion::CM_PER_TICK,
+                    el.round() as i64,
+                    er.round() as i64,
+                )),
+            });
+            let tick_out = hub.motion.tick(t);
+            hub.apply_motion_outputs(t, tick_out);
+        }
+
+        let st = hub.motion.status(t0 + 2000);
+        assert!(
+            st.motion_fault.is_none(),
+            "low_translation must stay observational under protect_validated"
+        );
+        let ev = st
+            .recent_effectiveness_events
+            .iter()
+            .find(|e| e.kind == crate::effectiveness::EffectivenessFaultKind::LowTranslation)
+            .expect("expected live low_translation observational event");
+        assert_eq!(
+            ev.action,
+            crate::effectiveness::EffectivenessAction::Observe
+        );
+        assert!(
+            ev.evidence.displacement_cm.is_some_and(|d| d < 0.3),
+            "accepted LiDAR fix displacement on stationary rig must stay near zero, got {:?}",
+            ev.evidence.displacement_cm
+        );
+        let metrics = hub.metrics_text();
+        assert!(metrics.contains("mouse_motion_fault_latched 0"));
+        assert!(metrics.contains(
+            "mouse_motion_effectiveness_events_total{kind=\"low_translation\",action=\"observe\"} 1"
+        ));
     }
 }

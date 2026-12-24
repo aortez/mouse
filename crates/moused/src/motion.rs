@@ -1510,8 +1510,9 @@ pub struct MotionSupervisor {
     virtual_obstacles: Vec<(f32, f32)>,
     /// Latest 2D SLAM world pose from `LiveWorldState` (`map_revision > 0` once seeded).
     last_world_pose: Option<WorldPoseSample>,
-    /// Monotonic ms when `last_world_pose` was produced by an actual LiDAR scan update.
-    last_world_pose_ms: Option<u64>,
+    /// Independent external position fix from the latest accepted LiDAR scan-to-map match
+    /// (never overwritten by wheel-encoder dead-reckoning).
+    last_lidar_fix: Option<Fix>,
     last_telemetry: Option<TelemetryInput>,
     /// Fresh telemetry packets required after an ESP32 reset & reinit before motion resumes.
     reinit_samples_required: u8,
@@ -1545,7 +1546,7 @@ impl MotionSupervisor {
             last_lidar: None,
             virtual_obstacles: Vec::new(),
             last_world_pose: None,
-            last_world_pose_ms: None,
+            last_lidar_fix: None,
             last_telemetry: None,
             reinit_samples_required: 0,
             idle_gz_ema: 0.0,
@@ -1578,9 +1579,8 @@ impl MotionSupervisor {
         &self.effectiveness_counts
     }
 
-    pub fn set_world_pose_at(&mut self, mono_ms: Option<u64>, pose: Option<WorldPoseSample>) {
-        self.last_world_pose_ms = mono_ms;
-        self.set_world_pose(pose);
+    pub fn set_lidar_fix(&mut self, fix: Option<Fix>) {
+        self.last_lidar_fix = fix;
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -2181,14 +2181,6 @@ impl MotionSupervisor {
                 Mode::Step(st) => Some(st.last_yaw_rate_dps),
                 _ => Some(self.last_yaw_rate_rps.to_degrees()),
             };
-            let fix = self
-                .last_world_pose
-                .filter(|p| p.map_revision > 0)
-                .zip(self.last_world_pose_ms)
-                .map(|(p, at_ms)| Fix {
-                    at_ms,
-                    xy_m: [p.x_m, p.y_m],
-                });
             let eff_update = self.effectiveness.observe(EffectivenessSample {
                 at_ms: now_ms,
                 sample_ms: telemetry_meta.esp32_ms.unwrap_or(now_ms),
@@ -2197,7 +2189,7 @@ impl MotionSupervisor {
                 ticks: tel.el_ticks.zip(tel.er_ticks).map(|(l, r)| [l, r]),
                 gyro_dps,
                 pwm: telemetry_meta.pwm,
-                fix,
+                fix: self.last_lidar_fix,
             });
             if let Some(ev) = eff_update.emitted_event {
                 if let Mode::Step(st) = &mut self.mode {
