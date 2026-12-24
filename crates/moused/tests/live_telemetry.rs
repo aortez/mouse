@@ -31,6 +31,57 @@ fn pseudo_terminal() -> (File, String) {
     (master, path.into_os_string().into_string().unwrap())
 }
 
+#[test]
+fn pico_stream_reopens_and_delivers_padded_frames_without_motion_or_feedback() {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+
+    let (_lidar, lidar_path) = pseudo_terminal();
+    let (mut pico, pico_path) = pseudo_terminal();
+    for distance in [300, 600] {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = http.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let cfg = moused::daemon::DaemonConfig {
+            lidar_dev: lidar_path.clone(),
+            uart_dev: None,
+            tof_dev: Some(pico_path.clone()),
+            camera_dev: None,
+            status_interval_secs: 0,
+            enable_motion: false,
+            ..Default::default()
+        };
+        let daemon = thread::spawn(move || {
+            moused::daemon::run_daemon_with_listeners(cfg, tcp, Some(http), stop_bg)
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut received = false;
+        while Instant::now() < deadline {
+            for i in 0..8 {
+                write!(pico, "y{i}:0,1,2,3,4,5,6,{distance}, \r\n").unwrap();
+            }
+            thread::sleep(Duration::from_millis(65));
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(s, "GET /terrain HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut response = String::new();
+            s.read_to_string(&mut response).unwrap();
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            let data: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert!(data["observation"].is_null());
+            if data["depth"]["raw_mm"][7][7] == distance {
+                received = true;
+                break;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        daemon.join().unwrap().unwrap();
+        assert!(received, "missing Pico frame at {distance} mm");
+    }
+}
+
 struct Events {
     line: Vec<u8>,
     sender: mpsc::Sender<StreamEvent>,

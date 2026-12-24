@@ -123,8 +123,12 @@ impl Port {
             raw.c_cflag |= libc::CREAD | libc::CLOCAL;
             raw.c_cc[libc::VMIN] = 1;
             raw.c_cc[libc::VTIME] = 0;
+            // TCSAFLUSH waits for queued output (including tty echo), which
+            // can hang on a streaming Pico. Switch to raw mode first, then
+            // discard stale input and any echo queued before the switch.
             if libc::cfsetspeed(&mut raw, libc::B115200) < 0
-                || libc::tcsetattr(fd, libc::TCSAFLUSH, &raw) < 0
+                || libc::tcsetattr(fd, libc::TCSANOW, &raw) < 0
+                || libc::tcflush(fd, libc::TCIOFLUSH) < 0
             {
                 return Err(io::Error::last_os_error());
             }
@@ -139,6 +143,9 @@ impl Drop for Port {
         unsafe {
             let fd = self.file.as_raw_fd();
             libc::tcsetattr(fd, libc::TCSANOW, &self.old);
+            // Restoring echo can race the next incoming row. A last close
+            // must not wait for an output drain on this read-only bridge.
+            libc::tcflush(fd, libc::TCOFLUSH);
             libc::ioctl(fd, libc::TIOCNXCL);
         }
     }
