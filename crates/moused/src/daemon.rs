@@ -578,12 +578,10 @@ impl HubState {
                 && pending.step_id == completed_id
             {
                 self.refresh_tether_gpio(true);
-                let p = self.power.snapshot();
                 if completed_reason == StopReason::ObstacleVeto
                     && completed_settled
                     && pending.remaining_attempts > 0
-                    && p.tether_state.is_safe_for_motion()
-                    && !p.state.is_on_charger()
+                    && self.power.motion_block_reason().is_none()
                 {
                     let replanned = match pending.target {
                         ReplanTarget::World {
@@ -643,20 +641,11 @@ impl HubState {
         if !self.motion.is_enabled() || !self.motion.is_actively_driving() {
             return;
         }
-        let p = self.power.snapshot();
-        if !p.tether_state.is_safe_for_motion() || p.state.is_on_charger() {
+        if let Some(reason) = self.power.motion_block_reason() {
             self.pending_replan = None;
             let stop_out = self.motion.stop(now_ms, StopReason::TetherBlocked);
             self.apply_motion_outputs(now_ms, stop_out);
-            log::warn(
-                "motion",
-                &format!(
-                    "halted active motion: tether_state={} ({}) charging_estimate={}",
-                    p.tether_state.as_str(),
-                    p.tether_source,
-                    p.state.as_str()
-                ),
-            );
+            log::warn("motion", &format!("halted active motion: {reason}"));
         }
     }
 
@@ -2959,24 +2948,6 @@ fn start_step_http(hub: &Arc<Mutex<HubState>>, mv: StepMove) -> (u16, Vec<u8>) {
     start_step_http_with_lease(hub, mv, None)
 }
 
-fn tether_motion_block_error(p: &PowerSnapshot) -> String {
-    if !p.tether_state.is_safe_for_motion() {
-        format!(
-            "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
-            p.tether_state.as_str(),
-            p.state.as_str()
-        )
-    } else {
-        format!(
-            "wheel motion blocked: tether_state={} charging_estimate={} ({:.2} V, {:+.3} V/min) indicates AC power is still active; unplug charger first",
-            p.tether_state.as_str(),
-            p.state.as_str(),
-            p.ema_v,
-            p.dv_dt_v_per_min
-        )
-    }
-}
-
 fn start_step_http_with_lease(
     hub: &Arc<Mutex<HubState>>,
     mv: StepMove,
@@ -2989,12 +2960,12 @@ fn start_step_http_with_lease(
             g.enforce_tether_motion_veto(now_ms);
             let p = g.power.snapshot();
             if g.motion.status(now_ms).motion_enabled
-                && (!p.tether_state.is_safe_for_motion() || p.state.is_on_charger())
+                && let Some(err) = g.power.motion_block_reason()
             {
                 (
                     409u16,
                     json!({
-                        "error": tether_motion_block_error(&p),
+                        "error": err,
                         "tether_state": p.tether_state,
                         "charging_estimate": p.state,
                     })
@@ -3130,12 +3101,12 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
                     g.enforce_tether_motion_veto(now_ms);
                     let p = g.power.snapshot();
                     if g.motion.status(now_ms).motion_enabled
-                        && (!p.tether_state.is_safe_for_motion() || p.state.is_on_charger())
+                        && let Some(err) = g.power.motion_block_reason()
                     {
                         return (
                             409u16,
                             json!({
-                                "error": tether_motion_block_error(&p),
+                                "error": err,
                                 "tether_state": p.tether_state,
                                 "charging_estimate": p.state,
                             })
@@ -3181,12 +3152,12 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
             g.enforce_tether_motion_veto(now_ms);
             let p = g.power.snapshot();
             if g.motion.status(now_ms).motion_enabled
-                && (!p.tether_state.is_safe_for_motion() || p.state.is_on_charger())
+                && let Some(err) = g.power.motion_block_reason()
             {
                 return (
                     409u16,
                     json!({
-                        "error": tether_motion_block_error(&p),
+                        "error": err,
                         "tether_state": p.tether_state,
                         "charging_estimate": p.state,
                     })
@@ -3337,7 +3308,7 @@ fn handle_http_conn(
                             };
                             if src == "operator"
                                 && req.state == TetherState::Disconnected
-                                && g.power.has_active_charging_evidence()
+                                && let Some(reason) = g.power.operator_disconnect_block_reason()
                             {
                                 let snap = g.power.snapshot();
                                 return write_http(
@@ -3346,8 +3317,7 @@ fn handle_http_conn(
                                     "application/json",
                                     &json!({
                                         "error": format!(
-                                            "cannot mark tether disconnected while bus voltage indicates active charging ({:.2} V, {:+.3} V/min); unplug AC cord first",
-                                            snap.ema_v, snap.dv_dt_v_per_min
+                                            "cannot mark tether disconnected: {reason}"
                                         ),
                                         "power": snap,
                                     })
@@ -3545,13 +3515,12 @@ fn handle_http_conn(
                                     let now_ms = g.mono_ms();
                                     let p = g.power.snapshot();
                                     if g.motion.status(now_ms).motion_enabled
-                                        && (!p.tether_state.is_safe_for_motion()
-                                            || p.state.is_on_charger())
+                                        && let Some(err) = g.power.motion_block_reason()
                                     {
                                         (
                                             409u16,
                                             json!({
-                                                "error": tether_motion_block_error(&p),
+                                                "error": err,
                                                 "tether_state": p.tether_state,
                                                 "charging_estimate": p.state,
                                                 "plan": route,
@@ -3656,13 +3625,12 @@ fn handle_http_conn(
                                     let now_ms = g.mono_ms();
                                     let p = g.power.snapshot();
                                     if g.motion.status(now_ms).motion_enabled
-                                        && (!p.tether_state.is_safe_for_motion()
-                                            || p.state.is_on_charger())
+                                        && let Some(err) = g.power.motion_block_reason()
                                     {
                                         (
                                             409u16,
                                             json!({
-                                                "error": tether_motion_block_error(&p),
+                                                "error": err,
                                                 "tether_state": p.tether_state,
                                                 "charging_estimate": p.state,
                                                 "plan": route,
@@ -3735,12 +3703,12 @@ fn handle_http_conn(
                             let now_ms = g.mono_ms();
                             let p = g.power.snapshot();
                             if g.motion.status(now_ms).motion_enabled
-                                && (!p.tether_state.is_safe_for_motion() || p.state.is_on_charger())
+                                && let Some(err) = g.power.motion_block_reason()
                             {
                                 (
                                     409u16,
                                     json!({
-                                        "error": tether_motion_block_error(&p),
+                                        "error": err,
                                         "tether_state": p.tether_state,
                                         "charging_estimate": p.state,
                                     })
@@ -6102,23 +6070,157 @@ mod tests {
     }
 
     #[test]
-    fn tether_block_error_distinguishes_active_charger_from_unconfirmed_tether() {
-        let mut tracker = crate::power::PowerTracker::new(None);
-        tracker.observe(0, 1_700_000_000, 11.40, true);
-        let unconfirmed = tether_motion_block_error(&tracker.snapshot());
-        assert!(
-            unconfirmed.contains("POST /tether"),
-            "unconfirmed tether error should prompt POST /tether: {unconfirmed}"
-        );
+    fn http_tether_and_drive_enforce_active_charging_guard_without_contradiction() {
+        let post_to_hub = |hub: &Arc<Mutex<HubState>>, path: &str, body: &str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hub_bg = Arc::clone(hub);
+            let srv = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let camera = CameraStream::new(None);
+                let stop = Arc::new(AtomicBool::new(false));
+                handle_http_conn(stream, &hub_bg, &camera, &stop);
+            });
+            let resp = http_post(addr, path, body);
+            srv.join().unwrap();
+            resp
+        };
 
-        let mut active_chg = crate::power::PowerTracker::new(None);
-        active_chg.observe(0, 1_700_000_000, 12.42, true);
-        let _ =
-            active_chg.set_tether_state(TetherState::Disconnected, "operator", 100, 1_700_000_001);
-        let active_err = tether_motion_block_error(&active_chg.snapshot());
-        assert!(
-            !active_err.contains("POST /tether") && active_err.contains("unplug charger first"),
-            "active-charger block with disconnected tether must not contradict itself: {active_err}"
+        let make_hub = || {
+            let (tx, rx) = mpsc::sync_channel::<String>(64);
+            let hub = Arc::new(Mutex::new(HubState::new(
+                "replay".to_owned(),
+                Instant::now() - Duration::from_secs(120),
+                None,
+                None,
+                0,
+                None,
+                false,
+                None,
+                true,
+                Some(tx),
+            )));
+            let clear = crate::motion::tests_helper_clear_scan();
+            let now = hub.lock().unwrap().mono_ms();
+            hub.lock().unwrap().observe_scan_raw(1, now, 0, &clear);
+            (hub, rx)
+        };
+
+        let feed_tel = |hub: &Arc<Mutex<HubState>>, t_start: u64, t_end: u64, v: f64, a: f64| {
+            let mut g = hub.lock().unwrap();
+            let mut t = t_start;
+            let unix0 = now_unix_s().saturating_sub(200);
+            while t <= t_end {
+                let raw = format!(
+                    "{{\"T\":1001,\"L\":0,\"R\":0,\"odl\":0,\"odr\":0,\"el\":0,\"er\":0,\"pl\":0,\"pr\":0,\"gz\":0,\"v\":{},\"ma\":{},\"mw\":{},\"fw\":7,\"ms\":{t}}}\r\n",
+                    (v * 100.0).round() as i64,
+                    (a * 1000.0).round() as i64,
+                    (v * a * 1000.0).round() as i64,
+                );
+                g.power
+                    .observe_with_bus(t, unix0 + t / 1000, v, true, Some(a), Some(v * a));
+                let _ = g.motion.observe_telemetry(TelemetryInput {
+                    mono_ms: t,
+                    v_volts: v,
+                    l_mps: 0.0,
+                    r_mps: 0.0,
+                    odl_cm: 0.0,
+                    odr_cm: 0.0,
+                    el_ticks: Some(0),
+                    er_ticks: Some(0),
+                    gz_raw: 0,
+                    raw_line: Some(raw),
+                });
+                t += 50;
+            }
+        };
+
+        // Case 1 (N2 + B1): Confirmed 12.42 V charging -> /drive 409 must NOT recommend
+        // POST /tether, /tether disconnected returns 409 and leaves state unchanged, and 0 UART
+        // drive commands are emitted.
+        let (hub_chg, rx_chg) = make_hub();
+        let now = hub_chg.lock().unwrap().mono_ms();
+        feed_tel(&hub_chg, now.saturating_sub(500), now, 12.42, 0.45);
+        let drv = post_to_hub(
+            &hub_chg,
+            "/drive",
+            r#"{"v_mps":0.12,"omega_rps":0.0,"lease_ms":120}"#,
         );
+        assert!(drv.starts_with("HTTP/1.1 409 Conflict"), "{drv}");
+        assert!(
+            !drv.contains("POST /tether") && drv.contains("unplug AC cord first"),
+            "active charging /drive 409 must not recommend POST /tether: {drv}"
+        );
+        let teth = post_to_hub(&hub_chg, "/tether", r#"{"state":"disconnected"}"#);
+        assert!(teth.starts_with("HTTP/1.1 409 Conflict"), "{teth}");
+        let snap = hub_chg.lock().unwrap().power.snapshot();
+        assert_eq!(snap.tether_state, TetherState::Connected);
+        assert_eq!(snap.state, crate::power::PowerState::Charging);
+        assert!(rx_chg.try_recv().is_err(), "no wheel command may be sent");
+
+        // Case 2 (B1): Freshly attached charger at 11.78 V (dv/dt=0) -> BOTH /tether and /drive
+        // return 409 and emit 0 wheel commands.
+        let (hub_fresh, rx_fresh) = make_hub();
+        let now = hub_fresh.lock().unwrap().mono_ms();
+        let t0 = now.saturating_sub(16_000);
+        feed_tel(&hub_fresh, t0, t0 + 10_000, 11.40, 0.50);
+        feed_tel(&hub_fresh, t0 + 10_050, now, 11.78, 0.50);
+        let teth = post_to_hub(&hub_fresh, "/tether", r#"{"state":"disconnected"}"#);
+        assert!(teth.starts_with("HTTP/1.1 409 Conflict"), "{teth}");
+        let drv = post_to_hub(
+            &hub_fresh,
+            "/drive",
+            r#"{"v_mps":0.12,"omega_rps":0.0,"lease_ms":120}"#,
+        );
+        assert!(drv.starts_with("HTTP/1.1 409 Conflict"), "{drv}");
+        assert!(rx_fresh.try_recv().is_err());
+
+        // Case 3 (B1): 12.42 V during 3 s attach debounce while state=Unknown -> BOTH /tether
+        // and /drive return 409.
+        let (hub_deb, rx_deb) = make_hub();
+        let now = hub_deb.lock().unwrap().mono_ms();
+        let t0 = now.saturating_sub(11_500);
+        feed_tel(&hub_deb, t0, t0 + 10_000, 11.40, 0.50);
+        feed_tel(&hub_deb, t0 + 10_050, now, 12.42, 0.45);
+        assert_eq!(
+            hub_deb.lock().unwrap().power.snapshot().state,
+            crate::power::PowerState::Unknown
+        );
+        let teth = post_to_hub(&hub_deb, "/tether", r#"{"state":"disconnected"}"#);
+        assert!(teth.starts_with("HTTP/1.1 409 Conflict"), "{teth}");
+        let drv = post_to_hub(
+            &hub_deb,
+            "/drive",
+            r#"{"v_mps":0.12,"omega_rps":0.0,"lease_ms":120}"#,
+        );
+        assert!(drv.starts_with("HTTP/1.1 409 Conflict"), "{drv}");
+        assert!(rx_deb.try_recv().is_err());
+
+        // Case 4: Mild real unplug below float (11.80 -> 11.68 V) -> /drive prompts POST /tether,
+        // POST /tether returns 200 and resets cycle, and subsequent /drive returns 200.
+        let (hub_mild, _rx_mild) = make_hub();
+        let now = hub_mild.lock().unwrap().mono_ms();
+        let t0 = now.saturating_sub(101_000);
+        feed_tel(&hub_mild, t0, t0 + 10_000, 11.40, 0.50);
+        feed_tel(&hub_mild, t0 + 10_050, t0 + 95_000, 11.80, 0.50);
+        feed_tel(&hub_mild, t0 + 95_050, now, 11.68, 0.50);
+        let drv_pre = post_to_hub(
+            &hub_mild,
+            "/drive",
+            r#"{"v_mps":0.12,"omega_rps":0.0,"lease_ms":120}"#,
+        );
+        assert!(drv_pre.starts_with("HTTP/1.1 409 Conflict"), "{drv_pre}");
+        assert!(
+            drv_pre.contains("POST /tether"),
+            "clearable stale charging should guide operator to POST /tether: {drv_pre}"
+        );
+        let teth_ok = post_to_hub(&hub_mild, "/tether", r#"{"state":"disconnected"}"#);
+        assert!(teth_ok.starts_with("HTTP/1.1 200 OK"), "{teth_ok}");
+        let drv_ok = post_to_hub(
+            &hub_mild,
+            "/drive",
+            r#"{"v_mps":0.12,"omega_rps":0.0,"lease_ms":120}"#,
+        );
+        assert!(drv_ok.starts_with("HTTP/1.1 200 OK"), "{drv_ok}");
     }
 }
