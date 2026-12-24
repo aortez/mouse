@@ -66,6 +66,30 @@ pub struct Tracker {
 }
 
 impl Tracker {
+    /// Simulation-only comparison at an accepted decision. Scoring is
+    /// read-only, and a suggestion is never an observation or a motion goal.
+    pub fn recheck_views(
+        &self,
+        point: &Snapshot,
+        id: usize,
+        candidates: &[MapPose],
+    ) -> Result<spatial_memory::recheck::Search, Error> {
+        if point.source() != Source::Simulation
+            || point.cursor() != self.cursor
+            || point.map_epoch() != self.epoch
+            || !point.stationary()
+            || self.unavailable.is_some()
+            || self.window.is_none_or(|w| w.cursor != self.cursor.index())
+        {
+            return Err(Error::Invalid(
+                "expected the latest parked simulation window",
+            ));
+        }
+        point.fresh::<DepthFrame>(FRONT_DEPTH, MAX_AGE_MS)?;
+        spatial_memory::recheck::search(&self.memory, id, point.pose().into(), candidates)
+            .map_err(Error::Invalid)
+    }
+
     pub fn new(point: &Snapshot, alignment: Alignment) -> Self {
         Self {
             alignment,

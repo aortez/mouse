@@ -1358,3 +1358,77 @@ fn fit_parked_references_and_replay_the_same_depth_decision() {
         .success()
     );
 }
+
+#[test]
+fn recheck_selects_before_the_hidden_world_and_waits_for_three_disjoint_bursts() {
+    let out = output(&["sensors", "--recheck", "--trials", "4"]);
+    let result: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(result["schema"], "mouse.recheck.v1");
+    assert_eq!(result["simulation_only"], true);
+    let selected = &result["search"]["selected"];
+    assert_eq!(selected["nominal"], true);
+    let rows = result["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 16);
+    for r in rows {
+        let n = |k: &str| r["total"][k].as_u64().unwrap();
+        assert_eq!(n("hits") + n("held") + n("retired"), 4);
+        if r["world"] == "blackout" {
+            assert_eq!(n("held"), 4);
+            assert_eq!(r["turned_again"], 0);
+        }
+        if r["world"] == "present" {
+            assert_eq!(n("retired"), 0);
+        }
+        if r["action"] != "selected" {
+            assert_eq!(r["turned_again"], 0);
+            continue;
+        }
+        assert_eq!(r["target"], selected["pose"]);
+        if r["world"] == "present" {
+            assert_eq!(n("hits"), 4);
+        }
+        if !r["world"].as_str().unwrap().starts_with("removed_") {
+            continue;
+        }
+        let windows = r["example"]["first"]["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 3);
+        for (i, w) in windows.iter().enumerate() {
+            let t = &w["tracks"][0];
+            assert_eq!(t["id"], 1);
+            assert_eq!(t["hits"], 1);
+            assert_eq!(t["beyond_windows"], i + 1);
+            assert_eq!(t["state"], if i < 2 { "recheck" } else { "retired" });
+            assert_eq!(w["cursor"], w["window"]["cursor"]);
+        }
+    }
+    for args in [
+        ["--trials", "0"],
+        ["--trials", "129"],
+        ["--seed", "-2"],
+        ["--capture", "unused"],
+    ] {
+        assert!(
+            !run(&["sensors", "--recheck", args[0], args[1]])
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn recheck_report_embeds_the_seeded_simulation_without_external_resources() {
+    let page = output(&[
+        "sensors",
+        "--recheck",
+        "--seed",
+        "3000",
+        "--trials",
+        "1",
+        "--html",
+    ]);
+    assert!(page.contains("mouse.recheck.v1"));
+    assert!(page.contains("\"seed\":3000"));
+    assert!(
+        !page.contains("__REPORT__") && !page.contains("https://") && !page.contains("http://")
+    );
+}

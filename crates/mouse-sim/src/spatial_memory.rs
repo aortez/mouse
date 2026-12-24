@@ -1,6 +1,7 @@
 //! Persistent sparse surface tracks. Each update is a separate, stationary
 //! window at a supplied chassis pose. Never use retirement as clearance.
 mod footprint;
+pub mod recheck;
 use crate::{
     landmarks::{MapPose, Point},
     local_map::{FLOOR_BAND_MM, Kind, LOW_LIMIT_MM, LocalMap, NEAR_MM, Surface},

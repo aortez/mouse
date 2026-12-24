@@ -89,7 +89,7 @@ pub(super) fn demo(mut visit: impl FnMut(&Run) -> Result<(), String>) -> Result<
 /// Synthetic parked stations. Supply only raw samples and the registered
 /// turn-centre poses. The observer gets no visibility or removal labels.
 pub(super) fn tracks(mut visit: impl FnMut(&Run) -> Result<(), String>) -> Result<Run, String> {
-    use mouse_brain::{sensors::Wheels, terrain::BURST};
+    use mouse_brain::terrain::BURST;
     let mut run = Run::open(Source::Simulation, Config::default()).map_err(|e| e.to_string())?;
     let mut floor = [[4000; 8]; 8];
     floor[5][2..=4].fill(430);
@@ -109,39 +109,60 @@ pub(super) fn tracks(mut visit: impl FnMut(&Run) -> Result<(), String>) -> Resul
         (13800, 0., floor),
         (14400, 0., floor),
     ] {
-        run.advance_to(at).map_err(|e| e.to_string())?;
-        run.correct_pose(Pose {
-            heading_deg,
-            ..Pose::default()
-        })
-        .map_err(|e| e.to_string())?;
-        visit(&run)?;
-        for i in 0..BURST {
-            let ms = at + i as u64 * 66;
-            seq += 1;
-            run.receive_telemetry(
-                ms,
-                Imu {
-                    gyro_z_raw: 0,
-                    gyro_xy_raw: None,
-                    accel_raw: Some([0., 0., 8200. + (i % 3) as f64 - 1.]),
-                    device_ms: Some(ms as u32),
-                },
-                Wheels {
-                    device_seq: Some(seq),
-                    el_ticks: Some(0),
-                    er_ticks: Some(0),
-                    ..Wheels::default()
-                },
-            )
-            .map_err(|e| e.to_string())?;
-            visit(&run)?;
-            run.receive_depth(ms, Some(grid))
-                .map_err(|e| e.to_string())?;
-            visit(&run)?;
-        }
+        station(
+            &mut run,
+            &mut seq,
+            at,
+            Pose {
+                heading_deg,
+                ..Pose::default()
+            },
+            [grid; BURST],
+            &mut visit,
+        )?;
     }
     Ok(run)
+}
+
+/// A known turn-centre pose and one stationary depth burst. Pose changes
+/// between stations stand in for registration, with no simulated traversal.
+pub(super) fn station(
+    run: &mut Run,
+    seq: &mut u64,
+    at: u64,
+    pose: Pose,
+    grids: [tof::Grid; mouse_brain::terrain::BURST],
+    mut visit: impl FnMut(&Run) -> Result<(), String>,
+) -> Result<(), String> {
+    use mouse_brain::sensors::Wheels;
+    run.advance_to(at).map_err(|e| e.to_string())?;
+    run.correct_pose(pose).map_err(|e| e.to_string())?;
+    visit(run)?;
+    for (i, grid) in grids.into_iter().enumerate() {
+        let ms = at + i as u64 * 66;
+        *seq += 1;
+        run.receive_telemetry(
+            ms,
+            Imu {
+                gyro_z_raw: 0,
+                gyro_xy_raw: None,
+                accel_raw: Some([0., 0., 8200. + (i % 3) as f64 - 1.]),
+                device_ms: Some(ms as u32),
+            },
+            Wheels {
+                device_seq: Some(*seq),
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                ..Wheels::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        visit(run)?;
+        run.receive_depth(ms, Some(grid))
+            .map_err(|e| e.to_string())?;
+        visit(run)?;
+    }
+    Ok(())
 }
 
 /// An ideal synthetic IMU with body-aligned axes. This calibration is

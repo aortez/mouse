@@ -135,6 +135,52 @@ distinct support points on one track, further points can extend its
 bounds but `support_truncated` prevents retirement. There is no persistence
 between runs and no connection to agent memory.
 
+## Choose a second look in simulation
+
+When a low box disappears, two of its five stored points can land on
+unreliable depth cells. Repeating the same view keeps the track open.
+Compare four parked viewpoints and inspect the three votes for each.
+
+```sh
+mkdir -p work
+cargo run --release --locked -- gym sensors --recheck --trials 128 --html > work/recheck.html
+mouse gym sensors --recheck --seed 3000 --trials 128 | jq '.search.selected, (.results[] | {world, action, first, turned_again, total})'
+```
+
+Open the HTML locally. Select **Stay put** and **Chosen view** to see
+where the gold cells move on the 8×8 depth grid. **Inspect retry** shows
+an inconclusive placement when one is available. **Show adjustment**
+reveals the second observation and its new votes. Omit `--html` for
+`mouse.recheck.v1` JSON. The default is 16 trials from seed zero.
+
+1. Each branch starts with the same five-zone sighting and an ambiguous
+   follow-up 12 seconds later. Before generating test scenes,
+   [the scorer](../crates/mouse-sim/src/spatial_memory/recheck.rs) projects
+   the stored patch at 1,885 poses from 0–140 mm forward and −16° to +16°.
+   The exposed floor would need to support a removal vote under both carpet
+   and hardwood models. Only rows 5–7 have calibrated floor returns.
+2. Eligible poses compete on coverage across 125 nearby placements. Ties
+   favor less travel and rotation. A forecast contributes zero votes.
+   The simulation compares staying put, turning alone, advancing alone and
+   the selected combination. Here the combination moves the two uncertain
+   points from row 4 to row 5.
+3. The simulator casts rays into bare carpet, bare hardwood or a scene
+   with the 70 mm box still present. A fourth scene loses all depth.
+   Row 4 floor returns alternate between missing and implausibly far.
+   The observer sees sensor readings and the achieved pose. It applies
+   the usual removal rule across three disjoint nine-frame windows.
+   Unresolved trials get three more windows. Only the selected policy
+   may request a further turn of up to 6° after inconclusive evidence.
+   Missing depth and partial removal votes keep the same pose.
+
+Use `--trials 1` for the nominal pose or up to 128 for a batch. Subsequent
+placements vary by up to 5 mm per axis and 1° in heading. The branches
+share seeds for paired comparisons. The experiment assumes accurate
+registration, level floors and a fixed sensor mount. It compares parked
+poses without simulating travel between them. A coarse overlap check
+rejects poses near remembered patches. Neither a prediction nor a retired
+track establishes a clear route. This command has no robot connection.
+
 ## Enable a live reader
 
 The default is off. On Linux add `--tof auto --terrain-calibration FILE`
