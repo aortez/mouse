@@ -2959,6 +2959,24 @@ fn start_step_http(hub: &Arc<Mutex<HubState>>, mv: StepMove) -> (u16, Vec<u8>) {
     start_step_http_with_lease(hub, mv, None)
 }
 
+fn tether_motion_block_error(p: &PowerSnapshot) -> String {
+    if !p.tether_state.is_safe_for_motion() {
+        format!(
+            "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
+            p.tether_state.as_str(),
+            p.state.as_str()
+        )
+    } else {
+        format!(
+            "wheel motion blocked: tether_state={} charging_estimate={} ({:.2} V, {:+.3} V/min) indicates AC power is still active; unplug charger first",
+            p.tether_state.as_str(),
+            p.state.as_str(),
+            p.ema_v,
+            p.dv_dt_v_per_min
+        )
+    }
+}
+
 fn start_step_http_with_lease(
     hub: &Arc<Mutex<HubState>>,
     mv: StepMove,
@@ -2976,11 +2994,7 @@ fn start_step_http_with_lease(
                 (
                     409u16,
                     json!({
-                        "error": format!(
-                            "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
-                            p.tether_state.as_str(),
-                            p.state.as_str()
-                        ),
+                        "error": tether_motion_block_error(&p),
                         "tether_state": p.tether_state,
                         "charging_estimate": p.state,
                     })
@@ -3121,11 +3135,7 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
                         return (
                             409u16,
                             json!({
-                                "error": format!(
-                                    "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
-                                    p.tether_state.as_str(),
-                                    p.state.as_str()
-                                ),
+                                "error": tether_motion_block_error(&p),
                                 "tether_state": p.tether_state,
                                 "charging_estimate": p.state,
                             })
@@ -3176,11 +3186,7 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
                 return (
                     409u16,
                     json!({
-                        "error": format!(
-                            "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
-                            p.tether_state.as_str(),
-                            p.state.as_str()
-                        ),
+                        "error": tether_motion_block_error(&p),
                         "tether_state": p.tether_state,
                         "charging_estimate": p.state,
                     })
@@ -3329,6 +3335,29 @@ fn handle_http_conn(
                             } else {
                                 "operator"
                             };
+                            if src == "operator"
+                                && req.state == TetherState::Disconnected
+                                && g.power.has_active_charging_evidence()
+                            {
+                                let snap = g.power.snapshot();
+                                return write_http(
+                                    &mut stream,
+                                    http_status_text(409),
+                                    "application/json",
+                                    &json!({
+                                        "error": format!(
+                                            "cannot mark tether disconnected while bus voltage indicates active charging ({:.2} V, {:+.3} V/min); unplug AC cord first",
+                                            snap.ema_v, snap.dv_dt_v_per_min
+                                        ),
+                                        "power": snap,
+                                    })
+                                    .to_string()
+                                    .into_bytes(),
+                                    false,
+                                )
+                                .map(|_| ())
+                                .unwrap_or(());
+                            }
                             let ev = g
                                 .power
                                 .set_tether_state(req.state, src, now_ms, now_unix_s());
@@ -3522,11 +3551,7 @@ fn handle_http_conn(
                                         (
                                             409u16,
                                             json!({
-                                                "error": format!(
-                                                    "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
-                                                    p.tether_state.as_str(),
-                                                    p.state.as_str()
-                                                ),
+                                                "error": tether_motion_block_error(&p),
                                                 "tether_state": p.tether_state,
                                                 "charging_estimate": p.state,
                                                 "plan": route,
@@ -3637,11 +3662,7 @@ fn handle_http_conn(
                                         (
                                             409u16,
                                             json!({
-                                                "error": format!(
-                                                    "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
-                                                    p.tether_state.as_str(),
-                                                    p.state.as_str()
-                                                ),
+                                                "error": tether_motion_block_error(&p),
                                                 "tether_state": p.tether_state,
                                                 "charging_estimate": p.state,
                                                 "plan": route,
@@ -3719,11 +3740,7 @@ fn handle_http_conn(
                                 (
                                     409u16,
                                     json!({
-                                        "error": format!(
-                                            "wheel motion blocked: tether_state={} charging_estimate={} (confirm cord unplugged via POST /tether {{\"state\":\"disconnected\"}})",
-                                            p.tether_state.as_str(),
-                                            p.state.as_str()
-                                        ),
+                                        "error": tether_motion_block_error(&p),
                                         "tether_state": p.tether_state,
                                         "charging_estimate": p.state,
                                     })
@@ -6082,5 +6099,26 @@ mod tests {
         assert!(metrics.contains(
             "mouse_motion_effectiveness_events_total{kind=\"low_translation\",action=\"observe\"} 1"
         ));
+    }
+
+    #[test]
+    fn tether_block_error_distinguishes_active_charger_from_unconfirmed_tether() {
+        let mut tracker = crate::power::PowerTracker::new(None);
+        tracker.observe(0, 1_700_000_000, 11.40, true);
+        let unconfirmed = tether_motion_block_error(&tracker.snapshot());
+        assert!(
+            unconfirmed.contains("POST /tether"),
+            "unconfirmed tether error should prompt POST /tether: {unconfirmed}"
+        );
+
+        let mut active_chg = crate::power::PowerTracker::new(None);
+        active_chg.observe(0, 1_700_000_000, 12.42, true);
+        let _ =
+            active_chg.set_tether_state(TetherState::Disconnected, "operator", 100, 1_700_000_001);
+        let active_err = tether_motion_block_error(&active_chg.snapshot());
+        assert!(
+            !active_err.contains("POST /tether") && active_err.contains("unplug charger first"),
+            "active-charger block with disconnected tether must not contradict itself: {active_err}"
+        );
     }
 }
