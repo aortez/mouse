@@ -6650,5 +6650,68 @@ mod tests {
             .starts_with("HTTP/1.1 409 Conflict")
         );
         assert!(rx_first_fr.try_recv().is_err());
+
+        // Case 11 (followup-7 B1/B2 HTTP + zero-UART check): First-frame direct attachment and
+        // same-frame loaded replug must return 409 with zero UART writes, while a pure IR sag on
+        // an unplugged battery still allows operator confirmation.
+        let (hub_dir1, rx_dir1) = make_hub();
+        {
+            let mut g = hub_dir1.lock().unwrap();
+            for t in (0..7_000u64).step_by(50) {
+                g.observe_event(make_tel_event(t, 1140, 500, false));
+            }
+            g.started_at = Instant::now() - Duration::from_millis(6_950);
+        }
+        assert!(
+            post_to_hub(&hub_dir1, "/tether", r#"{"state":"disconnected"}"#)
+                .starts_with("HTTP/1.1 200 OK")
+        );
+        {
+            let mut g = hub_dir1.lock().unwrap();
+            for t in (7_000..10_000u64).step_by(50) {
+                g.observe_event(make_tel_event(t, 1140, 500, false));
+            }
+            g.observe_event(make_tel_event(10_000, 1190, 500, false));
+            g.started_at = Instant::now() - Duration::from_millis(10_000);
+        }
+        assert!(
+            post_to_hub(
+                &hub_dir1,
+                "/drive",
+                r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#
+            )
+            .starts_with("HTTP/1.1 409 Conflict")
+        );
+        assert!(rx_dir1.try_recv().is_err());
+
+        let (hub_op_load, rx_op_load) = make_hub();
+        {
+            let mut g = hub_op_load.lock().unwrap();
+            for t in (0..24_500u64).step_by(50) {
+                let v = if t < 7_000 {
+                    1140
+                } else if t < 17_000 {
+                    1190
+                } else {
+                    1178
+                };
+                g.observe_event(make_tel_event(t, v, 450, false));
+            }
+            g.observe_event(make_tel_event(24_500, 1176, 1010, false));
+            g.started_at = Instant::now() - Duration::from_millis(24_500);
+        }
+        assert!(
+            post_to_hub(&hub_op_load, "/tether", r#"{"state":"disconnected"}"#)
+                .starts_with("HTTP/1.1 409 Conflict")
+        );
+        assert!(
+            post_to_hub(
+                &hub_op_load,
+                "/drive",
+                r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#
+            )
+            .starts_with("HTTP/1.1 409 Conflict")
+        );
+        assert!(rx_op_load.try_recv().is_err());
     }
 }
