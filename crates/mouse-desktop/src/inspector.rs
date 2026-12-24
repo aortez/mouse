@@ -38,6 +38,8 @@ impl InspectorColumn {
 pub enum InspectorCard {
     RoverStatus,
     LiveCamera,
+    LiveAcoustic,
+    FrontTerrain,
     VlmAdvisor,
     PiLandmarks,
     Viewpoints,
@@ -50,11 +52,13 @@ pub enum InspectorCard {
 
 impl InspectorCard {
     /// Canonical list of every card in default order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::RoverStatus,
         Self::LiveCamera,
         Self::VlmAdvisor,
         Self::Viewpoints,
+        Self::FrontTerrain,
+        Self::LiveAcoustic,
         Self::MapMetrics,
         Self::PiLandmarks,
         Self::PolarBrain,
@@ -67,6 +71,8 @@ impl InspectorCard {
         match self {
             Self::RoverStatus => "rover_status",
             Self::LiveCamera => "live_camera",
+            Self::LiveAcoustic => "live_acoustic",
+            Self::FrontTerrain => "front_terrain",
             Self::VlmAdvisor => "vlm_advisor",
             Self::PiLandmarks => "pi_landmarks",
             Self::Viewpoints => "viewpoints",
@@ -82,6 +88,8 @@ impl InspectorCard {
         match key {
             "rover_status" => Some(Self::RoverStatus),
             "live_camera" => Some(Self::LiveCamera),
+            "live_acoustic" => Some(Self::LiveAcoustic),
+            "front_terrain" => Some(Self::FrontTerrain),
             "vlm_advisor" => Some(Self::VlmAdvisor),
             "pi_landmarks" => Some(Self::PiLandmarks),
             "viewpoints" => Some(Self::Viewpoints),
@@ -98,6 +106,8 @@ impl InspectorCard {
         match self {
             Self::RoverStatus => "Rover status",
             Self::LiveCamera => "Live Camera",
+            Self::LiveAcoustic => "Live Acoustic",
+            Self::FrontTerrain => "Front Terrain (8x8 ToF)",
             Self::VlmAdvisor => "VLM Vision Advisor",
             Self::PiLandmarks => "Pi Landmarks",
             Self::Viewpoints => "Next-best viewpoints (A / B / C)",
@@ -114,7 +124,9 @@ impl InspectorCard {
             Self::RoverStatus | Self::LiveCamera | Self::VlmAdvisor | Self::Viewpoints => {
                 InspectorColumn::Primary
             }
-            Self::MapMetrics
+            Self::FrontTerrain
+            | Self::LiveAcoustic
+            | Self::MapMetrics
             | Self::PiLandmarks
             | Self::PolarBrain
             | Self::BeliefHistory
@@ -144,6 +156,8 @@ impl Default for InspectorLayout {
                 InspectorCard::Viewpoints,
             ],
             secondary_cards: vec![
+                InspectorCard::FrontTerrain,
+                InspectorCard::LiveAcoustic,
                 InspectorCard::MapMetrics,
                 InspectorCard::PiLandmarks,
                 InspectorCard::PolarBrain,

@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 const LIVE_CANDIDATES_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 use eframe::egui::{
-    self, Align, Color32, ColorImage, Context, CornerRadius, FontId, Key, Layout, Margin, Painter,
-    Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2,
-    vec2,
+    self, Align, Align2, Color32, ColorImage, Context, CornerRadius, FontId, Key, Layout, Margin,
+    Painter, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
+    Vec2, pos2, vec2,
 };
 use mouse_sim::{
     comparison::bearing_deg,
@@ -28,7 +28,7 @@ use moused::session::SessionRecord;
 use serde_json::json;
 
 pub use crate::inspector::{InspectorCard, InspectorColumn, InspectorLayout};
-use crate::live::{LiveRoverState, LiveStatus, next_step_spec_for_candidate};
+use crate::live::{LiveRoverState, LiveStatus, TerrainCellKind, next_step_spec_for_candidate};
 use crate::log::Logger;
 use crate::motion_lab::MotionLabState;
 use crate::timeline::{RecordingInput, TimelinePlayer};
@@ -555,6 +555,15 @@ impl MouseApp {
                 self.refresh_candidates();
             }
         }
+        let terrain_card_open = self.mode == WorkbenchMode::Live
+            && self.live.is_connected()
+            && !self
+                .inspector_layout
+                .is_collapsed(InspectorCard::FrontTerrain)
+            && (self.inspector_layout.column_of(InspectorCard::FrontTerrain)
+                == Some(InspectorColumn::Primary)
+                || self.inspector_layout.secondary_column_open);
+        self.live.set_terrain_poll_enabled(terrain_card_open);
         if self.live.is_stepping()
             || self.live.is_auto_stepping()
             || self.live.is_live_driving()
@@ -1713,8 +1722,14 @@ impl MouseApp {
 
     fn card_is_visible(&self, card: InspectorCard) -> bool {
         match card {
-            InspectorCard::LiveCamera | InspectorCard::VlmAdvisor => {
+            InspectorCard::LiveCamera | InspectorCard::VlmAdvisor | InspectorCard::FrontTerrain => {
                 self.mode == WorkbenchMode::Live && self.live.stage2_http_addr().is_some()
+            }
+            InspectorCard::LiveAcoustic => {
+                self.mode == WorkbenchMode::Live
+                    && (self.live.acoustic.features.is_some()
+                        || self.live.acoustic.health.is_some()
+                        || self.live.stage2_http_addr().is_some())
             }
             InspectorCard::PiLandmarks => {
                 self.mode == WorkbenchMode::Live && !self.live.landmarks.is_empty()
@@ -1888,6 +1903,52 @@ impl MouseApp {
                             .font(FontId::monospace(10.5))
                             .color(Color32::from_rgb(255, 206, 92)),
                     );
+                } else if card == InspectorCard::LiveAcoustic {
+                    let recent_transient = self
+                        .live
+                        .acoustic
+                        .last_transient_at
+                        .is_some_and(|t| t.elapsed() <= Duration::from_millis(1_200));
+                    if recent_transient {
+                        ui.label(
+                            RichText::new("TRANSIENT")
+                                .font(FontId::monospace(9.5))
+                                .strong()
+                                .color(Color32::from_rgb(255, 168, 92)),
+                        );
+                    } else if self
+                        .live
+                        .acoustic
+                        .features
+                        .as_ref()
+                        .is_some_and(|f| f.clipped)
+                    {
+                        ui.label(
+                            RichText::new("CLIP")
+                                .font(FontId::monospace(9.5))
+                                .strong()
+                                .color(Color32::from_rgb(255, 108, 108)),
+                        );
+                    } else if self.live.acoustic.features.is_some() && !self.live.acoustic.valid {
+                        ui.label(
+                            RichText::new("GAP")
+                                .font(FontId::monospace(9.5))
+                                .strong()
+                                .color(Color32::from_rgb(255, 187, 105)),
+                        );
+                    }
+                } else if card == InspectorCard::FrontTerrain
+                    && let Some(t) = &self.live.terrain
+                    && t.available
+                    && let Some(finding) = t.finding.as_deref()
+                {
+                    let col = terrain_finding_color(finding);
+                    ui.label(
+                        RichText::new(finding.to_uppercase())
+                            .font(FontId::monospace(9.5))
+                            .strong()
+                            .color(col),
+                    );
                 } else if card == InspectorCard::VlmAdvisor && self.live.vlm_busy {
                     ui.spinner();
                 }
@@ -1956,6 +2017,8 @@ impl MouseApp {
         match card {
             InspectorCard::RoverStatus => self.render_card_rover_status(ui, snap),
             InspectorCard::LiveCamera => self.render_card_live_camera(ui),
+            InspectorCard::LiveAcoustic => self.render_card_live_acoustic(ui),
+            InspectorCard::FrontTerrain => self.render_card_front_terrain(ui),
             InspectorCard::VlmAdvisor => self.render_card_vlm_advisor(ui),
             InspectorCard::PiLandmarks => self.render_card_pi_landmarks(ui),
             InspectorCard::MapMetrics => self.render_card_map_metrics(ui, snap),
@@ -2143,6 +2206,7 @@ impl MouseApp {
                     .color(Color32::from_rgb(142, 162, 180)),
                 );
             }
+            self.render_live_faults_and_health(ui);
             if let Some(note) = &self.live.saved_notice {
                 ui.label(
                     RichText::new(note)
@@ -2151,6 +2215,590 @@ impl MouseApp {
                 );
             }
         }
+    }
+
+    fn render_live_faults_and_health(&mut self, ui: &mut Ui) {
+        let has_fault = self.live.motion_diag.motion_fault.is_some();
+        let has_stall = self.live.motion_diag.motor_stall.is_some();
+        if has_fault || has_stall {
+            ui.add_space(4.0);
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(56, 24, 28))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 6))
+                .stroke(Stroke::new(1.2_f32, Color32::from_rgb(235, 96, 96)))
+                .show(ui, |ui| {
+                    if let Some(fault) = &self.live.motion_diag.motion_fault {
+                        let side = fault
+                            .affected_side
+                            .map(|s| format!(" ({s:?})"))
+                            .unwrap_or_default();
+                        ui.label(
+                            RichText::new(format!(
+                                "LATCHED MOTION FAULT: {}{side}",
+                                fault.kind.as_str()
+                            ))
+                            .font(FontId::monospace(10.5))
+                            .strong()
+                            .color(Color32::from_rgb(255, 146, 146)),
+                        );
+                        if !fault.detail.is_empty() {
+                            ui.label(
+                                RichText::new(&fault.detail)
+                                    .font(FontId::monospace(10.0))
+                                    .color(Color32::from_rgb(232, 194, 194)),
+                            );
+                        }
+                        if !fault.possible_causes.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Causes: {}",
+                                    fault.possible_causes.join(", ")
+                                ))
+                                .font(FontId::monospace(9.5))
+                                .color(Color32::from_rgb(214, 174, 174)),
+                            );
+                        }
+                    }
+                    if let Some(stall) = self.live.motion_diag.motor_stall {
+                        ui.label(
+                            RichText::new(format!(
+                                "LATCHED MOTOR STALL: {} · stalls {} (rec L:{} R:{})",
+                                stall.side_label(),
+                                stall.stalls_total,
+                                stall.recoveries_left,
+                                stall.recoveries_right,
+                            ))
+                            .font(FontId::monospace(10.5))
+                            .strong()
+                            .color(Color32::from_rgb(255, 187, 105)),
+                        );
+                    }
+                    if self.live.stage2_motion_enabled {
+                        ui.add_space(3.0);
+                        if ui
+                            .small_button("Acknowledge & Clear (POST /stop)")
+                            .on_hover_text(
+                                "Inspect wheels/encoders first, then send stationary POST /stop to clear the HTTP 409 latch",
+                            )
+                            .clicked()
+                        {
+                            self.live.acknowledge_fault_or_stall();
+                        }
+                    }
+                });
+        }
+
+        if let Some(policy) = self.live.motion_diag.effectiveness_policy.as_deref() {
+            let recent_n = self.live.motion_diag.recent_effectiveness.len();
+            let stop_suffix = self
+                .live
+                .motion_diag
+                .last_stop_reason
+                .as_deref()
+                .map_or_else(String::new, |r| format!(" · last stop {r}"));
+            ui.label(
+                RichText::new(format!(
+                    "Effectiveness: {policy} ({recent_n} recent){stop_suffix}"
+                ))
+                .font(FontId::monospace(10.5))
+                .color(Color32::from_rgb(142, 162, 180)),
+            );
+        }
+
+        for ev in self.live.motion_diag.recent_effectiveness.iter().take(2) {
+            let col = match ev.severity {
+                moused::effectiveness::EffectivenessSeverity::Critical => {
+                    Color32::from_rgb(255, 128, 128)
+                }
+                moused::effectiveness::EffectivenessSeverity::Warn => {
+                    Color32::from_rgb(255, 187, 105)
+                }
+            };
+            let disp = ev
+                .estimated_displacement_cm
+                .map_or_else(String::new, |cm| format!(" · Δ{cm:.1}cm"));
+            ui.label(
+                RichText::new(format!(
+                    "  [{:?}] {} ({}{disp})",
+                    ev.severity,
+                    ev.kind.as_str(),
+                    ev.action.as_str()
+                ))
+                .font(FontId::monospace(10.0))
+                .color(col),
+            )
+            .on_hover_text(&ev.detail);
+        }
+
+        if let Some(h) = &self.live.host_health {
+            let mut host_parts = Vec::new();
+            if let Some(mhz) = h.cpu_freq_mhz {
+                let gov = h
+                    .cpu_governor
+                    .as_deref()
+                    .map_or_else(String::new, |g| format!(" ({g})"));
+                host_parts.push(format!("{mhz:.0}MHz{gov}"));
+            }
+            if let Some(cpu) = h.cpu_pct {
+                host_parts.push(format!("CPU {cpu:.1}%"));
+            }
+            if let Some(t) = h.cpu_temp_c {
+                host_parts.push(format!("{t:.1}°C"));
+            }
+            if let Some(rpm) = h.fan_rpm {
+                host_parts.push(format!("fan {rpm}rpm"));
+            }
+            if !host_parts.is_empty() {
+                ui.label(
+                    RichText::new(format!("Pi5 {}", host_parts.join(" · ")))
+                        .font(FontId::monospace(10.0))
+                        .color(Color32::from_rgb(132, 152, 170)),
+                );
+            }
+
+            let mut pwr_parts = Vec::new();
+            if let Some(w) = h.pmic_watts {
+                pwr_parts.push(format!("PMIC {w:.2}W"));
+            }
+            if h.ina219_overflow {
+                pwr_parts.push("5V bus OVERFLOW".to_owned());
+            } else if let Some(w) = h.bus_power_w {
+                pwr_parts.push(format!("5V bus {w:.2}W"));
+            }
+            if let Some(fw) = h.esp32_fw {
+                let miss = h.esp32_missed_deadlines.unwrap_or(0);
+                pwr_parts.push(format!("ESP32 v{fw} (miss {miss})"));
+            }
+            if let (Some(st), Some(rl), Some(rr)) =
+                (h.stalls_total, h.recoveries_left, h.recoveries_right)
+                && (st > 0 || rl > 0 || rr > 0)
+            {
+                pwr_parts.push(format!("stalls {st} rec {rl}/{rr}"));
+            }
+            if !pwr_parts.is_empty() {
+                let pwr_col = if h.ina219_overflow {
+                    Color32::from_rgb(255, 187, 105)
+                } else {
+                    Color32::from_rgb(132, 152, 170)
+                };
+                ui.label(
+                    RichText::new(pwr_parts.join(" · "))
+                        .font(FontId::monospace(10.0))
+                        .color(pwr_col),
+                );
+            }
+
+            if !h.checks.is_empty() {
+                let ok_count = h.checks.iter().filter(|c| c.status == "ok").count();
+                let total = h.checks.len();
+                let healthy = h.healthy.unwrap_or(ok_count == total);
+                let (badge, col) = if healthy && h.warnings.is_empty() && h.errors.is_empty() {
+                    (
+                        format!("Devices: {ok_count}/{total} ok"),
+                        Color32::from_rgb(71, 240, 166),
+                    )
+                } else if !h.errors.is_empty() {
+                    (
+                        format!(
+                            "Devices: {ok_count}/{total} ok · {} err · {} warn",
+                            h.errors.len(),
+                            h.warnings.len()
+                        ),
+                        Color32::from_rgb(255, 118, 118),
+                    )
+                } else {
+                    (
+                        format!("Devices: {ok_count}/{total} ok · {} warn", h.warnings.len()),
+                        Color32::from_rgb(255, 187, 105),
+                    )
+                };
+                let tooltip: String = h
+                    .checks
+                    .iter()
+                    .map(|c| format!("{}: [{}] {}", c.subsystem, c.status, c.summary))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.label(
+                    RichText::new(badge)
+                        .font(FontId::monospace(10.0))
+                        .color(col),
+                )
+                .on_hover_text(tooltip);
+            }
+        }
+    }
+
+    fn render_card_live_acoustic(&mut self, ui: &mut Ui) {
+        let ac = &self.live.acoustic;
+        let Some(feat) = &ac.features else {
+            if let Some(health) = &ac.health {
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} (waiting for live acoustic stream...)",
+                        health.device, health.state
+                    ))
+                    .font(FontId::monospace(10.5))
+                    .color(Color32::from_rgb(142, 162, 180)),
+                );
+            } else {
+                ui.label(
+                    RichText::new("No live acoustic stream (--acoustic-device off or warming)")
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(122, 140, 156)),
+                );
+            }
+            return;
+        };
+
+        let delta_text = match ac.delta_rms_db {
+            Some(d) => {
+                let d = if d.abs() < 0.05 { 0.0 } else { d };
+                format!("Δ{d:+.1}dB")
+            }
+            None => "warming".to_owned(),
+        };
+        let delta_col = match ac.delta_rms_db {
+            Some(d) if d >= 10.0 => Color32::from_rgb(255, 140, 112),
+            Some(d) if d >= 5.0 => Color32::from_rgb(255, 192, 105),
+            Some(_) => Color32::from_rgb(105, 227, 206),
+            None => Color32::from_rgb(132, 152, 170),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} ({}) · {:.1} dBFS",
+                    ac.sensor, feat.analysis_channel, feat.rms_dbfs
+                ))
+                .font(FontId::monospace(11.0))
+                .color(Color32::from_rgb(220, 234, 245)),
+            );
+            ui.label(
+                RichText::new(delta_text)
+                    .font(FontId::monospace(10.5))
+                    .strong()
+                    .color(delta_col),
+            );
+        });
+
+        // 5-band spectrum bar chart (SUB / LOW / MID / HI / ULTRA).
+        let bands: [(&str, f64, Option<f64>); 5] = [
+            ("SUB", feat.sub_db, None),
+            ("LOW", feat.low_db, ac.delta_low_db),
+            ("MID", feat.mid_db, ac.delta_mid_db),
+            ("HI", feat.hi_db, ac.delta_hi_db),
+            ("ULT", feat.ultra_db, None),
+        ];
+        let avail_w = ui.available_width().max(180.0);
+        let (bar_rect, _) = ui.allocate_exact_size(vec2(avail_w, 82.0), Sense::hover());
+        let painter = ui.painter_at(bar_rect);
+        painter.rect(
+            bar_rect,
+            CornerRadius::same(6),
+            Color32::from_rgb(12, 21, 31),
+            Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66)),
+            StrokeKind::Inside,
+        );
+        let pad_x = 8.0_f32;
+        let top_y = bar_rect.top() + 14.0;
+        let bot_y = bar_rect.bottom() - 22.0;
+        let bar_h_max = (bot_y - top_y).max(12.0);
+        let col_w = ((bar_rect.width() - pad_x * 2.0) / 5.0).max(16.0);
+        for (idx, &(lbl, db, delta)) in bands.iter().enumerate() {
+            let x0 = bar_rect.left() + pad_x + idx as f32 * col_w + 4.0;
+            let x1 = x0 + col_w - 8.0;
+            let cx = 0.5 * (x0 + x1);
+            let frac = ((db + 90.0) / 80.0).clamp(0.03, 1.0) as f32;
+            let fill_y = bot_y - frac * bar_h_max;
+            let bar_col = if feat.clipped {
+                Color32::from_rgb(235, 92, 92)
+            } else if delta.is_some_and(|d| d >= 14.0) {
+                Color32::from_rgb(245, 118, 102)
+            } else if delta.is_some_and(|d| d >= 6.0) {
+                Color32::from_rgb(255, 187, 105)
+            } else {
+                Color32::from_rgb(76, 212, 194)
+            };
+            painter.rect_filled(
+                Rect::from_min_max(pos2(x0, top_y), pos2(x1, bot_y)),
+                CornerRadius::same(3),
+                Color32::from_rgb(22, 34, 46),
+            );
+            painter.rect_filled(
+                Rect::from_min_max(pos2(x0, fill_y), pos2(x1, bot_y)),
+                CornerRadius::same(3),
+                bar_col,
+            );
+            painter.text(
+                pos2(cx, top_y - 2.0),
+                Align2::CENTER_BOTTOM,
+                format!("{db:.0}"),
+                FontId::monospace(9.5),
+                Color32::from_rgb(174, 194, 210),
+            );
+            painter.text(
+                pos2(cx, bot_y + 2.0),
+                Align2::CENTER_TOP,
+                lbl,
+                FontId::monospace(9.5),
+                Color32::from_rgb(142, 162, 180),
+            );
+            if let Some(d) = delta {
+                let d_disp = if d.abs() < 0.5 { 0.0 } else { d };
+                let dcol = if d >= 6.0 {
+                    Color32::from_rgb(255, 187, 105)
+                } else {
+                    Color32::from_rgb(112, 146, 164)
+                };
+                painter.text(
+                    pos2(cx, bot_y + 12.0),
+                    Align2::CENTER_TOP,
+                    format!("{d_disp:+.0}"),
+                    FontId::monospace(8.5),
+                    dcol,
+                );
+            }
+        }
+
+        // Rolling RMS & transient sparkline (~4 s history).
+        ui.add_space(4.0);
+        let (spark_rect, _) = ui.allocate_exact_size(vec2(avail_w, 46.0), Sense::hover());
+        let sp = ui.painter_at(spark_rect);
+        sp.rect(
+            spark_rect,
+            CornerRadius::same(6),
+            Color32::from_rgb(12, 21, 31),
+            Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66)),
+            StrokeKind::Inside,
+        );
+        let s_inner = spark_rect.shrink2(vec2(6.0, 5.0));
+        let map_rms_y = |db: f64| {
+            let frac = ((db + 85.0) / 75.0).clamp(0.0, 1.0) as f32;
+            s_inner.bottom() - frac * s_inner.height()
+        };
+        if let Some(base_db) = ac.health.as_ref().and_then(|h| h.baseline_rms_dbfs) {
+            let by = map_rms_y(base_db);
+            sp.line_segment(
+                [pos2(s_inner.left(), by), pos2(s_inner.right(), by)],
+                Stroke::new(1.0_f32, Color32::from_rgb(64, 108, 122)),
+            );
+        }
+        let n = ac.history.len();
+        if n >= 2 {
+            let denom = (n - 1) as f32;
+            let mut pts = Vec::with_capacity(n);
+            for (i, pt) in ac.history.iter().enumerate() {
+                let x = s_inner.left() + (i as f32 / denom) * s_inner.width();
+                let y = map_rms_y(pt.rms_dbfs);
+                pts.push(pos2(x, y));
+                if pt.clipped {
+                    sp.line_segment(
+                        [pos2(x, s_inner.top()), pos2(x, s_inner.bottom())],
+                        Stroke::new(1.4_f32, Color32::from_rgb(235, 88, 88)),
+                    );
+                } else if pt.transient {
+                    sp.line_segment(
+                        [pos2(x, s_inner.top()), pos2(x, s_inner.bottom())],
+                        Stroke::new(1.4_f32, Color32::from_rgb(255, 182, 92)),
+                    );
+                } else if !pt.valid {
+                    sp.line_segment(
+                        [pos2(x, s_inner.top()), pos2(x, s_inner.bottom())],
+                        Stroke::new(1.0_f32, Color32::from_rgb(138, 98, 62)),
+                    );
+                }
+            }
+            sp.add(egui::Shape::line(
+                pts,
+                Stroke::new(1.5_f32, Color32::from_rgb(105, 227, 206)),
+            ));
+        }
+
+        ui.label(
+            RichText::new(format!(
+                "Peak {:.0} Hz (+{:.1} dB) · flux {:.2} · #{} ({} rx)",
+                feat.low_mid_peak_hz,
+                feat.low_mid_tonality_db,
+                feat.spectral_flux,
+                ac.seq,
+                ac.frames_received
+            ))
+            .font(FontId::monospace(10.0))
+            .color(Color32::from_rgb(142, 162, 180)),
+        );
+        if let Some(health) = &ac.health {
+            let warn = health.xruns_total > 0 || ac.clipped_received > 0;
+            ui.label(
+                RichText::new(format!(
+                    "DSP {:.0} µs (max {} µs) · xruns {} · clips {} · base {}",
+                    health.dsp_us_ema,
+                    health.dsp_us_max,
+                    health.xruns_total,
+                    ac.clipped_received,
+                    health
+                        .baseline_rms_dbfs
+                        .map_or_else(|| "warming".to_owned(), |b| format!("{b:.1} dBFS")),
+                ))
+                .font(FontId::monospace(10.0))
+                .color(if warn {
+                    Color32::from_rgb(255, 187, 105)
+                } else {
+                    Color32::from_rgb(122, 144, 162)
+                }),
+            );
+        }
+    }
+
+    fn render_card_front_terrain(&mut self, ui: &mut Ui) {
+        let Some(t) = &self.live.terrain else {
+            ui.label(
+                RichText::new("Polling GET /terrain...")
+                    .font(FontId::monospace(10.5))
+                    .color(Color32::from_rgb(142, 162, 180)),
+            );
+            return;
+        };
+        if !t.available {
+            ui.label(
+                RichText::new(
+                    t.reason
+                        .as_deref()
+                        .unwrap_or("Front 8x8 ToF disabled on moused (--tof none)"),
+                )
+                .font(FontId::monospace(10.5))
+                .color(Color32::from_rgb(122, 140, 156)),
+            );
+            return;
+        }
+
+        if let Some(finding) = t.finding.as_deref() {
+            let col = terrain_finding_color(finding);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(finding.to_uppercase())
+                        .font(FontId::monospace(11.0))
+                        .strong()
+                        .color(col),
+                );
+                let sup = t.supported.unwrap_or(0);
+                let low = t.low.unwrap_or(0);
+                let raised = t.raised.unwrap_or(0);
+                let sweeps = t.lidar_sweeps.unwrap_or(0);
+                ui.label(
+                    RichText::new(format!(
+                        "{sup}/24 floor · {low} low · {raised} raised · {sweeps} sweeps"
+                    ))
+                    .font(FontId::monospace(10.0))
+                    .color(Color32::from_rgb(162, 182, 199)),
+                );
+            });
+            if t.nearest_low_mm.is_some() || t.delta_mm.is_some() {
+                let mut parts = Vec::new();
+                if let Some(near) = t.nearest_low_mm {
+                    parts.push(format!("nearest low {near:.0} mm"));
+                }
+                if let Some(d) = t.delta_mm {
+                    parts.push(format!("step Δ {d:+.0} mm"));
+                }
+                ui.label(
+                    RichText::new(parts.join(" · "))
+                        .font(FontId::monospace(10.0))
+                        .color(Color32::from_rgb(255, 187, 105)),
+                );
+            }
+        } else if let Some(reason) = t.reason.as_deref() {
+            ui.label(
+                RichText::new(format!("Terrain {}: {reason}", t.state))
+                    .font(FontId::monospace(10.5))
+                    .color(Color32::from_rgb(255, 187, 105)),
+            );
+        }
+
+        // Tilt & sequence line.
+        let tilt_str = match (t.pitch_deg, t.roll_deg) {
+            (Some(p), Some(r)) => format!("Tilt pitch {p:+.1}° · roll {r:+.1}°"),
+            _ => t
+                .tilt_error
+                .as_deref()
+                .map_or_else(|| "Tilt n/a".to_owned(), |e| format!("Tilt: {e}")),
+        };
+        let meta_str = format!(
+            "{} · #{} ({}ms)",
+            tilt_str,
+            t.seq.unwrap_or(0),
+            t.age_ms.unwrap_or(0)
+        );
+        ui.label(RichText::new(meta_str).font(FontId::monospace(10.0)).color(
+            if t.tilt_error.is_some() {
+                Color32::from_rgb(255, 187, 105)
+            } else {
+                Color32::from_rgb(132, 152, 170)
+            },
+        ));
+
+        // 8x8 ToF depth heatmap with cell-class border overlays.
+        ui.add_space(4.0);
+        let grid_side = ui.available_width().clamp(160.0, 276.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(grid_side, grid_side), Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect(
+            rect,
+            CornerRadius::same(6),
+            Color32::from_rgb(11, 19, 28),
+            Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66)),
+            StrokeKind::Inside,
+        );
+        let inner = rect.shrink(4.0);
+        let cell_w = inner.width() / 8.0;
+        let cell_h = inner.height() / 8.0;
+        for r in 0..8usize {
+            for c in 0..8usize {
+                let mm = t.raw_mm[r][c];
+                let kind = t.cell_kinds[r][c];
+                let cr = Rect::from_min_size(
+                    pos2(
+                        inner.left() + c as f32 * cell_w,
+                        inner.top() + r as f32 * cell_h,
+                    ),
+                    vec2(cell_w - 1.5, cell_h - 1.5),
+                );
+                let fill = depth_cell_color(mm);
+                let stroke = match kind {
+                    TerrainCellKind::Low => Stroke::new(1.8_f32, Color32::from_rgb(255, 187, 82)),
+                    TerrainCellKind::Drop => Stroke::new(1.8_f32, Color32::from_rgb(245, 86, 86)),
+                    TerrainCellKind::Raised => {
+                        Stroke::new(1.4_f32, Color32::from_rgb(214, 232, 248))
+                    }
+                    TerrainCellKind::Floor => Stroke::new(1.0_f32, Color32::from_rgb(66, 176, 160)),
+                    TerrainCellKind::None => Stroke::new(0.6_f32, Color32::from_rgb(28, 42, 56)),
+                };
+                painter.rect(cr, CornerRadius::same(2), fill, stroke, StrokeKind::Inside);
+                let label = if mm == 0 || mm >= 3900 {
+                    "—".to_owned()
+                } else if mm >= 1000 {
+                    format!("{:.1}m", f64::from(mm) / 1000.0)
+                } else {
+                    format!("{mm}")
+                };
+                let txt_col = if mm == 0 || mm >= 3900 {
+                    Color32::from_rgb(86, 104, 120)
+                } else {
+                    Color32::from_rgb(232, 242, 248)
+                };
+                painter.text(
+                    cr.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::monospace(8.5),
+                    txt_col,
+                );
+            }
+        }
+        ui.label(
+            RichText::new("Borders: teal floor · amber low · ice raised · red drop (mm)")
+                .font(FontId::monospace(9.5))
+                .color(Color32::from_rgb(112, 134, 152)),
+        );
     }
 
     fn render_card_live_camera(&mut self, ui: &mut Ui) {
@@ -3562,4 +4210,47 @@ fn draw_battery_estimator_widget(
             "initial uncalibrated model"
         }
     ));
+}
+
+fn terrain_finding_color(finding: &str) -> Color32 {
+    match finding {
+        "level" | "floor" => Color32::from_rgb(71, 240, 166),
+        "low" => Color32::from_rgb(255, 187, 105),
+        "drop" | "cliff" => Color32::from_rgb(255, 112, 112),
+        "raised" => Color32::from_rgb(184, 222, 248),
+        "untrusted_tilt" => Color32::from_rgb(255, 187, 105),
+        _ => Color32::from_rgb(162, 182, 199),
+    }
+}
+
+fn depth_cell_color(mm: u16) -> Color32 {
+    if mm == 0 || mm >= 3900 {
+        return Color32::from_rgb(16, 26, 36);
+    }
+    let d = f32::from(mm);
+    if d <= 380.0 {
+        // Near obstacle/floor close-up: warm amber/coral gradient.
+        let t = ((d - 120.0) / 260.0).clamp(0.0, 1.0);
+        Color32::from_rgb(
+            (175.0 - 55.0 * t) as u8,
+            (72.0 + 48.0 * t) as u8,
+            (46.0 + 36.0 * t) as u8,
+        )
+    } else if d <= 900.0 {
+        // Mid working floor zone: teal gradient.
+        let t = ((d - 380.0) / 520.0).clamp(0.0, 1.0);
+        Color32::from_rgb(
+            (38.0 - 12.0 * t) as u8,
+            (116.0 - 38.0 * t) as u8,
+            (118.0 - 20.0 * t) as u8,
+        )
+    } else {
+        // Far returns (> 900 mm): deep cool slate-blue.
+        let t = ((d - 900.0) / 1600.0).clamp(0.0, 1.0);
+        Color32::from_rgb(
+            (26.0 - 8.0 * t) as u8,
+            (68.0 - 30.0 * t) as u8,
+            (98.0 - 42.0 * t) as u8,
+        )
+    }
 }

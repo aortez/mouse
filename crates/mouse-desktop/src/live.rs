@@ -1,6 +1,7 @@
 //! Background client for `moused` live LiDAR + ESP32 telemetry streams
 //! (supports both direct `HOST:PORT` TCP sockets and on-demand `ssh://HOST` sessions).
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mouse_brain::{
     Config, LIDAR, Run, Scan, Source, Stamp, Timing,
     perception::Tracking,
-    sensors::{Imu, Wheels},
+    sensors::{AcousticFeatures, Imu, Wheels},
 };
 use mouse_sim::{
     comparison::bearing_deg,
@@ -32,7 +33,9 @@ use mouse_vlm::{
     },
 };
 use moused::{
-    ScanEstimate, StreamEvent, hex_decode,
+    ScanEstimate, StreamEvent,
+    effectiveness::{EffectivenessAction, EffectivenessEvent},
+    hex_decode,
     motion::{
         CompletedStep as Stage2CompletedStep, GIMBAL_PAN_MAX_DEG, GIMBAL_PAN_MIN_DEG,
         GIMBAL_TILT_MAX_DEG, GIMBAL_TILT_MIN_DEG, LidarClearance, evaluate_ld19_clearance,
@@ -82,6 +85,170 @@ pub struct LiveCameraFrame {
     pub received_at: Instant,
 }
 
+/// One point in the rolling live acoustic history (~4 s @ 47 Hz).
+#[derive(Clone, Copy, Debug)]
+pub struct LiveAcousticPoint {
+    pub mono_ms: u64,
+    pub rms_dbfs: f64,
+    pub spectral_flux: f64,
+    pub delta_rms_db: Option<f64>,
+    pub transient: bool,
+    pub valid: bool,
+    pub clipped: bool,
+}
+
+/// Supplemental acoustic health & DSP timing parsed from `/status` or `/devices`.
+#[derive(Clone, Debug, Default)]
+pub struct LiveAcousticHealth {
+    pub device: String,
+    pub state: String,
+    pub connected: bool,
+    pub dsp_us_ema: f64,
+    pub dsp_us_max: u64,
+    pub xruns_total: u64,
+    pub discontinuities_total: u64,
+    pub baseline_ready: bool,
+    pub baseline_rms_dbfs: Option<f64>,
+}
+
+/// Live acoustic stream state consumed from `StreamEvent::Acoustic` and `/status`.
+#[derive(Clone, Debug, Default)]
+pub struct LiveAcousticState {
+    pub sensor: String,
+    pub seq: u64,
+    pub captured_ms: u64,
+    pub mono_ms: u64,
+    pub valid: bool,
+    pub features: Option<AcousticFeatures>,
+    pub delta_rms_db: Option<f64>,
+    pub delta_low_db: Option<f64>,
+    pub delta_mid_db: Option<f64>,
+    pub delta_hi_db: Option<f64>,
+    pub transient: bool,
+    pub frames_received: u64,
+    pub clipped_received: u64,
+    pub invalid_received: u64,
+    pub last_received_at: Option<Instant>,
+    pub last_transient_at: Option<Instant>,
+    pub history: VecDeque<LiveAcousticPoint>,
+    pub health: Option<LiveAcousticHealth>,
+}
+
+/// Per-cell terrain classification parsed from `GET /terrain`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerrainCellKind {
+    None,
+    Floor,
+    Low,
+    Raised,
+    Drop,
+}
+
+/// Latest live front 8x8 ToF depth & terrain summary parsed from `GET /terrain`.
+#[derive(Clone, Debug)]
+pub struct LiveTerrainState {
+    pub available: bool,
+    pub seq: Option<u64>,
+    pub valid: bool,
+    pub state: String,
+    pub finding: Option<String>,
+    pub reason: Option<String>,
+    pub age_ms: Option<u64>,
+    pub supported: Option<usize>,
+    pub low: Option<usize>,
+    pub raised: Option<usize>,
+    pub nearest_low_mm: Option<f64>,
+    pub lidar_sweeps: Option<usize>,
+    pub delta_mm: Option<f64>,
+    pub pitch_deg: Option<f64>,
+    pub roll_deg: Option<f64>,
+    pub tilt_error: Option<String>,
+    pub raw_mm: [[u16; 8]; 8],
+    pub cell_kinds: [[TerrainCellKind; 8]; 8],
+    pub received_at: Instant,
+}
+
+/// One subsystem doctor check parsed from `GET /devices`.
+#[derive(Clone, Debug)]
+pub struct LiveSubsystemCheck {
+    pub subsystem: String,
+    pub status: String,
+    pub summary: String,
+}
+
+/// ESP32 v7 stall latch snapshot parsed from `/status` (`motion.motor_stall`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveMotorStall {
+    pub stall_mask: u8,
+    pub stalls_total: u32,
+    pub recoveries_left: u32,
+    pub recoveries_right: u32,
+}
+
+impl LiveMotorStall {
+    pub fn side_label(self) -> &'static str {
+        match self.stall_mask {
+            1 => "left",
+            2 => "right",
+            3 => "both",
+            _ => "unknown side",
+        }
+    }
+}
+
+/// Pi 5 host power/thermal metrics and `/devices` subsystem health summary.
+#[derive(Clone, Debug, Default)]
+pub struct LiveHostHealth {
+    pub cpu_pct: Option<f64>,
+    pub cpu_freq_mhz: Option<f64>,
+    pub cpu_governor: Option<String>,
+    pub cpu_temp_c: Option<f64>,
+    pub fan_rpm: Option<u64>,
+    pub pmic_watts: Option<f64>,
+    pub bus_power_w: Option<f64>,
+    pub ina219_overflow: bool,
+    pub esp32_fw: Option<u64>,
+    pub esp32_missed_deadlines: Option<u64>,
+    pub stall_mask: Option<u8>,
+    pub stalls_total: Option<u32>,
+    pub recoveries_left: Option<u32>,
+    pub recoveries_right: Option<u32>,
+    pub healthy: Option<bool>,
+    pub checks: Vec<LiveSubsystemCheck>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Live motion fault, stall latch, and effectiveness event diagnostics.
+#[derive(Clone, Debug, Default)]
+pub struct LiveMotionDiagnostics {
+    pub effectiveness_policy: Option<String>,
+    pub last_stop_reason: Option<String>,
+    pub motion_fault: Option<EffectivenessEvent>,
+    pub motor_stall: Option<LiveMotorStall>,
+    pub recent_effectiveness: VecDeque<EffectivenessEvent>,
+}
+
+impl LiveMotionDiagnostics {
+    pub fn push_effectiveness(&mut self, ev: EffectivenessEvent) {
+        if ev.action == EffectivenessAction::ProtectiveStop {
+            self.motion_fault = Some(ev.clone());
+        }
+        if let Some(existing) = self
+            .recent_effectiveness
+            .iter_mut()
+            .find(|old| old.id == ev.id)
+        {
+            *existing = ev;
+            return;
+        }
+        self.recent_effectiveness.push_front(ev);
+        while self.recent_effectiveness.len() > 8 {
+            self.recent_effectiveness.pop_back();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LiveTelemetry {
     pub mono_ms: u64,
@@ -121,6 +288,20 @@ enum WorkerMsg {
     },
     Power(LivePowerStatus),
     Motion(Stage2CompletedStep),
+    Effectiveness(EffectivenessEvent),
+    Acoustic {
+        mono_ms: u64,
+        sensor: String,
+        seq: u64,
+        captured_ms: u64,
+        valid: bool,
+        features: AcousticFeatures,
+        delta_rms_db: Option<f64>,
+        delta_low_db: Option<f64>,
+        delta_mid_db: Option<f64>,
+        delta_hi_db: Option<f64>,
+        transient: Option<bool>,
+    },
 }
 
 enum Stage2Cmd {
@@ -177,6 +358,7 @@ enum Stage2Reply {
         pi_pose: Option<Pose>,
         landmarks: Vec<LiveLandmark>,
     },
+    RefreshDiagnostics,
 }
 
 struct Stage2Client {
@@ -381,6 +563,7 @@ impl Stage2Client {
                     }
                     Stage2Cmd::Stop => {
                         let _ = stage2_http_request(&addr_bg, "POST", "/stop", Some("{}"));
+                        let _ = rep_tx.send(Stage2Reply::RefreshDiagnostics);
                     }
                     Stage2Cmd::Gimbal {
                         pan_deg,
@@ -420,6 +603,7 @@ impl Stage2Client {
                                     "Tether set to {} (operator)",
                                     state.as_str()
                                 )));
+                                let _ = rep_tx.send(Stage2Reply::RefreshDiagnostics);
                             }
                             Ok((code, resp)) => {
                                 let err = serde_json::from_str::<serde_json::Value>(&resp)
@@ -662,6 +846,469 @@ impl CameraWorker {
 impl Drop for CameraWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+struct StatusDiag {
+    host: LiveHostHealth,
+    acoustic: Option<LiveAcousticHealth>,
+    motion_policy: Option<String>,
+    last_stop_reason: Option<String>,
+    motion_fault: Option<EffectivenessEvent>,
+    motor_stall: Option<LiveMotorStall>,
+    recent_effectiveness: Vec<EffectivenessEvent>,
+}
+
+enum DiagMsg {
+    Terrain(Box<LiveTerrainState>),
+    Status(Box<StatusDiag>),
+    Devices {
+        healthy: bool,
+        checks: Vec<LiveSubsystemCheck>,
+        warnings: Vec<String>,
+        errors: Vec<String>,
+        acoustic: Option<LiveAcousticHealth>,
+    },
+}
+
+struct DiagnosticsWorker {
+    stop: Arc<AtomicBool>,
+    poll_terrain: Arc<AtomicBool>,
+    refresh_now: Arc<AtomicBool>,
+    rx: Receiver<DiagMsg>,
+    _handle: JoinHandle<()>,
+}
+
+const LIVE_TERRAIN_POLL_PERIOD: Duration = Duration::from_millis(500);
+const LIVE_STATUS_POLL_PERIOD: Duration = Duration::from_millis(1_500);
+const LIVE_ACOUSTIC_HISTORY_LEN: usize = 180;
+
+impl DiagnosticsWorker {
+    fn spawn(http_addr: String, initial_poll_terrain: bool) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let poll_terrain = Arc::new(AtomicBool::new(initial_poll_terrain));
+        let poll_terrain_bg = Arc::clone(&poll_terrain);
+        let refresh_now = Arc::new(AtomicBool::new(true));
+        let refresh_now_bg = Arc::clone(&refresh_now);
+        let (tx, rx) = mpsc::sync_channel::<DiagMsg>(8);
+
+        let handle = thread::spawn(move || {
+            let mut last_terrain = Instant::now() - LIVE_TERRAIN_POLL_PERIOD;
+            let mut last_status = Instant::now() - LIVE_STATUS_POLL_PERIOD;
+            let mut terrain_404_until: Option<Instant> = None;
+
+            while !stop_bg.load(Ordering::Relaxed) {
+                let forced = refresh_now_bg.swap(false, Ordering::Relaxed);
+                let now = Instant::now();
+
+                if forced || now.saturating_duration_since(last_status) >= LIVE_STATUS_POLL_PERIOD {
+                    last_status = now;
+                    if let Ok((200, body)) = stage2_http_request(&http_addr, "GET", "/status", None)
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+                    {
+                        let _ = tx.try_send(parse_status_diag(&v));
+                    }
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok((200, body)) =
+                        stage2_http_request(&http_addr, "GET", "/devices", None)
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+                    {
+                        let _ = tx.try_send(parse_devices_diag(&v));
+                    }
+                }
+
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let terrain_cooled = terrain_404_until.is_none_or(|t| now >= t);
+                if poll_terrain_bg.load(Ordering::Relaxed)
+                    && terrain_cooled
+                    && (forced
+                        || now.saturating_duration_since(last_terrain) >= LIVE_TERRAIN_POLL_PERIOD)
+                {
+                    last_terrain = now;
+                    match stage2_http_request(&http_addr, "GET", "/terrain", None) {
+                        Ok((200, body)) => {
+                            terrain_404_until = None;
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                                let _ = tx.try_send(DiagMsg::Terrain(Box::new(
+                                    parse_terrain_response(&v),
+                                )));
+                            }
+                        }
+                        Ok((404, _)) => {
+                            // Front depth reader disabled on this daemon; back off to 10 s.
+                            terrain_404_until = Some(now + Duration::from_secs(10));
+                            let _ = tx.try_send(DiagMsg::Terrain(Box::new(LiveTerrainState {
+                                available: false,
+                                seq: None,
+                                valid: false,
+                                state: "disabled".to_owned(),
+                                finding: None,
+                                reason: Some("front depth reader not enabled on moused".to_owned()),
+                                age_ms: None,
+                                supported: None,
+                                low: None,
+                                raised: None,
+                                nearest_low_mm: None,
+                                lidar_sweeps: None,
+                                delta_mm: None,
+                                pitch_deg: None,
+                                roll_deg: None,
+                                tilt_error: None,
+                                raw_mm: [[0; 8]; 8],
+                                cell_kinds: [[TerrainCellKind::None; 8]; 8],
+                                received_at: Instant::now(),
+                            })));
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Sleep in short slices so stop or forced refresh wakes promptly.
+                for _ in 0..10 {
+                    if stop_bg.load(Ordering::Relaxed) || refresh_now_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        });
+
+        Self {
+            stop,
+            poll_terrain,
+            refresh_now,
+            rx,
+            _handle: handle,
+        }
+    }
+}
+
+impl Drop for DiagnosticsWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn parse_acoustic_health(v: &serde_json::Value) -> Option<LiveAcousticHealth> {
+    let obj = v.as_object()?;
+    Some(LiveAcousticHealth {
+        device: obj
+            .get("device")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        state: obj
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned(),
+        connected: obj
+            .get("connected")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        dsp_us_ema: obj
+            .get("dsp_us_ema")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0),
+        dsp_us_max: obj
+            .get("dsp_us_max")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        xruns_total: obj
+            .get("xruns_total")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        discontinuities_total: obj
+            .get("discontinuities_total")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        baseline_ready: obj
+            .get("baseline_ready")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        baseline_rms_dbfs: obj
+            .get("baseline_rms_dbfs")
+            .and_then(serde_json::Value::as_f64),
+    })
+}
+
+fn parse_motor_stall(v: &serde_json::Value) -> Option<LiveMotorStall> {
+    let obj = v.as_object()?;
+    Some(LiveMotorStall {
+        stall_mask: obj.get("stall_mask")?.as_u64()? as u8,
+        stalls_total: obj.get("stalls_total")?.as_u64()? as u32,
+        recoveries_left: obj
+            .get("recoveries_left")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as u32,
+        recoveries_right: obj
+            .get("recoveries_right")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as u32,
+    })
+}
+
+fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
+    let host_v = &v["host"];
+    let esp_v = &v["esp32"];
+    let host = LiveHostHealth {
+        cpu_pct: host_v
+            .get("cpu_usage_ratio")
+            .and_then(serde_json::Value::as_f64)
+            .map(|r| r * 100.0),
+        cpu_freq_mhz: host_v
+            .get("cpu_freq_mhz")
+            .and_then(serde_json::Value::as_f64),
+        cpu_governor: host_v
+            .get("cpu_governor")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+        cpu_temp_c: host_v.get("cpu_temp_c").and_then(serde_json::Value::as_f64),
+        fan_rpm: host_v["fan"].get("rpm").and_then(serde_json::Value::as_u64),
+        pmic_watts: host_v["pmic_power"]
+            .get("total_watts")
+            .and_then(serde_json::Value::as_f64),
+        bus_power_w: esp_v.get("power_w").and_then(serde_json::Value::as_f64),
+        ina219_overflow: esp_v
+            .get("ina219_overflow")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        esp32_fw: esp_v.get("fw").and_then(serde_json::Value::as_u64),
+        esp32_missed_deadlines: esp_v
+            .get("ctrl_missed_deadlines")
+            .and_then(serde_json::Value::as_u64),
+        stall_mask: esp_v
+            .get("stall_mask")
+            .and_then(serde_json::Value::as_u64)
+            .map(|x| x as u8),
+        stalls_total: esp_v
+            .get("stalls_total")
+            .and_then(serde_json::Value::as_u64)
+            .map(|x| x as u32),
+        recoveries_left: esp_v
+            .get("recoveries_left")
+            .and_then(serde_json::Value::as_u64)
+            .map(|x| x as u32),
+        recoveries_right: esp_v
+            .get("recoveries_right")
+            .and_then(serde_json::Value::as_u64)
+            .map(|x| x as u32),
+        healthy: None,
+        checks: Vec::new(),
+        warnings: Vec::new(),
+        errors: Vec::new(),
+    };
+
+    let motion_v = &v["motion"];
+    let motion_policy = motion_v
+        .get("effectiveness_policy")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned);
+    let last_stop_reason = motion_v
+        .get("last_stop_reason")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned);
+    let motion_fault = motion_v
+        .get("motion_fault")
+        .filter(|x| !x.is_null())
+        .and_then(|x| serde_json::from_value::<EffectivenessEvent>(x.clone()).ok());
+    let motor_stall = motion_v
+        .get("motor_stall")
+        .filter(|x| !x.is_null())
+        .and_then(parse_motor_stall);
+    let mut recent_effectiveness = Vec::new();
+    for key in ["active_effectiveness_events", "recent_effectiveness_events"] {
+        if let Some(arr) = motion_v.get(key).and_then(serde_json::Value::as_array) {
+            for item in arr {
+                if let Ok(ev) = serde_json::from_value::<EffectivenessEvent>(item.clone()) {
+                    recent_effectiveness.push(ev);
+                }
+            }
+        }
+    }
+    let acoustic = v
+        .get("acoustic")
+        .filter(|x| x.is_object())
+        .and_then(parse_acoustic_health);
+
+    DiagMsg::Status(Box::new(StatusDiag {
+        host,
+        acoustic,
+        motion_policy,
+        last_stop_reason,
+        motion_fault,
+        motor_stall,
+        recent_effectiveness,
+    }))
+}
+
+fn parse_devices_diag(v: &serde_json::Value) -> DiagMsg {
+    let healthy = v
+        .get("healthy")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let checks = v
+        .get("checks")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    Some(LiveSubsystemCheck {
+                        subsystem: item.get("subsystem")?.as_str()?.to_owned(),
+                        status: item
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_owned(),
+                        summary: item
+                            .get("summary")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let str_vec = |key: &str| -> Vec<String> {
+        v.get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let acoustic = v
+        .get("acoustic")
+        .filter(|x| x.is_object())
+        .and_then(parse_acoustic_health);
+    DiagMsg::Devices {
+        healthy,
+        checks,
+        warnings: str_vec("warnings"),
+        errors: str_vec("errors"),
+        acoustic,
+    }
+}
+
+fn parse_terrain_kind(s: &str) -> TerrainCellKind {
+    match s {
+        "floor" => TerrainCellKind::Floor,
+        "low" => TerrainCellKind::Low,
+        "raised" => TerrainCellKind::Raised,
+        "drop" => TerrainCellKind::Drop,
+        _ => TerrainCellKind::None,
+    }
+}
+
+pub fn parse_terrain_response(v: &serde_json::Value) -> LiveTerrainState {
+    let mut raw_mm = [[0u16; 8]; 8];
+    if let Some(rows) = v["depth"]["raw_mm"].as_array() {
+        for (r, row) in rows.iter().take(8).enumerate() {
+            if let Some(cols) = row.as_array() {
+                for (c, val) in cols.iter().take(8).enumerate() {
+                    if let Some(mm) = val.as_u64() {
+                        raw_mm[r][c] = mm.min(u64::from(u16::MAX)) as u16;
+                    }
+                }
+            }
+        }
+    }
+    let mut cell_kinds = [[TerrainCellKind::None; 8]; 8];
+    if let Some(samples) = v["observation"]["estimate"]["local_map"]["samples"].as_array() {
+        for item in samples {
+            if let (Some(r), Some(c), Some(k)) = (
+                item.get("row").and_then(serde_json::Value::as_u64),
+                item.get("col").and_then(serde_json::Value::as_u64),
+                item.get("kind").and_then(serde_json::Value::as_str),
+            ) && (r as usize) < 8
+                && (c as usize) < 8
+            {
+                cell_kinds[r as usize][c as usize] = parse_terrain_kind(k);
+            }
+        }
+    }
+    if let Some(ev) = v["observation"]["estimate"]["evidence"].as_array() {
+        for item in ev {
+            if let (Some(r), Some(c), Some(k)) = (
+                item.get("row").and_then(serde_json::Value::as_u64),
+                item.get("col").and_then(serde_json::Value::as_u64),
+                item.get("kind").and_then(serde_json::Value::as_str),
+            ) && (r as usize) < 8
+                && (c as usize) < 8
+            {
+                let parsed = parse_terrain_kind(k);
+                if parsed != TerrainCellKind::None {
+                    cell_kinds[r as usize][c as usize] = parsed;
+                }
+            }
+        }
+    }
+    let summary = &v["summary"];
+    let stamp = &v["stamp"];
+    LiveTerrainState {
+        available: true,
+        seq: stamp.get("seq").and_then(serde_json::Value::as_u64),
+        valid: stamp
+            .get("valid")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        state: summary
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unavailable")
+            .to_owned(),
+        finding: summary
+            .get("finding")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+        reason: summary
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+        age_ms: summary.get("age_ms").and_then(serde_json::Value::as_u64),
+        supported: summary
+            .get("supported")
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| n as usize),
+        low: summary
+            .get("low")
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| n as usize),
+        raised: summary
+            .get("raised")
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| n as usize),
+        nearest_low_mm: summary
+            .get("nearest_low_mm")
+            .and_then(serde_json::Value::as_f64),
+        lidar_sweeps: summary
+            .get("lidar_sweeps")
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| n as usize),
+        delta_mm: summary.get("delta_mm").and_then(serde_json::Value::as_f64),
+        pitch_deg: summary["tilt"]
+            .get("pitch_deg")
+            .and_then(serde_json::Value::as_f64),
+        roll_deg: summary["tilt"]
+            .get("roll_deg")
+            .and_then(serde_json::Value::as_f64),
+        tilt_error: summary
+            .get("tilt_error")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+        raw_mm,
+        cell_kinds,
+        received_at: Instant::now(),
     }
 }
 
@@ -940,6 +1587,10 @@ pub struct LiveRoverState {
     pub camera_frame_gen: u64,
     pub camera_fps: f32,
     pub camera_error: Option<String>,
+    pub acoustic: LiveAcousticState,
+    pub terrain: Option<LiveTerrainState>,
+    pub host_health: Option<LiveHostHealth>,
+    pub motion_diag: LiveMotionDiagnostics,
     pub last_lidar_clearance: Option<LidarClearance>,
     pub pi_pose: Option<Pose>,
     pub landmarks: Vec<LiveLandmark>,
@@ -962,6 +1613,8 @@ pub struct LiveRoverState {
     pub captured_step_reports: Vec<(String, String)>,
     active_glide: Option<ActiveGlide>,
     camera_worker: Option<CameraWorker>,
+    diagnostics_worker: Option<DiagnosticsWorker>,
+    terrain_poll_enabled: bool,
     last_cam_frame_at: Option<Instant>,
     vlm_rx: Option<Receiver<VlmBgMsg>>,
     auto_steps_remaining: usize,
@@ -1028,6 +1681,10 @@ impl LiveRoverState {
             camera_frame_gen: 0,
             camera_fps: 0.0,
             camera_error: None,
+            acoustic: LiveAcousticState::default(),
+            terrain: None,
+            host_health: None,
+            motion_diag: LiveMotionDiagnostics::default(),
             last_lidar_clearance: None,
             pi_pose: None,
             landmarks: Vec::new(),
@@ -1047,6 +1704,8 @@ impl LiveRoverState {
             captured_step_reports: Vec::new(),
             active_glide: None,
             camera_worker: None,
+            diagnostics_worker: None,
+            terrain_poll_enabled: true,
             last_cam_frame_at: None,
             vlm_rx: None,
             auto_steps_remaining: 0,
@@ -1454,6 +2113,28 @@ impl LiveRoverState {
         if let Some(client) = &self.stage2_client {
             let _ = client.tx.send(Stage2Cmd::SetTether(state));
         }
+        self.request_diagnostics_refresh();
+    }
+
+    /// Control whether the background diagnostics worker polls `GET /terrain` (~2 Hz).
+    pub fn set_terrain_poll_enabled(&mut self, enabled: bool) {
+        self.terrain_poll_enabled = enabled;
+        if let Some(diag) = &self.diagnostics_worker {
+            diag.poll_terrain.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    /// Trigger an immediate out-of-band `/status` + `/devices` refresh.
+    pub fn request_diagnostics_refresh(&self) {
+        if let Some(diag) = &self.diagnostics_worker {
+            diag.refresh_now.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Issue stationary `POST /stop` to acknowledge/clear a latched `motion_fault` or
+    /// `motor_stall`; `Stage2Client` triggers an immediate diagnostics refresh once `POST /stop` finishes.
+    pub fn acknowledge_fault_or_stall(&mut self) {
+        self.emergency_stop();
     }
 
     /// Request immediate deadman release (`{"op":"release"}`) on any active supervised step
@@ -1959,8 +2640,16 @@ impl LiveRoverState {
         self.last_landmarks_poll = None;
         self.stationary_scans_fused = 0;
         self.last_stationary_fuse_at = None;
+        self.acoustic = LiveAcousticState::default();
+        self.terrain = None;
+        self.host_health = None;
+        self.motion_diag = LiveMotionDiagnostics::default();
         if let Some(http_addr) = http_target {
             self.camera_worker = Some(CameraWorker::spawn(http_addr.clone(), self.camera_enabled));
+            self.diagnostics_worker = Some(DiagnosticsWorker::spawn(
+                http_addr.clone(),
+                self.terrain_poll_enabled,
+            ));
             self.stage2_client = Some(Stage2Client::spawn(http_addr));
         }
     }
@@ -1970,6 +2659,7 @@ impl LiveRoverState {
         self.active_glide = None;
         self.worker = None;
         self.camera_worker = None;
+        self.diagnostics_worker = None;
         self.stage2_client = None;
         self.stage2_motion_enabled = false;
         self.stage2_active_step = None;
@@ -1978,6 +2668,10 @@ impl LiveRoverState {
         self.landmarks.clear();
         self.last_landmarks_poll = None;
         self.camera_fps = 0.0;
+        self.acoustic = LiveAcousticState::default();
+        self.terrain = None;
+        self.host_health = None;
+        self.motion_diag = LiveMotionDiagnostics::default();
         if matches!(
             self.status,
             LiveStatus::Connecting | LiveStatus::Streaming(_)
@@ -2112,6 +2806,77 @@ impl LiveRoverState {
             self.camera_fps = 0.0;
         }
 
+        // Drain background diagnostics (/terrain, /status, /devices) without touching the UI thread.
+        if let Some(diag) = &self.diagnostics_worker {
+            diag.poll_terrain
+                .store(self.terrain_poll_enabled, Ordering::Relaxed);
+            while let Ok(msg) = diag.rx.try_recv() {
+                updated = true;
+                match msg {
+                    DiagMsg::Terrain(t) => {
+                        self.terrain = Some(*t);
+                    }
+                    DiagMsg::Status(st) => {
+                        let StatusDiag {
+                            host,
+                            acoustic,
+                            motion_policy,
+                            last_stop_reason,
+                            motion_fault,
+                            motor_stall,
+                            recent_effectiveness,
+                        } = *st;
+                        if let Some(prev) = &mut self.host_health {
+                            prev.cpu_pct = host.cpu_pct;
+                            prev.cpu_freq_mhz = host.cpu_freq_mhz;
+                            prev.cpu_governor = host.cpu_governor;
+                            prev.cpu_temp_c = host.cpu_temp_c;
+                            prev.fan_rpm = host.fan_rpm;
+                            prev.pmic_watts = host.pmic_watts;
+                            prev.bus_power_w = host.bus_power_w;
+                            prev.ina219_overflow = host.ina219_overflow;
+                            prev.esp32_fw = host.esp32_fw;
+                            prev.esp32_missed_deadlines = host.esp32_missed_deadlines;
+                            prev.stall_mask = host.stall_mask;
+                            prev.stalls_total = host.stalls_total;
+                            prev.recoveries_left = host.recoveries_left;
+                            prev.recoveries_right = host.recoveries_right;
+                        } else {
+                            self.host_health = Some(host);
+                        }
+                        if let Some(ac) = acoustic {
+                            self.acoustic.health = Some(ac);
+                        }
+                        if motion_policy.is_some() {
+                            self.motion_diag.effectiveness_policy = motion_policy;
+                        }
+                        self.motion_diag.last_stop_reason = last_stop_reason;
+                        self.motion_diag.motion_fault = motion_fault;
+                        self.motion_diag.motor_stall = motor_stall;
+                        for ev in recent_effectiveness {
+                            self.motion_diag.push_effectiveness(ev);
+                        }
+                    }
+                    DiagMsg::Devices {
+                        healthy,
+                        checks,
+                        warnings,
+                        errors,
+                        acoustic,
+                    } => {
+                        let h = self.host_health.get_or_insert_with(LiveHostHealth::default);
+                        h.healthy = Some(healthy);
+                        h.checks = checks;
+                        h.warnings = warnings;
+                        h.errors = errors;
+                        if let Some(ac) = acoustic {
+                            self.acoustic.health = Some(ac);
+                        }
+                    }
+                }
+            }
+        }
+
         // Drain async VLM advisor or model-discovery reply without blocking the UI thread.
         if let Some(msg) = self.vlm_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             updated = true;
@@ -2215,6 +2980,9 @@ impl LiveRoverState {
                     }
                     self.landmarks = landmarks;
                 }
+                Stage2Reply::RefreshDiagnostics => {
+                    self.request_diagnostics_refresh();
+                }
             }
         }
         if self.is_connected()
@@ -2270,6 +3038,61 @@ impl LiveRoverState {
                 }
                 WorkerMsg::Motion(step) => {
                     completed_stage2_steps.push(step);
+                    self.request_diagnostics_refresh();
+                }
+                WorkerMsg::Effectiveness(ev) => {
+                    self.motion_diag.push_effectiveness(ev);
+                    self.request_diagnostics_refresh();
+                }
+                WorkerMsg::Acoustic {
+                    mono_ms,
+                    sensor,
+                    seq,
+                    captured_ms,
+                    valid,
+                    features,
+                    delta_rms_db,
+                    delta_low_db,
+                    delta_mid_db,
+                    delta_hi_db,
+                    transient,
+                } => {
+                    let now = Instant::now();
+                    let is_transient = transient.unwrap_or(false);
+                    self.acoustic.sensor = sensor;
+                    self.acoustic.seq = seq;
+                    self.acoustic.captured_ms = captured_ms;
+                    self.acoustic.mono_ms = mono_ms;
+                    self.acoustic.valid = valid;
+                    self.acoustic.delta_rms_db = delta_rms_db;
+                    self.acoustic.delta_low_db = delta_low_db;
+                    self.acoustic.delta_mid_db = delta_mid_db;
+                    self.acoustic.delta_hi_db = delta_hi_db;
+                    self.acoustic.transient = is_transient;
+                    self.acoustic.frames_received += 1;
+                    if features.clipped {
+                        self.acoustic.clipped_received += 1;
+                    }
+                    if !valid {
+                        self.acoustic.invalid_received += 1;
+                    }
+                    self.acoustic.last_received_at = Some(now);
+                    if is_transient {
+                        self.acoustic.last_transient_at = Some(now);
+                    }
+                    self.acoustic.history.push_back(LiveAcousticPoint {
+                        mono_ms,
+                        rms_dbfs: features.rms_dbfs,
+                        spectral_flux: features.spectral_flux,
+                        delta_rms_db,
+                        transient: is_transient,
+                        valid,
+                        clipped: features.clipped,
+                    });
+                    while self.acoustic.history.len() > LIVE_ACOUSTIC_HISTORY_LEN {
+                        self.acoustic.history.pop_front();
+                    }
+                    self.acoustic.features = Some(features);
                 }
                 WorkerMsg::Telemetry { mut tel, raw_esp32 } => {
                     let last_ms = self.last_stream_mono_ms.max(self.point().decision_ms());
@@ -2917,8 +3740,36 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
         StreamEvent::Motion { step, .. } => {
             let _ = tx.send(WorkerMsg::Motion(step));
         }
-        StreamEvent::Effectiveness { .. } => {}
-        StreamEvent::Acoustic { .. } => {}
+        StreamEvent::Effectiveness { event, .. } => {
+            let _ = tx.send(WorkerMsg::Effectiveness(event));
+        }
+        StreamEvent::Acoustic {
+            mono_ms,
+            sensor,
+            seq,
+            captured_ms,
+            valid,
+            features,
+            delta_rms_db,
+            delta_low_db,
+            delta_mid_db,
+            delta_hi_db,
+            transient,
+        } => {
+            let _ = tx.send(WorkerMsg::Acoustic {
+                mono_ms,
+                sensor,
+                seq,
+                captured_ms,
+                valid,
+                features,
+                delta_rms_db,
+                delta_low_db,
+                delta_mid_db,
+                delta_hi_db,
+                transient,
+            });
+        }
         StreamEvent::Telemetry {
             mono_ms,
             v_volts,
@@ -3903,5 +4754,318 @@ mod tests {
         assert!(live.poll(&mount));
         assert!(!live.is_stepping());
         assert!(live.click_waypoint_world.is_none());
+    }
+
+    #[test]
+    fn diagnostics_worker_and_stream_populate_acoustic_terrain_faults_and_host_health() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+
+        let latched = Arc::new(AtomicBool::new(true));
+        let latched_srv = Arc::clone(&latched);
+        let stop_http = Arc::new(AtomicBool::new(false));
+        let stop_http_srv = Arc::clone(&stop_http);
+        let _ = http_listener.set_nonblocking(true);
+
+        let http_thread = thread::spawn(move || {
+            let mut raw_grid = [[400u16; 8]; 8];
+            raw_grid[7][3] = 225;
+            raw_grid[3][4] = 310;
+            while !stop_http_srv.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = http_listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let (status, body) = match (method, path) {
+                    ("GET", "/motion") => (
+                        "200 OK",
+                        serde_json::json!({
+                            "motion_enabled": true,
+                            "gimbal": {"pan_deg": 0.0, "tilt_deg": 0.0}
+                        })
+                        .to_string(),
+                    ),
+                    ("POST", "/stop") => {
+                        latched_srv.store(false, Ordering::Relaxed);
+                        ("200 OK", serde_json::json!({"ok": true}).to_string())
+                    }
+                    ("GET", "/status") => {
+                        let is_latched = latched_srv.load(Ordering::Relaxed);
+                        let fault = if is_latched {
+                            serde_json::json!({
+                                "id": 7,
+                                "maneuver": "forward:0.20",
+                                "kind": "no_encoder_progress",
+                                "affected_side": "both",
+                                "severity": "critical",
+                                "action": "protective_stop",
+                                "onset_ms": 100,
+                                "detected_ms": 350,
+                                "confirmed_ms": 600,
+                                "last_seen_ms": 600,
+                                "duration_ms": 500,
+                                "detection_delay_ms": 500,
+                                "estimated_displacement_cm": 0.0,
+                                "displacement_source": "encoders",
+                                "evidence": {
+                                    "start_ms": 100,
+                                    "span_ms": 500,
+                                    "commanded_cm": [8.0, 8.0],
+                                    "encoder_cm": [0.0, 0.0],
+                                    "mean_abs_pwm": [180.0, 180.0],
+                                    "commanded_deg": 0.0,
+                                    "encoder_deg": 0.0,
+                                    "gyro_deg": 0.0,
+                                    "turn_fraction": null,
+                                    "fix_age_ms": null,
+                                    "position_span_ms": null,
+                                    "displacement_cm": 0.0
+                                },
+                                "possible_causes": ["wheel_jam"],
+                                "sensor_freshness": {
+                                    "telemetry": "fresh",
+                                    "encoders": "fresh",
+                                    "gyro": "fresh",
+                                    "pwm": "fresh",
+                                    "position_fix": "unavailable"
+                                },
+                                "outcome": "protective_stop_triggered",
+                                "detail": "zero encoder ticks under drive"
+                            })
+                        } else {
+                            serde_json::Value::Null
+                        };
+                        let stall = if is_latched {
+                            serde_json::json!({
+                                "stall_mask": 1,
+                                "stalls_total": 2,
+                                "recoveries_left": 1,
+                                "recoveries_right": 0
+                            })
+                        } else {
+                            serde_json::Value::Null
+                        };
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "host": {
+                                    "cpu_usage_ratio": 0.032,
+                                    "cpu_freq_mhz": 1500.0,
+                                    "cpu_governor": "schedutil",
+                                    "cpu_temp_c": 48.5,
+                                    "fan": {"rpm": 0},
+                                    "pmic_power": {"total_watts": 1.92}
+                                },
+                                "esp32": {
+                                    "fw": 7,
+                                    "ctrl_missed_deadlines": 0,
+                                    "power_w": 5.54,
+                                    "ina219_overflow": false,
+                                    "stall_mask": 0,
+                                    "stalls_total": 2,
+                                    "recoveries_left": 1,
+                                    "recoveries_right": 0
+                                },
+                                "acoustic": {
+                                    "device": "hw:CARD=Camera,DEV=0",
+                                    "state": "running",
+                                    "connected": true,
+                                    "dsp_us_ema": 102.5,
+                                    "dsp_us_max": 141,
+                                    "xruns_total": 0,
+                                    "discontinuities_total": 0,
+                                    "baseline_ready": true,
+                                    "baseline_rms_dbfs": -46.2
+                                },
+                                "motion": {
+                                    "effectiveness_policy": "protect_validated",
+                                    "last_stop_reason": "motion_fault",
+                                    "motion_fault": fault,
+                                    "motor_stall": stall,
+                                    "active_effectiveness_events": [],
+                                    "recent_effectiveness_events": []
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("GET", "/devices") => (
+                        "200 OK",
+                        serde_json::json!({
+                            "healthy": true,
+                            "warnings": [],
+                            "errors": [],
+                            "checks": [
+                                {"subsystem": "lidar", "status": "ok", "summary": "online"},
+                                {"subsystem": "acoustic", "status": "ok", "summary": "running"}
+                            ]
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/terrain") => (
+                        "200 OK",
+                        serde_json::json!({
+                            "schema": "mouse.terrain.v1",
+                            "stamp": {"seq": 42, "valid": true},
+                            "depth": {"raw_mm": raw_grid},
+                            "summary": {
+                                "state": "observed",
+                                "finding": "low",
+                                "age_ms": 18,
+                                "supported": 24,
+                                "low": 2,
+                                "raised": 0,
+                                "nearest_low_mm": 310.0,
+                                "lidar_sweeps": 5,
+                                "tilt": {"pitch_deg": 0.4, "roll_deg": -0.8}
+                            },
+                            "observation": {
+                                "estimate": {
+                                    "local_map": {
+                                        "samples": [
+                                            {"row": 7, "col": 3, "kind": "floor"},
+                                            {"row": 3, "col": 4, "kind": "low"}
+                                        ]
+                                    },
+                                    "evidence": [
+                                        {"row": 3, "col": 4, "kind": "low"}
+                                    ]
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    ("GET", "/landmarks") => {
+                        ("200 OK", serde_json::json!({"landmarks": []}).to_string())
+                    }
+                    _ => ("404 Not Found", "{}".to_owned()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let tcp_thread = thread::spawn(move || {
+            let Ok((mut s, _)) = tcp_listener.accept() else {
+                return;
+            };
+            let hello = serde_json::to_string(&StreamEvent::Hello {
+                version: 1,
+                source: "live".to_owned(),
+            })
+            .unwrap();
+            let ac = serde_json::to_string(&StreamEvent::Acoustic {
+                mono_ms: 120,
+                sensor: "camera_mic".to_owned(),
+                seq: 9,
+                captured_ms: 118,
+                valid: true,
+                features: AcousticFeatures {
+                    sample_rate_hz: 48_000,
+                    window_samples: 1024,
+                    hop_samples: 1024,
+                    analysis_channel: "mix(auto)".to_owned(),
+                    rms_dbfs: -31.5,
+                    sub_db: -48.0,
+                    low_db: -30.2,
+                    mid_db: -41.0,
+                    hi_db: -44.5,
+                    ultra_db: -52.0,
+                    peak_hz: 220.0,
+                    low_mid_peak_hz: 220.0,
+                    low_mid_tonality_db: 14.2,
+                    spectral_flux: 8.4,
+                    clipped: false,
+                },
+                delta_rms_db: Some(14.7),
+                delta_low_db: Some(18.5),
+                delta_mid_db: Some(6.2),
+                delta_hi_db: Some(3.1),
+                transient: Some(true),
+            })
+            .unwrap();
+            let _ = writeln!(s, "{hello}");
+            let _ = writeln!(s, "{ac}");
+            let _ = s.flush();
+            thread::sleep(Duration::from_millis(600));
+        });
+
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(3.0, DEFAULT_CELL_M, Some(tcp_addr.to_string()));
+        live.set_http_control_addr_override(Some(http_addr.to_string()));
+        live.connect();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            live.poll(&mount);
+            if live.acoustic.frames_received >= 1
+                && live.acoustic.health.is_some()
+                && live.terrain.is_some()
+                && live
+                    .host_health
+                    .as_ref()
+                    .is_some_and(|h| !h.checks.is_empty())
+                && live.motion_diag.motion_fault.is_some()
+                && live.motion_diag.motor_stall.is_some()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(live.acoustic.frames_received, 1);
+        assert!(live.acoustic.transient);
+        assert_eq!(live.acoustic.delta_rms_db, Some(14.7));
+        assert_eq!(
+            live.acoustic.health.as_ref().unwrap().baseline_rms_dbfs,
+            Some(-46.2)
+        );
+        let t = live.terrain.as_ref().expect("terrain polled");
+        assert!(t.available);
+        assert_eq!(t.finding.as_deref(), Some("low"));
+        assert_eq!(t.raw_mm[7][3], 225);
+        assert_eq!(t.cell_kinds[7][3], TerrainCellKind::Floor);
+        assert_eq!(t.cell_kinds[3][4], TerrainCellKind::Low);
+        let h = live.host_health.as_ref().expect("host health polled");
+        assert_eq!(h.healthy, Some(true));
+        assert_eq!(h.checks.len(), 2);
+        assert_eq!(h.pmic_watts, Some(1.92));
+        assert_eq!(h.bus_power_w, Some(5.54));
+        assert!(live.motion_diag.motion_fault.is_some());
+        assert_eq!(live.motion_diag.motor_stall.unwrap().side_label(), "left");
+
+        // Acknowledge latch -> POST /stop completes and refreshes diagnostics to clear both latches.
+        live.acknowledge_fault_or_stall();
+        let clear_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < clear_deadline {
+            live.poll(&mount);
+            if live.motion_diag.motion_fault.is_none() && live.motion_diag.motor_stall.is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(live.motion_diag.motion_fault.is_none());
+        assert!(live.motion_diag.motor_stall.is_none());
+
+        live.disconnect();
+        stop_http.store(true, Ordering::Relaxed);
+        let _ = http_thread.join();
+        let _ = tcp_thread.join();
     }
 }

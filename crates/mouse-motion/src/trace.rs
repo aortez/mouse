@@ -89,6 +89,27 @@ pub struct TraceMetrics {
     pub min_v_volts: Option<f64>,
 }
 
+/// One motion-effectiveness event embedded in a `moused` step trace, aligned to `t_ms`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TraceEffectivenessEvent {
+    pub kind: String,
+    pub severity: String,
+    pub action: String,
+    pub affected_side: Option<String>,
+    /// Onset of qualifying window relative to first drive (`ms`).
+    pub onset_t_ms: f64,
+    /// Confirmation timestamp relative to first drive (`ms`).
+    pub confirmed_t_ms: f64,
+    /// Last matching sample timestamp relative to first drive (`ms`).
+    pub last_seen_t_ms: f64,
+    pub duration_ms: u64,
+    pub detection_delay_ms: u64,
+    pub estimated_displacement_cm: Option<f64>,
+    pub displacement_source: Option<String>,
+    pub detail: String,
+    pub possible_causes: Vec<String>,
+}
+
 /// Parsed, synchronized motion trace from a `step_guard.py` recording.
 #[derive(Debug, Clone, Serialize)]
 pub struct StepTrace {
@@ -98,6 +119,9 @@ pub struct StepTrace {
     pub lidar: Vec<LidarSample>,
     pub pre_scan_hex: Option<String>,
     pub post_scan_hex: Option<String>,
+    pub veto_detail: Option<String>,
+    pub effectiveness_policy: Option<String>,
+    pub effectiveness_events: Vec<TraceEffectivenessEvent>,
     pub metrics: TraceMetrics,
 }
 
@@ -156,6 +180,14 @@ impl StepTrace {
             .map(ToOwned::to_owned);
         let post_scan_hex = root
             .get("post_scan_hex")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let veto_detail = root
+            .get("veto_detail")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let effectiveness_policy = root
+            .get("effectiveness_policy")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
 
@@ -478,6 +510,78 @@ impl StepTrace {
         let start_v_volts = telemetry.first().map(|s| s.v_volts);
         let min_v_volts = telemetry.iter().map(|s| s.v_volts).reduce(f64::min);
 
+        let effectiveness_events: Vec<TraceEffectivenessEvent> = root
+            .get("effectiveness_events")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let kind = item.get("kind")?.as_str()?.to_owned();
+                        let onset_ms = item.get("onset_ms")?.as_u64()?;
+                        let confirmed_ms = item
+                            .get("confirmed_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(onset_ms);
+                        let last_seen_ms = item
+                            .get("last_seen_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(confirmed_ms);
+                        Some(TraceEffectivenessEvent {
+                            kind,
+                            severity: item
+                                .get("severity")
+                                .and_then(Value::as_str)
+                                .unwrap_or("info")
+                                .to_owned(),
+                            action: item
+                                .get("action")
+                                .and_then(Value::as_str)
+                                .unwrap_or("observe")
+                                .to_owned(),
+                            affected_side: item
+                                .get("affected_side")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
+                            onset_t_ms: rel_ms(onset_ms.saturating_mul(1_000)),
+                            confirmed_t_ms: rel_ms(confirmed_ms.saturating_mul(1_000)),
+                            last_seen_t_ms: rel_ms(last_seen_ms.saturating_mul(1_000)),
+                            duration_ms: item
+                                .get("duration_ms")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(last_seen_ms.saturating_sub(onset_ms)),
+                            detection_delay_ms: item
+                                .get("detection_delay_ms")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(confirmed_ms.saturating_sub(onset_ms)),
+                            estimated_displacement_cm: item
+                                .get("estimated_displacement_cm")
+                                .and_then(Value::as_f64),
+                            displacement_source: item
+                                .get("displacement_source")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
+                            detail: item
+                                .get("detail")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                            possible_causes: item
+                                .get("possible_causes")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(ToOwned::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Ok(Self {
             label: label.into(),
             commands,
@@ -485,6 +589,9 @@ impl StepTrace {
             lidar,
             pre_scan_hex,
             post_scan_hex,
+            veto_detail,
+            effectiveness_policy,
+            effectiveness_events,
             metrics: TraceMetrics {
                 move_spec,
                 stop_reason,
@@ -642,6 +749,63 @@ mod tests {
             (trace.metrics.final_gyro_yaw_deg - 1.50).abs() < 0.02,
             "expected +1.50 deg from gn/gzs boxcar, got {}",
             trace.metrics.final_gyro_yaw_deg
+        );
+    }
+
+    #[test]
+    fn parses_effectiveness_events_aligned_to_first_drive() {
+        let base_ms = 10_000u64;
+        let events = vec![
+            rx_event(base_ms * 1_000, "rx", 0.0, 0.0, 0, 0, 0),
+            tx_event((base_ms + 100) * 1_000, 0.16, 0.16),
+            rx_event((base_ms + 900) * 1_000, "rx", 0.0, 0.0, 0, 0, 0),
+        ];
+        let payload = json!({
+            "move": "forward:0.20",
+            "enabled": true,
+            "stop_reason": "motion_fault",
+            "veto_detail": "no_encoder_progress (both)",
+            "effectiveness_policy": "protect_validated",
+            "effectiveness_events": [{
+                "id": 1,
+                "kind": "no_encoder_progress",
+                "severity": "critical",
+                "action": "protective_stop",
+                "affected_side": "both",
+                "onset_ms": base_ms + 150,
+                "confirmed_ms": base_ms + 900,
+                "last_seen_ms": base_ms + 900,
+                "duration_ms": 750,
+                "detection_delay_ms": 750,
+                "estimated_displacement_cm": 0.1,
+                "displacement_source": "encoders",
+                "detail": "zero encoder ticks under 0.16 m/s drive",
+                "possible_causes": ["wheel_jam", "high_carpet_friction"]
+            }],
+            "events": events,
+        })
+        .to_string();
+
+        let trace = StepTrace::parse_json("fault", &payload).unwrap();
+        assert_eq!(
+            trace.effectiveness_policy.as_deref(),
+            Some("protect_validated")
+        );
+        assert_eq!(
+            trace.veto_detail.as_deref(),
+            Some("no_encoder_progress (both)")
+        );
+        assert_eq!(trace.effectiveness_events.len(), 1);
+        let ev = &trace.effectiveness_events[0];
+        assert_eq!(ev.kind, "no_encoder_progress");
+        assert_eq!(ev.severity, "critical");
+        assert_eq!(ev.action, "protective_stop");
+        assert_eq!(ev.affected_side.as_deref(), Some("both"));
+        assert!((ev.onset_t_ms - 50.0).abs() < 1e-6);
+        assert!((ev.confirmed_t_ms - 800.0).abs() < 1e-6);
+        assert_eq!(
+            ev.possible_causes,
+            vec!["wheel_jam", "high_carpet_friction"]
         );
     }
 }
