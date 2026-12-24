@@ -41,8 +41,18 @@ const SHORT_JUMP_MAX_AGE_MS: u64 = 30_000;
 /// excursions cannot poison short-window attach/detach detection.
 const SUSTAINED_BASELINE_SAMPLES: usize = 3;
 const SUSTAINED_BASELINE_MAX_SPAN_MS: u64 = 5_000;
-/// Maximum age of measured INA219 current to trust fast OCV compensation.
-const BUS_CURRENT_MAX_AGE_MS: u64 = 2_000;
+/// Tolerance (0.1 mV, 100x finer than the 10 mV ADC) so IEEE-754 EMA rounding at exact
+/// boundaries (e.g. 12.349999999999987 vs 12.35 V, or 12.119999999999997 vs 12.12 V) never
+/// flips charger/float safety decisions.
+const V_EPS: f64 = 1e-4;
+/// Minimum consecutive synchronized voltage+current frames required to trust fast OCV tracking.
+const SYNCED_CURRENT_MIN_STREAK: u32 = 3;
+/// Telemetry gap beyond which in-flight transition debounce is invalidated and fast EMAs reseed.
+const TELEMETRY_GAP_RESET_MS: u64 = 2_000;
+/// Minimum consecutive supporting samples required before any debounced transition confirms.
+const MIN_CONFIRM_SAMPLES: u32 = 3;
+/// Current step threshold (amps) that marks a detected load step even without a power_w field.
+const LOAD_STEP_A: f64 = 0.10;
 const DETACH_FALL_V_PER_MIN: f64 = -0.05;
 /// Require a real sustained drop below recent peak before slope-based detach fires, so a
 /// transient 0.04-0.05 V camera/CPU load ripple never flips charging -> discharging.
@@ -396,6 +406,7 @@ pub struct PowerSnapshot {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingStateKind {
     AttachFast,
+    AttachFastOcv,
     AttachSlope,
     AttachMedium,
     DetachFast,
@@ -442,10 +453,15 @@ pub struct PowerTracker {
     cycle_peak_v: f64,
     /// Peak load-compensated settled idle OCV observed during the current cycle.
     cycle_peak_ocv_v: f64,
+    /// Sustained 3-sample paired `(ema_v, ocv_v, mono_ms)` peak for the current cycle, immune to
+    /// brief <1 s spikes and split-timestamp raw/OCV combinations.
+    sustained_peak: Option<(f64, f64, u64)>,
     /// Monotonic integrated INA219 5V-branch watt-hours since boot (used for medium-term float proof).
     cumulative_bus_wh: f64,
     /// Slow rolling baseline of INA219 electrical bus load (watts) to spot step load changes.
     load_baseline_w: Option<f64>,
+    /// Previous measured INA219 bus current (amps) to detect load steps even without `power_w`.
+    prev_current_a: Option<f64>,
     /// Smoothed INA219 bus load (watts) for steady runtime estimation (~30 s time constant).
     ema_load_w: Option<f64>,
     /// Smoothed INA219 bus current (amps) for steady SoC / runtime compensation.
@@ -453,12 +469,16 @@ pub struct PowerTracker {
     /// Fast-matched INA219 bus current EMA (alpha=0.30, matching `idle_ema_v`) so IR-compensated
     /// `idle_ocv_v` has zero phase lag across sudden electrical load steps.
     idle_current_a: Option<f64>,
-    /// Monotonic timestamp of the most recent valid measured INA219 current sample.
-    last_bus_current_ms: Option<u64>,
+    /// Consecutive telemetry ticks containing a valid finite INA219 current measurement.
+    synced_current_streak: u32,
+    /// Monotonic timestamp of the most recent detected electrical load step.
+    last_load_step_ms: Option<u64>,
     /// Monotonic timestamp until which slope-based charger inference is paused after a load step.
     load_transient_until_ms: u64,
-    /// Sustained transition debounce `(kind, first_seen_mono_ms)`.
-    pending_transition: Option<(PendingStateKind, u64)>,
+    /// True once non-idle wheel motion has been observed (arms 3 s post-motor settle blanking).
+    ever_moved: bool,
+    /// Sustained transition debounce `(kind, first_seen_mono_ms, consecutive_samples)`.
+    pending_transition: Option<(PendingStateKind, u64, u32)>,
     /// 1 Hz rolling idle voltage/OCV history over the last 120 seconds (idle samples only).
     idle_history: VecDeque<IdleHistoryPoint>,
     last_history_ms: Option<u64>,
@@ -519,13 +539,17 @@ impl PowerTracker {
             idle_ocv_v: 0.0,
             cycle_peak_v: 0.0,
             cycle_peak_ocv_v: 0.0,
+            sustained_peak: None,
             cumulative_bus_wh: 0.0,
             load_baseline_w: None,
+            prev_current_a: None,
             ema_load_w: None,
             ema_current_a: None,
             idle_current_a: None,
-            last_bus_current_ms: None,
+            synced_current_streak: 0,
+            last_load_step_ms: None,
             load_transient_until_ms: 0,
+            ever_moved: false,
             pending_transition: None,
             idle_history: VecDeque::with_capacity(128),
             last_history_ms: None,
@@ -746,15 +770,12 @@ impl PowerTracker {
         self.events.back()
     }
 
-    fn has_fresh_bus_current(&self, mono_ms: u64) -> bool {
-        self.idle_current_a.is_some()
-            && self
-                .last_bus_current_ms
-                .is_some_and(|t| mono_ms.saturating_sub(t) <= BUS_CURRENT_MAX_AGE_MS)
+    fn has_fresh_bus_current(&self) -> bool {
+        self.idle_current_a.is_some() && self.synced_current_streak >= SYNCED_CURRENT_MIN_STREAK
     }
 
-    fn current_for_ocv(&self, mono_ms: u64) -> f64 {
-        if self.has_fresh_bus_current(mono_ms) {
+    fn current_for_ocv(&self) -> f64 {
+        if self.has_fresh_bus_current() {
             self.idle_current_a.unwrap_or(0.0)
         } else {
             self.effective_current_a()
@@ -762,42 +783,132 @@ impl PowerTracker {
     }
 
     fn has_high_charger_voltage(&self) -> bool {
-        self.snapshot.samples > 0 && self.snapshot.ema_v >= CHARGER_HIGH_V
+        self.snapshot.samples > 0
+            && (self.snapshot.ema_v >= CHARGER_HIGH_V - V_EPS
+                || self.snapshot.v_volts >= CHARGER_HIGH_V - V_EPS)
     }
 
     fn has_pending_attach(&self) -> bool {
-        self.pending_transition.is_some_and(|(k, _)| {
+        self.pending_transition.is_some_and(|(k, _, _)| {
             matches!(
                 k,
                 PendingStateKind::AttachFast
+                    | PendingStateKind::AttachFastOcv
                     | PendingStateKind::AttachSlope
                     | PendingStateKind::AttachMedium
             )
         })
     }
 
-    /// True when an inferred `Charging` estimate has affirmative evidence of becoming stale
-    /// (voltage dropped meaningfully below both the float band and cycle peak in raw voltage and
-    /// OCV, with non-positive slope and no short-term rebound), so an explicit operator
-    /// `POST /tether {"state":"disconnected"}` may safely clear it to `Unknown`.
+    /// Conservative real-time veto for credible upward attachment jumps (even before the 4 s
+    /// baseline age / 3 s hold timer completes, or while a concurrent load step suppresses raw
+    /// state classification).
+    fn has_credible_attach_jump(&self) -> bool {
+        if self.snapshot.samples == 0
+            || self.snapshot.state.is_on_charger()
+            || self.has_gpio_disconnected()
+        {
+            return false;
+        }
+        let now_ms = self.snapshot.last_mono_ms;
+        let cur_v = self.snapshot.ema_v.max(self.idle_ema_v);
+        let cur_ocv = cur_v + self.current_for_ocv() * PACK_R_INT_OHM;
+        let has_cur = self.has_fresh_bus_current();
+        let hist_len = self.idle_history.len();
+        if hist_len < SUSTAINED_BASELINE_SAMPLES {
+            return false;
+        }
+        for i in 0..=hist_len - SUSTAINED_BASELINE_SAMPLES {
+            let p0 = self.idle_history[i];
+            let p1 = self.idle_history[i + 1];
+            let p2 = self.idle_history[i + 2];
+            if now_ms.saturating_sub(p0.mono_ms) > SHORT_JUMP_MAX_AGE_MS
+                || p2.mono_ms.saturating_sub(p0.mono_ms) > SUSTAINED_BASELINE_MAX_SPAN_MS
+            {
+                continue;
+            }
+            let win = [p0, p1, p2];
+            let spans_load_step = self.last_load_step_ms.is_some_and(|ts| ts >= p0.mono_ms);
+            let ocv_ok = has_cur
+                && win.iter().all(|p| {
+                    p.has_bus_current
+                        && cur_v - p.ema_v >= CHARGER_JUMP_V - V_EPS
+                        && cur_ocv - p.ocv_v >= CORROBORATE_OCV_V - V_EPS
+                });
+            let raw_ok = !spans_load_step
+                && win.iter().all(|p| {
+                    !p.in_load_transient
+                        && cur_v - p.ema_v >= CHARGER_JUMP_V - V_EPS
+                        && (!(has_cur && p.has_bus_current)
+                            || cur_ocv - p.ocv_v >= CORROBORATE_OCV_V - V_EPS)
+                });
+            if ocv_ok || raw_ok {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True when an inferred `Charging` estimate has affirmative sustained evidence of becoming
+    /// stale: a 3-sample sustained post-drop plateau strictly below the float band and >= 0.08 V
+    /// below the cycle's paired 3-sample sustained peak in both raw voltage and OCV, with
+    /// non-positive slope and no short-term rebound.
     pub fn can_operator_clear_inferred_charging(&self) -> bool {
         if self.snapshot.samples == 0
             || !self.snapshot.state.is_on_charger()
             || self.snapshot.state == PowerState::Full
             || self.snapshot.tether_source == "gpio_switch"
             || self.has_high_charger_voltage()
-            || self.snapshot.ema_v >= FLOAT_CHARGE_MIN_V
-            || self.snapshot.dv_dt_v_per_min > 0.0
+            || self.snapshot.ema_v >= FLOAT_CHARGE_MIN_V - V_EPS
+            || self.idle_ema_v >= FLOAT_CHARGE_MIN_V - V_EPS
+            || self.snapshot.dv_dt_v_per_min > V_EPS
         {
             return false;
         }
+        let Some((peak_v, peak_ocv, peak_ms)) = self.sustained_peak else {
+            return false;
+        };
         let now_ms = self.snapshot.last_mono_ms;
-        let drop_v = self.cycle_peak_v - self.snapshot.ema_v;
-        let cur_ocv = self.snapshot.ema_v + self.current_for_ocv(now_ms) * PACK_R_INT_OHM;
-        let drop_ocv = self.cycle_peak_ocv_v - cur_ocv;
-        if drop_v < DETACH_MIN_DROP_FROM_PEAK_V || drop_ocv < DETACH_MIN_DROP_FROM_PEAK_V {
+        let has_cur = self.has_fresh_bus_current();
+        let spans_load_step = self.last_load_step_ms.is_some_and(|ts| ts >= peak_ms);
+        if spans_load_step && !has_cur {
             return false;
         }
+        let drop_v = peak_v - self.snapshot.ema_v;
+        let cur_ocv = self.snapshot.ema_v + self.current_for_ocv() * PACK_R_INT_OHM;
+        let drop_ocv = peak_ocv - cur_ocv;
+        if drop_v < DETACH_MIN_DROP_FROM_PEAK_V - V_EPS
+            || drop_ocv < DETACH_MIN_DROP_FROM_PEAK_V - V_EPS
+        {
+            return false;
+        }
+
+        // Require a stable 3-sample post-drop observation window right before now so a brief dip
+        // or stale telemetry cannot authorize clearing.
+        let hist_len = self.idle_history.len();
+        if hist_len < SUSTAINED_BASELINE_SAMPLES {
+            return false;
+        }
+        let tail = [
+            self.idle_history[hist_len - 3],
+            self.idle_history[hist_len - 2],
+            self.idle_history[hist_len - 1],
+        ];
+        if now_ms.saturating_sub(tail[2].mono_ms) > TELEMETRY_GAP_RESET_MS
+            || tail[2].mono_ms.saturating_sub(tail[0].mono_ms) > SUSTAINED_BASELINE_MAX_SPAN_MS
+        {
+            return false;
+        }
+        let tail_dropped = tail.iter().all(|p| {
+            p.ema_v < FLOAT_CHARGE_MIN_V - V_EPS
+                && peak_v - p.ema_v >= DETACH_MIN_DROP_FROM_PEAK_V - V_EPS
+                && peak_ocv - p.ocv_v >= DETACH_MIN_DROP_FROM_PEAK_V - V_EPS
+                && (!spans_load_step || p.has_bus_current)
+        });
+        if !tail_dropped {
+            return false;
+        }
+
         let climbing_short = self.idle_history.iter().any(|p| {
             let age = now_ms.saturating_sub(p.mono_ms);
             (SHORT_JUMP_MIN_AGE_MS..=SHORT_JUMP_MAX_AGE_MS).contains(&age)
@@ -813,10 +924,11 @@ impl PowerTracker {
         if self.has_high_charger_voltage() {
             return Some(format!(
                 "bus voltage indicates active charging ({:.2} V, {:+.3} V/min); unplug AC cord first",
-                self.snapshot.ema_v, self.snapshot.dv_dt_v_per_min
+                self.snapshot.ema_v.max(self.snapshot.v_volts),
+                self.snapshot.dv_dt_v_per_min
             ));
         }
-        if self.has_pending_attach() {
+        if self.has_pending_attach() || self.has_credible_attach_jump() {
             return Some(format!(
                 "bus voltage is climbing onto charger ({:.2} V, {:+.3} V/min); unplug AC cord first",
                 self.snapshot.ema_v, self.snapshot.dv_dt_v_per_min
@@ -839,6 +951,20 @@ impl PowerTracker {
     /// when that request will actually be accepted.
     pub fn motion_block_reason(&self) -> Option<String> {
         let p = &self.snapshot;
+        if p.tether_source == "gpio_switch" && !p.tether_state.is_safe_for_motion() {
+            return Some(format!(
+                "wheel motion blocked: tether_state={} charging_estimate={} (hardware tether switch reports connected; unplug AC cord)",
+                p.tether_state.as_str(),
+                p.state.as_str()
+            ));
+        }
+        if p.tether_source == "gpio_switch_error" && !p.tether_state.is_safe_for_motion() {
+            return Some(format!(
+                "wheel motion blocked: tether_state={} charging_estimate={} (hardware tether switch is unreadable; inspect switch/wiring)",
+                p.tether_state.as_str(),
+                p.state.as_str()
+            ));
+        }
         if let Some(reason) = self.operator_disconnect_block_reason() {
             return Some(format!(
                 "wheel motion blocked: tether_state={} charging_estimate={} ({reason})",
@@ -901,6 +1027,8 @@ impl PowerTracker {
                 } else if source == "operator" && self.can_operator_clear_inferred_charging() {
                     // Explicit operator unplug confirmation may clear a stale inferred Charging
                     // state only after affirmative voltage/OCV drop below float and cycle peak.
+                    // Retain the recent settled post-drop baseline points in `idle_history` so a
+                    // rapid replug 1 s later still has a 3-sample low baseline for fast re-latch.
                     self.snapshot.state = PowerState::Unknown;
                     self.full_since_ms = None;
                     self.pending_transition = None;
@@ -908,15 +1036,21 @@ impl PowerTracker {
                     if self.snapshot.samples > 0 {
                         self.reset_cycle(mono_ms, self.snapshot.ema_v);
                         cycle_reset_done = true;
-                        self.idle_history.clear();
-                        self.idle_history.push_back(IdleHistoryPoint {
-                            mono_ms,
-                            ema_v: self.idle_ema_v,
-                            ocv_v: self.idle_ocv_v,
-                            has_bus_current: self.has_fresh_bus_current(mono_ms),
-                            in_load_transient: mono_ms < self.load_transient_until_ms,
+                        let cur_idle = self.idle_ema_v;
+                        self.idle_history.retain(|p| {
+                            (p.ema_v - cur_idle).abs() <= 0.04
+                                && mono_ms.saturating_sub(p.mono_ms) <= SHORT_JUMP_MAX_AGE_MS
                         });
-                        self.last_history_ms = Some(mono_ms);
+                        if self.idle_history.is_empty() {
+                            self.idle_history.push_back(IdleHistoryPoint {
+                                mono_ms,
+                                ema_v: self.idle_ema_v,
+                                ocv_v: self.idle_ocv_v,
+                                has_bus_current: self.has_fresh_bus_current(),
+                                in_load_transient: mono_ms < self.load_transient_until_ms,
+                            });
+                            self.last_history_ms = Some(mono_ms);
+                        }
                     }
                 }
                 if prev != TetherState::Disconnected {
@@ -1003,7 +1137,7 @@ impl PowerTracker {
                 self.usable_wh = ps.usable_wh;
                 self.soc_calibrated = ps.soc_calibrated;
             }
-            let high_v_boot = v_volts >= CHARGER_HIGH_V;
+            let high_v_boot = v_volts >= CHARGER_HIGH_V - V_EPS;
             let (tether_state, tether_source) =
                 if high_v_boot && self.snapshot.tether_source != "gpio_switch" {
                     (TetherState::Connected, "inferred_charging".to_owned())
@@ -1110,16 +1244,18 @@ impl PowerTracker {
             self.idle_ema_v = v_volts;
             self.cycle_peak_v = v_volts;
             self.cumulative_bus_wh = 0.0;
-            self.update_bus_load_ema(mono_ms, current_a, power_w, true);
+            self.update_bus_load_ema(current_a, power_w, true);
             if let Some(w) = power_w
                 && w.is_finite()
                 && w > 0.0
             {
                 self.load_baseline_w = Some(w);
             }
-            let init_ocv = v_volts + self.current_for_ocv(mono_ms) * PACK_R_INT_OHM;
+            let init_ocv = v_volts + self.current_for_ocv() * PACK_R_INT_OHM;
             self.idle_ocv_v = init_ocv;
             self.cycle_peak_ocv_v = init_ocv;
+            self.sustained_peak = None;
+            self.ever_moved = !motors_idle;
             self.update_soc_estimate(true, 0.0, true, restored_soc);
             if motors_idle {
                 self.idle_since_ms = Some(mono_ms);
@@ -1127,7 +1263,7 @@ impl PowerTracker {
                     mono_ms,
                     ema_v: v_volts,
                     ocv_v: init_ocv,
-                    has_bus_current: self.has_fresh_bus_current(mono_ms),
+                    has_bus_current: self.has_fresh_bus_current(),
                     in_load_transient: false,
                 });
                 self.last_history_ms = Some(mono_ms);
@@ -1215,60 +1351,93 @@ impl PowerTracker {
             }
         }
 
+        let telemetry_gap = prev_gap_ms.is_some_and(|dt| dt > TELEMETRY_GAP_RESET_MS);
+        if telemetry_gap {
+            // A multi-second telemetry outage must never advance or confirm an in-flight transition
+            // debounce, nor carry stale pre-outage dip values into the first recovered sample.
+            self.pending_transition = None;
+            self.synced_current_streak = 0;
+            self.idle_current_a = None;
+        }
+
         // Smooth instantaneous ADC noise (EMA alpha=0.18 at ~20 Hz ≈ 0.25 s time constant).
         self.snapshot.samples += 1;
         self.snapshot.v_volts = v_volts;
-        self.snapshot.ema_v = 0.82 * self.snapshot.ema_v + 0.18 * v_volts;
+        self.snapshot.ema_v = if telemetry_gap {
+            v_volts
+        } else {
+            0.82 * self.snapshot.ema_v + 0.18 * v_volts
+        };
         self.snapshot.min_v = self.snapshot.min_v.min(v_volts);
         self.snapshot.max_v = self.snapshot.max_v.max(v_volts);
         self.snapshot.last_mono_ms = mono_ms;
         self.snapshot.last_unix_s = unix_s;
         self.snapshot.cycle_duration_s =
             self.cycle_duration_offset_s + mono_ms.saturating_sub(self.cycle_started_ms) / 1000;
-        self.update_bus_load_ema(mono_ms, current_a, power_w, false);
+        let current_step_detected = current_a
+            .filter(|a| a.is_finite() && *a >= 0.0)
+            .is_some_and(|a| {
+                let stepped = self
+                    .prev_current_a
+                    .is_some_and(|pa| (a - pa).abs() >= LOAD_STEP_A);
+                self.prev_current_a = Some(a);
+                stepped
+            });
+        self.update_bus_load_ema(current_a, power_w, telemetry_gap);
 
         if !motors_idle {
             // Motors drawing load sag the battery pack; pause charger attach/detach detection
             // until the bus settles back to rest.
+            self.ever_moved = true;
             self.idle_since_ms = None;
             self.full_since_ms = None;
             self.pending_transition = None;
         } else {
             let idle_start = *self.idle_since_ms.get_or_insert(mono_ms);
             let idle_for_ms = mono_ms.saturating_sub(idle_start);
-            if idle_for_ms >= IDLE_SETTLE_MS {
+            let settle_ms = if self.ever_moved { IDLE_SETTLE_MS } else { 0 };
+            if idle_for_ms >= settle_ms {
                 // Track electrical bus load steps (e.g., turning on the camera stream or a CPU
                 // burst) so IR voltage sag under a step change in load is not misread as an unplug.
+                let mut load_stepped = current_step_detected;
                 if let Some(w) = power_w
                     && w.is_finite()
                     && w > 0.0
                 {
                     if let Some(base) = self.load_baseline_w {
                         if (w - base).abs() >= LOAD_STEP_W {
-                            self.load_transient_until_ms =
-                                mono_ms.saturating_add(LOAD_STEP_SETTLE_MS);
-                            // Only clear pending raw-voltage transitions; IR-compensated OCV
-                            // transitions tolerate fan spindowns and CPU bursts.
-                            if self.pending_transition.is_some_and(|(k, _)| {
-                                !matches!(
-                                    k,
-                                    PendingStateKind::AttachMedium
-                                        | PendingStateKind::DetachFastOcv
-                                        | PendingStateKind::DetachMedium
-                                        | PendingStateKind::DischargeMediumFromUnknown
-                                )
-                            }) {
-                                self.pending_transition = None;
-                            }
+                            load_stepped = true;
                         }
                         self.load_baseline_w = Some(0.95 * base + 0.05 * w);
                     } else {
                         self.load_baseline_w = Some(w);
                     }
                 }
-                self.idle_ema_v = 0.70 * self.idle_ema_v + 0.30 * v_volts;
+                if load_stepped {
+                    self.last_load_step_ms = Some(mono_ms);
+                    self.load_transient_until_ms = mono_ms.saturating_add(LOAD_STEP_SETTLE_MS);
+                    // Only clear pending raw-voltage transitions; IR-compensated OCV
+                    // transitions tolerate fan spindowns and camera/CPU load bursts.
+                    if self.pending_transition.is_some_and(|(k, _, _)| {
+                        !matches!(
+                            k,
+                            PendingStateKind::AttachFastOcv
+                                | PendingStateKind::AttachMedium
+                                | PendingStateKind::DetachFastOcv
+                                | PendingStateKind::DetachMedium
+                                | PendingStateKind::DischargeMediumFromUnknown
+                        )
+                    }) {
+                        self.pending_transition = None;
+                    }
+                }
+                self.idle_ema_v = if telemetry_gap {
+                    v_volts
+                } else {
+                    0.70 * self.idle_ema_v + 0.30 * v_volts
+                };
                 self.cycle_peak_v = self.cycle_peak_v.max(self.idle_ema_v);
-                self.idle_ocv_v = self.idle_ema_v + self.current_for_ocv(mono_ms) * PACK_R_INT_OHM;
+                self.idle_ocv_v = self.idle_ema_v + self.current_for_ocv() * PACK_R_INT_OHM;
                 self.cycle_peak_ocv_v = self.cycle_peak_ocv_v.max(self.idle_ocv_v);
                 let should_record = self
                     .last_history_ms
@@ -1278,7 +1447,7 @@ impl PowerTracker {
                         mono_ms,
                         ema_v: self.idle_ema_v,
                         ocv_v: self.idle_ocv_v,
-                        has_bus_current: self.has_fresh_bus_current(mono_ms),
+                        has_bus_current: self.has_fresh_bus_current(),
                         in_load_transient: mono_ms < self.load_transient_until_ms,
                     });
                     self.last_history_ms = Some(mono_ms);
@@ -1288,6 +1457,33 @@ impl PowerTracker {
                         .is_some_and(|p| mono_ms.saturating_sub(p.mono_ms) > HISTORY_WINDOW_MS)
                     {
                         self.idle_history.pop_front();
+                    }
+                    // Update paired 3-sample sustained peak (immune to <1 s spikes & split tuples).
+                    let hlen = self.idle_history.len();
+                    if hlen >= SUSTAINED_BASELINE_SAMPLES {
+                        let w = [
+                            self.idle_history[hlen - 3],
+                            self.idle_history[hlen - 2],
+                            self.idle_history[hlen - 1],
+                        ];
+                        if w[2].mono_ms.saturating_sub(w[0].mono_ms)
+                            <= SUSTAINED_BASELINE_MAX_SPAN_MS
+                            && w.iter().all(|p| !p.in_load_transient)
+                        {
+                            let min_pt = w
+                                .iter()
+                                .copied()
+                                .min_by(|a, b| a.ema_v.total_cmp(&b.ema_v))
+                                .unwrap();
+                            let min_ocv = w.iter().map(|p| p.ocv_v).fold(f64::INFINITY, f64::min);
+                            if self
+                                .sustained_peak
+                                .is_none_or(|(pv, _, _)| min_pt.ema_v > pv)
+                            {
+                                self.sustained_peak =
+                                    Some((min_pt.ema_v, min_ocv.min(min_pt.ocv_v), w[2].mono_ms));
+                            }
+                        }
                     }
                 }
                 let should_record_medium = self
@@ -1378,13 +1574,7 @@ impl PowerTracker {
         }
     }
 
-    fn update_bus_load_ema(
-        &mut self,
-        mono_ms: u64,
-        current_a: Option<f64>,
-        power_w: Option<f64>,
-        initial: bool,
-    ) {
+    fn update_bus_load_ema(&mut self, current_a: Option<f64>, power_w: Option<f64>, initial: bool) {
         if let Some(w) = power_w
             && w.is_finite()
             && w > 0.0
@@ -1406,7 +1596,15 @@ impl PowerTracker {
                 Some(prev) if !initial => 0.70 * prev + 0.30 * a,
                 _ => a,
             });
-            self.last_bus_current_ms = Some(mono_ms);
+            self.synced_current_streak = if initial {
+                1
+            } else {
+                self.synced_current_streak.saturating_add(1)
+            };
+        } else {
+            // Missing or invalid (e.g. overflow) current breaks synchronized V+I OCV tracking.
+            self.idle_current_a = None;
+            self.synced_current_streak = 0;
         }
     }
 
@@ -1527,27 +1725,32 @@ impl PowerTracker {
             })
             .copied();
 
-        let slope_v_per_min = if let Some(p_ref) = slope_ref {
+        let has_fresh_current = self.has_fresh_bus_current();
+
+        let slope_spans_load_step = slope_ref
+            .is_some_and(|p_ref| self.last_load_step_ms.is_some_and(|ts| ts >= p_ref.mono_ms));
+        let (slope_v_per_min, slope_ocv_per_min) = if let Some(p_ref) = slope_ref {
             let dt_min = mono_ms.saturating_sub(p_ref.mono_ms) as f64 / 60_000.0;
             if dt_min > 0.05 {
-                (ema - p_ref.ema_v) / dt_min
+                let sv = (ema - p_ref.ema_v) / dt_min;
+                let socv = (has_fresh_current && p_ref.has_bus_current)
+                    .then(|| (idle_ocv - p_ref.ocv_v) / dt_min);
+                (sv, socv)
             } else {
-                0.0
+                (0.0, None)
             }
         } else {
-            0.0
+            (0.0, None)
         };
         self.snapshot.dv_dt_v_per_min = slope_v_per_min;
 
-        let has_fresh_current = self.has_fresh_bus_current(mono_ms);
-
-        // Evaluate sustained 3-sample (~2-3 s) contiguous pre-step baselines aged 4..=30 s ago.
-        // Every sample in a qualifying baseline must individually satisfy both raw and (when
-        // measured INA219 current is present) OCV criteria on the SAME historical tuple, so:
-        // - isolated <1 s spikes cannot poison a baseline,
-        // - two different timestamps cannot combine to fabricate a drop, and
-        // - pure-IR load steps (ΔOCV ≈ 0) cannot replay once load-transient suppression ends.
-        let mut short_rise_v: Option<(f64, f64)> = None;
+        // Evaluate sustained 3-sample (~2-3 s) contiguous pre-step baselines with EVERY sample
+        // strictly aged 4..=30 s ago. Every sample in a qualifying baseline must individually
+        // satisfy both raw and (when synchronized INA219 current is present) OCV criteria on the
+        // SAME historical tuple, and baselines spanning a detected load step require OCV
+        // corroboration so dropped current telemetry can never replay a load step via raw fallback.
+        let mut short_rise_raw: Option<(f64, f64)> = None;
+        let mut short_rise_ocv: Option<(f64, f64, f64)> = None;
         let mut short_drop_raw: Option<(f64, f64)> = None;
         let mut short_drop_ocv: Option<(f64, f64, f64)> = None;
         let hist_len = self.idle_history.len();
@@ -1556,41 +1759,73 @@ impl PowerTracker {
                 let p0 = self.idle_history[i];
                 let p1 = self.idle_history[i + 1];
                 let p2 = self.idle_history[i + 2];
-                let age = mono_ms.saturating_sub(p2.mono_ms);
-                if !(SHORT_JUMP_MIN_AGE_MS..=SHORT_JUMP_MAX_AGE_MS).contains(&age) {
+                let min_age = mono_ms.saturating_sub(p2.mono_ms);
+                let max_age = mono_ms.saturating_sub(p0.mono_ms);
+                if min_age < SHORT_JUMP_MIN_AGE_MS || max_age > SHORT_JUMP_MAX_AGE_MS {
                     continue;
                 }
                 if p2.mono_ms.saturating_sub(p0.mono_ms) > SUSTAINED_BASELINE_MAX_SPAN_MS {
                     continue;
                 }
                 let win = [p0, p1, p2];
+                let spans_load_step = self.last_load_step_ms.is_some_and(|ts| ts >= p0.mono_ms);
+
+                // IR-compensated fast attach (+0.25 V raw AND +0.15 V OCV on every point,
+                // immune to concurrent camera/CPU load steps during attach debounce).
+                if has_fresh_current
+                    && win.iter().all(|p| {
+                        p.has_bus_current
+                            && ema - p.ema_v >= CHARGER_JUMP_V - V_EPS
+                            && idle_ocv - p.ocv_v >= CORROBORATE_OCV_V - V_EPS
+                    })
+                {
+                    let base_v = win
+                        .iter()
+                        .map(|p| p.ema_v)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let base_ocv = win
+                        .iter()
+                        .map(|p| p.ocv_v)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let dv = ema - base_v;
+                    let docv = idle_ocv - base_ocv;
+                    if short_rise_ocv.is_none_or(|(best, _, _)| dv > best) {
+                        short_rise_ocv = Some((dv, base_v, docv));
+                    }
+                }
 
                 // Sustained low baseline for raw charger attach (+0.25 V raw, +0.15 V OCV when
-                // bus current is measured, excluding samples recorded during load transients).
-                if win.iter().all(|p| {
-                    !p.in_load_transient
-                        && ema - p.ema_v >= CHARGER_JUMP_V
-                        && (!(has_fresh_current && p.has_bus_current)
-                            || idle_ocv - p.ocv_v >= CORROBORATE_OCV_V)
-                }) {
+                // bus current is measured, disallowing raw fallback across a detected load step).
+                if (!spans_load_step || has_fresh_current)
+                    && win.iter().all(|p| {
+                        !p.in_load_transient
+                            && (!spans_load_step || p.has_bus_current)
+                            && ema - p.ema_v >= CHARGER_JUMP_V - V_EPS
+                            && (!(has_fresh_current && p.has_bus_current)
+                                || idle_ocv - p.ocv_v >= CORROBORATE_OCV_V - V_EPS)
+                    })
+                {
                     let base_v = win
                         .iter()
                         .map(|p| p.ema_v)
                         .fold(f64::NEG_INFINITY, f64::max);
                     let dv = ema - base_v;
-                    if short_rise_v.is_none_or(|(best, _)| dv > best) {
-                        short_rise_v = Some((dv, base_v));
+                    if short_rise_raw.is_none_or(|(best, _)| dv > best) {
+                        short_rise_raw = Some((dv, base_v));
                     }
                 }
 
                 // Sustained high baseline for raw charger detach (-0.25 V raw, -0.15 V OCV when
-                // bus current is measured, excluding samples recorded during load transients).
-                if win.iter().all(|p| {
-                    !p.in_load_transient
-                        && ema - p.ema_v <= DETACH_DROP_V
-                        && (!(has_fresh_current && p.has_bus_current)
-                            || idle_ocv - p.ocv_v <= -CORROBORATE_OCV_V)
-                }) {
+                // bus current is measured, disallowing raw fallback across a detected load step).
+                if (!spans_load_step || has_fresh_current)
+                    && win.iter().all(|p| {
+                        !p.in_load_transient
+                            && (!spans_load_step || p.has_bus_current)
+                            && ema - p.ema_v <= DETACH_DROP_V + V_EPS
+                            && (!(has_fresh_current && p.has_bus_current)
+                                || idle_ocv - p.ocv_v <= -CORROBORATE_OCV_V + V_EPS)
+                    })
+                {
                     let base_v = win.iter().map(|p| p.ema_v).fold(f64::INFINITY, f64::min);
                     let dv = ema - base_v;
                     if short_drop_raw.is_none_or(|(best, _)| dv < best) {
@@ -1599,13 +1834,13 @@ impl PowerTracker {
                 }
 
                 // Sustained high baseline for IR-compensated fast unplug (-0.20 V raw AND
-                // -0.20 V OCV on every point in the window, requiring measured INA219 current
+                // -0.20 V OCV on every point in the window, requiring synchronized INA219 current
                 // at both endpoints so it safely bypasses fan/CPU load-transient blanking).
                 if has_fresh_current
                     && win.iter().all(|p| {
                         p.has_bus_current
-                            && ema - p.ema_v <= DETACH_DROP_OCV_V
-                            && idle_ocv - p.ocv_v <= DETACH_DROP_OCV_V
+                            && ema - p.ema_v <= DETACH_DROP_OCV_V + V_EPS
+                            && idle_ocv - p.ocv_v <= DETACH_DROP_OCV_V + V_EPS
                     })
                 {
                     let base_v = win.iter().map(|p| p.ema_v).fold(f64::INFINITY, f64::min);
@@ -1620,20 +1855,22 @@ impl PowerTracker {
         }
 
         // During an electrical load transient (e.g., live camera start or CPU burst), suppress
-        // short-window raw-voltage transitions while letting medium-term IR-compensated OCV
-        // checks keep tracking steady multi-minute trends.
+        // short-window raw-voltage transitions while letting IR-compensated OCV checks keep
+        // tracking genuine charger attach/detach transitions.
         let in_load_transient = mono_ms < self.load_transient_until_ms;
 
-        let confirm_hold = |pending: &mut Option<(PendingStateKind, u64)>,
+        let confirm_hold = |pending: &mut Option<(PendingStateKind, u64, u32)>,
                             kind: PendingStateKind,
                             hold_ms: u64|
          -> bool {
             match *pending {
-                Some((prev_kind, since)) if prev_kind == kind => {
-                    mono_ms.saturating_sub(since) >= hold_ms
+                Some((prev_kind, since, count)) if prev_kind == kind => {
+                    let next_count = count.saturating_add(1);
+                    *pending = Some((kind, since, next_count));
+                    mono_ms.saturating_sub(since) >= hold_ms && next_count >= MIN_CONFIRM_SAMPLES
                 }
                 _ => {
-                    *pending = Some((kind, mono_ms));
+                    *pending = Some((kind, mono_ms, 1));
                     false
                 }
             }
@@ -1648,17 +1885,26 @@ impl PowerTracker {
                 // When a physical barrel-jack GPIO switch confirms the cord is unplugged, do not
                 // let voltage rebound or slope alone infer charger attachment.
                 let allow_inferred_attach = !self.has_gpio_disconnected();
+                let jump_ocv_trigger = allow_inferred_attach
+                    .then(|| {
+                        short_rise_ocv.map(|(dv, vp, docv)| {
+                            (
+                                PendingStateKind::AttachFastOcv,
+                                vp,
+                                format!("+{dv:.2} V jump (+{docv:.2} V OCV)"),
+                            )
+                        })
+                    })
+                    .flatten();
                 let jump_trigger = (!in_load_transient && allow_inferred_attach)
                     .then(|| {
-                        short_rise_v
-                            .filter(|&(dv, _)| dv >= CHARGER_JUMP_V)
-                            .map(|(dv, vp)| {
-                                (PendingStateKind::AttachFast, vp, format!("+{dv:.2} V jump"))
-                            })
+                        short_rise_raw.map(|(dv, vp)| {
+                            (PendingStateKind::AttachFast, vp, format!("+{dv:.2} V jump"))
+                        })
                     })
                     .flatten();
                 let high_trigger = (!in_load_transient
-                    && ema >= CHARGER_HIGH_V
+                    && ema >= CHARGER_HIGH_V - V_EPS
                     && slope_v_per_min >= -0.02)
                     .then(|| {
                         (
@@ -1669,14 +1915,16 @@ impl PowerTracker {
                     });
                 let slope_trigger = (!in_load_transient
                     && allow_inferred_attach
-                    && slope_v_per_min >= CHARGER_RISE_V_PER_MIN)
-                    .then(|| {
-                        (
-                            PendingStateKind::AttachSlope,
-                            ema,
-                            format!("rising {:+.2} V/min", slope_v_per_min),
-                        )
-                    });
+                    && (!slope_spans_load_step || slope_ocv_per_min.is_some())
+                    && slope_v_per_min >= CHARGER_RISE_V_PER_MIN - V_EPS
+                    && slope_ocv_per_min.is_none_or(|s| s >= CHARGER_RISE_V_PER_MIN - V_EPS))
+                .then(|| {
+                    (
+                        PendingStateKind::AttachSlope,
+                        ema,
+                        format!("rising {:+.2} V/min", slope_v_per_min),
+                    )
+                });
                 let slow_cv_trigger = (allow_inferred_attach
                     && idle_for_ms >= SLOW_CHARGE_MIN_SPAN_MS)
                     .then(|| {
@@ -1699,7 +1947,7 @@ impl PowerTracker {
                     .flatten();
                 let float_plateau_trigger = (allow_inferred_attach
                     && idle_for_ms >= FLOAT_CHARGE_MIN_SPAN_MS
-                    && ema >= FLOAT_CHARGE_MIN_V)
+                    && ema >= FLOAT_CHARGE_MIN_V - V_EPS)
                     .then(|| {
                         float_charge_ref.and_then(|(t_ref, ocv_ref, wh_ref, min_ocv)| {
                             let wh_delta = cur_wh - wh_ref;
@@ -1722,13 +1970,17 @@ impl PowerTracker {
                     })
                     .flatten();
 
-                if let Some((kind, prev_v, reason)) = jump_trigger
+                if let Some((kind, prev_v, reason)) = jump_ocv_trigger
+                    .or(jump_trigger)
                     .or(high_trigger)
                     .or(slope_trigger)
                     .or(slow_cv_trigger)
                     .or(float_plateau_trigger)
                 {
-                    let hold_ms = if kind == PendingStateKind::AttachFast {
+                    let hold_ms = if matches!(
+                        kind,
+                        PendingStateKind::AttachFast | PendingStateKind::AttachFastOcv
+                    ) {
                         FAST_TRANSITION_HOLD_MS
                     } else {
                         SLOPE_ATTACH_HOLD_MS
@@ -1772,13 +2024,17 @@ impl PowerTracker {
                 } else if self.snapshot.state == PowerState::Unknown {
                     let drop_below_peak = self.cycle_peak_v - ema;
                     let ocv_drop_from_peak = self.cycle_peak_ocv_v - idle_ocv;
-                    let fast_drop_ocv = ema < FLOAT_CHARGE_MIN_V && short_drop_ocv.is_some();
-                    let fast_drop_raw =
-                        !in_load_transient && ema < FLOAT_CHARGE_MIN_V && short_drop_raw.is_some();
+                    let fast_drop_ocv =
+                        ema < FLOAT_CHARGE_MIN_V - V_EPS && short_drop_ocv.is_some();
+                    let fast_drop_raw = !in_load_transient
+                        && ema < FLOAT_CHARGE_MIN_V - V_EPS
+                        && short_drop_raw.is_some();
                     let fast_drop = fast_drop_raw || fast_drop_ocv;
                     let sustained_fall = !in_load_transient
+                        && (!slope_spans_load_step || slope_ocv_per_min.is_some())
                         && (!has_fresh_current
-                            || ocv_drop_from_peak >= DETACH_MIN_DROP_FROM_PEAK_V)
+                            || ocv_drop_from_peak >= DETACH_MIN_DROP_FROM_PEAK_V - V_EPS)
+                        && slope_ocv_per_min.is_none_or(|s| s <= -0.005)
                         && ((slope_v_per_min <= -CHARGER_RISE_V_PER_MIN
                             && drop_below_peak >= DETACH_MIN_DROP_FROM_PEAK_V)
                             || (slope_v_per_min <= -0.005 && drop_below_peak >= 0.25));
@@ -1816,9 +2072,10 @@ impl PowerTracker {
             PowerState::Charging | PowerState::Full => {
                 let drop_below_peak = self.cycle_peak_v - ema;
                 let ocv_drop_from_peak = self.cycle_peak_ocv_v - idle_ocv;
+                let below_float = ema < FLOAT_CHARGE_MIN_V - V_EPS;
                 // Protect plausible 3S float plateaus (>= FLOAT_CHARGE_MIN_V = 12.12 V) from
-                // fast-step detachment so CV-to-float tapers and float camera steps stay attached.
-                let drop_ocv_trigger = (ema < FLOAT_CHARGE_MIN_V)
+                // fast/slope detachment so CV-to-float tapers and float camera steps stay attached.
+                let drop_ocv_trigger = below_float
                     .then(|| {
                         short_drop_ocv.map(|(dv, vp, docv)| {
                             (
@@ -1829,7 +2086,7 @@ impl PowerTracker {
                         })
                     })
                     .flatten();
-                let drop_trigger = (!in_load_transient && ema < FLOAT_CHARGE_MIN_V)
+                let drop_trigger = (!in_load_transient && below_float)
                     .then(|| {
                         short_drop_raw.map(|(dv, vp)| {
                             (PendingStateKind::DetachFast, vp, format!("{dv:.2} V drop"))
@@ -1837,10 +2094,13 @@ impl PowerTracker {
                     })
                     .flatten();
                 let fall_trigger = (!in_load_transient
-                    && ema < 12.20
-                    && slope_v_per_min <= DETACH_FALL_V_PER_MIN
-                    && drop_below_peak >= DETACH_MIN_DROP_FROM_PEAK_V
-                    && (!has_fresh_current || ocv_drop_from_peak >= DETACH_MIN_DROP_FROM_PEAK_V))
+                    && below_float
+                    && (!slope_spans_load_step || slope_ocv_per_min.is_some())
+                    && slope_v_per_min <= DETACH_FALL_V_PER_MIN + V_EPS
+                    && slope_ocv_per_min.is_none_or(|s| s <= DETACH_FALL_V_PER_MIN + V_EPS)
+                    && drop_below_peak >= DETACH_MIN_DROP_FROM_PEAK_V - V_EPS
+                    && (!has_fresh_current
+                        || ocv_drop_from_peak >= DETACH_MIN_DROP_FROM_PEAK_V - V_EPS))
                     .then(|| {
                         (
                             PendingStateKind::DetachSlope,
@@ -1851,7 +2111,13 @@ impl PowerTracker {
                             ),
                         )
                     });
-                let medium_detach_trigger = (ema < CHARGER_HIGH_V
+                // In the float band (>= 12.12 V), only detach on medium OCV drop if the recent
+                // 60 s slope is STILL actively falling (distinguishing an unplug ramp from a
+                // charger that tapered from CV peak onto a steady 12.18-12.21 V float plateau).
+                let actively_falling_in_float =
+                    slope_v_per_min <= -0.015 && slope_ocv_per_min.is_none_or(|s| s <= -0.015);
+                let medium_detach_trigger = (ema < CHARGER_HIGH_V - V_EPS
+                    && (below_float || actively_falling_in_float)
                     && ocv_drop_from_peak >= MEDIUM_DETACH_DROP_FROM_PEAK_OCV_V)
                     .then(|| {
                         medium_detach_ref.and_then(|(t_ref, ocv_ref, _, _)| {
@@ -1972,8 +2238,9 @@ impl PowerTracker {
         self.cycle_started_ms = mono_ms;
         self.cycle_duration_offset_s = 0;
         self.cycle_peak_v = start_v;
-        let start_ocv = start_v + self.current_for_ocv(mono_ms) * PACK_R_INT_OHM;
+        let start_ocv = start_v + self.current_for_ocv() * PACK_R_INT_OHM;
         self.cycle_peak_ocv_v = start_ocv;
+        self.sustained_peak = None;
         self.medium_history.clear();
         self.medium_history
             .push_back((mono_ms, start_ocv, self.cumulative_bus_wh));
@@ -3431,5 +3698,178 @@ mod tests {
         assert_eq!(snap.cycle_wh, 0.0);
         assert_eq!(snap.cycle_ah, 0.0);
         assert_eq!(snap.cycle_duration_s, 0);
+    }
+
+    #[test]
+    fn extended_adversarial_probes_preserve_safety_invariants() {
+        let unix0 = 1_798_070_000u64;
+        let feed = |tr: &mut PowerTracker, t_start: u64, t_end: u64, v: f64, a: Option<f64>| {
+            let mut t = t_start;
+            while t < t_end {
+                t += 50;
+                let w = a.map(|cur| v * cur);
+                tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, w);
+            }
+        };
+
+        // 1. 500 ms voltage spike (11.78 -> 11.92 -> 11.78 V) must NOT poison sustained peak or
+        // authorize operator disconnect.
+        let mut spike_op = PowerTracker::new(None);
+        spike_op.observe_with_bus(0, unix0, 11.40, true, Some(0.50), Some(5.70));
+        feed(&mut spike_op, 0, 10_000, 11.40, Some(0.50));
+        feed(&mut spike_op, 10_000, 25_000, 11.78, Some(0.50));
+        assert_eq!(spike_op.snapshot().state, PowerState::Charging);
+        feed(&mut spike_op, 25_000, 25_500, 11.92, Some(0.50));
+        feed(&mut spike_op, 25_500, 40_000, 11.78, Some(0.50));
+        assert!(!spike_op.can_operator_clear_inferred_charging());
+        assert!(spike_op.operator_disconnect_block_reason().is_some());
+
+        // 2. Rapid replug 1 s after a valid operator clear at 11.68 V -> blocks motion immediately
+        // and re-latches Charging + Connected within 9 s.
+        let mut replug = PowerTracker::new(None);
+        replug.observe_with_bus(0, unix0, 11.40, true, Some(0.50), Some(5.70));
+        feed(&mut replug, 0, 10_000, 11.40, Some(0.50));
+        feed(&mut replug, 10_000, 95_000, 11.80, Some(0.50));
+        feed(&mut replug, 95_000, 101_000, 11.68, Some(0.50));
+        assert!(replug.can_operator_clear_inferred_charging());
+        let _ =
+            replug.set_tether_state(TetherState::Disconnected, "operator", 101_000, unix0 + 101);
+        assert!(replug.motion_block_reason().is_none());
+        feed(&mut replug, 101_000, 102_000, 11.68, Some(0.50));
+        feed(&mut replug, 102_000, 103_000, 12.08, Some(0.50));
+        assert!(
+            replug.motion_block_reason().is_some(),
+            "rapid replug 1 s after operator clear must block motion immediately"
+        );
+        feed(&mut replug, 103_000, 111_000, 12.08, Some(0.50));
+        assert_eq!(replug.snapshot().state, PowerState::Charging);
+        assert_eq!(replug.snapshot().tether_state, TetherState::Connected);
+
+        // 3. Interrupted attach debounce: pending 11.40 -> 11.78 V attach plus camera load step
+        // (11.74 V @ 0.66 A, constant OCV) must stay blocked and confirm Charging.
+        let mut intr = PowerTracker::new(None);
+        intr.observe_with_bus(0, unix0, 11.40, true, Some(0.50), Some(5.70));
+        let _ = intr.set_tether_state(TetherState::Disconnected, "operator", 50, unix0);
+        feed(&mut intr, 50, 10_000, 11.40, Some(0.50));
+        feed(&mut intr, 10_000, 11_500, 11.78, Some(0.50));
+        assert!(intr.motion_block_reason().is_some());
+        feed(&mut intr, 11_500, 13_000, 11.74, Some(0.66));
+        assert!(
+            intr.motion_block_reason().is_some(),
+            "camera load step during attach debounce must not unlock motion"
+        );
+        feed(&mut intr, 13_000, 18_000, 11.74, Some(0.66));
+        assert_eq!(intr.snapshot().state, PowerState::Charging);
+        assert_eq!(intr.snapshot().tether_state, TetherState::Connected);
+
+        // 4. Early startup attach 3.5 s after boot must block motion and attach cleanly.
+        let mut early = PowerTracker::new(None);
+        early.observe_with_bus(0, unix0, 11.40, true, Some(0.50), Some(5.70));
+        let _ = early.set_tether_state(TetherState::Disconnected, "operator", 50, unix0);
+        feed(&mut early, 50, 3_500, 11.40, Some(0.50));
+        feed(&mut early, 3_500, 4_500, 11.80, Some(0.50));
+        assert!(early.motion_block_reason().is_some());
+        feed(&mut early, 4_500, 12_000, 11.80, Some(0.50));
+        assert_eq!(early.snapshot().state, PowerState::Charging);
+
+        // 5. Exact IEEE-754 boundary rounding: 12.11 -> 12.35 V must trigger high-voltage guard,
+        // and 12.35 -> 12.12 V must stay protected inside the float band.
+        let mut exact_hi = PowerTracker::new(None);
+        exact_hi.observe_with_bus(0, unix0, 12.11, true, Some(0.50), Some(6.055));
+        feed(&mut exact_hi, 0, 10_000, 12.11, Some(0.50));
+        feed(&mut exact_hi, 10_000, 15_000, 12.35, Some(0.50));
+        assert!(exact_hi.operator_disconnect_block_reason().is_some());
+        assert!(exact_hi.motion_block_reason().is_some());
+
+        let mut exact_fl = PowerTracker::new(None);
+        exact_fl.observe_with_bus(0, unix0, 12.35, true, Some(0.50), Some(6.175));
+        feed(&mut exact_fl, 0, 10_000, 12.35, Some(0.50));
+        feed(&mut exact_fl, 10_000, 40_000, 12.12, Some(0.50));
+        assert_eq!(exact_fl.snapshot().state, PowerState::Charging);
+
+        // 6. Pure-IR load step (11.80@0.45A -> 11.53@1.53A) followed by missing current telemetry
+        // (or sparse 0.5 Hz current) must NEVER replay as a raw detach.
+        let mut drop_cur = PowerTracker::new(None);
+        drop_cur.observe_with_bus(0, unix0, 11.40, true, Some(0.45), Some(5.13));
+        feed(&mut drop_cur, 0, 10_000, 11.40, Some(0.45));
+        feed(&mut drop_cur, 10_000, 30_000, 11.80, Some(0.45));
+        assert_eq!(drop_cur.snapshot().state, PowerState::Charging);
+        feed(&mut drop_cur, 30_000, 45_000, 11.53, Some(1.53));
+        feed(&mut drop_cur, 45_000, 110_000, 11.53, None);
+        assert_eq!(drop_cur.snapshot().state, PowerState::Charging);
+
+        let mut sparse_cur = PowerTracker::new(None);
+        sparse_cur.observe_with_bus(0, unix0, 11.40, true, Some(0.45), Some(5.13));
+        feed(&mut sparse_cur, 0, 10_000, 11.40, Some(0.45));
+        feed(&mut sparse_cur, 10_000, 30_000, 11.80, Some(0.45));
+        for step in 1..=800u64 {
+            let t = 30_000 + step * 50;
+            let a = (t % 2_000 == 0).then_some(1.53);
+            let w = a.map(|cur| 11.53 * cur);
+            sparse_cur.observe_with_bus(t, unix0 + t / 1000, 11.53, true, a, w);
+        }
+        assert_eq!(sparse_cur.snapshot().state, PowerState::Charging);
+
+        // 7. Telemetry outage (4.5 s) right after a 500 ms dip (11.78 -> 11.46 V) must reset
+        // pending detach and NOT confirm ChargerDetached upon recovery at 11.78 V.
+        let mut gap_tr = PowerTracker::new(None);
+        gap_tr.observe_with_bus(0, unix0, 11.40, true, Some(0.50), Some(5.70));
+        feed(&mut gap_tr, 0, 10_000, 11.40, Some(0.50));
+        feed(&mut gap_tr, 10_000, 30_000, 11.78, Some(0.50));
+        assert_eq!(gap_tr.snapshot().state, PowerState::Charging);
+        feed(&mut gap_tr, 30_000, 30_500, 11.46, Some(0.50));
+        // 4.5 s telemetry silence, then recover back at 11.78 V.
+        gap_tr.observe_with_bus(35_000, unix0 + 35, 11.78, true, Some(0.50), Some(5.89));
+        feed(&mut gap_tr, 35_000, 45_000, 11.78, Some(0.50));
+        assert_eq!(gap_tr.snapshot().state, PowerState::Charging);
+
+        // 8. Extended 4-minute CV-to-float taper and float camera step must stay Charging/Full.
+        let mut long_cv = PowerTracker::new(None);
+        long_cv.observe_with_bus(0, unix0, 12.42, true, Some(0.50), Some(6.21));
+        feed(&mut long_cv, 0, 10_000, 12.42, Some(0.50));
+        for step in 1..=400u64 {
+            let t = 10_000 + step * 50;
+            let v = 12.42 - 0.22 * (step as f64 / 400.0);
+            long_cv.observe_with_bus(t, unix0 + t / 1000, v, true, Some(0.50), Some(v * 0.50));
+        }
+        for step in 31..=260u64 {
+            let t = step * 1_000;
+            long_cv.observe_with_bus(t, unix0 + step, 12.20, true, Some(0.50), Some(6.10));
+        }
+        assert!(long_cv.snapshot().state.is_on_charger());
+
+        let mut long_cam = PowerTracker::new(None);
+        long_cam.observe_with_bus(0, unix0, 12.42, true, Some(0.45), Some(5.59));
+        feed(&mut long_cam, 0, 10_000, 12.42, Some(0.45));
+        feed(&mut long_cam, 10_000, 20_000, 12.23, Some(0.45));
+        for step in 21..=260u64 {
+            let t = step * 1_000;
+            long_cam.observe_with_bus(t, unix0 + step, 12.18, true, Some(7.0 / 12.18), Some(7.0));
+        }
+        assert!(long_cam.snapshot().state.is_on_charger());
+
+        // 9. Sustained pure-IR rebound (11.75@0.65A -> 11.80@0.45A, constant OCV) must NOT
+        // falsely infer slope-based attachment.
+        let mut ir_slope = PowerTracker::new(None);
+        ir_slope.observe_with_bus(0, unix0, 11.75, true, Some(0.65), Some(11.75 * 0.65));
+        for step in 1..=60u64 {
+            let t = step * 1_000;
+            ir_slope.observe_with_bus(t, unix0 + step, 11.75, true, Some(0.65), Some(11.75 * 0.65));
+        }
+        for step in 61..=140u64 {
+            let t = step * 1_000;
+            ir_slope.observe_with_bus(t, unix0 + step, 11.80, true, Some(0.45), Some(11.80 * 0.45));
+        }
+        assert_eq!(ir_slope.snapshot().state, PowerState::Unknown);
+
+        // 10. Hardware GPIO switch errors must give hardware-specific guidance, not POST /tether.
+        let mut hw = PowerTracker::new(None);
+        hw.observe(0, unix0, 11.40, true);
+        let _ = hw.set_tether_state(TetherState::Connected, "gpio_switch", 50, unix0);
+        let msg_conn = hw.motion_block_reason().unwrap();
+        assert!(!msg_conn.contains("POST /tether") && msg_conn.contains("hardware tether switch"));
+        let _ = hw.set_tether_state(TetherState::Unknown, "gpio_switch_error", 100, unix0);
+        let msg_err = hw.motion_block_reason().unwrap();
+        assert!(!msg_err.contains("POST /tether") && msg_err.contains("unreadable"));
     }
 }

@@ -892,9 +892,8 @@ impl HubState {
             } => {
                 self.telemetry_total += 1;
                 let mut esp32_reset = false;
-                if let Some(raw) = raw_esp32
-                    && let Some(diag) = parse_esp32_diag(raw)
-                {
+                let frame_diag = raw_esp32.as_deref().and_then(parse_esp32_diag);
+                if let Some(diag) = frame_diag.clone() {
                     if let Some(esp_ms) = diag.esp32_ms
                         && self.devices.observe_esp32_ms(esp_ms)
                     {
@@ -946,9 +945,11 @@ impl HubState {
                 }
                 self.last_telemetry = Some(event.clone());
                 let motors_idle = *l_mps == 0.0 && *r_mps == 0.0;
-                let (bus_a, bus_w) = self
-                    .esp32_diag
+                // Only use INA219 readings parsed from THIS telemetry frame, and reject
+                // overflow-flagged readings so stale/invalid bus current never feeds OCV logic.
+                let (bus_a, bus_w) = frame_diag
                     .as_ref()
+                    .filter(|d| d.ina219_overflow != Some(true))
                     .map_or((None, None), |d| (d.current_a, d.power_w));
                 let emitted = self.power.observe_with_bus(
                     *mono_ms,
@@ -6222,5 +6223,45 @@ mod tests {
             r#"{"v_mps":0.12,"omega_rps":0.0,"lease_ms":120}"#,
         );
         assert!(drv_ok.starts_with("HTTP/1.1 200 OK"), "{drv_ok}");
+
+        // Case 5 (B2/B4): INA219 overflow (ovf=1) or missing diagnostic fields must NOT reuse
+        // cached esp32_diag current/power or falsely trigger DetachFastOcv on a pure-IR load step.
+        let (hub_ovf, _rx_ovf) = make_hub();
+        let now = hub_ovf.lock().unwrap().mono_ms();
+        let t0 = now.saturating_sub(40_000);
+        feed_tel(&hub_ovf, t0, t0 + 10_000, 11.40, 0.45);
+        feed_tel(&hub_ovf, t0 + 10_050, t0 + 30_000, 11.80, 0.45);
+        assert_eq!(
+            hub_ovf.lock().unwrap().power.snapshot().state,
+            crate::power::PowerState::Charging
+        );
+        {
+            let mut g = hub_ovf.lock().unwrap();
+            let mut t = t0 + 30_050;
+            while t <= now {
+                g.observe_event(StreamEvent::Telemetry {
+                    mono_ms: t,
+                    v_volts: 11.57,
+                    pan_deg: Some(0.0),
+                    tilt_deg: Some(0.0),
+                    odl_cm: 0.0,
+                    odr_cm: 0.0,
+                    el_ticks: Some(0),
+                    er_ticks: Some(0),
+                    l_mps: 0.0,
+                    r_mps: 0.0,
+                    gz_raw: 0,
+                    raw_esp32: Some(format!(
+                        "{{\"T\":1001,\"L\":0,\"R\":0,\"v\":1157,\"ma\":1370,\"mw\":15850,\"ovf\":1,\"fw\":7,\"ms\":{t}}}\r\n"
+                    )),
+                });
+                t += 50;
+            }
+        }
+        assert_eq!(
+            hub_ovf.lock().unwrap().power.snapshot().state,
+            crate::power::PowerState::Charging,
+            "INA219 overflow frame must not trigger false DetachFastOcv"
+        );
     }
 }
