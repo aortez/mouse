@@ -25,6 +25,11 @@ stationary cardboard survey to check the simulated geometry.
 
 ## What a brain can know
 
+The [Mouse brain design](brain.md) defines the proposed observation API
+for live runs, simulation and replay. [Agent memory](agent-memory.md)
+covers conversation compaction, a shared knowledge base and on-demand
+perception. Both distinguish existing behavior from the next experiments.
+
 Keep world truth, sensor observations and the robot's belief separate.
 Only the simulator and scorer see the full layout. Derive a brain's inputs
 from the same timestamped observations available on the rover. Keep
@@ -50,5 +55,5 @@ needed at the start, any overrides and a checkable outcome.
 The first hardware integration reads stationary LiDAR recordings. The
 [motion supervisor](supervisor.md) shares its decision code between a
 virtual clock on the host and a short wheels-clear session on the Pi.
-The Pi owns command expiry and the stop path. Replay, the desktop workbench
-and the read-only recorder have no path to the wheel controller.
+The Pi owns command expiry and the stop path. Replay, offline workbench
+modes and the read-only recorder have no path to the wheel controller.

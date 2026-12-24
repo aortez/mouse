@@ -5,6 +5,10 @@ chooses where to look and learns to navigate. Each gym poses a small question
 that we can investigate in a 2D simulation and repeat with cardboard walls
 and a physical rover.
 
+The [Mouse brain design](docs/brain.md) describes how a controller, a
+neural network and a conversational agent can share observations. See
+[agent memory](docs/agent-memory.md) for what Mouse can carry across chats.
+
 ## Try One More Scan
 
 A cardboard screen hides a spot where someone might have placed a second
