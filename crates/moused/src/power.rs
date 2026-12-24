@@ -1360,7 +1360,7 @@ impl PowerTracker {
             || self.snapshot.ema_v >= FLOAT_CHARGE_MIN_V - V_EPS
             || self.idle_ema_v >= FLOAT_CHARGE_MIN_V - V_EPS
             || self.snapshot.v_volts >= FLOAT_CHARGE_MIN_V - V_EPS
-            || self.snapshot.dv_dt_v_per_min > V_EPS
+            || self.snapshot.dv_dt_v_per_min > 0.02 + V_EPS
         {
             return false;
         }
@@ -1439,19 +1439,32 @@ impl PowerTracker {
         }
 
         // Reject if instantaneous voltage/OCV (paired from the same frame), fast idle EMA, or slow
-        // EMA is already rebounding above the settled post-drop tail.
+        // EMA is rebounding above the settled post-drop tail. When synchronized bus current exists,
+        // evaluate rebound in OCV space (>= 0.04 V) so normal Pi 5 raw voltage ripple (~0.03 V
+        // under ~0.09 A idle current jitter, <0.02 V OCV span) does not falsely block unplug clear
+        // while still catching any real replug frame 1 (>= 0.075 V OCV).
         let live_hi_v = self
             .snapshot
             .ema_v
             .max(self.idle_ema_v)
             .max(self.snapshot.v_volts);
-        let rebounding_from_tail =
-            live_hi_v - tail[2].ema_v >= 0.03 || (inst_has_cur && inst_ocv - tail[2].ocv_v >= 0.03);
+        let live_hi_ocv = cur_ocv.max(inst_ocv);
+        let rebounding_from_tail = if inst_has_cur && tail[2].has_bus_current {
+            live_hi_ocv - tail[2].ocv_v >= 0.04
+        } else {
+            live_hi_v - tail[2].ema_v >= 0.04
+        };
         let climbing_short = rebounding_from_tail
             || self.idle_history.iter().any(|p| {
                 let age = now_ms.saturating_sub(p.mono_ms);
-                (SHORT_JUMP_MIN_AGE_MS..=SHORT_JUMP_MAX_AGE_MS).contains(&age)
-                    && live_hi_v - p.ema_v >= 0.03
+                if !(SHORT_JUMP_MIN_AGE_MS..=SHORT_JUMP_MAX_AGE_MS).contains(&age) {
+                    return false;
+                }
+                if inst_has_cur && p.has_bus_current {
+                    live_hi_ocv - p.ocv_v >= 0.04
+                } else {
+                    live_hi_v - p.ema_v >= 0.04
+                }
             });
         !climbing_short
     }
@@ -2080,7 +2093,10 @@ impl PowerTracker {
                                 k,
                                 PendingStateKind::AttachFast | PendingStateKind::AttachSlope
                             ))
-                            || (k == PendingStateKind::AttachSlope && self.has_fresh_bus_current())
+                            || (matches!(
+                                k,
+                                PendingStateKind::AttachSlope | PendingStateKind::DetachSlope
+                            ) && self.has_fresh_bus_current())
                             || (k == PendingStateKind::AttachFast
                                 && self.attach_suspected_baseline.is_some());
                         !keep
@@ -3064,7 +3080,7 @@ impl PowerTracker {
                         })
                     })
                     .flatten();
-                let fall_trigger = (!in_load_transient
+                let fall_trigger = ((!in_load_transient || slope_ocv_per_min.is_some())
                     && below_float
                     && recent_float_dropped
                     && (!slope_spans_detach_uncertainty || slope_ocv_per_min.is_some())
@@ -6802,5 +6818,57 @@ mod tests {
         }
         assert_eq!(slope_jitter.snapshot().state, PowerState::Charging);
         assert_eq!(slope_jitter.snapshot().tether_state, TetherState::Connected);
+
+        // Live hardware regression: unplug from 12.13 V charging to 11.90..11.93 V with real Pi 5
+        // idle raw ripple (0.030 V raw span, 0.445..0.534 A current jitter, 0.016 V OCV span)
+        // must both permit `POST /tether disconnected` after 3 s AND auto-detach via OCV-backed
+        // `DetachSlope` within 20 s even under periodic 1.5 W CPU bursts.
+        let mut live_unplug_op = PowerTracker::new(None);
+        for i in 0..140u64 {
+            let t = i * 50;
+            live_unplug_op.observe_with_bus(
+                t,
+                unix0 + t / 1000,
+                11.93,
+                true,
+                Some(0.46),
+                Some(5.49),
+            );
+        }
+        for i in 140..1_340u64 {
+            let t = i * 50;
+            live_unplug_op.observe_with_bus(
+                t,
+                unix0 + t / 1000,
+                12.13,
+                true,
+                Some(0.46),
+                Some(5.58),
+            );
+        }
+        assert_eq!(live_unplug_op.snapshot().state, PowerState::Charging);
+        for i in 1_340..1_540u64 {
+            let t = i * 50;
+            // Real measured Pi 5 idle ripple: 11.90 V @ 0.53 A (OCV 12.0325) <-> 11.93 V @ 0.45 A (OCV 12.0425)
+            let dip = (i / 10) % 2 == 0;
+            let (v, a) = if dip { (11.90, 0.53) } else { (11.93, 0.45) };
+            live_unplug_op.observe_with_bus(t, unix0 + t / 1000, v, true, Some(a), Some(v * a));
+        }
+        assert!(
+            live_unplug_op
+                .operator_disconnect_block_reason_at(1_539 * 50)
+                .is_none(),
+            "live unplugged ripple (11.90..11.93 V, constant OCV) must allow operator clear: {:?}",
+            live_unplug_op.operator_disconnect_block_reason_at(1_539 * 50)
+        );
+        // Continuing with periodic 1.5 W CPU bursts must also auto-detach via OCV `DetachSlope`.
+        for i in 1_540..1_840u64 {
+            let t = i * 50;
+            let burst = (i % 100) < 10;
+            let a = if burst { 0.58 } else { 0.45 };
+            let v = 12.04 - a * PACK_R_INT_OHM;
+            live_unplug_op.observe_with_bus(t, unix0 + t / 1000, v, true, Some(a), Some(v * a));
+        }
+        assert_eq!(live_unplug_op.snapshot().state, PowerState::Discharging);
     }
 }
