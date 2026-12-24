@@ -5,9 +5,10 @@ know when it made this decision?” A controller, a training example and
 a conversation can use the same evidence. Mouse keeps its knowledge when
 we replace a model. The Pi keeps operating when the host goes away.
 
-The interfaces below are proposed. This document changes no runtime behavior.
-See [Agent memory](agent-memory.md) for the finite context an LLM receives
-and the knowledge it can contribute.
+The first [offline observation API](observations.md) implements the read
+path for LiDAR. The rest of this document describes the intended design.
+See [Agent memory](agent-memory.md) for the proposed context an LLM could
+receive and the knowledge it could contribute.
 
 ## A box below the laser
 
@@ -31,6 +32,7 @@ again. Only appropriate physical evidence can clear an obstacle in the map.
 
 | Available today | Reuse it for |
 | --- | --- |
+| [`mouse-brain`](../crates/mouse-brain) | Pin a sensor snapshot and compare polar features, network outputs and viewpoints across offline runs. |
 | [`StreamEvent`](../crates/moused/src/lib.rs) and [`SessionRecord`](../crates/moused/src/session.rs) | Live scan and telemetry events, recorded scan order, pose and calibration changes. The formats carry different fields. |
 | [`LiveWorldState`](../crates/moused/src/world.rs) | Pi pose, grid, trail, sectors, landmarks and viewpoints. Named landmarks can persist. Startup builds a fresh grid. |
 | [`ExperimentRuntime`](../crates/mouse-sim/src/runtime.rs) | Virtual time, commands, checkpoints, perturbations and scoring. |
@@ -61,7 +63,7 @@ reading. The box example needs a depth input and memory beyond that map.
                run-specific executor
 ```
 
-Start with a small Rust library (`mouse-brain`) for event ordering, bounded
+Use the Rust library (`mouse-brain`) for event ordering, bounded
 history and read-only views. The caller supplies time and inputs. Keep device
 handles, storage, inference and execution in adapters. A policy receives
 only its declared view. The simulator's full room and scorer remain separate.
@@ -165,15 +167,13 @@ Memory writes, model availability and host latency stay off that path.
 
 ## Grow one experiment at a time
 
-1. **Prove the read path offline.** The [session round-trip test](../crates/moused/src/session.rs)
-   already compares the 111 features, controller outputs and viewpoints.
-   Make that the first contract for the new API. Feed the same scan history,
-   poses, mount and goal through simulation and replay adapters. Require
-   identical results. Inject a delayed scan, a gap and a map reset.
-   Earlier decisions must be unchanged.
-2. **Give the agent bounded memory.** Run the [two-chat exercise](agent-memory.md#two-chats-and-a-reset)
-   with a scripted caller. Check retrieval and correction without a GPU,
-   physical rover or model server.
+1. **Prove the read path offline.** Run [the comparison](observations.md).
+   Its [regression test](../crates/mouse-cli/src/brain/tests.rs) checks the
+   existing session reader at each decision, including a gap, a delayed
+   scan and a map reset.
+2. **Discuss bounded agent memory before implementation.** Review the
+   [two-chat exercise](agent-memory.md#two-chats-and-a-reset) and decide
+   which information can persist, who can change it and how to forget it.
 3. **Add evidence as needed.** Introduce depth tracks and terrain through
    new view specifications. Replay the box example with a turn, a sensor
    outage and a return visit. Require the right evidence before retiring a

@@ -1,5 +1,6 @@
 mod align;
 mod bench;
+mod brain;
 mod effectiveness;
 mod explore;
 mod gimbal;
@@ -37,6 +38,7 @@ const HELP: &str = "Usage: mouse status [HOST[:7421]] [--rover HOST[:7421]] [--j
        mouse tether [HOST[:7421]] [connected|disconnected|unknown] [--json]
        mouse look [HOST[:7421]] [PAN [TILT] | center] [--speed N] [--acc N] [--save FILE.jpg] [--no-wait] [--json]
        mouse gym one-more-scan
+       mouse gym brain [--session FILE.ndjson] [--goal X,Y] [--ndjson]
        mouse gym two-boxes [--recording FILE] [--scans FIRST-LAST] [--forward-deg N] [--html]
        mouse gym wall --recording FILE [--before FILE [--turn-deg N]] [--scans FIRST-LAST] [--forward-deg N] [--html]
        mouse gym map [--station FILE[@X,Y,DEG]]... [--scans FIRST-LAST] [--cell-cm N] [--extent-m N]
@@ -200,6 +202,12 @@ fn main() -> ExitCode {
         [cmd, gym, rest @ ..] if cmd == "gym" && gym == "align" => {
             if let Err(message) = align::run(rest) {
                 eprintln!("{message}\n\n{HELP}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, gym, rest @ ..] if cmd == "gym" && gym == "brain" => {
+            if let Err(message) = brain::run(rest) {
+                eprintln!("{message}");
                 return ExitCode::from(2);
             }
         }

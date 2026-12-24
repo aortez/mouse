@@ -1752,12 +1752,20 @@ dependencies = [
 name = "mouse"
 version = "0.1.0"
 dependencies = [
+ "mouse-brain",
  "mouse-motion",
  "mouse-sim",
  "mouse-vlm",
  "moused",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mouse-brain"
+version = "0.1.0"
+dependencies = [
+ "mouse-sim",
 ]
 
 [[package]]

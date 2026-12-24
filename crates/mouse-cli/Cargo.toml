@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+mouse-brain.workspace = true
 mouse-motion.workspace = true
 mouse-sim.workspace = true
 mouse-vlm.workspace = true
