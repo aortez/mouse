@@ -185,10 +185,10 @@ Memory writes, model availability and host latency stay off that path.
 2. **Discuss bounded agent memory before implementation.** Review the
    [two-chat exercise](agent-memory.md#two-chats-and-a-reset) and decide
    which information can persist, who can change it and how to forget it.
-3. **Add evidence as needed.** Extend the parked terrain view with depth tracks through
-   new view specifications. Replay the box example with a turn, a sensor
-   outage and a return visit. Require the right evidence before retiring a
-   track. Compare policies on identical checkpoints.
+3. **Compare policies on identical checkpoints.** The offline
+   [low-obstacle tracker](live-terrain.md#follow-a-low-obstacle-across-views)
+   follows a box through a turn, a sensor outage and a return visit.
+   Keep spatial evidence scoped to its run and map epoch.
 4. **Observe live before acting.** Measure lost events, memory use, view
    latency and disagreement with the existing controller under load and
    host disconnect. Review actuation separately.

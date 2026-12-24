@@ -1,11 +1,12 @@
 use mouse_brain::{
     Config, Error, Mount, Pose, Run, Scan, Source,
     sensors::{Imu, Wheels},
-    terrain::{Alignment, Finding, Gravity, Terrain},
+    terrain::{Alignment, Finding, Gravity, Terrain, tracks::Tracker},
 };
 use mouse_sim::{
     ld19,
     runtime::SimRng,
+    spatial_memory::{Evidence as TrackEvidence, State},
     terrain::{Course, Scene, render},
 };
 
@@ -75,6 +76,95 @@ fn parked() -> Run {
     let mut r = Run::open(Source::Live, Config::default()).unwrap();
     feed(&mut r, 0..9, |_, _, _| {});
     r
+}
+
+#[test]
+fn tracks_are_disjoint_aged_and_bound_to_one_run_and_map() {
+    let mut run = parked();
+    let start = run.snapshot();
+    let mut tracker = Tracker::new(&start, processor().alignment.unwrap());
+    assert!(tracker.advance(&start).unwrap());
+    let first = tracker.report(&start).unwrap();
+    assert_eq!(first.tracks.len(), 1);
+    assert_eq!(first.tracks[0].state, State::Observed);
+    assert_eq!(first.tracks[0].hits, 1);
+    assert_eq!(first.tracks[0].evidence, TrackEvidence::Hit);
+    assert!(!tracker.advance(&start).unwrap());
+    let expired = tracker.report(&start.at(12_000).unwrap()).unwrap();
+    assert!(expired.unavailable.is_some());
+    assert_eq!(expired.tracks[0].state, State::Recheck);
+    assert_eq!(expired.tracks[0].age_ms, 12_000 - 480);
+    for i in 9..18 {
+        feed(&mut run, i..i + 1, |_, _, _| {});
+        assert_eq!(tracker.advance(run.point()).unwrap(), i == 17);
+    }
+    let now = tracker.report(run.point()).unwrap();
+    assert_eq!(now.tracks[0].hits, 2);
+    assert_eq!(
+        now.window.unwrap().first_seq,
+        first.window.unwrap().last_seq + 1
+    );
+    assert!(matches!(tracker.advance(&start), Err(Error::ClockReversed)));
+    assert!(matches!(
+        tracker.advance(parked().point()),
+        Err(Error::ForeignCursor)
+    ));
+    assert!(tracker.report(&start).is_err());
+    run.reset_map(1100).unwrap();
+    tracker.advance(run.point()).unwrap();
+    let reset = tracker.report(run.point()).unwrap();
+    assert!(reset.tracks.is_empty());
+    assert!(reset.window.is_none());
+    assert_eq!(reset.map_epoch, 1);
+    assert_eq!(first.tracks[0].hits, 1);
+}
+
+#[test]
+fn tracks_reject_motion_bad_calibration_and_invalid_frames_but_keep_the_old_hit() {
+    let mut run = parked();
+    let mut tracker = Tracker::new(run.point(), processor().alignment.unwrap());
+    tracker.advance(run.point()).unwrap();
+    feed(&mut run, 9..18, |i, _, w| {
+        if i == 12 {
+            w.l_mps = 0.12;
+        }
+    });
+    assert!(!tracker.advance(run.point()).unwrap());
+    let veto = tracker.report(run.point()).unwrap();
+    assert!(veto.unavailable.unwrap().contains("parked"));
+    assert_eq!(veto.tracks[0].state, State::Remembered);
+    feed(&mut run, 18..27, |_, imu, _| {
+        imu.accel_raw.as_mut().unwrap()[2] += 600.;
+    });
+    tracker.advance(run.point()).unwrap();
+    let old = tracker.report(run.point()).unwrap();
+    assert!(old.unavailable.unwrap().contains("Gravity magnitude"));
+    run.receive_depth(1620, None).unwrap();
+    tracker.advance(run.point()).unwrap();
+    let invalid = tracker.report(run.point()).unwrap();
+    assert!(invalid.unavailable.is_some());
+    assert_eq!(invalid.tracks[0].hits, 1);
+    assert_eq!(invalid.tracks[0].last_seen_ms, 480);
+    assert_eq!(invalid.tracks[0].beyond_windows, 0);
+}
+
+#[test]
+fn tracks_require_a_supplied_pose_even_with_usable_depth() {
+    let mut run = Run::open(Source::Simulation, Config::default()).unwrap();
+    let mut tracker = Tracker::new(run.point(), processor().alignment.unwrap());
+    let depth = Scene::new(Course::Box, 1, 0).unwrap().rays();
+    let mut rng = SimRng::new(1);
+    for i in 0..9 {
+        let (imu, wheels) = feedback(i);
+        run.receive_telemetry(i * 60, imu, wheels).unwrap();
+        run.receive_depth(i * 60, Some(render(&depth, &mut rng)))
+            .unwrap();
+    }
+    assert!(run.point().process(&processor()).is_ok());
+    assert!(!tracker.advance(run.point()).unwrap());
+    let report = tracker.report(run.point()).unwrap();
+    assert!(report.unavailable.unwrap().contains("no map pose"));
+    assert!(report.tracks.is_empty());
 }
 
 #[test]

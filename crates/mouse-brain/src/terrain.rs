@@ -3,6 +3,7 @@
 //! traversability, material, or the absence of a drop.
 mod estimate;
 mod gravity;
+pub mod tracks;
 
 use crate::{
     Error, LIDAR, Processor, Reading, Run, Scan, Snapshot, Stamp, Timing,
@@ -11,7 +12,7 @@ use crate::{
 pub use estimate::{Band, Cell, Estimate, Evidence, Finding, Split};
 pub use gravity::{Alignment, DeviceClock, Gravity, Inertial, InertialSample, References, Tilt};
 use mouse_sim::{
-    local_map::{Kind, LocalMap},
+    local_map::{Kind, LocalMap, NEAR_MM},
     occupancy::RayKind,
     tof::{Grid, Mount},
     tracking::GYRO_Z_LSB_PER_CW_DPS,
@@ -132,7 +133,7 @@ impl Terrain {
                         .local_map
                         .samples
                         .iter()
-                        .filter(|s| s.kind == Kind::Low && s.tof_xyz_mm[1] <= 650.)
+                        .filter(|s| s.kind == Kind::Low && s.tof_xyz_mm[1] <= NEAR_MM)
                         .map(|s| s.tof_xyz_mm)
                         .min_by(|a, b| a[0].hypot(a[1]).total_cmp(&b[0].hypot(b[1])));
                     let s = Summary::Observed {
@@ -337,12 +338,8 @@ fn burst(point: &Snapshot) -> Result<Vec<Reading<'_, DepthFrame>>, Error> {
     Ok(rows)
 }
 
-impl Processor for Terrain {
-    type Output = Observation;
-    fn process(&self, point: &Snapshot) -> Result<Self::Output, Error> {
-        let rows = burst(point)?;
-        let (a, b) = (rows[0].stamp, rows[BURST - 1].stamp);
-        let (start, end) = (a.captured_ms, b.captured_ms);
+impl Terrain {
+    fn parked_imu(&self, point: &Snapshot, start: u64, end: u64) -> Result<Inertial, Error> {
         let (clock, samples) = feedback(point, start, end)?;
         let mut imu = Inertial::from_gravity(
             Gravity::in_window(start, end as f64, samples, clock),
@@ -351,6 +348,17 @@ impl Processor for Terrain {
         if self.alignment.is_none() && imu.error.is_none() {
             imu.error = Some("no IMU alignment configured");
         }
+        Ok(imu)
+    }
+}
+
+impl Processor for Terrain {
+    type Output = Observation;
+    fn process(&self, point: &Snapshot) -> Result<Self::Output, Error> {
+        let rows = burst(point)?;
+        let (a, b) = (rows[0].stamp, rows[BURST - 1].stamp);
+        let (start, end) = (a.captured_ms, b.captured_ms);
+        let imu = self.parked_imu(point, start, end)?;
         let frames: Vec<_> = rows.iter().map(|r| r.value.raw_mm).collect();
         let map = LocalMap::build(Mount::MOUSE, &frames, &laser_hits(point, start, end));
         let estimate = Estimate::with_map(&frames, &map, imu, true);

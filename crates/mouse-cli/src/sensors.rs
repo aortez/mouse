@@ -17,12 +17,13 @@ use mouse_brain::{
     processing::{AcousticWindow, AcousticWithImu, DepthWithImu, ImuWindow, ProjectDepth},
     recording::{Recorder, Registry},
     sensors::{AcousticFeatures, DepthFrame, FRONT_DEPTH, IMU, Imu, MediaRef},
-    terrain::{References, Terrain},
+    terrain::{Alignment, References, Terrain, tracks::Tracker},
 };
 use serde_json::{Value, json};
 
 enum Input<'a> {
     Simulation,
+    TrackDemo,
     Scene(mouse_sim::terrain::Scene),
     Desktop(&'a Path),
     Parked(&'a Path),
@@ -39,6 +40,7 @@ impl Input<'_> {
         };
         match self {
             Self::Simulation => simulation::demo(visit),
+            Self::TrackDemo => simulation::tracks(visit),
             Self::Scene(scene) => simulation::parked(*scene, visit),
             Self::Desktop(path) => desktop::read(open(path)?, true, visit),
             Self::Parked(path) => capture::parked(path, visit),
@@ -194,6 +196,48 @@ fn view(point: &Snapshot) -> Result<Value, String> {
     Ok(row)
 }
 
+fn load_alignment(file: &String) -> Result<Alignment, String> {
+    let refs: References = serde_json::from_reader(BufReader::new(
+        File::open(file).map_err(|e| format!("{file}: {e}"))?,
+    ))
+    .map_err(|e| e.to_string())?;
+    refs.align().map_err(String::from)
+}
+
+fn track_views(input: Input<'_>, ndjson: bool, alignment: Alignment) -> Result<(), String> {
+    let mut tracker = None;
+    let mut cursor = None;
+    let mut out = io::stdout().lock();
+    let run = input.read(|r| {
+        let p = r.point();
+        let tracker = tracker.get_or_insert_with(|| Tracker::new(p, alignment));
+        tracker.advance(p).map_err(|e| e.to_string())?;
+        if ndjson
+            && cursor != Some(p.cursor())
+            && p.last_event().is_some_and(|e| {
+                e.observation
+                    .as_ref()
+                    .is_none_or(|o| o.stamp.sensor == FRONT_DEPTH)
+            })
+        {
+            let report = tracker.report(p).map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut out, &report).map_err(|e| e.to_string())?;
+            writeln!(out).map_err(|e| e.to_string())?;
+        }
+        cursor = Some(p.cursor());
+        Ok(())
+    })?;
+    if !ndjson {
+        let report = tracker
+            .ok_or("empty sensor run")?
+            .report(run.point())
+            .map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(&mut out, &report).map_err(|e| e.to_string())?;
+        writeln!(out).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     if args.first().is_some_and(|a| a == "--calibrate-terrain") {
         let [_, level, front, left] = args else {
@@ -212,6 +256,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let mut terrain = false;
+    let mut tracks = false;
     let mut scene = None;
     let mut position = None;
     let mut calibration = None;
@@ -221,6 +266,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--terrain" if !terrain && !record => terrain = true,
+            "--tracks" if !tracks => tracks = true,
             "--scene" if scene.is_none() => {
                 scene = Some(
                     args.next()
@@ -256,6 +302,27 @@ pub fn run(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unexpected or conflicting sensor option {other}")),
         }
     }
+    if tracks {
+        if terrain
+            || record
+            || scene.is_some()
+            || position.is_some()
+            || matches!(input, Some(Input::Desktop(_) | Input::Acoustic(_)))
+        {
+            return Err("expected --tracks [(--capture DIR | --replay EVENTS) --calibration FILE] [--ndjson]".into());
+        }
+        let alignment = match (&input, calibration) {
+            (None, None) => simulation::alignment()?,
+            (Some(_), Some(file)) => load_alignment(file)?,
+            _ => {
+                return Err(
+                    "recorded tracks require --calibration FILE, simulation supplies its own"
+                        .into(),
+                );
+            }
+        };
+        return track_views(input.unwrap_or(Input::TrackDemo), ndjson, alignment);
+    }
     if (scene.is_some() || position.is_some()) && (!terrain || input.is_some()) {
         return Err("simulation options require --terrain without a recorded input".into());
     }
@@ -280,15 +347,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             Some(simulation::alignment()?)
         } else {
-            calibration
-                .map(|file| {
-                    let refs: References = serde_json::from_reader(BufReader::new(
-                        File::open(file).map_err(|e| format!("{file}: {e}"))?,
-                    ))
-                    .map_err(|e| format!("{file}: {e}"))?;
-                    refs.align().map_err(String::from)
-                })
-                .transpose()?
+            calibration.map(load_alignment).transpose()?
         };
         let processor = Terrain { alignment };
         let mut out = io::stdout().lock();

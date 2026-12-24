@@ -49,6 +49,43 @@ fn rows(args: &[&str]) -> Vec<Value> {
 }
 
 #[test]
+fn track_demo_keeps_one_id_through_a_turn_outage_and_weak_return() {
+    let all = rows(&["sensors", "--tracks", "--ndjson"]);
+    let views: Vec<_> = all
+        .iter()
+        .filter(|r| r["window"]["cursor"] == r["cursor"])
+        .collect();
+    assert_eq!(views.len(), 8);
+    let t = |i: usize| &views[i]["tracks"][0];
+    for v in &views {
+        assert_eq!(v["schema"], "mouse.low_obstacles.v1");
+        assert_eq!(v["tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(v["tracks"][0]["id"], 1);
+        assert_eq!(v["tracks"][0]["center_mm"], t(0)["center_mm"]);
+    }
+    assert_eq!(t(0)["state"], "observed");
+    assert_eq!(t(1)["evidence"], "out_of_view");
+    assert!(t(1)["body_mm"][0].as_f64().unwrap() < -390.);
+    assert_eq!(t(2)["evidence"], "no_depth");
+    assert_eq!(t(3)["evidence"], "isolated");
+    assert_eq!(t(3)["state"], "recheck");
+    assert_eq!(t(3)["last_seen_ms"], t(0)["last_seen_ms"]);
+    assert_eq!(t(4)["hits"], 2);
+    for i in 5..=7 {
+        assert_eq!(t(i)["beyond_windows"], i - 4);
+        assert_eq!(t(i)["state"], if i == 7 { "retired" } else { "recheck" });
+    }
+    let last: Value = serde_json::from_str(&output(&["sensors", "--tracks"])).unwrap();
+    assert_eq!(last, *views[7]);
+    assert!(!run(&["sensors", "--tracks", "--terrain"]).status.success());
+    assert!(
+        !run(&["sensors", "--tracks", "--capture", "nothing"])
+            .status
+            .success()
+    );
+}
+
+#[test]
 fn demo_round_trips_every_processed_row_and_preserves_native_laser_angles() {
     let dir = Fixture::new("demo");
     let stream = output(&["sensors", "--record"]);
@@ -1284,6 +1321,20 @@ fn fit_parked_references_and_replay_the_same_depth_decision() {
         "sensors.ndjson",
         output(&["sensors", "--capture", &refs[1], "--record"]),
     );
+    let track_rows = |opt, path| {
+        rows(&[
+            "sensors",
+            opt,
+            path,
+            "--tracks",
+            "--calibration",
+            &calib,
+            "--ndjson",
+        ])
+    };
+    let tracked = track_rows("--capture", &refs[1]);
+    assert_eq!(tracked, track_rows("--replay", &events));
+    assert!(tracked.iter().any(|r| r["window"]["cursor"] == r["cursor"]));
     assert_eq!(
         direct,
         output(&[

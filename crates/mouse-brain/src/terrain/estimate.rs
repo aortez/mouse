@@ -3,7 +3,7 @@
 use super::Inertial;
 use mouse_sim::tof::returns::FloorReturns;
 use mouse_sim::{
-    local_map::{FLOOR_BAND_MM, Kind, LocalMap},
+    local_map::{FLOOR_BAND_MM, Kind, LocalMap, NEAR_MM},
     terrain::window,
     tof::{Grid, Mount},
 };
@@ -248,7 +248,7 @@ impl Estimate {
         let mut bias_conflicts = 0;
         for sample in &map.samples {
             let [x, y, z] = sample.tof_xyz_mm;
-            if y > 650. {
+            if y > NEAR_MM {
                 continue;
             }
             match sample.kind {
