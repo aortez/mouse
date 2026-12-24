@@ -124,7 +124,7 @@ the cursor if you want one result per event. Unknown schemas, skipped
 event indices and expired recorder cursors fail explicitly. Discard
 partial output on failure.
 
-The built-in payloads cover decoded scans, IMU readings, depth frames,
+The built-in payloads cover decoded scans, IMU and wheel readings, pose corrections, depth frames,
 acoustic feature frames (`mouse.acoustic.features.v1`) and `MediaRef`. JPEG references
 carry a relative filename. WAV references also specify a start frame, frame
 count, sample rate and channel count. Keep assets beside the recording. Replay
@@ -143,7 +143,10 @@ for later reprocessing.
   a fixed pose and requires stationary wheel feedback. It merges daemon
   receipt times with rounded-up depth and photo receipt estimates.
   Ties process depth first, then photos, then daemon events. This estimates
-  order across files. Actual exposure times remain unknown.
+  order across files. Actual exposure times remain unknown. Both IMU and
+  wheel readings are published from each validated packet. The
+  [terrain processor](live-terrain.md) shows how to use them for
+  a cross-sensor stationary window.
 * `gym sensors --acoustic DIR` imports a `mouse.acoustic.recording.v1`
   trial directory (`manifest.json`, `audio.wav`, `telemetry.ndjson`) in the
   `pi_clock_monotonic` clock domain (with a daemon epoch, audio start time,

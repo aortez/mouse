@@ -94,6 +94,12 @@ fn low_box_survives_a_more_distant_laser_and_estimation_is_read_only() {
             .any(|s| s.laser_index.is_none() && (s.tof_xyz_mm[1] - 300.).abs() < 5.)
     );
     let detail = serde_json::to_value(processor().inspect(p)).unwrap();
+    let report = serde_json::to_value(p.report_with_terrain(Some(processor()), None)).unwrap();
+    assert_eq!(report["terrain"], detail["summary"]);
+    assert_eq!(
+        serde_json::to_value(p.report()).unwrap()["terrain"]["finding"],
+        "untrusted_tilt"
+    );
     let nearest = detail["summary"]["nearest_low_mm"][1].as_f64().unwrap();
     assert!((nearest - 300.).abs() < 5.);
     let nominal = p.process(&Terrain::default()).unwrap();

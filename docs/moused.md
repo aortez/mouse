@@ -130,6 +130,7 @@ the sensor lock, then computes sectors and serializes after releasing it.
 | `pose`, `stationary`, `yaw_rate_dps` | Latest estimate in metres and clockwise degrees. Check input ages before relying on it. |
 | `last_lidar_fix` | Accepted laser match with time and position. Null until a match is accepted. Wheel prediction never refreshes this fix. |
 | `sensors` | Last stamp, cursor, age and sequence gap per observed sensor. Receipt age excludes unknown physical acquisition latency. |
+| `terrain` | Optional [front depth summary](live-terrain.md). The read-only ToF worker is off by default. Use `GET /terrain` for the latest grid, timing and evidence. |
 | `imu`, `wheels`, `sectors` | Latest valid packet values and 24 clearance sectors when available. Old data can still appear. Apply application-specific freshness limits. |
 
 The v1 stream adds an optional `perception` field to a scan. It contains

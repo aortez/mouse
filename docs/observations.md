@@ -99,6 +99,8 @@ shows the complete call sequence.
 | Call | Contract |
 | --- | --- |
 | `run.publish(stamp, value)` | Accept a typed payload in delivery order. A duplicate sequence, reversed clock or future capture fails before any state changes. |
+| `run.receive_depth(ms, frame)` | Publish a fixed 8×8 depth frame. A damaged frame arrives as `None` and invalidates the burst. |
+| `point.process(&terrain)` | Combine a [stationary depth window](live-terrain.md) with paired wheel and IMU samples and optional laser anchors. |
 | `run.receive_telemetry(ms, imu, wheels)` | Publish a matched packet under two IDs, then predict the next pose using the wheel counters and gyro. |
 | `run.track_scan(stamp, mount, samples, policy)` | Use the shared scan matcher and record the resulting pose and actual integration decision. |
 | `run.ingest(available_ms, scan)` | Publish a primary laser sweep with a known capture time. |

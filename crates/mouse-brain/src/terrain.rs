@@ -241,6 +241,7 @@ fn laser_hits(point: &Snapshot, start: u64, end: u64) -> Vec<Vec<[f64; 2]>> {
         || end - rows.last().unwrap().stamp.captured_ms > MAX_FEEDBACK_GAP_MS
         || rows.iter().enumerate().any(|(i, r)| {
             !r.stamp.valid
+                || r.value.samples.len() < 40
                 || !same_setup(rows[0].stamp, r.stamp)
                 || r.value.mount != crate::Mount::mouse()
                 || (i > 0

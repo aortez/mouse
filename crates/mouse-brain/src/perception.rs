@@ -260,6 +260,17 @@ pub struct SensorStatus<'a> {
 impl Snapshot {
     /// Report latest evidence without opening media or copying raw sweeps.
     pub fn report(&self) -> Report<'_> {
+        let depth = self.sensors().any(|id| id == crate::sensors::FRONT_DEPTH);
+        self.report_with_terrain(depth.then(crate::terrain::Terrain::default), None)
+    }
+
+    /// Supply the run's calibration and an optional additional motion veto.
+    /// With no depth reader, the existing lightweight report stays unchanged.
+    pub fn report_with_terrain(
+        &self,
+        terrain: Option<crate::terrain::Terrain>,
+        veto: Option<&'static str>,
+    ) -> Report<'_> {
         let sensors = self
             .channels
             .latest_events()
@@ -288,7 +299,7 @@ impl Snapshot {
             last_lidar_fix: self.last_lidar_fix(),
             sensors,
             sectors: self.sectors(),
-            terrain: None,
+            terrain: terrain.map(|t| t.inspect_parked(self, veto).summary),
             imu: self.fresh::<Imu>(IMU, u64::MAX).ok().map(|r| r.value),
             wheels: self.fresh::<Wheels>(WHEELS, u64::MAX).ok().map(|r| r.value),
         }

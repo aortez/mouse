@@ -4191,9 +4191,7 @@ fn handle_http_conn(
                     let detail = terrain.unwrap_or_default().inspect_parked(&p, gate);
                     serde_json::to_vec(&detail).ok()
                 } else {
-                    let mut report = p.report();
-                    report.terrain = terrain.map(|t| t.inspect_parked(&p, gate).summary);
-                    serde_json::to_vec(&report).ok()
+                    serde_json::to_vec(&p.report_with_terrain(terrain, gate)).ok()
                 }
             }) {
                 Some(body) => {
@@ -5233,6 +5231,12 @@ mod tests {
             serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(report["schema"], "mouse.perception.v1");
         assert_eq!(report["source"], "replay");
+        assert!(report.get("terrain").is_none());
+        let depth = http_get(http_addr, "/terrain");
+        let depth: Value = serde_json::from_str(depth.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(depth["schema"], "mouse.terrain.v1");
+        assert_eq!(depth["summary"]["reason"], "depth sensor disabled");
+        assert!(depth["observation"].is_null());
         assert!(report["map_revision"].as_u64().unwrap() > 0);
         assert_eq!(report["sectors"].as_array().unwrap().len(), 24);
         assert_eq!(report["wheels"]["el_ticks"], 0);
