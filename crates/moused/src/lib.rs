@@ -2,6 +2,7 @@
 
 pub mod daemon;
 pub mod devices;
+pub mod effectiveness;
 pub mod host;
 pub mod log;
 pub mod motion;
@@ -101,6 +102,10 @@ pub enum StreamEvent {
     Motion {
         mono_ms: u64,
         step: motion::CompletedStep,
+    },
+    Effectiveness {
+        mono_ms: u64,
+        event: effectiveness::EffectivenessEvent,
     },
 }
 

@@ -622,3 +622,87 @@ fn longitudinal_sim_and_trace_replay_score_start_stop_and_estop() {
             .any(|c| c["surface"] == "hard-floor" && c["status"] == "unknown")
     );
 }
+
+#[test]
+fn effectiveness_sim_and_trace_replay_validate_faults_controls_and_lead_time() {
+    let sim = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args(["gym", "effectiveness", "--sim", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        sim.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sim.stderr)
+    );
+    let out: serde_json::Value = serde_json::from_slice(&sim.stdout).unwrap();
+    assert_eq!(out["sim"]["all_passed"], true);
+    assert_eq!(out["sim"]["missed_events"], 0);
+    assert_eq!(out["sim"]["false_alarms"], 0);
+    assert_eq!(out["sim"]["cases_total"], 17);
+
+    // Synthetic trace with frozen left encoder followed by a late corrective pivot at 1500 ms.
+    let dir = std::env::temp_dir().join(format!("mouse-eff-cli-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let trace_path = dir.join("last_trace.json");
+    let mut events = vec![serde_json::json!({
+        "us": 1_000_000_u64,
+        "kind": "rx",
+        "raw": "{\"T\":1001,\"L\":0,\"R\":0,\"odl\":0,\"odr\":0,\"el\":100,\"er\":100,\"pl\":0,\"pr\":0,\"gz\":0,\"v\":1180,\"fw\":7,\"ms\":1000}\r\n"
+    })];
+    let mut er = 100_i64;
+    for step in 0..=36_u64 {
+        let dt_ms = step * 50;
+        let us = 1_000_000 + dt_ms * 1000;
+        let (cl, cr) = if dt_ms >= 1_500 {
+            (-0.10, 0.10)
+        } else {
+            (0.025, 0.18)
+        };
+        events.push(serde_json::json!({
+            "us": us,
+            "kind": "tx",
+            "raw": format!("{{\"T\":1,\"L\":{cl:.3},\"R\":{cr:.3}}}\n"),
+        }));
+        er += (cr * 0.05 / (std::f64::consts::PI * 0.08 / 2100.0)).round() as i64;
+        events.push(serde_json::json!({
+            "us": us + 20_000,
+            "kind": "rx",
+            "raw": format!(
+                "{{\"T\":1001,\"L\":0,\"R\":{cr:.3},\"odl\":1,\"odr\":2,\"el\":100,\"er\":{er},\"pl\":0,\"pr\":140,\"gz\":-150,\"v\":1180,\"fw\":7,\"ms\":{}}}\r\n",
+                1000 + dt_ms + 20
+            ),
+        }));
+    }
+    let payload = serde_json::json!({
+        "move": "path:test",
+        "stop_reason": "duration_limit",
+        "events": events,
+    });
+    std::fs::write(&trace_path, payload.to_string()).unwrap();
+
+    let replay = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args([
+            "gym",
+            "effectiveness",
+            "--replay",
+            trace_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+    let r = &rep["replays"][0]["report"];
+    assert_eq!(r["protective_stop_triggered"], true);
+    assert_eq!(r["events"][0]["kind"], "no_encoder_progress");
+    assert_eq!(r["events"][0]["affected_side"], "left");
+    assert!(
+        r["lead_before_pivot_ms"].as_i64().unwrap() > 500,
+        "must detect frozen left encoder well before the corrective pivot: {r}"
+    );
+}

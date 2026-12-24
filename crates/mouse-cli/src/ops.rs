@@ -421,6 +421,23 @@ pub fn format_status_report(rover: &str, v: &Value) -> String {
             "  Queue:   seg={seg}/{tot_wps}  rem={rem_wps}wp ({rem_m:.2}m)  splices={splices}  lease={lease}\n"
         ));
     }
+    if let Some(fault) = v["motion"]["motion_fault"].as_object() {
+        let detail = fault
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("latched motion fault");
+        out.push_str(&format!("  Fault:   LATCHED ({detail})\n"));
+    } else if let Some(events) = v["motion"]["recent_effectiveness_events"].as_array()
+        && let Some(last) = events.last()
+    {
+        let kind = last["kind"].as_str().unwrap_or("?");
+        let action = last["action"].as_str().unwrap_or("?");
+        let delay = last["detection_delay_ms"].as_u64().unwrap_or(0);
+        out.push_str(&format!(
+            "  Monitor: {} recent (latest: {kind}, {action}, delay={delay}ms)\n",
+            events.len()
+        ));
+    }
 
     let host = &v["host"];
     if host.is_object() {

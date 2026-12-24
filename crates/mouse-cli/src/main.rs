@@ -1,5 +1,6 @@
 mod align;
 mod bench;
+mod effectiveness;
 mod explore;
 mod gimbal;
 mod lidar;
@@ -64,6 +65,8 @@ const HELP: &str = "Usage: mouse status [HOST[:7421]] [--rover HOST[:7421]] [--j
        mouse gym trace FILE.json [FILE2.json ...] [--json]
        mouse gym longitudinal [--sim [gentle-start|precision-stop|emergency-stop|all]]
                               [--trace FILE.json ...] [--surface carpet|hard-floor|all] [--catalog] [--json]
+       mouse gym effectiveness [--sim] [--replay PATH ...] [--slam FILE.jsonl]
+                               [--policy observe|protect] [--track-m M] [--persist-ms MS] [--json]
        mouse gym vision --vlm-url URL [--vlm-model ID] [--rover HOST:7421 [--panorama] | --image FILE.jpg | --list-models]
                         [--mission TEXT] [--json]
 
@@ -83,6 +86,7 @@ Supervisor tests local stop rules under a virtual clock with no hardware access.
 Step executes bounded supervised single-step moves (forward <= 0.25 m, pivot <= 90°) with 2D scan-to-map alignment.
 Trace analyzes timestamped step_guard recordings (breakaway asymmetry, coast, rest settling, gyro vs. LiDAR truth).
 Longitudinal runs #11 gentle-start, precision-stop, and emergency-stop simulations or replays recorded traces into a catalog.
+Effectiveness runs #19 motion-effectiveness fault-injection simulations or replays recorded traces through moused's monitor.
 Vision captures a live frame or 3-view gimbal panorama from Stage 2 moused and asks an OpenAI-compatible VLM advisor.
 Status/Logs/Attach/Sectors/Map/Viewpoints/Landmarks/Go/Stop/Tether/Look talk directly to moused HTTP (:7421) without manual curl or API boilerplate.
 Scan numbers start at 1. Use --html to write a standalone viewer to stdout.";
@@ -225,6 +229,12 @@ fn main() -> ExitCode {
         }
         [cmd, gym, rest @ ..] if cmd == "gym" && gym == "longitudinal" => {
             if let Err(message) = longitudinal::run(rest) {
+                eprintln!("{message}\n\n{HELP}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, gym, rest @ ..] if cmd == "gym" && gym == "effectiveness" => {
+            if let Err(message) = effectiveness::run(rest) {
                 eprintln!("{message}\n\n{HELP}");
                 return ExitCode::from(2);
             }

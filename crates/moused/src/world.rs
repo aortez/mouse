@@ -16,6 +16,7 @@ use crate::motion::{
 use crate::planner::{PlannedRoute, plan_clearance_path, plan_landmark_orbit};
 use mouse_sim::{
     comparison::bearing_deg,
+    effectiveness::Fix,
     frontier::{ExplorePolicy, recommend_views},
     ld19,
     occupancy::{CellState, DEFAULT_CELL_M, Mount, OccupancyGrid, Pose},
@@ -289,6 +290,9 @@ pub struct LiveWorldState {
     map_revision: u64,
     scans_seen: u64,
     last_scan_mono_ms: Option<u64>,
+    /// Latest pose produced strictly by an accepted LiDAR scan-to-map match (never updated by
+    /// wheel-encoder dead-reckoning), used as the independent external fix for motion effectiveness.
+    last_lidar_fix: Option<Fix>,
     latest_sectors: Vec<LidarSector>,
     trail: VecDeque<PoseDto>,
     landmarks_path: Option<PathBuf>,
@@ -318,6 +322,7 @@ impl LiveWorldState {
             map_revision: 0,
             scans_seen: 0,
             last_scan_mono_ms: None,
+            last_lidar_fix: None,
             latest_sectors: Vec::new(),
             trail,
             landmarks_path,
@@ -351,6 +356,11 @@ impl LiveWorldState {
         self.last_scan_mono_ms
     }
 
+    /// Independent position fix from the most recent accepted LiDAR scan-to-map match.
+    pub fn last_lidar_fix(&self) -> Option<Fix> {
+        self.last_lidar_fix
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn observe_telemetry(
         &mut self,
@@ -370,18 +380,26 @@ impl LiveWorldState {
     }
 
     pub fn observe_lidar(&mut self, mono_ms: u64, rev_bytes: &[u8]) {
+        self.observe_lidar_with_activity(mono_ms, rev_bytes, false);
+    }
+
+    pub fn observe_lidar_with_activity(
+        &mut self,
+        mono_ms: u64,
+        rev_bytes: &[u8],
+        actively_driving: bool,
+    ) {
         self.scans_seen += 1;
         self.last_scan_mono_ms = Some(mono_ms);
         self.latest_sectors = compute_lidar_sectors(rev_bytes, &self.mount);
 
-        // Throttle 2D scan-matching to keep Pi CPU & mutex hold tiny: directly seed on the
-        // very first scan (map_revision == 0), then run at ~5 Hz while moving and ~1 Hz while
-        // stationary.
+        // Run scan-to-map localization at 10 Hz while moving or actively driving so accepted
+        // LiDAR fixes stay fresher than the effectiveness monitor's 175 ms staleness budget,
+        // while staying at 1 Hz when idle to preserve idle power headroom.
         let need_seed = self.map_revision == 0;
         let moving = !self.tracker.is_stationary();
-        let should_localize = need_seed
-            || (moving && self.scans_seen.is_multiple_of(2))
-            || self.scans_seen.is_multiple_of(10);
+        let should_localize =
+            need_seed || moving || actively_driving || self.scans_seen.is_multiple_of(10);
         if !should_localize {
             return;
         }
@@ -394,9 +412,19 @@ impl LiveWorldState {
         if samples.len() < 40 {
             return;
         }
-        let res = self
-            .tracker
-            .localize_and_fuse_scan(&mut self.grid, &self.mount, &samples, true);
+        let allow_map_update = need_seed || moving || self.scans_seen.is_multiple_of(10);
+        let res = self.tracker.localize_and_fuse_scan(
+            &mut self.grid,
+            &self.mount,
+            &samples,
+            allow_map_update,
+        );
+        if let Some(m) = res.scan_match.as_ref().filter(|m| m.accepted) {
+            self.last_lidar_fix = Some(Fix {
+                at_ms: mono_ms,
+                xy_m: [m.pose.x_m, m.pose.y_m],
+            });
+        }
         if res.fused.is_some() {
             self.map_revision += 1;
         }
@@ -425,6 +453,7 @@ impl LiveWorldState {
         self.grid.reset();
         self.tracker.rebase_pose(Pose::default());
         self.map_revision = 0;
+        self.last_lidar_fix = None;
         self.trail.clear();
         self.trail.push_back(PoseDto::from(Pose::default()));
         if keep_landmarks {
@@ -1329,5 +1358,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn last_lidar_fix_tracks_accepted_scan_matches_without_wheel_odometry_leakage() {
+        let mut world = LiveWorldState::new(None);
+        let rev = synth_ld19_rev(1200);
+
+        // Initial seed scan builds the map without a prior match -> no accepted fix yet.
+        world.observe_lidar_with_activity(100, &rev, true);
+        assert_eq!(world.map_revision(), 1);
+        assert!(world.last_lidar_fix().is_none());
+
+        // Second scan matches against the seeded grid -> genuine accepted LiDAR fix near origin.
+        world.observe_lidar_with_activity(200, &rev, true);
+        let fix = world
+            .last_lidar_fix()
+            .expect("accepted scan match should publish a LiDAR fix");
+        assert_eq!(fix.at_ms, 200);
+        assert!(fix.xy_m[0].hypot(fix.xy_m[1]) < 0.03);
+
+        // Spinning wheel encoders advances fused world.pose(), but MUST NOT mutate last_lidar_fix.
+        world.observe_telemetry(220, 0.0, 0.0, 0.0, 0.0, Some(0), Some(0), 0);
+        world.observe_telemetry(270, 0.12, 0.12, 0.6, 0.6, Some(50), Some(50), 0);
+        world.observe_telemetry(320, 0.12, 0.12, 1.2, 1.2, Some(100), Some(100), 0);
+        assert!(
+            world.pose().y_m > 0.008,
+            "fused pose should track wheel odometry between scans"
+        );
+        assert_eq!(
+            world.last_lidar_fix(),
+            Some(fix),
+            "wheel-encoder dead-reckoning must never overwrite the independent LiDAR fix"
+        );
+
+        // Map reset invalidates the fix until the new map frame produces an accepted match.
+        world.reset_map(true);
+        assert!(world.last_lidar_fix().is_none());
     }
 }

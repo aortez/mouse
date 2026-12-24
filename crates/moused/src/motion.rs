@@ -10,12 +10,17 @@
 //!   obstacle veto, stale sensors, or low battery.
 //! - Safe pan/tilt gimbal command bounds (`T=133`).
 
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
-use mouse_sim::ld19;
+use mouse_sim::{effectiveness::Fix, ld19};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::effectiveness::{
+    EffectivenessAction, EffectivenessEvent, EffectivenessFaultKind, EffectivenessPolicy,
+    EffectivenessSample, EffectivenessTracker,
+};
 use crate::hex_encode;
 
 /// Hard per-wheel speed ceiling emitted by `moused` (matches `step_guard.py`).
@@ -624,6 +629,7 @@ pub enum StopReason {
     TetherBlocked,
     Esp32Reset,
     MotorStall,
+    MotionFault,
     LeaseExpired,
     OperatorStop,
     InvalidCommand,
@@ -642,6 +648,7 @@ impl StopReason {
             Self::TetherBlocked => "tether_blocked",
             Self::Esp32Reset => "esp32_reset",
             Self::MotorStall => "motor_stall",
+            Self::MotionFault => "motion_fault",
             Self::LeaseExpired => "lease_expired",
             Self::OperatorStop => "operator_stop",
             Self::InvalidCommand => "invalid_command",
@@ -1137,6 +1144,8 @@ pub struct CompletedStep {
     pub replaced_by_step_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_by_move: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effectiveness_events: Vec<EffectivenessEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pre_scan_hex: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1174,6 +1183,14 @@ pub struct MotionStatus {
     /// First report of a stall, retained through the firmware's zero acknowledgement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motor_stall: Option<MotorProgress>,
+    pub effectiveness_policy: EffectivenessPolicy,
+    /// Latched protective motion effectiveness fault (cleared only via stationary `POST /stop`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion_fault: Option<EffectivenessEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_effectiveness_events: Vec<EffectivenessEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_effectiveness_events: Vec<EffectivenessEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_step: Option<CompletedStep>,
 }
@@ -1185,6 +1202,8 @@ pub struct SupervisorOutputs {
     pub uart_lines: Vec<String>,
     /// Set when a bounded step finishes settling and is ready to broadcast to clients.
     pub completed_step: Option<CompletedStep>,
+    /// Newly confirmed motion effectiveness events emitted on this tick/telemetry frame.
+    pub effectiveness_events: Vec<EffectivenessEvent>,
 }
 
 /// ESP32 v7 progress diagnostics. A zero mask can accompany a new stop count
@@ -1233,6 +1252,7 @@ struct TelemetryMeta {
     esp32_ms: Option<u64>,
     gyro_samples: Option<u64>,
     gz_sum: Option<i64>,
+    pwm: Option<[i16; 2]>,
 }
 
 fn parse_telemetry_meta(raw: Option<&str>) -> TelemetryMeta {
@@ -1251,6 +1271,11 @@ fn parse_telemetry_meta(raw: Option<&str>) -> TelemetryMeta {
         esp32_ms: v.get("ms").and_then(Value::as_u64),
         gyro_samples: v.get("gn").and_then(Value::as_u64),
         gz_sum: v.get("gzs").and_then(Value::as_i64),
+        pwm: v
+            .get("pl")
+            .and_then(Value::as_i64)
+            .zip(v.get("pr").and_then(Value::as_i64))
+            .and_then(|(l, r)| Some([i16::try_from(l).ok()?, i16::try_from(r).ok()?])),
     }
 }
 
@@ -1485,6 +1510,9 @@ pub struct MotionSupervisor {
     virtual_obstacles: Vec<(f32, f32)>,
     /// Latest 2D SLAM world pose from `LiveWorldState` (`map_revision > 0` once seeded).
     last_world_pose: Option<WorldPoseSample>,
+    /// Independent external position fix from the latest accepted LiDAR scan-to-map match
+    /// (never overwritten by wheel-encoder dead-reckoning).
+    last_lidar_fix: Option<Fix>,
     last_telemetry: Option<TelemetryInput>,
     /// Fresh telemetry packets required after an ESP32 reset & reinit before motion resumes.
     reinit_samples_required: u8,
@@ -1495,12 +1523,20 @@ pub struct MotionSupervisor {
     gimbal: GimbalState,
     last_stop_reason: Option<StopReason>,
     motor_stall: Option<MotorProgress>,
+    effectiveness: EffectivenessTracker,
+    motion_fault: Option<EffectivenessEvent>,
+    recent_effectiveness_events: VecDeque<EffectivenessEvent>,
+    effectiveness_counts: BTreeMap<(EffectivenessFaultKind, EffectivenessAction), u64>,
     last_step: Option<CompletedStep>,
     last_trace: Option<Value>,
 }
 
 impl MotionSupervisor {
     pub fn new(enabled: bool) -> Self {
+        Self::with_effectiveness_policy(enabled, EffectivenessPolicy::default())
+    }
+
+    pub fn with_effectiveness_policy(enabled: bool, policy: EffectivenessPolicy) -> Self {
         Self {
             enabled,
             mode: Mode::Idle,
@@ -1510,6 +1546,7 @@ impl MotionSupervisor {
             last_lidar: None,
             virtual_obstacles: Vec::new(),
             last_world_pose: None,
+            last_lidar_fix: None,
             last_telemetry: None,
             reinit_samples_required: 0,
             idle_gz_ema: 0.0,
@@ -1519,9 +1556,31 @@ impl MotionSupervisor {
             gimbal: GimbalState::default(),
             last_stop_reason: None,
             motor_stall: None,
+            effectiveness: EffectivenessTracker::new(policy),
+            motion_fault: None,
+            recent_effectiveness_events: VecDeque::new(),
+            effectiveness_counts: BTreeMap::new(),
             last_step: None,
             last_trace: None,
         }
+    }
+
+    pub fn effectiveness_policy(&self) -> EffectivenessPolicy {
+        self.effectiveness.policy()
+    }
+
+    pub fn set_effectiveness_policy(&mut self, policy: EffectivenessPolicy) {
+        self.effectiveness.set_policy(policy);
+    }
+
+    pub fn effectiveness_counts(
+        &self,
+    ) -> &BTreeMap<(EffectivenessFaultKind, EffectivenessAction), u64> {
+        &self.effectiveness_counts
+    }
+
+    pub fn set_lidar_fix(&mut self, fix: Option<Fix>) {
+        self.last_lidar_fix = fix;
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -1710,6 +1769,10 @@ impl MotionSupervisor {
             gimbal: self.gimbal,
             last_stop_reason: self.last_stop_reason,
             motor_stall: self.motor_stall,
+            effectiveness_policy: self.effectiveness.policy(),
+            motion_fault: self.motion_fault.clone(),
+            active_effectiveness_events: self.effectiveness.active_events(),
+            recent_effectiveness_events: self.recent_effectiveness_events.iter().cloned().collect(),
             last_step: self.last_step.clone(),
         }
     }
@@ -2104,6 +2167,66 @@ impl MotionSupervisor {
             }
             return out;
         }
+
+        // Run continuous motion effectiveness monitoring alongside active driving.
+        let active_cmd_ms = match &self.mode {
+            Mode::Step(st) if matches!(st.phase, StepPhase::Driving) => st.last_cmd_ms,
+            Mode::Drive(drv) => drv.last_cmd_ms,
+            _ => None,
+        };
+        if let Some(cmd_ms) = active_cmd_ms
+            && (self.cmd_left_mps != 0.0 || self.cmd_right_mps != 0.0)
+        {
+            let gyro_dps = match &self.mode {
+                Mode::Step(st) => Some(st.last_yaw_rate_dps),
+                _ => Some(self.last_yaw_rate_rps.to_degrees()),
+            };
+            let eff_update = self.effectiveness.observe(EffectivenessSample {
+                at_ms: now_ms,
+                sample_ms: telemetry_meta.esp32_ms.unwrap_or(now_ms),
+                command_ms: cmd_ms,
+                command_mps: [self.cmd_left_mps, self.cmd_right_mps],
+                ticks: tel.el_ticks.zip(tel.er_ticks).map(|(l, r)| [l, r]),
+                gyro_dps,
+                pwm: telemetry_meta.pwm,
+                fix: self.last_lidar_fix,
+            });
+            if let Some(ev) = eff_update.emitted_event {
+                if let Mode::Step(st) = &mut self.mode {
+                    st.trace_events.push(json!({
+                        "us": now_ms * 1000,
+                        "kind": "effectiveness",
+                        "raw": &ev,
+                    }));
+                }
+                if self.recent_effectiveness_events.len() >= 20 {
+                    self.recent_effectiveness_events.pop_front();
+                }
+                self.recent_effectiveness_events.push_back(ev.clone());
+                *self
+                    .effectiveness_counts
+                    .entry((ev.kind, ev.action))
+                    .or_default() += 1;
+                out.effectiveness_events.push(ev.clone());
+                if eff_update.trigger_protective_stop {
+                    let detail = ev.detail.clone();
+                    self.motion_fault = Some(ev);
+                    self.last_stop_reason = Some(StopReason::MotionFault);
+                    if matches!(self.mode, Mode::Step(_)) {
+                        self.begin_step_settle_with_detail(
+                            now_ms,
+                            StopReason::MotionFault,
+                            Some(detail),
+                            &mut out,
+                        );
+                    } else {
+                        self.halt_drive(StopReason::MotionFault, &mut out);
+                    }
+                    return out;
+                }
+            }
+        }
+
         match action {
             TelAction::None => {}
             TelAction::HaltDrive(reason) => self.halt_drive(reason, &mut out),
@@ -2141,6 +2264,7 @@ impl MotionSupervisor {
             return Err((409, "motion already active".to_owned()));
         }
         self.check_motor_stall()?;
+        self.check_motion_fault()?;
         if self.reinit_samples_required > 0 {
             return Err((
                 503,
@@ -2348,7 +2472,9 @@ impl MotionSupervisor {
             trace_events,
             phase: StepPhase::Driving,
         };
+        let move_spec = active.mv.spec_string();
         self.mode = Mode::Step(Box::new(active));
+        self.effectiveness.begin_maneuver(Some(step_id), move_spec);
         let out = self.tick(now_ms);
         Ok((step_id, out))
     }
@@ -2406,6 +2532,9 @@ impl MotionSupervisor {
             );
         }
         if let Err(err) = self.check_motor_stall() {
+            return (Err(err), out);
+        }
+        if let Err(err) = self.check_motion_fault() {
             return (Err(err), out);
         }
         if matches!(mode, PathQueueMode::Replace) {
@@ -2931,6 +3060,7 @@ impl MotionSupervisor {
             ));
         }
         self.check_motor_stall()?;
+        self.check_motion_fault()?;
         if self.reinit_samples_required > 0 {
             return Err((
                 503,
@@ -3010,6 +3140,7 @@ impl MotionSupervisor {
                     lease_expires_ms: expires,
                     last_cmd_ms: None,
                 });
+                self.effectiveness.begin_maneuver(None, "drive");
             }
         }
         Ok(self.tick(now_ms))
@@ -3071,6 +3202,19 @@ impl MotionSupervisor {
         Ok(())
     }
 
+    fn check_motion_fault(&self) -> Result<(), (u16, String)> {
+        if let Some(fault) = &self.motion_fault {
+            return Err((
+                409,
+                format!(
+                    "{}. Inspect the rover and POST /stop once idle to acknowledge.",
+                    fault.detail
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Only the explicit stop endpoint can acknowledge a recorded stall. A
     /// joystick's zero lease or a controller-generated zero must leave it latched.
     pub fn operator_stop(&mut self, now_ms: u64) -> SupervisorOutputs {
@@ -3093,17 +3237,20 @@ impl MotionSupervisor {
             }));
         }
         if self.is_idle()
-            && self
-                .last_telemetry_meta
-                .motor
-                .is_some_and(|m| m.stall_mask == 0)
             && self.last_telemetry.as_ref().is_some_and(|t| {
                 now_ms.saturating_sub(t.mono_ms) <= MAX_TELEMETRY_AGE_MS
                     && t.l_mps == 0.0
                     && t.r_mps == 0.0
             })
         {
-            self.motor_stall = None;
+            if self
+                .last_telemetry_meta
+                .motor
+                .is_some_and(|m| m.stall_mask == 0)
+            {
+                self.motor_stall = None;
+            }
+            self.motion_fault = None;
         }
         self.stop(now_ms, StopReason::OperatorStop)
     }
@@ -3927,6 +4074,7 @@ impl MotionSupervisor {
         self.cmd_left_mps = 0.0;
         self.cmd_right_mps = 0.0;
         self.last_stop_reason = Some(reason);
+        let _ = self.effectiveness.finish_maneuver();
         out.uart_lines.push(ESP32_ZERO_CMD.to_owned());
     }
 
@@ -3985,6 +4133,7 @@ impl MotionSupervisor {
             StepPhase::Driving => StopReason::OperatorStop,
         };
         let post_scan_hex = self.last_lidar.as_ref().map(|scan| hex_encode(&scan.raw));
+        let effectiveness_events = self.effectiveness.finish_maneuver();
         let completed = CompletedStep {
             step_id: st.step_id,
             move_spec: st.mv.spec_string(),
@@ -4007,6 +4156,7 @@ impl MotionSupervisor {
             veto_detail: st.veto_detail.clone(),
             replaced_by_step_id: None,
             replaced_by_move: None,
+            effectiveness_events: effectiveness_events.clone(),
             pre_scan_hex: st.pre_scan_hex.clone(),
             post_scan_hex: post_scan_hex.clone(),
         };
@@ -4033,6 +4183,8 @@ impl MotionSupervisor {
             "nudge_ticks": completed.nudge_ticks,
             "path_splices": completed.path_splices,
             "veto_detail": completed.veto_detail,
+            "effectiveness_policy": self.effectiveness.policy(),
+            "effectiveness_events": effectiveness_events,
             "settled_at_rest": settled_at_rest,
             "paused_service": "none",
             "drive_writes": st.drive_writes,
@@ -4666,6 +4818,11 @@ fn format_drive_cmd(left_mps: f64, right_mps: f64) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn tests_helper_clear_scan() -> Vec<u8> {
+    tests::synth_ld19_rev(2_000)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4684,7 +4841,7 @@ mod tests {
         crc
     }
 
-    fn synth_ld19_rev(dist_mm: u16) -> Vec<u8> {
+    pub(super) fn synth_ld19_rev(dist_mm: u16) -> Vec<u8> {
         let mut out = Vec::new();
         for step in 0..36 {
             let start_deg = (step * 10) as f64;
@@ -7418,6 +7575,227 @@ mod tests {
                     && e["raw"].as_str() != Some(ESP32_ZERO_CMD)
             }),
             "no non-zero drive write may occur after stop_request"
+        );
+    }
+
+    #[test]
+    fn observe_only_monitor_leaves_command_stream_unchanged_and_matches_replay() {
+        let clear = synth_ld19_rev(2_000);
+        // Run the exact same frozen-left-encoder forward step under ObserveOnly (recording events)
+        // and verify two things:
+        // 1. ObserveOnly never stops or alters any emitted wheel command compared to a clean
+        //    encoder progression of the right wheel alone (no early MotionFault stop).
+        // 2. Offline replay of the captured `last_trace` produces the exact same event!
+        let mut sup = MotionSupervisor::with_effectiveness_policy(
+            true,
+            crate::effectiveness::EffectivenessPolicy::ObserveOnly,
+        );
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+        let (_, init_out) = sup
+            .start_step(
+                100,
+                StepMove::Forward {
+                    distance_m: 0.40,
+                    speed_mps: Some(0.12),
+                },
+            )
+            .unwrap();
+        let mut uart_log = init_out.uart_lines;
+        let mut live_events = init_out.effectiveness_events;
+        let mut er = 0.0_f64;
+        for step in 1..=22_u64 {
+            let t = 100 + step * 50;
+            if step % 2 == 0 {
+                let _ = sup.observe_lidar(t, &clear);
+            }
+            let r = sup.cmd_right_mps;
+            er += (r * 0.05 * 100.0) / CM_PER_TICK;
+            let raw = format!(
+                "{{\"T\":1001,\"L\":0.000,\"R\":{r:.3},\"odl\":0,\"odr\":{:.1},\"el\":0,\"er\":{},\"pl\":240,\"pr\":105,\"gz\":0,\"v\":1180,\"fw\":7,\"ms\":{t},\"stall\":0,\"stalls\":0,\"rec_l\":0,\"rec_r\":0}}\r\n",
+                er * CM_PER_TICK,
+                er.round() as i64,
+            );
+            let mut t_in = tel(t, 11.80, 0.0, r, 0, er.round() as i64, 0);
+            t_in.raw_line = Some(raw);
+            let out_t = sup.observe_telemetry(t_in);
+            uart_log.extend(out_t.uart_lines);
+            live_events.extend(out_t.effectiveness_events);
+            let out_k = sup.tick(t);
+            uart_log.extend(out_k.uart_lines);
+            live_events.extend(out_k.effectiveness_events);
+        }
+        // Step must STILL be actively driving (ObserveOnly never injected a stop!).
+        assert_eq!(sup.status(1_200).mode, "step");
+        assert!(sup.status(1_200).motion_fault.is_none());
+        assert!(
+            !uart_log.iter().any(|l| l == ESP32_ZERO_CMD),
+            "ObserveOnly must not emit any protective zero-stop command"
+        );
+        assert_eq!(live_events.len(), 1);
+        assert_eq!(
+            live_events[0].kind,
+            crate::effectiveness::EffectivenessFaultKind::NoEncoderProgress
+        );
+        assert_eq!(
+            live_events[0].affected_side,
+            Some(mouse_sim::effectiveness::Side::Left)
+        );
+        assert_eq!(
+            live_events[0].action,
+            crate::effectiveness::EffectivenessAction::Observe
+        );
+
+        // Now explicitly stop and verify offline replay agrees identically with the live event.
+        let _ = sup.operator_stop(1_250);
+        for k in 1..=6_u64 {
+            let t = 1_250 + k * 50;
+            let _ = sup.observe_telemetry(tel(t, 11.80, 0.0, 0.0, 0, er.round() as i64, 0));
+        }
+        let trace = sup.last_trace().expect("last_trace recorded").clone();
+        let replay = crate::effectiveness::replay_trace_json(
+            &trace,
+            None,
+            crate::effectiveness::DEFAULT_EFFECTIVE_TRACK_M,
+            crate::effectiveness::EffectivenessPolicy::ObserveOnly,
+        )
+        .expect("replay trace");
+        assert_eq!(replay.events.len(), 1);
+        let r_ev = &replay.events[0];
+        let l_ev = &live_events[0];
+        assert_eq!(r_ev.kind, l_ev.kind);
+        assert_eq!(r_ev.affected_side, l_ev.affected_side);
+        assert_eq!(r_ev.action, l_ev.action);
+        assert_eq!(r_ev.detection_delay_ms, l_ev.detection_delay_ms);
+        assert_eq!(r_ev.possible_causes, l_ev.possible_causes);
+    }
+
+    #[test]
+    fn protective_motion_fault_stops_latches_and_blocks_resume_until_stationary_stop() {
+        let clear = synth_ld19_rev(2_000);
+        let mut sup = MotionSupervisor::with_effectiveness_policy(
+            true,
+            crate::effectiveness::EffectivenessPolicy::ProtectValidated,
+        );
+        let _ = sup.observe_lidar(100, &clear);
+        let _ = sup.observe_telemetry(tel(100, 11.80, 0.0, 0.0, 0, 0, 0));
+        let (sid, _) = sup
+            .start_step_with_lease(
+                100,
+                StepMove::explicit_path(vec![(0.40, 0.0), (0.80, 0.0)]).unwrap(),
+                Some(5_000),
+            )
+            .unwrap();
+        let mut er = 0.0_f64;
+        let mut triggered_ms = None;
+        for step in 1..=25_u64 {
+            let t = 100 + step * 50;
+            if step % 2 == 0 {
+                let _ = sup.observe_lidar(t, &clear);
+            }
+            let r = sup.cmd_right_mps;
+            er += (r * 0.05 * 100.0) / CM_PER_TICK;
+            let raw = format!(
+                "{{\"T\":1001,\"L\":0.000,\"R\":{r:.3},\"odl\":0,\"odr\":{:.1},\"el\":0,\"er\":{},\"pl\":0,\"pr\":135,\"gz\":0,\"v\":1180,\"fw\":7,\"ms\":{t},\"stall\":0,\"stalls\":0,\"rec_l\":0,\"rec_r\":0}}\r\n",
+                er * CM_PER_TICK,
+                er.round() as i64,
+            );
+            let mut t_in = tel(t, 11.80, 0.0, r, 0, er.round() as i64, 0);
+            t_in.raw_line = Some(raw);
+            let out_t = sup.observe_telemetry(t_in);
+            if out_t
+                .effectiveness_events
+                .iter()
+                .any(|e| e.action == crate::effectiveness::EffectivenessAction::ProtectiveStop)
+            {
+                assert!(out_t.uart_lines.iter().any(|l| l == ESP32_ZERO_CMD));
+                triggered_ms = Some(t);
+                break;
+            }
+            let _ = sup.tick(t);
+        }
+        let stop_t =
+            triggered_ms.expect("protective stop must trigger on persistent frozen left encoder");
+        assert!(stop_t <= 1_000, "detected promptly at {stop_t}ms");
+        let st_settling = sup.status(stop_t);
+        assert_eq!(st_settling.mode, "settling");
+        assert_eq!(st_settling.last_stop_reason, Some(StopReason::MotionFault));
+        assert!(st_settling.motion_fault.is_some());
+        assert_eq!(st_settling.path_lease_remaining_ms, None);
+
+        // Settle at rest (5 quiet frames).
+        let mut finished = None;
+        for k in 1..=6_u64 {
+            let t = stop_t + k * 50;
+            let raw = format!(
+                "{{\"T\":1001,\"L\":0.000,\"R\":0.000,\"odl\":0,\"odr\":{:.1},\"el\":0,\"er\":{},\"pl\":0,\"pr\":0,\"gz\":0,\"v\":1180,\"fw\":7,\"ms\":{t},\"stall\":0,\"stalls\":0,\"rec_l\":0,\"rec_r\":0}}\r\n",
+                er * CM_PER_TICK,
+                er.round() as i64,
+            );
+            let mut t_in = tel(t, 11.80, 0.0, 0.0, 0, er.round() as i64, 0);
+            t_in.raw_line = Some(raw);
+            let out = sup.observe_telemetry(t_in);
+            if let Some(done) = out.completed_step {
+                finished = Some(done);
+                break;
+            }
+        }
+        let done = finished.expect("step settles to rest");
+        assert_eq!(done.stop_reason, StopReason::MotionFault);
+        assert!(done.settled_at_rest);
+        assert_eq!(done.effectiveness_events.len(), 1);
+        let after_ms = stop_t + 350;
+
+        // While latched, no step, queue renewal, or drive lease can auto-resume.
+        let _ = sup.observe_lidar(after_ms, &clear);
+        assert_eq!(
+            sup.start_step(
+                after_ms,
+                StepMove::Forward {
+                    distance_m: 0.15,
+                    speed_mps: None
+                }
+            )
+            .unwrap_err()
+            .0,
+            409
+        );
+        let (renew_res, _) = sup.modify_active_path(
+            after_ms,
+            PathQueueMode::Renew,
+            PathWaypointFrame::Rover,
+            &[],
+            Some(3_000),
+            Some(sid),
+        );
+        assert_eq!(renew_res.unwrap_err().0, 409);
+        assert_eq!(
+            sup.set_drive(
+                after_ms,
+                DriveRequest {
+                    v_mps: 0.10,
+                    omega_rps: 0.0,
+                    lease_ms: 200,
+                    allow_reverse: false,
+                }
+            )
+            .unwrap_err()
+            .0,
+            409
+        );
+
+        // Explicit stationary operator_stop acknowledges the fault and allows a fresh move.
+        let _ = sup.operator_stop(after_ms);
+        assert!(sup.status(after_ms).motion_fault.is_none());
+        assert!(
+            sup.start_step(
+                after_ms,
+                StepMove::Forward {
+                    distance_m: 0.15,
+                    speed_mps: None
+                }
+            )
+            .is_ok()
         );
     }
 }

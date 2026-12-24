@@ -132,7 +132,9 @@ fn analyze(reader: impl BufRead) -> Result<Baseline, String> {
         let event = line?;
         let ms = match &event {
             StreamEvent::Hello { .. } => return Err("multiple sessions in one file".into()),
-            StreamEvent::Power { mono_ms, .. } | StreamEvent::Motion { mono_ms, .. } => *mono_ms,
+            StreamEvent::Power { mono_ms, .. }
+            | StreamEvent::Motion { mono_ms, .. }
+            | StreamEvent::Effectiveness { mono_ms, .. } => *mono_ms,
             StreamEvent::ServoError { mono_ms, id, .. } => {
                 *recorded_servo_errors_by_id.entry(*id).or_default() += 1;
                 *mono_ms
