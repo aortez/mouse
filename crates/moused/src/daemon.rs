@@ -6440,5 +6440,83 @@ mod tests {
             "drive after stale outage + 11.80 V resume must return 409: {stale_drv}"
         );
         assert!(rx_stale.try_recv().is_err());
+
+        // Case 8 (B1/B2/B4 HTTP + zero-UART check): Single overflow during camera-loaded attach,
+        // short float dwell + frame-1 overflow camera step, and multi-frame outage recovery ramp
+        // must all return HTTP 409 and emit zero wheel commands.
+        let make_tel_event = |t: u64, v_cv: i32, ma: i32, ovf: bool| -> StreamEvent {
+            let line = format!(
+                "{{\"T\":1001,\"L\":0,\"R\":0,\"odl\":0,\"odr\":0,\"el\":0,\"er\":0,\"gz\":0,\"v\":{v_cv},\"ma\":{ma},\"mw\":{},\"ovf\":{ovf},\"fw\":6,\"ms\":{t}}}\r\n",
+                ma * v_cv / 100
+            );
+            crate::parse_esp32_telemetry(&line, t).unwrap()
+        };
+
+        // 8a: Camera load + single overflow frame during 11.40 -> 11.67 V attach.
+        let (hub_covf, rx_covf) = make_hub();
+        {
+            let mut g = hub_covf.lock().unwrap();
+            for t in (0..7_000u64).step_by(50) {
+                g.observe_event(make_tel_event(t, 1140, 500, false));
+            }
+            g.started_at = Instant::now() - Duration::from_millis(6_950);
+        }
+        assert!(
+            post_to_hub(&hub_covf, "/tether", r#"{"state":"disconnected"}"#)
+                .starts_with("HTTP/1.1 200 OK")
+        );
+        {
+            let mut g = hub_covf.lock().unwrap();
+            for t in (7_000..15_000u64).step_by(50) {
+                let (v, a, ovf) = if t < 10_000 {
+                    (1140, 500, false)
+                } else if t < 11_500 {
+                    (1167, 500, false)
+                } else {
+                    (1162, 700, t == 12_300)
+                };
+                g.observe_event(make_tel_event(t, v, a, ovf));
+            }
+            g.started_at = Instant::now() - Duration::from_millis(14_950);
+        }
+        let covf_drv = post_to_hub(
+            &hub_covf,
+            "/drive",
+            r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#,
+        );
+        assert!(covf_drv.starts_with("HTTP/1.1 409 Conflict"), "{covf_drv}");
+        assert!(rx_covf.try_recv().is_err());
+
+        // 8b: Multi-frame voltage ramp (11.60 -> 11.78 V) after 36 s outage from 11.40 V.
+        let (hub_ramp, rx_ramp) = make_hub();
+        {
+            let mut g = hub_ramp.lock().unwrap();
+            for t in (0..5_000u64).step_by(50) {
+                g.observe_event(make_tel_event(t, 1140, 500, false));
+            }
+            g.started_at = Instant::now() - Duration::from_millis(4_950);
+        }
+        assert!(
+            post_to_hub(&hub_ramp, "/tether", r#"{"state":"disconnected"}"#)
+                .starts_with("HTTP/1.1 200 OK")
+        );
+        {
+            let mut g = hub_ramp.lock().unwrap();
+            for t in (5_000..7_000u64).step_by(50) {
+                g.observe_event(make_tel_event(t, 1140, 500, false));
+            }
+            for t in (43_000..44_000u64).step_by(50) {
+                let v = if t == 43_000 { 1160 } else { 1178 };
+                g.observe_event(make_tel_event(t, v, 500, false));
+            }
+            g.started_at = Instant::now() - Duration::from_millis(43_950);
+        }
+        let ramp_drv = post_to_hub(
+            &hub_ramp,
+            "/drive",
+            r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#,
+        );
+        assert!(ramp_drv.starts_with("HTTP/1.1 409 Conflict"), "{ramp_drv}");
+        assert!(rx_ramp.try_recv().is_err());
     }
 }
