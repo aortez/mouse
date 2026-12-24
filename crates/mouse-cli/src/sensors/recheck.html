@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mouse · A second look at D1</title>
+<style>
+:root{color-scheme:dark;--page:#0a151e;--card:#11232e;--line:#29424f;--ink:#eaf2f6;--muted:#aac1cd;--teal:#66efd1;--gold:#ffca85}
+*{box-sizing:border-box}body{margin:auto;max-width:1120px;padding:26px 30px 36px;background:var(--page);color:var(--ink);font:15px/1.48 system-ui,sans-serif}
+header,.row{display:flex;justify-content:space-between;align-items:center;gap:12px}header{padding-bottom:14px;border-bottom:1px solid var(--line)}
+small,th,header{font:600 12px/1.4 ui-monospace,monospace;text-transform:uppercase;letter-spacing:.7px;color:var(--muted)}
+b{color:var(--teal)}em{color:var(--gold);font-style:normal}h1{font-size:clamp(26px,4vw,38px);letter-spacing:-1.2px;line-height:1.1;margin:22px 0 9px}
+h2{margin:0;font-size:17px}p{margin:0;color:#c1d4de}nav{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:20px 0 14px}
+button{font:600 14px system-ui;padding:11px 8px;border:1px solid var(--line);border-radius:7px;background:#152936;color:#c8dae4;cursor:pointer}
+button:hover{background:#223d4c}button[aria-pressed=true]{border-color:var(--teal);background:#113b3c;color:var(--teal)}
+main{display:grid;grid-template-columns:1.2fr 1fr;gap:14px}article{border:1px solid var(--line);border-radius:12px;background:var(--card);padding:18px 20px}
+table{width:100%;border-collapse:collapse;margin:12px 0 14px}td,th{text-align:right;padding:8px 6px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+th:first-child,td:first-child{text-align:left;padding-left:0}td button{padding:6px 10px;white-space:nowrap;font-size:13px}th{font-size:11px;letter-spacing:0}
+.active{color:var(--teal);font-weight:650}#summary{min-height:45px}#votes{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:13px}
+#votes div{background:#192f3e;padding:10px;border:1px solid #34505e;border-radius:7px;font-size:14px}#votes small{font-size:10px;display:block;margin-bottom:3px}
+.map{display:grid;grid-template-columns:1fr 1.16fr;gap:14px;align-items:center}.grid{display:grid;grid-template-columns:repeat(8,1fr);gap:3px;margin:8px 0}
+.grid span{border-radius:3px;background:#1d3545;color:#84a1b4;aspect-ratio:1;display:grid;place-items:center;font:500 10px ui-monospace,monospace}
+.grid .return{background:#285660;color:#eafafa}.grid .point{outline:2px solid var(--gold);outline-offset:-2px;background:#553c29;color:white}
+svg{width:100%;display:block}#details,.caption,footer{font-size:13px;color:var(--muted)}
+#details{border-top:1px solid var(--line);padding-top:12px;min-height:51px}
+#placement{color:var(--teal);text-transform:none;letter-spacing:0}#extra{margin-top:14px;display:flex;gap:14px;align-items:center}
+#extra[hidden]{display:none}#extra button{padding:6px 10px;font-size:13px;flex-shrink:0}footer{margin-top:18px}
+details{margin-top:12px}summary{cursor:pointer;color:var(--teal)}details p{margin-top:8px}
+@media(max-width:960px){main{grid-template-columns:1fr}.map{max-width:490px;margin:auto}#summary{min-height:0}#extra{flex-wrap:wrap}}
+@media(max-width:550px){body{padding:16px 10px}article{padding:13px 11px}nav{grid-template-columns:1fr 1fr}header,small{font-size:10px}
+td,th{padding:7px 3px;font-size:12px}th{font-size:10px}td button{font-size:12px;padding:6px}#votes div{font-size:12px;padding:7px}
+.map{gap:6px}.grid{gap:2px}.grid span{font-size:8px}h2{font-size:15px}.row{flex-wrap:wrap}}
+</style>
+<header><span><b>Mouse</b> &nbsp; / &nbsp; Perception lab</span><span>Simulation only · D1</span></header>
+<h1>A second look at a low box</h1>
+<p id="intro"></p>
+<nav id="worlds" aria-label="Hidden scene"></nav>
+<main>
+<article>
+  <div class="row"><h2>Compare viewpoints</h2><small id="count"></small></div>
+  <table><thead><tr><th>Choose a view</th><th>First look</th><th>Final</th><th>Held</th></tr></thead><tbody id="scores"></tbody></table>
+  <p id="summary"></p>
+  <div class="row" style="margin-top:18px"><small id="sample"></small><small id="status"></small></div>
+  <div id="votes"></div>
+  <div id="extra" hidden><button id="retry"></button><div id="retryNote" class="caption"></div></div>
+</article>
+<article>
+  <div class="row"><h2>Where the rays land</h2><small id="placement"></small></div>
+  <div class="map">
+    <svg id="diagram" viewBox="-215 -502 430 660" role="img" aria-label="Overhead view of both rover poses and the five stored points"></svg>
+    <div><small>Depth · first frame · mm</small><div id="grid" class="grid"></div><p class="caption"><em>Gold</em> marks the projected cells of the old patch. A dash means no range.</p></div>
+  </div>
+  <div id="details"></div>
+</article>
+</main>
+<footer>
+  <p id="method"></p>
+  <details><summary>How to read this experiment</summary>
+    <p>All branches start with the same five-zone sighting and an ambiguous follow-up. Two upper zones report no depth or a distant background. The search projects every stored point into the modeled sensor and checks whether both carpet and hardwood could supply plausible floor evidence.</p>
+    <p>Each look includes three separate nine-frame windows. The first trial uses the target pose. Subsequent placements vary by up to 5 mm per axis and 1° in heading. Mouse knows its realized pose. Unresolved trials have one more look. Only the chosen policy may change heading again, by at most 6° before placement noise.</p>
+    <p>The dashed outline shows the initial chassis. The teal fan shows the nominal 60° horizontal depth field, including sensor offset and yaw. The diagram compares parked poses. It does not simulate the path between them. No result establishes clearance.</p>
+  </details>
+</footer>
+<script>
+const data=__REPORT__;
+const search=data.search, chosen=search.selected, get=id=>document.getElementById(id);
+const worlds={removed_carpet:'Removed · carpet',removed_wood:'Removed · hardwood',present:'Box present',blackout:'Depth outage'};
+const names={wait:'Stay put',turn:'Turn only',straight:'Advance only',selected:'Chosen view'};
+let world='removed_carpet',action=chosen?'selected':'wait',retry=0;
+const fmt=n=>Number(n.toFixed(1)), heading=d=>fmt(Math.abs(d))+'°'+(d>0?' right':d<0?' left':'');
+function button(label,active,onClick){
+ const b=document.createElement('button');
+ b.textContent=label;b.setAttribute('aria-pressed',active);b.onclick=onClick;return b;
+}
+function draw(look,zones){
+ const p=look.pose, view=get('diagram'), grid=get('grid'), cells=new Set();
+ zones.forEach(z=>{if(z)cells.add(z[0]*8+z[1])});
+ const outline='<rect x="-86.2" y="-91.5" width="172.4" height="183" rx="24"/>';
+ const points=search.support_mm.map(([x,y])=>'<circle cx="'+x+'" cy="'+(-y)+'" r="7" fill="#ffca85"/>').join('');
+ view.innerHTML='<g stroke="#23404e" stroke-width="1">'+[-400,-300,-200,-100,0,100].map(y=>'<path d="M-210 '+y+'h420"/>').join('')+'</g>'+
+ '<g stroke="#829daa" stroke-width="3" stroke-dasharray="10 8" fill="none">'+outline+'</g>'+
+ '<g transform="translate('+p.x_m*1000+' '+(-p.y_m*1000)+') rotate('+p.heading_deg+')">'+
+ '<g transform="translate(0 -98) rotate(5.2)"><path d="M0 0L-265 -459H265Z" fill="#3ae3c2" opacity=".11"/><path d="M-265 -459L0 0L265 -459" stroke="#48ac9a" stroke-width="2" fill="none"/></g>'+
+ '<g fill="#13555a" stroke="#66efd1" stroke-width="3">'+outline+'</g>'+
+ '<path d="M-22 -12L0 -40L22 -12M0 -40V30" fill="none" stroke="#a6fff0" stroke-width="7" stroke-linecap="round"/><circle cy="-98" r="9" fill="#66efd1"/></g>'+
+ points+'<text x="0" y="-453" text-anchor="middle" font-size="24" fill="#ffca85">D1 · stored face</text>';
+ get('placement').textContent=fmt(p.y_m*100)+' cm forward · '+heading(p.heading_deg);
+ grid.replaceChildren(...look.first_grid.flat().map((v,i)=>{
+   const c=document.createElement('span');const valid=v>0&&v<4000;
+   c.textContent=valid?v:'–'; c.title='Row '+Math.floor(i/8)+', column '+i%8;
+   if(valid)c.className='return';if(cells.has(i))c.classList.add('point');return c;
+ }));
+ const rows=[...new Set(zones.filter(Boolean).map(z=>z[0]))].sort();
+ get('details').textContent=zones.filter(Boolean).length+' of '+zones.length+' points project into '+cells.size+' distinct zones on rows '+rows.join(', ')+'. The floor model covers rows 5–7. The grid shows one frame of the selected look.';
+}
+function render(){
+ const rows=data.results.filter(r=>r.world===world), row=rows.find(r=>r.action===action);
+ get('worlds').replaceChildren(...Object.entries(worlds).map(([k,v])=>button(v,k===world,()=>{world=k;retry=0;render()})));
+ const metric=world==='present'?'hits':'retired';
+ get('count').textContent=data.trials+' trials · '+(metric==='hits'?'seen again':'retired');
+ get('scores').replaceChildren(...rows.map(r=>{
+  const tr=document.createElement('tr');if(r===row)tr.className='active';
+  tr.insertCell().append(button(names[r.action],r===row,()=>{action=r.action;retry=0;render()}));
+  for (const v of [r.first[metric],r.total[metric],r.total.held])tr.insertCell().textContent=v;
+  return tr;
+ }));
+ const t=retry?row.retry_example:row.example, look=retry===2?t.second:t.first;
+ const last=look.windows.at(-1).tracks[0];
+ get('summary').textContent=world==='blackout'?row.total.held+' tracks held without depth. Missing returns cannot remove D1.':
+  world==='present'?row.total.hits+' trials saw D1 again. '+row.total.retired+' retired it incorrectly.':
+  row.total.retired+' of '+data.trials+' trials confirmed removal. '+row.turned_again+' tried another turn. '+row.total.held+' remained unresolved.';
+ get('sample').textContent=retry?(retry===1?'Before adjustment':'After adjustment')+' · seed '+t.seed:'Nominal first look';
+ get('status').textContent=last.state==='retired'?'D1 retired':last.hits>1?'D1 seen again':'D1 held';
+ get('votes').replaceChildren(...look.windows.map((w,i)=>{
+  const v=w.tracks[0], cell=document.createElement('div');
+  const label={hit:'Box hit',no_depth:'No depth',inconclusive:'Uncertain',isolated:'One zone',beyond_surface:v.beyond_windows+' / 3 votes'}[v.evidence]||v.evidence;
+  cell.innerHTML='<small>Window '+(i+1)+'</small><b>'+label+'</b>';return cell;
+ }));
+ const extra=row.retry_example;
+ get('extra').hidden=!extra;
+ if(extra){
+  get('retry').textContent=['Inspect retry','Show adjustment','Show nominal'][retry];
+  get('retryNote').textContent=retry===1?'D1 was still held. Mouse requested '+heading(extra.retry_deg)+' from this pose.':retry===2?'Mouse checked D1 again at the new heading.':'See the first trial that requested a follow-up turn.';
+ }
+ draw(look,retry?row.retry_zones[retry-1]:row.zones);
+}
+get('retry').onclick=()=>{retry=(retry+1)%3;render()};
+get('intro').textContent=chosen?'The simulator chose '+fmt(chosen.forward_mm/10)+' cm forward and a '+heading(chosen.turn_deg)+' turn to move two uncertain points onto lower sensor rows. Choose a scene and viewpoint to test the prediction.':'The search found no better viewpoint. Mouse holds the track.';
+get('method').textContent=search.nominal_matches+' of '+search.candidates.toLocaleString('en-US')+' poses met both floor models at their target.'+(chosen?' The selected pose passed '+chosen.passes+' of '+search.pose_checks+' placement checks.':'')+' These checks predict sensor coverage. Only observations can retire the track.';
+render();
+</script>
+</html>

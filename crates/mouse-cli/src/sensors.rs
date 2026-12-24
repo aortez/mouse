@@ -3,6 +3,7 @@
 mod acoustic;
 mod capture;
 pub(crate) mod desktop;
+mod recheck;
 mod simulation;
 
 use std::{
@@ -239,6 +240,11 @@ fn track_views(input: Input<'_>, ndjson: bool, alignment: Alignment) -> Result<(
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    if let Some((flag, rest)) = args.split_first()
+        && flag == "--recheck"
+    {
+        return recheck::run(rest);
+    }
     if args.first().is_some_and(|a| a == "--calibrate-terrain") {
         let [_, level, front, left] = args else {
             return Err("expected --calibrate-terrain LEVEL FRONT_UP LEFT_UP".into());
