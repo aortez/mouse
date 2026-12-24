@@ -59,8 +59,6 @@ const REPLUG_RETURN_RISE_V: f64 = 0.075;
 const REPLUG_RETURN_RISE_OCV_V: f64 = 0.075;
 const REPLUG_PLATEAU_TOL_V: f64 = 0.03;
 const PRIOR_PLATEAU_WINDOW_MS: u64 = 600_000;
-/// Minimum continuous dwell inside the 3S float band before lowering `latest_float_plateau`.
-const FLOAT_DWELL_MIN_MS: u64 = 1_000;
 const DETACH_FALL_V_PER_MIN: f64 = -0.05;
 /// Require a real sustained drop below recent peak before slope-based detach fires, so a
 /// transient 0.04-0.05 V camera/CPU load ripple never flips charging -> discharging.
@@ -435,6 +433,31 @@ struct IdleHistoryPoint {
     in_load_decrease_transient: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ChargePlateau {
+    ema_v: f64,
+    ocv_v: f64,
+    has_bus_current: bool,
+    mono_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SettledBaseline {
+    ema_v: f64,
+    ocv_v: f64,
+    has_bus_current: bool,
+    p2_mono_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SuspectedAttach {
+    base_v: f64,
+    base_ocv: f64,
+    base_has_cur: bool,
+    p2_mono_ms: u64,
+    from_plateau: bool,
+}
+
 pub struct PowerTracker {
     snapshot: PowerSnapshot,
     /// Unrounded hybrid coulomb + OCV state-of-charge percentage `[0, 100]`.
@@ -469,27 +492,21 @@ pub struct PowerTracker {
     /// (`>= FLOAT_CHARGE_MIN_V`). Used as the detach / operator-clear reference so a pure-IR
     /// camera load sag after CV-to-float taper never borrows earlier CV decline.
     latest_float_plateau: Option<(f64, f64, u64)>,
-    /// Most recent settled paired `(ema_v, ocv_v, mono_ms)` charging plateau (tracks both float
-    /// plateaus `>= 12.12 V` and small sub-float charging dips such as `11.90 -> 11.86 V`) used
-    /// to record `prior_charge_plateau` when leaving the charger.
-    latest_charging_plateau: Option<(f64, f64, u64)>,
-    /// Most recent 3-sample settled idle baseline `(ema_v, ocv_v, has_bus_current, p2_mono_ms)`
-    /// for the current cycle, retained across multi-second telemetry outages so a jump across a
-    /// >30 s outage still vetoes motion immediately on recovery.
-    last_settled_baseline: Option<(f64, f64, bool, u64)>,
-    /// Pre-outage settled baseline carried across recovery `(bv, bocv, has_cur, p2_ms, rec_ms)`
-    /// until fresh post-recovery telemetry settles or attachment resolves.
-    post_gap_baseline: Option<(f64, f64, bool, u64, u64)>,
-    /// Continuous dwell tracker `(anchor_v, since_mono_ms, count)` while steady inside the 3S
-    /// float/CV band (`>= FLOAT_CHARGE_MIN_V`) so a brief <1 s spike cannot replace the plateau.
-    float_dwell: Option<(f64, u64, u32)>,
-    /// Recently departed charging plateau `(plateau_v, plateau_ocv, detached_at_ms)` so returning
-    /// to the same charger voltage after a quiet or mild unplug re-latches cleanly.
-    prior_charge_plateau: Option<(f64, f64, u64)>,
-    /// Baseline `(base_v, base_ocv, p2_mono_ms)` of an active suspected charger attachment jump;
-    /// immediately vetoes motion across brief INA219 dropouts or load steps while still requiring
-    /// `p2_mono_ms` to reach `SHORT_JUMP_MIN_AGE_MS` before committing `ChargerAttached`.
-    attach_suspected_baseline: Option<(f64, f64, u64)>,
+    /// Most recent settled charging plateau (tracks float plateaus `>= 12.12 V`, small sub-float
+    /// dips, and IR-compensated load dips) used to record `prior_charge_plateau` on detach/clear.
+    latest_charging_plateau: Option<ChargePlateau>,
+    /// Most recent 3-sample settled idle baseline for the current cycle, retained across
+    /// multi-second telemetry outages so a jump across a >30 s outage vetoes on recovery.
+    last_settled_baseline: Option<SettledBaseline>,
+    /// Pre-outage settled baseline carried across recovery `(baseline, recovery_mono_ms)` until
+    /// fresh post-recovery telemetry settles near baseline or attachment resolves.
+    post_gap_baseline: Option<(SettledBaseline, u64)>,
+    /// Recently departed charging plateau so returning to the same charger OCV/voltage plateau
+    /// after a quiet or mild unplug (even under camera load) re-latches cleanly.
+    prior_charge_plateau: Option<ChargePlateau>,
+    /// Active suspected charger attachment baseline; immediately vetoes motion across brief
+    /// INA219 dropouts or camera load steps while enforcing `SHORT_JUMP_MIN_AGE_MS` for commit.
+    attach_suspected_baseline: Option<SuspectedAttach>,
     /// Monotonic integrated INA219 5V-branch watt-hours since boot (used for medium-term float proof).
     cumulative_bus_wh: f64,
     /// Slow rolling baseline of INA219 electrical bus load (watts) to spot step load changes.
@@ -588,7 +605,6 @@ impl PowerTracker {
             latest_charging_plateau: None,
             last_settled_baseline: None,
             post_gap_baseline: None,
-            float_dwell: None,
             prior_charge_plateau: None,
             attach_suspected_baseline: None,
             cumulative_bus_wh: 0.0,
@@ -863,10 +879,89 @@ impl PowerTracker {
             || self.last_current_loss_ms.is_some_and(|ts| ts >= since_ms)
     }
 
+    /// Shared OCV-first predicate for full charger attachment jumps (+0.25 V).
+    ///
+    /// Because load current is non-negative (`I >= 0`), `cur_v` is always a strict lower bound on
+    /// true OCV (`true_ocv = cur_v + I * R_int >= cur_v`). Therefore, even across a measured load
+    /// decrease when current telemetry is unavailable/overflowed, `cur_v - base_ocv >= +0.15 V`
+    /// mathematically proves external power rather than an IR load rebound.
+    #[allow(clippy::too_many_arguments)]
+    fn matches_full_attach_jump(
+        cur_v: f64,
+        cur_ocv: f64,
+        has_cur: bool,
+        bv: f64,
+        bocv: f64,
+        base_has_cur: bool,
+        spans_load_decrease: bool,
+        already_suspected: bool,
+    ) -> bool {
+        if has_cur && base_has_cur {
+            (cur_v - bv >= CHARGER_JUMP_V - V_EPS
+                || (cur_ocv - bocv >= CHARGER_JUMP_V - V_EPS
+                    && cur_v - bv >= CORROBORATE_OCV_V - V_EPS))
+                && cur_ocv - bocv >= CORROBORATE_OCV_V - V_EPS
+        } else if !has_cur && already_suspected {
+            cur_v - bv >= CORROBORATE_OCV_V - V_EPS
+        } else if spans_load_decrease {
+            base_has_cur
+                && cur_v - bv >= CHARGER_JUMP_V - V_EPS
+                && cur_v - bocv >= CORROBORATE_OCV_V - V_EPS
+        } else {
+            cur_v - bv >= CHARGER_JUMP_V - V_EPS
+        }
+    }
+
+    /// Shared OCV-first predicate for return toward a recently departed charging plateau.
+    /// When synchronized current exists for both plateaus, compares in OCV space (equivalently
+    /// comparing terminal voltage against the load-adjusted departed plateau) so camera load
+    /// before, during, or after replug never defeats the replug veto.
+    #[allow(clippy::too_many_arguments)]
+    fn matches_plateau_return(
+        &self,
+        cur_v: f64,
+        cur_ocv: f64,
+        has_cur: bool,
+        bv: f64,
+        bocv: f64,
+        base_has_cur: bool,
+        spans_load_decrease: bool,
+        already_from_plateau: bool,
+        now_ms: u64,
+    ) -> bool {
+        let Some(plat) = self.prior_charge_plateau else {
+            return false;
+        };
+        if now_ms.saturating_sub(plat.mono_ms) > PRIOR_PLATEAU_WINDOW_MS {
+            return false;
+        }
+        if !has_cur && already_from_plateau {
+            return cur_v - bv >= REPLUG_RETURN_RISE_V - V_EPS;
+        }
+        let reached_plateau = if has_cur && plat.has_bus_current {
+            cur_ocv >= plat.ocv_v - REPLUG_PLATEAU_TOL_V - V_EPS
+        } else {
+            cur_v >= plat.ema_v - REPLUG_PLATEAU_TOL_V - V_EPS
+                && (!has_cur || cur_ocv >= plat.ocv_v - REPLUG_PLATEAU_TOL_V - V_EPS)
+        };
+        if !reached_plateau {
+            return false;
+        }
+        if has_cur && base_has_cur {
+            cur_ocv - bocv >= REPLUG_RETURN_RISE_OCV_V - V_EPS
+        } else if spans_load_decrease {
+            base_has_cur
+                && cur_v - bv >= REPLUG_RETURN_RISE_V - V_EPS
+                && cur_v - bocv >= REPLUG_RETURN_RISE_OCV_V - V_EPS
+        } else {
+            cur_v - bv >= REPLUG_RETURN_RISE_V - V_EPS
+        }
+    }
+
     /// Conservative real-time veto for credible upward attachment jumps (including return toward
     /// a recently left charging plateau, even before the 4 s baseline age / 3 s hold completes or
     /// when INA219 current is missing/overflowed at attachment onset).
-    fn find_credible_attach_baseline(&self, now_ms: u64) -> Option<(f64, f64, u64)> {
+    fn find_credible_attach_baseline(&self, now_ms: u64) -> Option<SuspectedAttach> {
         if self.snapshot.samples == 0
             || self.snapshot.state.is_on_charger()
             || self.has_gpio_disconnected()
@@ -877,51 +972,80 @@ impl PowerTracker {
         let cur_ocv = cur_v + self.current_for_ocv() * PACK_R_INT_OHM;
         let has_cur = self.has_fresh_bus_current();
 
-        let active_plateau = self
-            .prior_charge_plateau
-            .filter(|&(_, _, t_det)| now_ms.saturating_sub(t_det) <= PRIOR_PLATEAU_WINDOW_MS);
-
         // Keep an already-detected suspected attachment alive across intermittent INA219 loss or
-        // camera load steps while voltage remains materially elevated or near a prior plateau.
-        // During brief current loss (`!has_cur`), require raw voltage to drop below +0.15 V before
-        // clearing a previously corroborated attachment veto.
-        if let Some((bv, bocv, p2_ms)) = self.attach_suspected_baseline {
-            let full_jump = if has_cur {
-                (cur_v >= bv + CHARGER_JUMP_V - V_EPS
-                    || (cur_ocv >= bocv + CHARGER_JUMP_V - V_EPS
-                        && cur_v >= bv + CORROBORATE_OCV_V - V_EPS))
-                    && cur_ocv >= bocv + CORROBORATE_OCV_V - V_EPS
-            } else {
-                cur_v >= bv + CORROBORATE_OCV_V - V_EPS
-            };
-            let plateau_return = active_plateau.is_some_and(|(plat_v, plat_ocv, _)| {
-                cur_v >= plat_v - REPLUG_PLATEAU_TOL_V - V_EPS
-                    && (!has_cur || cur_ocv >= plat_ocv - REPLUG_PLATEAU_TOL_V - V_EPS)
-                    && cur_v >= bv + REPLUG_RETURN_RISE_V - V_EPS
-                    && (!has_cur || cur_ocv >= bocv + REPLUG_RETURN_RISE_OCV_V - V_EPS)
-            });
+        // camera load steps while voltage/OCV still satisfies the jump or departed plateau.
+        if let Some(s) = self.attach_suspected_baseline {
+            let spans_ld = self
+                .last_load_decrease_ms
+                .is_some_and(|ts| ts >= s.p2_mono_ms);
+            let full_jump = Self::matches_full_attach_jump(
+                cur_v,
+                cur_ocv,
+                has_cur,
+                s.base_v,
+                s.base_ocv,
+                s.base_has_cur,
+                spans_ld,
+                true,
+            );
+            let plateau_return = self.matches_plateau_return(
+                cur_v,
+                cur_ocv,
+                has_cur,
+                s.base_v,
+                s.base_ocv,
+                s.base_has_cur,
+                spans_ld,
+                s.from_plateau,
+                now_ms,
+            );
             if full_jump || plateau_return {
-                return Some((bv, bocv, p2_ms));
+                return Some(SuspectedAttach {
+                    from_plateau: s.from_plateau || plateau_return,
+                    ..s
+                });
             }
         }
 
         // Check retained pre-outage baseline across multiple post-recovery frames so a charger
-        // jump ramping over two or more frames after a >30 s outage still vetoes immediately.
-        if let Some((bv, bocv, base_has_cur, p2_ms, _rec_ms)) = self.post_gap_baseline {
+        // jump ramping over two or more frames (or chained outages) still vetoes immediately.
+        if let Some((base, _rec_ms)) = self.post_gap_baseline {
             let eff_has_cur = has_cur || self.idle_current_a.is_some();
-            let both_cur = eff_has_cur && base_has_cur;
-            let full_jump = cur_v - bv >= CHARGER_JUMP_V - V_EPS
-                && (!both_cur || cur_ocv - bocv >= CORROBORATE_OCV_V - V_EPS);
-            let plateau_return = active_plateau.is_some_and(|(plat_v, plat_ocv, _)| {
-                cur_v >= plat_v - REPLUG_PLATEAU_TOL_V - V_EPS
-                    && (!eff_has_cur || cur_ocv >= plat_ocv - REPLUG_PLATEAU_TOL_V - V_EPS)
-                    && cur_v - bv >= REPLUG_RETURN_RISE_V - V_EPS
-                    && (!both_cur || cur_ocv - bocv >= REPLUG_RETURN_RISE_OCV_V - V_EPS)
-            });
+            let spans_ld = self
+                .last_load_decrease_ms
+                .is_some_and(|ts| ts >= base.p2_mono_ms);
+            let full_jump = Self::matches_full_attach_jump(
+                cur_v,
+                cur_ocv,
+                eff_has_cur,
+                base.ema_v,
+                base.ocv_v,
+                base.has_bus_current,
+                spans_ld,
+                false,
+            );
+            let plateau_return = self.matches_plateau_return(
+                cur_v,
+                cur_ocv,
+                eff_has_cur,
+                base.ema_v,
+                base.ocv_v,
+                base.has_bus_current,
+                spans_ld,
+                false,
+                now_ms,
+            );
             if full_jump || plateau_return {
-                return Some((bv, bocv, p2_ms));
+                return Some(SuspectedAttach {
+                    base_v: base.ema_v,
+                    base_ocv: base.ocv_v,
+                    base_has_cur: base.has_bus_current,
+                    p2_mono_ms: base.p2_mono_ms,
+                    from_plateau: plateau_return,
+                });
             }
         }
+
         let hist_len = self.idle_history.len();
         if hist_len < SUSTAINED_BASELINE_SAMPLES {
             return None;
@@ -938,38 +1062,37 @@ impl PowerTracker {
                 continue;
             }
             let win = [p0, p1, p2];
-            // Only real measured load DECREASES (`last_load_decrease_ms`) can mimic an upward
-            // charger jump via IR rebound; load increases and INA219 dropouts MUST NOT defeat
-            // conservative upward attachment baselines.
-            let spans_load_decrease = self
+            let spans_ld = self
                 .last_load_decrease_ms
                 .is_some_and(|ts| ts >= p0.mono_ms);
-            let ocv_ok = has_cur
-                && win.iter().all(|p| {
-                    p.has_bus_current
-                        && cur_v - p.ema_v >= CHARGER_JUMP_V - V_EPS
-                        && cur_ocv - p.ocv_v >= CORROBORATE_OCV_V - V_EPS
-                });
-            let raw_ok = !spans_load_decrease
-                && win.iter().all(|p| {
-                    !p.in_load_decrease_transient
-                        && cur_v - p.ema_v >= CHARGER_JUMP_V - V_EPS
-                        && (!(has_cur && p.has_bus_current)
-                            || cur_ocv - p.ocv_v >= CORROBORATE_OCV_V - V_EPS)
-                });
-            let return_ok = active_plateau.is_some_and(|(plat_v, plat_ocv, _)| {
-                cur_v >= plat_v - REPLUG_PLATEAU_TOL_V - V_EPS
-                    && (!has_cur || cur_ocv >= plat_ocv - REPLUG_PLATEAU_TOL_V - V_EPS)
-                    && (!spans_load_decrease || has_cur)
-                    && win.iter().all(|p| {
-                        (!spans_load_decrease || p.has_bus_current)
-                            && (!p.in_load_decrease_transient || (has_cur && p.has_bus_current))
-                            && cur_v - p.ema_v >= REPLUG_RETURN_RISE_V - V_EPS
-                            && (!(has_cur && p.has_bus_current)
-                                || cur_ocv - p.ocv_v >= REPLUG_RETURN_RISE_OCV_V - V_EPS)
-                    })
+            let full_ok = win.iter().all(|p| {
+                let p_ld = spans_ld || p.in_load_decrease_transient;
+                Self::matches_full_attach_jump(
+                    cur_v,
+                    cur_ocv,
+                    has_cur,
+                    p.ema_v,
+                    p.ocv_v,
+                    p.has_bus_current,
+                    p_ld,
+                    false,
+                )
             });
-            if ocv_ok || raw_ok || return_ok {
+            let return_ok = win.iter().all(|p| {
+                let p_ld = spans_ld || p.in_load_decrease_transient;
+                self.matches_plateau_return(
+                    cur_v,
+                    cur_ocv,
+                    has_cur,
+                    p.ema_v,
+                    p.ocv_v,
+                    p.has_bus_current,
+                    p_ld,
+                    false,
+                    now_ms,
+                )
+            });
+            if full_ok || return_ok {
                 let bv = win
                     .iter()
                     .map(|p| p.ema_v)
@@ -978,7 +1101,14 @@ impl PowerTracker {
                     .iter()
                     .map(|p| p.ocv_v)
                     .fold(f64::NEG_INFINITY, f64::max);
-                return Some((bv, bocv, p2.mono_ms));
+                let all_cur = win.iter().all(|p| p.has_bus_current);
+                return Some(SuspectedAttach {
+                    base_v: bv,
+                    base_ocv: bocv,
+                    base_has_cur: all_cur,
+                    p2_mono_ms: p2.mono_ms,
+                    from_plateau: return_ok,
+                });
             }
         }
         None
@@ -1006,24 +1136,17 @@ impl PowerTracker {
         {
             return false;
         }
-        // Use the lower of `sustained_peak` and `latest_float_plateau` so a settled CV-to-float
-        // taper (e.g. 12.42 -> 12.15 V) prevents a later pure-IR camera sag from borrowing old CV
-        // decline, while a brief upward spike can NEVER raise the reference above `sustained_peak`.
-        let Some((peak_v, peak_ocv, peak_ms)) =
-            (match (self.sustained_peak, self.latest_float_plateau) {
-                (Some((sp_v, sp_ocv, sp_ms)), Some((fp_v, fp_ocv, fp_ms))) => {
-                    if fp_v <= sp_v + V_EPS && fp_ocv <= sp_ocv + V_EPS {
-                        Some((fp_v, fp_ocv, fp_ms))
-                    } else {
-                        Some((sp_v, sp_ocv, sp_ms))
-                    }
-                }
-                (Some(sp), None) => Some(sp),
-                (None, Some(fp)) => Some(fp),
-                (None, None) => None,
-            })
-        else {
+        // Require a 3-sample `sustained_peak`, then take the lower of `sustained_peak` and
+        // `latest_float_plateau` so a settled CV-to-float taper prevents a later pure-IR camera
+        // sag from borrowing old CV decline while a brief spike can NEVER raise the reference.
+        let Some((sp_v, sp_ocv, sp_ms)) = self.sustained_peak else {
             return false;
+        };
+        let (peak_v, peak_ocv, peak_ms) = match self.latest_float_plateau {
+            Some((fp_v, fp_ocv, fp_ms)) if fp_v <= sp_v + V_EPS && fp_ocv <= sp_ocv + V_EPS => {
+                (fp_v, fp_ocv, fp_ms)
+            }
+            _ => (sp_v, sp_ocv, sp_ms),
         };
         let has_cur = self.has_fresh_bus_current();
         // Never allow cached/stale ema_current_a fallback to impersonate OCV corroboration when
@@ -1217,12 +1340,7 @@ impl PowerTracker {
                     // state only after affirmative voltage/OCV drop below float and cycle peak.
                     // Remember the departed charging plateau and retain settled post-drop points
                     // in `idle_history` so rapid replug or return-to-plateau re-latches cleanly.
-                    let departed_plateau = self
-                        .latest_charging_plateau
-                        .or(self.latest_float_plateau)
-                        .or(self.sustained_peak)
-                        .map(|(pv, pocv, _)| (pv, pocv, mono_ms))
-                        .unwrap_or((self.cycle_peak_v, self.cycle_peak_ocv_v, mono_ms));
+                    let departed_plateau = self.departed_charging_plateau(mono_ms);
                     self.snapshot.state = PowerState::Unknown;
                     self.full_since_ms = None;
                     self.pending_transition = None;
@@ -1558,12 +1676,25 @@ impl PowerTracker {
             self.pending_transition = None;
             self.synced_current_streak = 0;
             self.idle_current_a = None;
-            self.float_dwell = None;
             if !self.snapshot.state.is_on_charger() && !self.has_gpio_disconnected() {
-                if let Some((bv, bocv, hc, p2_ms)) = self.last_settled_baseline.take() {
-                    self.post_gap_baseline = Some((bv, bocv, hc, p2_ms, mono_ms));
-                } else if let Some((bv, bocv, hc, p2_ms, _)) = self.post_gap_baseline {
-                    self.post_gap_baseline = Some((bv, bocv, hc, p2_ms, mono_ms));
+                // Keep an unresolved `post_gap_baseline` across chained outages so an intermediate
+                // elevated recovery plateau (e.g. 11.40 -> gap -> 11.60 -> gap -> 11.78) can never
+                // overwrite the original lower baseline. Only lower it if a genuinely lower
+                // settled baseline was observed before this gap.
+                if let Some((prev_base, _)) = self.post_gap_baseline {
+                    let chosen = match self.last_settled_baseline.take() {
+                        Some(new_base)
+                            if new_base.ema_v < prev_base.ema_v - V_EPS
+                                && (!(new_base.has_bus_current && prev_base.has_bus_current)
+                                    || new_base.ocv_v < prev_base.ocv_v - V_EPS) =>
+                        {
+                            new_base
+                        }
+                        _ => prev_base,
+                    };
+                    self.post_gap_baseline = Some((chosen, mono_ms));
+                } else if let Some(base) = self.last_settled_baseline.take() {
+                    self.post_gap_baseline = Some((base, mono_ms));
                 }
             }
         }
@@ -1601,7 +1732,6 @@ impl PowerTracker {
             self.idle_since_ms = None;
             self.full_since_ms = None;
             self.pending_transition = None;
-            self.float_dwell = None;
         } else {
             let idle_start = *self.idle_since_ms.get_or_insert(mono_ms);
             let idle_for_ms = mono_ms.saturating_sub(idle_start);
@@ -1682,41 +1812,35 @@ impl PowerTracker {
                 self.idle_ocv_v = self.idle_ema_v + self.current_for_ocv() * PACK_R_INT_OHM;
                 self.cycle_peak_ocv_v = self.cycle_peak_ocv_v.max(self.idle_ocv_v);
 
-                // Track continuous dwell inside the 3S float/CV band (>= 12.12 V for >= 1 s) so a
-                // short float dwell (e.g. 1.5 s at 12.15 V) followed by a camera step with frame-1
-                // overflow still captures the settled float plateau, while a <1 s upward spike can
-                // never replace or exceed `sustained_peak`.
+                // Conservatively track downward float transitions (>= 12.12 V) as soon as EMA
+                // settles within 0.02 V of raw `v_volts` with valid current — independent of the
+                // general load-transient blanking window and immune to isolated mid-dwell overflow
+                // frames — while strictly capping against `sustained_peak` (or `cycle_peak` before
+                // `sustained_peak` populates) so a brief upward spike can NEVER raise the reference.
                 let in_load_now = mono_ms < self.load_transient_until_ms;
+                let has_cur_now = self.has_fresh_bus_current();
                 if self.snapshot.state.is_on_charger()
                     && self.pending_transition.is_none()
                     && v_volts >= FLOAT_CHARGE_MIN_V - V_EPS
-                    && !in_load_now
-                    && (!self.ever_saw_bus_current || self.has_fresh_bus_current())
+                    && self.idle_ema_v >= FLOAT_CHARGE_MIN_V - V_EPS
+                    && (self.idle_ema_v - v_volts).abs() <= 0.02
+                    && (!self.ever_saw_bus_current || has_cur_now)
                 {
-                    match self.float_dwell {
-                        Some((av, since, count)) if (v_volts - av).abs() <= 0.02 => {
-                            let next_count = count.saturating_add(1);
-                            self.float_dwell = Some((av.min(v_volts), since, next_count));
-                            if mono_ms.saturating_sub(since) >= FLOAT_DWELL_MIN_MS
-                                && next_count >= MIN_CONFIRM_SAMPLES
-                                && self.idle_ema_v >= FLOAT_CHARGE_MIN_V - V_EPS
-                                && (self.idle_ema_v - v_volts).abs() <= 0.02
-                            {
-                                let plat = (self.idle_ema_v, self.idle_ocv_v, mono_ms);
-                                if self.sustained_peak.is_some_and(|(sp_v, sp_ocv, _)| {
-                                    plat.0 <= sp_v + V_EPS && plat.1 <= sp_ocv + V_EPS
-                                }) {
-                                    self.latest_float_plateau = Some(plat);
-                                    self.latest_charging_plateau = Some(plat);
-                                }
-                            }
-                        }
-                        _ => {
-                            self.float_dwell = Some((v_volts, mono_ms, 1));
-                        }
+                    let (cap_v, cap_ocv) = self
+                        .latest_float_plateau
+                        .map(|(fv, fo, _)| (fv, fo))
+                        .or_else(|| self.sustained_peak.map(|(sv, so, _)| (sv, so)))
+                        .unwrap_or((self.cycle_peak_v, self.cycle_peak_ocv_v));
+                    if self.idle_ema_v <= cap_v + V_EPS && self.idle_ocv_v <= cap_ocv + V_EPS {
+                        self.latest_float_plateau =
+                            Some((self.idle_ema_v, self.idle_ocv_v, mono_ms));
+                        self.latest_charging_plateau = Some(ChargePlateau {
+                            ema_v: self.idle_ema_v,
+                            ocv_v: self.idle_ocv_v,
+                            has_bus_current: has_cur_now,
+                            mono_ms,
+                        });
                     }
-                } else {
-                    self.float_dwell = None;
                 }
 
                 let should_record = self
@@ -1727,7 +1851,7 @@ impl PowerTracker {
                         mono_ms,
                         ema_v: self.idle_ema_v,
                         ocv_v: self.idle_ocv_v,
-                        has_bus_current: self.has_fresh_bus_current(),
+                        has_bus_current: has_cur_now,
                         in_load_transient: in_load_now,
                         in_load_decrease_transient: mono_ms < self.load_decrease_transient_until_ms,
                     });
@@ -1739,7 +1863,7 @@ impl PowerTracker {
                     {
                         self.idle_history.pop_front();
                     }
-                    // Update paired 3-sample sustained peak AND latest settled charging plateau.
+                    // Update paired 3-sample sustained peak, settled baseline, and charging plateau.
                     let hlen = self.idle_history.len();
                     if hlen >= SUSTAINED_BASELINE_SAMPLES {
                         let w = [
@@ -1764,28 +1888,37 @@ impl PowerTracker {
                             let steady =
                                 (max_v - min_pt.ema_v) <= 0.02 && (max_ocv - min_ocv) <= 0.02;
                             let all_cur = w.iter().all(|p| p.has_bus_current);
-                            if no_transient {
-                                if self
+                            if no_transient
+                                && self
                                     .sustained_peak
                                     .is_none_or(|(pv, _, _)| min_pt.ema_v > pv)
-                                {
-                                    self.sustained_peak =
-                                        Some((min_pt.ema_v, paired_ocv, w[2].mono_ms));
-                                }
-                                if steady {
-                                    self.last_settled_baseline =
-                                        Some((min_pt.ema_v, paired_ocv, all_cur, w[2].mono_ms));
-                                    if let Some((bv, _, _, _, rec_ms)) = self.post_gap_baseline {
-                                        let post_gap_window = w[0].mono_ms >= rec_ms;
-                                        let settled_near_baseline = post_gap_window
-                                            && min_pt.ema_v < bv + REPLUG_RETURN_RISE_V - V_EPS;
-                                        let expired =
-                                            mono_ms.saturating_sub(rec_ms) > SHORT_JUMP_MAX_AGE_MS;
-                                        if (settled_near_baseline || expired)
-                                            && self.attach_suspected_baseline.is_none()
-                                        {
-                                            self.post_gap_baseline = None;
-                                        }
+                            {
+                                self.sustained_peak =
+                                    Some((min_pt.ema_v, paired_ocv, w[2].mono_ms));
+                            }
+                            // Retain a steady baseline corroborated by either no load transient OR
+                            // synchronized voltage+current so a loaded unplug followed by a >30 s
+                            // telemetry outage still preserves a trustworthy recovery baseline.
+                            if steady && (no_transient || all_cur) {
+                                self.last_settled_baseline = Some(SettledBaseline {
+                                    ema_v: min_pt.ema_v,
+                                    ocv_v: paired_ocv,
+                                    has_bus_current: all_cur,
+                                    p2_mono_ms: w[2].mono_ms,
+                                });
+                                if let Some((base, rec_ms)) = self.post_gap_baseline {
+                                    let post_gap_window = w[0].mono_ms >= rec_ms;
+                                    let settled_near_baseline = post_gap_window
+                                        && min_pt.ema_v < base.ema_v + REPLUG_RETURN_RISE_V - V_EPS
+                                        && (!(all_cur && base.has_bus_current)
+                                            || paired_ocv
+                                                < base.ocv_v + REPLUG_RETURN_RISE_OCV_V - V_EPS);
+                                    let expired =
+                                        mono_ms.saturating_sub(rec_ms) > SHORT_JUMP_MAX_AGE_MS;
+                                    if (settled_near_baseline || expired)
+                                        && self.attach_suspected_baseline.is_none()
+                                    {
+                                        self.post_gap_baseline = None;
                                     }
                                 }
                             }
@@ -1798,17 +1931,26 @@ impl PowerTracker {
                                 && self.pending_transition.is_none()
                             {
                                 if no_transient && min_pt.ema_v >= FLOAT_CHARGE_MIN_V - V_EPS {
-                                    let plat = (min_pt.ema_v, paired_ocv, w[2].mono_ms);
-                                    self.latest_float_plateau = Some(plat);
-                                    self.latest_charging_plateau = Some(plat);
+                                    self.latest_float_plateau =
+                                        Some((min_pt.ema_v, paired_ocv, w[2].mono_ms));
+                                    self.latest_charging_plateau = Some(ChargePlateau {
+                                        ema_v: min_pt.ema_v,
+                                        ocv_v: paired_ocv,
+                                        has_bus_current: all_cur,
+                                        mono_ms: w[2].mono_ms,
+                                    });
                                 } else if self.latest_charging_plateau.is_none()
                                     || self.sustained_peak.is_none_or(|(pk_v, pk_ocv, _)| {
                                         (no_transient && min_pt.ema_v >= pk_v - 0.06 - V_EPS)
                                             || (all_cur && paired_ocv >= pk_ocv - 0.06 - V_EPS)
                                     })
                                 {
-                                    self.latest_charging_plateau =
-                                        Some((min_pt.ema_v, paired_ocv, w[2].mono_ms));
+                                    self.latest_charging_plateau = Some(ChargePlateau {
+                                        ema_v: min_pt.ema_v,
+                                        ocv_v: paired_ocv,
+                                        has_bus_current: all_cur,
+                                        mono_ms: w[2].mono_ms,
+                                    });
                                 }
                             }
                         }
@@ -2130,17 +2272,21 @@ impl PowerTracker {
                     }
                 }
 
-                // Sustained low baseline for raw charger attach (+0.25 V raw, +0.15 V OCV when
-                // bus current is measured, disallowing raw fallback across a measured load decrease).
-                if (!spans_load_decrease || has_fresh_current)
-                    && win.iter().all(|p| {
-                        !p.in_load_decrease_transient
-                            && (!spans_load_decrease || p.has_bus_current)
-                            && ema - p.ema_v >= CHARGER_JUMP_V - V_EPS
-                            && (!(has_fresh_current && p.has_bus_current)
-                                || idle_ocv - p.ocv_v >= CORROBORATE_OCV_V - V_EPS)
-                    })
-                {
+                // Sustained low baseline for raw/lower-bound-OCV charger attach (+0.25 V raw;
+                // across a load decrease without fresh current, requires cur_v - p.ocv_v >= 0.15 V).
+                if win.iter().all(|p| {
+                    let p_ld = spans_load_decrease || p.in_load_decrease_transient;
+                    Self::matches_full_attach_jump(
+                        ema,
+                        idle_ocv,
+                        has_fresh_current,
+                        p.ema_v,
+                        p.ocv_v,
+                        p.has_bus_current,
+                        p_ld,
+                        false,
+                    )
+                }) {
                     let base_v = win
                         .iter()
                         .map(|p| p.ema_v)
@@ -2265,39 +2411,45 @@ impl PowerTracker {
                 let suspected_or_replug_trigger = allow_inferred_attach
                     .then(|| {
                         self.attach_suspected_baseline
-                            .filter(|&(_, _, p2_ms)| {
-                                mono_ms.saturating_sub(p2_ms) >= SHORT_JUMP_MIN_AGE_MS
+                            .filter(|s| {
+                                mono_ms.saturating_sub(s.p2_mono_ms) >= SHORT_JUMP_MIN_AGE_MS
                             })
-                            .and_then(|(bv, bocv, _)| {
-                                let dv = ema - bv;
-                                let docv = idle_ocv - bocv;
-                                let full_jump = (dv >= CHARGER_JUMP_V - V_EPS
-                                    || (has_fresh_current
-                                        && docv >= CHARGER_JUMP_V - V_EPS
-                                        && dv >= CORROBORATE_OCV_V - V_EPS))
-                                    && (!has_fresh_current || docv >= CORROBORATE_OCV_V - V_EPS);
-                                let plateau_return = self.prior_charge_plateau.is_some_and(
-                                    |(plat_v, plat_ocv, t_det)| {
-                                        mono_ms.saturating_sub(t_det) <= PRIOR_PLATEAU_WINDOW_MS
-                                            && ema >= plat_v - REPLUG_PLATEAU_TOL_V - V_EPS
-                                            && (!has_fresh_current
-                                                || idle_ocv
-                                                    >= plat_ocv - REPLUG_PLATEAU_TOL_V - V_EPS)
-                                            && dv >= REPLUG_RETURN_RISE_V - V_EPS
-                                            && (!has_fresh_current
-                                                || docv >= REPLUG_RETURN_RISE_OCV_V - V_EPS)
-                                    },
+                            .and_then(|s| {
+                                let spans_ld = self
+                                    .last_load_decrease_ms
+                                    .is_some_and(|ts| ts >= s.p2_mono_ms);
+                                let dv = ema - s.base_v;
+                                let full_jump = Self::matches_full_attach_jump(
+                                    ema,
+                                    idle_ocv,
+                                    has_fresh_current,
+                                    s.base_v,
+                                    s.base_ocv,
+                                    s.base_has_cur,
+                                    spans_ld,
+                                    false,
+                                );
+                                let plateau_return = self.matches_plateau_return(
+                                    ema,
+                                    idle_ocv,
+                                    has_fresh_current,
+                                    s.base_v,
+                                    s.base_ocv,
+                                    s.base_has_cur,
+                                    spans_ld,
+                                    false,
+                                    mono_ms,
                                 );
                                 if full_jump {
                                     Some((
                                         PendingStateKind::AttachFastOcv,
-                                        bv,
+                                        s.base_v,
                                         format!("+{dv:.2} V jump"),
                                     ))
                                 } else if plateau_return {
                                     Some((
                                         PendingStateKind::AttachFastOcv,
-                                        bv,
+                                        s.base_v,
                                         format!("+{dv:.2} V return to charger plateau"),
                                     ))
                                 } else {
@@ -2583,12 +2735,7 @@ impl PowerTracker {
                         self.pending_transition = None;
                         let summary = self.format_cycle_summary("on charger", prev_v);
                         let was_full = self.snapshot.state == PowerState::Full;
-                        let departed_plateau = self
-                            .latest_charging_plateau
-                            .or(self.latest_float_plateau)
-                            .or(self.sustained_peak)
-                            .map(|(pv, pocv, _)| (pv, pocv, mono_ms))
-                            .unwrap_or((self.cycle_peak_v, self.cycle_peak_ocv_v, mono_ms));
+                        let departed_plateau = self.departed_charging_plateau(mono_ms);
                         self.snapshot.state = PowerState::Discharging;
                         // Voltage dropping never proves the cable is physically unplugged (an
                         // unpowered cord can remain attached), so downgrade an inferred tether to
@@ -2684,6 +2831,26 @@ impl PowerTracker {
         }
     }
 
+    fn departed_charging_plateau(&self, mono_ms: u64) -> ChargePlateau {
+        if let Some(plat) = self.latest_charging_plateau {
+            return ChargePlateau { mono_ms, ..plat };
+        }
+        if let Some((pv, pocv, _)) = self.latest_float_plateau.or(self.sustained_peak) {
+            return ChargePlateau {
+                ema_v: pv,
+                ocv_v: pocv,
+                has_bus_current: self.ever_saw_bus_current && self.has_fresh_bus_current(),
+                mono_ms,
+            };
+        }
+        ChargePlateau {
+            ema_v: self.cycle_peak_v,
+            ocv_v: self.cycle_peak_ocv_v,
+            has_bus_current: self.ever_saw_bus_current && self.has_fresh_bus_current(),
+            mono_ms,
+        }
+    }
+
     fn refresh_last_settled_baseline_from_history(&mut self) {
         let hlen = self.idle_history.len();
         if hlen < SUSTAINED_BASELINE_SAMPLES {
@@ -2694,8 +2861,10 @@ impl PowerTracker {
             self.idle_history[hlen - 2],
             self.idle_history[hlen - 1],
         ];
+        let no_transient = w.iter().all(|p| !p.in_load_transient);
+        let all_cur = w.iter().all(|p| p.has_bus_current);
         if w[2].mono_ms.saturating_sub(w[0].mono_ms) <= SUSTAINED_BASELINE_MAX_SPAN_MS
-            && w.iter().all(|p| !p.in_load_transient)
+            && (no_transient || all_cur)
         {
             let min_pt = w
                 .iter()
@@ -2706,13 +2875,12 @@ impl PowerTracker {
             let min_ocv = w.iter().map(|p| p.ocv_v).fold(f64::INFINITY, f64::min);
             let max_ocv = w.iter().map(|p| p.ocv_v).fold(f64::NEG_INFINITY, f64::max);
             if (max_v - min_pt.ema_v) <= 0.02 && (max_ocv - min_ocv) <= 0.02 {
-                let all_cur = w.iter().all(|p| p.has_bus_current);
-                self.last_settled_baseline = Some((
-                    min_pt.ema_v,
-                    min_ocv.min(min_pt.ocv_v),
-                    all_cur,
-                    w[2].mono_ms,
-                ));
+                self.last_settled_baseline = Some(SettledBaseline {
+                    ema_v: min_pt.ema_v,
+                    ocv_v: min_ocv.min(min_pt.ocv_v),
+                    has_bus_current: all_cur,
+                    p2_mono_ms: w[2].mono_ms,
+                });
             }
         }
     }
@@ -2728,7 +2896,6 @@ impl PowerTracker {
         self.latest_charging_plateau = None;
         self.last_settled_baseline = None;
         self.post_gap_baseline = None;
-        self.float_dwell = None;
         self.medium_history.clear();
         self.medium_history
             .push_back((mono_ms, start_ocv, self.cumulative_bus_wh));
@@ -4894,5 +5061,162 @@ mod tests {
             );
             assert_eq!(gap_ramp.snapshot().state, PowerState::Charging);
         }
+    }
+
+    #[test]
+    fn guards_ocv_lower_bound_float_interruptions_loaded_replug_and_chained_gaps() {
+        let unix0 = 1_799_200_000u64;
+        let feed = |tr: &mut PowerTracker, t_start: u64, t_end: u64, v: f64, a: Option<f64>| {
+            let mut t = t_start;
+            while t < t_end {
+                t += 50;
+                let w = a.map(|cur| v * cur);
+                tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, w);
+            }
+        };
+
+        // B1: Load decrease (11.35@0.70A -> 11.40@0.50A, base OCV=11.525 V) followed by
+        // overflow attachment at 11.78 V (cur_v - base_ocv = +0.255 V >= 0.15 V) must veto
+        // motion continuously and confirm Charging, while a pure IR rebound stays off charger.
+        let mut dec_ovf = PowerTracker::new(None);
+        dec_ovf.observe_with_bus(0, unix0, 11.35, true, Some(0.70), Some(11.35 * 0.70));
+        feed(&mut dec_ovf, 0, 7_000, 11.35, Some(0.70));
+        let _ = dec_ovf.set_tether_state(TetherState::Disconnected, "operator", 7_000, unix0 + 7);
+        feed(&mut dec_ovf, 7_000, 8_000, 11.35, Some(0.70));
+        feed(&mut dec_ovf, 8_000, 10_000, 11.40, Some(0.50));
+        for step in 1..=100u64 {
+            let t = 10_000 + step * 50;
+            dec_ovf.observe_with_bus(t, unix0 + t / 1000, 11.78, true, None, None);
+            if t >= 10_300 {
+                assert!(
+                    dec_ovf.motion_block_reason_at(t).is_some(),
+                    "load decrease + overflow attach must keep motion vetoed at t={t}ms"
+                );
+            }
+        }
+        assert_eq!(dec_ovf.snapshot().state, PowerState::Charging);
+
+        // B2: Float protection across mid-dwell overflow, prior load-transient blanking,
+        // exact 20-frame (950 ms) dwell, AND a 500 ms upward spike after CV-to-float taper.
+        for (ovf_t, prev_step, dwell_ms, spike_after_taper, label) in [
+            (Some(10_750u64), false, 1_500u64, false, "mid_float_loss"),
+            (None, true, 5_000, false, "mid_float_step"),
+            (None, false, 1_000, false, "float_exact_second"),
+            (None, false, 5_000, true, "spike_after_taper"),
+        ] {
+            let mut tr = PowerTracker::new(None);
+            let at = 10_000 + dwell_ms;
+            let end = at + 7_000;
+            let mut t = 0u64;
+            while t < end {
+                let (v, a) = if t < 10_000 {
+                    if prev_step && t < 8_000 {
+                        (12.47, Some(0.25))
+                    } else {
+                        (12.42, Some(0.45))
+                    }
+                } else if t < at {
+                    if spike_after_taper && t >= at - 500 {
+                        (12.28, Some(0.45))
+                    } else {
+                        (12.15, if ovf_t == Some(t) { None } else { Some(0.45) })
+                    }
+                } else {
+                    (12.10, if ovf_t == Some(t) { None } else { Some(0.65) })
+                };
+                tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|c| v * c));
+                t += 50;
+            }
+            assert!(
+                tr.snapshot().state.is_on_charger(),
+                "{label}: must remain on charger"
+            );
+            assert!(
+                tr.operator_disconnect_block_reason_at(end - 50).is_some(),
+                "{label}: operator disconnect must be rejected"
+            );
+        }
+
+        // B3: Camera load before, during, or after replug (11.90@0.45A -> 11.67@0.45A ->
+        // 11.85@0.65A, unchanged OCV 12.0125 V) must continuously block motion and confirm.
+        for (when, label) in [
+            (23_000u64, "before_replug"),
+            (27_000, "during_replug"),
+            (28_500, "after_replug"),
+        ] {
+            let mut tr = PowerTracker::new(None);
+            tr.observe_with_bus(0, unix0, 11.40, true, Some(0.45), Some(11.40 * 0.45));
+            feed(&mut tr, 0, 7_000, 11.40, Some(0.45));
+            feed(&mut tr, 7_000, 17_000, 11.90, Some(0.45));
+            feed(&mut tr, 17_000, 22_000, 11.67, Some(0.45));
+            assert!(tr.operator_disconnect_block_reason_at(22_000).is_none());
+            let _ = tr.set_tether_state(TetherState::Disconnected, "operator", 22_000, unix0 + 22);
+            let mut t = 22_050u64;
+            while t <= 35_000 {
+                let base_v = if t < 27_000 { 11.67 } else { 11.90 };
+                let (v, a) = if t >= when {
+                    (base_v - 0.05, 0.65)
+                } else {
+                    (base_v, 0.45)
+                };
+                tr.observe_with_bus(t, unix0 + t / 1000, v, true, Some(a), Some(v * a));
+                if t >= 27_500 {
+                    assert!(
+                        tr.motion_block_reason_at(t).is_some(),
+                        "{label}: motion unlocked at t={t}ms"
+                    );
+                }
+                t += 50;
+            }
+            assert_eq!(tr.snapshot().state, PowerState::Charging, "{label}");
+        }
+
+        // B4: Chained telemetry outages with an intermediate elevated plateau (11.40 -> gap1 ->
+        // 11.60 for 3 s -> gap2 -> 11.78) must preserve the original 11.40 V recovery baseline.
+        for (g1, g2, label) in [
+            (31_000u64, 2_500u64, "two_gaps"),
+            (133_000, 36_000, "two_long_gaps"),
+        ] {
+            let mut tr = PowerTracker::new(None);
+            tr.observe_with_bus(0, unix0, 11.40, true, Some(0.50), Some(5.70));
+            feed(&mut tr, 0, 5_000, 11.40, Some(0.50));
+            let _ = tr.set_tether_state(TetherState::Disconnected, "operator", 5_000, unix0 + 5);
+            feed(&mut tr, 5_000, 7_000, 11.40, Some(0.50));
+            let t1 = 7_000 + g1;
+            tr.observe_with_bus(t1, unix0 + t1 / 1000, 11.60, true, Some(0.50), Some(5.80));
+            feed(&mut tr, t1, t1 + 3_000, 11.60, Some(0.50));
+            let t2 = t1 + 3_000 + g2;
+            tr.observe_with_bus(t2, unix0 + t2 / 1000, 11.78, true, Some(0.50), Some(5.89));
+            feed(&mut tr, t2, t2 + 1_000, 11.78, Some(0.50));
+            assert!(
+                tr.motion_block_reason_at(t2 + 1_000).is_some(),
+                "{label}: chained outage must keep original 11.40 V baseline and veto motion"
+            );
+            feed(&mut tr, t2 + 1_000, t2 + 4_500, 11.78, Some(0.50));
+            assert_eq!(tr.snapshot().state, PowerState::Charging, "{label}");
+        }
+
+        // B5: Auto-detach coinciding with a load increase (11.90@0.45A -> 11.45@0.65A) followed
+        // by a 36 s outage and recovery at 11.85@0.65A (+0.40 V raw & OCV) must veto immediately.
+        let mut loaded_gap = PowerTracker::new(None);
+        loaded_gap.observe_with_bus(0, unix0, 11.40, true, Some(0.45), Some(11.40 * 0.45));
+        feed(&mut loaded_gap, 0, 7_000, 11.40, Some(0.45));
+        feed(&mut loaded_gap, 7_000, 17_000, 11.90, Some(0.45));
+        feed(&mut loaded_gap, 17_000, 23_000, 11.45, Some(0.65));
+        assert_eq!(loaded_gap.snapshot().state, PowerState::Discharging);
+        let _ =
+            loaded_gap.set_tether_state(TetherState::Disconnected, "operator", 23_000, unix0 + 23);
+        loaded_gap.observe_with_bus(
+            59_000,
+            unix0 + 59,
+            11.85,
+            true,
+            Some(0.65),
+            Some(11.85 * 0.65),
+        );
+        feed(&mut loaded_gap, 59_000, 61_000, 11.85, Some(0.65));
+        assert!(loaded_gap.motion_block_reason_at(61_000).is_some());
+        feed(&mut loaded_gap, 61_000, 64_000, 11.85, Some(0.65));
+        assert_eq!(loaded_gap.snapshot().state, PowerState::Charging);
     }
 }

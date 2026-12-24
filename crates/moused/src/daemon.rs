@@ -6518,5 +6518,97 @@ mod tests {
         );
         assert!(ramp_drv.starts_with("HTTP/1.1 409 Conflict"), "{ramp_drv}");
         assert!(rx_ramp.try_recv().is_err());
+
+        // Case 9 (followup-5 B1/B3/B4/B5 HTTP + zero-UART check): Camera load after replug and
+        // loaded unplug followed by a 36 s outage must keep /drive at 409 with zero UART writes.
+        let (hub_replug_cam, rx_replug_cam) = make_hub();
+        {
+            let mut g = hub_replug_cam.lock().unwrap();
+            for t in (0..22_000u64).step_by(50) {
+                let v = if t < 7_000 {
+                    1140
+                } else if t < 17_000 {
+                    1190
+                } else {
+                    1167
+                };
+                g.observe_event(make_tel_event(t, v, 450, false));
+            }
+            g.started_at = Instant::now() - Duration::from_millis(21_950);
+        }
+        assert!(
+            post_to_hub(&hub_replug_cam, "/tether", r#"{"state":"disconnected"}"#)
+                .starts_with("HTTP/1.1 200 OK")
+        );
+        {
+            let mut g = hub_replug_cam.lock().unwrap();
+            for t in (22_000..28_000u64).step_by(50) {
+                let v = if t < 27_000 { 1167 } else { 1190 };
+                g.observe_event(make_tel_event(t, v, 450, false));
+            }
+            g.started_at = Instant::now() - Duration::from_millis(27_950);
+        }
+        assert!(
+            post_to_hub(
+                &hub_replug_cam,
+                "/drive",
+                r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#
+            )
+            .starts_with("HTTP/1.1 409 Conflict")
+        );
+        {
+            let mut g = hub_replug_cam.lock().unwrap();
+            for t in (28_000..35_000u64).step_by(50) {
+                let (v, a) = if t < 28_500 { (1190, 450) } else { (1185, 650) };
+                g.observe_event(make_tel_event(t, v, a, false));
+            }
+            g.started_at = Instant::now() - Duration::from_millis(34_950);
+        }
+        assert!(
+            post_to_hub(
+                &hub_replug_cam,
+                "/drive",
+                r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#
+            )
+            .starts_with("HTTP/1.1 409 Conflict")
+        );
+        assert!(rx_replug_cam.try_recv().is_err());
+
+        // Loaded unplug followed by 36 s outage and +0.40 V recovery.
+        let (hub_lgap, rx_lgap) = make_hub();
+        {
+            let mut g = hub_lgap.lock().unwrap();
+            for t in (0..23_000u64).step_by(50) {
+                let (v, a) = if t < 7_000 {
+                    (1140, 450)
+                } else if t < 17_000 {
+                    (1190, 450)
+                } else {
+                    (1145, 650)
+                };
+                g.observe_event(make_tel_event(t, v, a, false));
+            }
+            g.started_at = Instant::now() - Duration::from_millis(22_950);
+        }
+        assert!(
+            post_to_hub(&hub_lgap, "/tether", r#"{"state":"disconnected"}"#)
+                .starts_with("HTTP/1.1 200 OK")
+        );
+        {
+            let mut g = hub_lgap.lock().unwrap();
+            for t in (59_000..61_000u64).step_by(50) {
+                g.observe_event(make_tel_event(t, 1185, 650, false));
+            }
+            g.started_at = Instant::now() - Duration::from_millis(60_950);
+        }
+        assert!(
+            post_to_hub(
+                &hub_lgap,
+                "/drive",
+                r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#
+            )
+            .starts_with("HTTP/1.1 409 Conflict")
+        );
+        assert!(rx_lgap.try_recv().is_err());
     }
 }
