@@ -10,19 +10,25 @@ use moused::session::{SESSION_VERSION, SessionEvent, SessionRecord};
 /// hundredths of a degree. Avoid silently truncating a native 501-ray sweep
 /// or comparing angles before and after a lossy packet conversion.
 fn packets(samples: &[Sample]) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    for (i, chunk) in samples.chunks_exact(12).enumerate() {
+    let (groups, trailing) = samples.as_chunks::<12>();
+    assert!(
+        trailing.is_empty(),
+        "the fixture must use complete LD19 packets"
+    );
+    let mut bytes = Vec::with_capacity(groups.len() * 47);
+    for (i, chunk) in groups.iter().enumerate() {
         let mut packet = [0u8; 47];
         packet[..2].copy_from_slice(&[0x54, 0x2c]);
         packet[2..4].copy_from_slice(&3600u16.to_le_bytes());
         let hundredths = |s: Sample| ((s.angle_deg * 100.) as u16).to_le_bytes();
         packet[4..6].copy_from_slice(&hundredths(chunk[0]));
-        for (s, dst) in chunk.iter().zip(packet[6..42].chunks_exact_mut(3)) {
-            dst[..2].copy_from_slice(&s.range_mm.to_le_bytes());
-            dst[2] = s.confidence;
+        let (slots, _) = packet[6..42].as_chunks_mut::<3>();
+        for (s, dst) in chunk.iter().zip(slots) {
+            let [lo, hi] = s.range_mm.to_le_bytes();
+            *dst = [lo, hi, s.confidence];
         }
         packet[42..44].copy_from_slice(&hundredths(chunk[11]));
-        packet[44..46].copy_from_slice(&((i * 100 / 40) as u16).to_le_bytes());
+        packet[44..46].copy_from_slice(&((i * 100 / groups.len()) as u16).to_le_bytes());
         packet[46] = ld19::crc8(&packet[..46]);
         bytes.extend(packet);
     }
