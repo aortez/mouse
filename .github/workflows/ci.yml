@@ -17,7 +17,9 @@ jobs:
       - name: Lint
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --locked --workspace
+        # Replay runs scan matching against the real 300 ms freshness limit.
+        # Optimize only the simulator and keep test-profile debug assertions.
+        run: cargo test --locked --workspace --config 'profile.test.package.mouse-sim.opt-level=2'
       - name: Exercise the motion guard on a simulated UART
         run: |
           cargo build --locked -p mouse-motion
