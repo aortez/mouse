@@ -26,6 +26,7 @@ pub mod perception;
 pub mod processing;
 pub mod recording;
 pub mod sensors;
+pub mod terrain;
 
 pub use channel::{Observation, Payload, Reading, Stamp, Timing};
 pub use processing::Processor;
@@ -398,6 +399,7 @@ impl Run {
             || (stamp.sensor == POSE && !any.is::<Pose>())
             || (stamp.sensor == WHEELS && !any.is::<Wheels>())
             || (stamp.sensor == IMU && !any.is::<Imu>())
+            || (stamp.sensor == sensors::FRONT_DEPTH && !any.is::<sensors::DepthFrame>())
         {
             return Err(Error::TypeMismatch);
         }

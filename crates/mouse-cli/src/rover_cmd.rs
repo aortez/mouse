@@ -370,6 +370,19 @@ pub fn run_perception(args: &[String]) -> Result<(), String> {
                 );
             }
         }
+        if let Some(t) = val.get("terrain") {
+            if let Some(finding) = t["finding"].as_str() {
+                println!(
+                    "Terrain · {finding} · {}/24 floor zones · {} low · {} raised · {} LiDAR sweeps",
+                    t["supported"], t["low"], t["raised"], t["lidar_sweeps"]
+                );
+                if let Some(note) = t["tilt_error"].as_str() {
+                    println!("Tilt unavailable · {note}");
+                }
+            } else if let Some(note) = t["reason"].as_str() {
+                println!("Terrain unavailable · {note}");
+            }
+        }
     }
     Ok(())
 }

@@ -34,6 +34,8 @@ Options:
   --http ADDR:PORT             Enable HTTP status/metrics/snapshot server (implies --daemon)
   --lidar DEV                  LD19 serial device (default: /dev/ttyUSB0)
   --uart DEV                   ESP32 UART device or 'none' (default: /dev/ttyAMA0)
+  --tof auto|BY-ID|none        Fixed Pico 8x8 depth reader (daemon only, default none)
+  --terrain-calibration FILE   Three parked IMU references from mouse gym sensors
   --camera DEV                 V4L2 camera device or 'none' (default: /dev/video0)
   --power-log FILE.jsonl       Append power/charger events to JSONL log (daemon mode)
   --power-state FILE.json      Persist hybrid battery fuel-gauge state across restarts
@@ -93,6 +95,8 @@ fn main() -> ExitCode {
     let mut http: Option<String> = None;
     let mut lidar = String::from("/dev/ttyUSB0");
     let mut uart = String::from("/dev/ttyAMA0");
+    let mut tof = None;
+    let mut calibration = None;
     let mut camera = String::from("/dev/video0");
     let mut power_log: Option<PathBuf> = None;
     let mut power_state: Option<PathBuf> = None;
@@ -137,6 +141,11 @@ fn main() -> ExitCode {
                 }
                 "--lidar" => lidar = val()?.to_owned(),
                 "--uart" => uart = val()?.to_owned(),
+                "--tof" => {
+                    let arg = val()?;
+                    tof = (arg != "none").then(|| arg.to_owned());
+                }
+                "--terrain-calibration" => calibration = Some(val()?.to_owned()),
                 "--camera" => camera = val()?.to_owned(),
                 "--power-log" => power_log = Some(PathBuf::from(val()?)),
                 "--power-state" => power_state = Some(PathBuf::from(val()?)),
@@ -183,6 +192,31 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    if (tof.is_some() && (!daemon_mode || replay.is_some()))
+        || (calibration.is_some() && tof.is_none())
+    {
+        eprintln!("--tof requires a live daemon and --terrain-calibration requires --tof");
+        return ExitCode::from(2);
+    }
+    let terrain_alignment = match calibration {
+        None => None,
+        Some(path) => {
+            let fit = fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    serde_json::from_slice::<mouse_brain::terrain::References>(&bytes)
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|r| r.align().map_err(String::from));
+            match fit {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    eprintln!("invalid terrain calibration {path}: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    };
     log::init(log_level);
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -215,6 +249,8 @@ fn main() -> ExitCode {
             http_addr: http,
             lidar_dev: lidar,
             uart_dev: (uart != "none").then_some(uart),
+            tof_dev: tof,
+            terrain_alignment,
             camera_dev: (camera != "none").then_some(camera),
             power_log,
             power_state,

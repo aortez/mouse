@@ -6,8 +6,8 @@ a conversation can use the same evidence. Mouse keeps its knowledge when
 we replace a model. The Pi keeps operating when the host goes away.
 
 The [observation API](observations.md) implements a shared timeline.
-The daemon publishes LiDAR, IMU and wheel feedback. Offline adapters also
-support depth and media references. [Adding a sensor](adding-a-sensor.md)
+The daemon publishes LiDAR, IMU, wheel feedback and optional front
+depth. Offline adapters also support acoustic features and media references. [Adding a sensor](adding-a-sensor.md)
 shows how to extend it. The rest of this document describes the intended design.
 See [Agent memory](agent-memory.md) for the proposed context an LLM could
 receive and the knowledge it could contribute.
@@ -43,8 +43,8 @@ again. Only appropriate physical evidence can clear an obstacle in the map.
 [`GET /perception`](moused.md#inspect-perception) reads the pose, map revision,
 laser sectors and sensor ages at one cursor. The existing spatial endpoints
 use the same run. Their separate responses can still span several decisions.
-Offline we can already project the low box's depth returns and
-inspect the preceding IMU window. Tracking it after a turn, planning around
+The [parked terrain view](live-terrain.md) combines low box returns,
+wheel feedback, laser support and tilt from the same snapshot. Tracking it after a turn, planning around
 it and remembering it across conversations are separate steps.
 
 ## Where the state lives
@@ -185,7 +185,7 @@ Memory writes, model availability and host latency stay off that path.
 2. **Discuss bounded agent memory before implementation.** Review the
    [two-chat exercise](agent-memory.md#two-chats-and-a-reset) and decide
    which information can persist, who can change it and how to forget it.
-3. **Add evidence as needed.** Introduce depth tracks and terrain through
+3. **Add evidence as needed.** Extend the parked terrain view with depth tracks through
    new view specifications. Replay the box example with a turn, a sensor
    outage and a return visit. Require the right evidence before retiring a
    track. Compare policies on identical checkpoints.

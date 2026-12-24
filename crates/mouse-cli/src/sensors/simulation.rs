@@ -85,3 +85,58 @@ pub(super) fn demo(mut visit: impl FnMut(&Run) -> Result<(), String>) -> Result<
     }
     Ok(run)
 }
+
+/// An ideal synthetic IMU with body-aligned axes. This calibration is
+/// only supplied to the simulated source, never loaded for a recording.
+pub(super) fn alignment() -> Result<mouse_brain::terrain::Alignment, String> {
+    use mouse_brain::terrain::{Alignment, Gravity};
+    Alignment::fit(
+        [[0., 0., 8200.], [0., 700., 8170.], [-500., 0., 8185.]].map(|mean_counts| Gravity {
+            mean_counts,
+            samples: 70,
+            rms_fraction: 0.001,
+        }),
+    )
+    .map_err(String::from)
+}
+
+pub(super) fn parked(
+    scene: mouse_sim::terrain::Scene,
+    mut visit: impl FnMut(&Run) -> Result<(), String>,
+) -> Result<Run, String> {
+    use mouse_brain::{sensors::Wheels, terrain::BURST};
+    use mouse_sim::{runtime::SimRng, terrain::render};
+    let mut run = Run::open(Source::Simulation, Config::default()).map_err(|e| e.to_string())?;
+    let truth = scene.rays();
+    let up = scene.attitude().up_body;
+    let mut rng = SimRng::new(0);
+    // Independent 20 Hz ESP32 and ~15 Hz Pico receipts at one fixed pose.
+    let mut ms = 0;
+    for i in 0..BURST {
+        let at = i as u64 * 66;
+        while ms <= at {
+            let mut accel = up.map(|x| x * 8200.);
+            accel[2] += (ms / 50 % 3) as f64 - 1.;
+            let imu = Imu {
+                gyro_z_raw: 0,
+                gyro_xy_raw: Some([0; 2]),
+                accel_raw: Some(accel),
+                device_ms: Some(ms as u32),
+            };
+            let wheels = Wheels {
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                device_seq: Some(ms / 50),
+                ..Wheels::default()
+            };
+            run.receive_telemetry(ms, imu, wheels)
+                .map_err(|e| e.to_string())?;
+            visit(&run)?;
+            ms += 50;
+        }
+        run.receive_depth(at, Some(render(&truth, &mut rng)))
+            .map_err(|e| e.to_string())?;
+        visit(&run)?;
+    }
+    Ok(run)
+}

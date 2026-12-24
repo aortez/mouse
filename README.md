@@ -14,6 +14,9 @@ how future clients can share evidence across decisions and conversations.
 To [add a sensor or processor](docs/adding-a-sensor.md), start with
 `cargo run --locked -- gym sensors`. It simulates a low box in front of
 Mouse and lets you replay LiDAR, depth and IMU readings on one timeline.
+Try `cargo run --locked -- gym sensors --terrain --scene box` to examine
+the [parked terrain view](docs/live-terrain.md) used by the optional live
+depth reader.
 
 ## Try One More Scan
 

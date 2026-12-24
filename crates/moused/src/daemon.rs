@@ -2,8 +2,12 @@
 //! opt-in Stage 2 supervised motion/gimbal control (`--enable-motion`), live Pi-side
 //! 2D SLAM map / landmark / viewpoint endpoints, and built-in HTTP endpoints (`/health`,
 //! `/status`, `/events`, `/logs`, `/chat`, `/metrics`, `/snapshot.jpg`, `/motion`, `/step`,
-//! `/waypoint`, `/path`, `/drive`, `/stop`, `/gimbal`, `/tether`, `/lidar/sectors`, `/perception`, `/map`,
+//! `/waypoint`, `/path`, `/drive`, `/stop`, `/gimbal`, `/tether`, `/lidar/sectors`, `/perception`, `/terrain`, `/map`,
 //! `/map/reset`, `/viewpoints`, `/landmarks`).
+
+#[cfg(target_os = "linux")]
+mod depth;
+use mouse_brain::terrain::{Alignment, Terrain};
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -63,6 +67,8 @@ pub struct DaemonConfig {
     pub lidar_dev: String,
     pub uart_dev: Option<String>,
     pub camera_dev: Option<String>,
+    pub tof_dev: Option<String>,
+    pub terrain_alignment: Option<Alignment>,
     pub power_log: Option<PathBuf>,
     pub power_state: Option<PathBuf>,
     pub chat_log: Option<PathBuf>,
@@ -83,6 +89,8 @@ impl Default for DaemonConfig {
             lidar_dev: "/dev/ttyUSB0".to_owned(),
             uart_dev: Some("/dev/ttyAMA0".to_owned()),
             camera_dev: Some("/dev/video0".to_owned()),
+            tof_dev: None,
+            terrain_alignment: None,
             power_log: None,
             power_state: None,
             chat_log: None,
@@ -274,6 +282,7 @@ struct HubState {
     devices: DeviceHealthTracker,
     motion: MotionSupervisor,
     world: Navigation,
+    terrain: Option<Terrain>,
     pending_replan: Option<PendingReplan>,
     uart_tx: Option<SyncSender<String>>,
     #[cfg(unix)]
@@ -387,6 +396,7 @@ impl HubState {
             devices,
             motion,
             world,
+            terrain: None,
             pending_replan: None,
             uart_tx,
             #[cfg(unix)]
@@ -2063,6 +2073,23 @@ pub fn run_daemon_with_listeners(
     http_listener: Option<TcpListener>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
+    if config.tof_dev.is_some() && config.replay_bytes.is_some()
+        || config.tof_dev.is_none() && config.terrain_alignment.is_some()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ToF needs a live source and calibration needs a ToF reader",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    depth::validate_config(&config)?;
+    #[cfg(not(target_os = "linux"))]
+    if config.tof_dev.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the Pico depth reader requires Linux",
+        ));
+    }
     let source = if config.replay_bytes.is_some() {
         "replay".to_owned()
     } else {
@@ -2130,7 +2157,16 @@ pub fn run_daemon_with_listeners(
         config.uart_dev.clone(),
         source == "replay",
     );
+    hub_init.terrain = config.tof_dev.as_ref().map(|_| Terrain {
+        alignment: config.terrain_alignment,
+    });
     let hub = Arc::new(Mutex::new(hub_init));
+    #[cfg(target_os = "linux")]
+    let depth_handle = config.tof_dev.map(|device| {
+        let hub = Arc::clone(&hub);
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || depth::run(&device, hub, stop))
+    });
     let camera = Arc::new(CameraStream::new(config.camera_dev.clone()));
 
     // 1. Sensor reader & motion writer thread (continuous even when 0 TCP clients are attached).
@@ -2217,6 +2253,10 @@ pub fn run_daemon_with_listeners(
     }
 
     let _ = sensor_handle.join();
+    #[cfg(target_os = "linux")]
+    if let Some(h) = depth_handle {
+        let _ = h.join();
+    }
     if let Some(h) = status_handle {
         let _ = h.join();
     }
@@ -4134,13 +4174,26 @@ fn handle_http_conn(
                 head_only,
             );
         }
-        "/perception" => {
-            // Release the hub lock before sector computation and serialization.
+        "/perception" | "/terrain" => {
+            // Pin once. No serialization, projection or fitting under the sensor lock.
             let point = hub.lock().ok().and_then(|g| {
                 let current = g.world.point();
-                current.at(g.mono_ms().max(current.decision_ms())).ok()
+                let snapshot = current.at(g.mono_ms().max(current.decision_ms())).ok()?;
+                Some((snapshot, g.terrain, g.motion.is_idle()))
             });
-            match point.and_then(|p| serde_json::to_vec(&p.report()).ok()) {
+            match point.and_then(|(p, terrain, idle)| {
+                let gate = match terrain {
+                    None => Some("depth sensor disabled"),
+                    Some(_) if !idle => Some("waiting for idle motion controller"),
+                    _ => None,
+                };
+                if path == "/terrain" {
+                    let detail = terrain.unwrap_or_default().inspect_parked(&p, gate);
+                    serde_json::to_vec(&detail).ok()
+                } else {
+                    serde_json::to_vec(&p.report_with_terrain(terrain, gate)).ok()
+                }
+            }) {
                 Some(body) => {
                     let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
                 }
@@ -5178,6 +5231,12 @@ mod tests {
             serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(report["schema"], "mouse.perception.v1");
         assert_eq!(report["source"], "replay");
+        assert!(report.get("terrain").is_none());
+        let depth = http_get(http_addr, "/terrain");
+        let depth: Value = serde_json::from_str(depth.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(depth["schema"], "mouse.terrain.v1");
+        assert_eq!(depth["summary"]["reason"], "depth sensor disabled");
+        assert!(depth["observation"].is_null());
         assert!(report["map_revision"].as_u64().unwrap() > 0);
         assert_eq!(report["sectors"].as_array().unwrap().len(), 24);
         assert_eq!(report["wheels"]["el_ticks"], 0);

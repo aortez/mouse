@@ -143,13 +143,14 @@ impl PerturbationModel {
     }
 }
 
+/// Small reproducible random stream for offline sensor and drive simulations.
 #[derive(Clone, Copy, Debug)]
-struct SimRng {
+pub struct SimRng {
     state: u64,
 }
 
 impl SimRng {
-    fn new(seed: u64) -> Self {
+    pub fn new(seed: u64) -> Self {
         let mixed = seed ^ 0x9e37_79b9_7f4a_7c15;
         Self {
             state: if mixed == 0 {
@@ -170,12 +171,12 @@ impl SimRng {
     }
 
     /// Uniform in `[0.0, 1.0)`.
-    fn next_f64(&mut self) -> f64 {
+    pub fn next_f64(&mut self) -> f64 {
         ((self.next_u64() >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
     }
 
     /// Standard normal `N(0, 1)` via Box-Muller transform.
-    fn next_normal(&mut self) -> f64 {
+    pub fn next_normal(&mut self) -> f64 {
         let u1 = self.next_f64().max(1e-12);
         let u2 = self.next_f64();
         (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
