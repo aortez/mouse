@@ -13,6 +13,10 @@ use std::time::Duration;
 #[cfg(unix)]
 use moused::{BoundedFdWriter, DEFAULT_WRITE_TIMEOUT};
 use moused::{
+    acoustic::{
+        AcousticConfig, DEFAULT_ACOUSTIC_CHANNELS, DEFAULT_ACOUSTIC_DISCARD_MS,
+        DEFAULT_ACOUSTIC_RATE_HZ, DEFAULT_ACOUSTIC_WINDOW,
+    },
     daemon::{DEFAULT_STATUS_INTERVAL_SECS, DaemonConfig, run_daemon},
     effectiveness::EffectivenessPolicy,
     log::{self, LogLevel},
@@ -37,6 +41,12 @@ Options:
   --tof auto|BY-ID|none        Fixed Pico 8x8 depth reader (daemon only, default none)
   --terrain-calibration FILE   Three parked IMU references from mouse gym sensors
   --camera DEV                 V4L2 camera device or 'none' (default: /dev/video0)
+  --acoustic-device DEV        Opt-in ALSA capture device (e.g. hw:CARD=Camera,DEV=0) or 'none' (implies --daemon)
+  --acoustic-rate HZ           Acoustic capture sample rate (default: 48000)
+  --acoustic-channels N        Acoustic capture channels: 1 or 2 (default: 2)
+  --acoustic-channel MODE      Analysis channel: auto (default), left, right, mix
+  --acoustic-gain-pct N        Optional fixed ALSA Mic capture gain % (0..=100) via amixer
+  --acoustic-discard-ms N      Startup DC-pop discard window in ms (default: 150)
   --power-log FILE.jsonl       Append power/charger events to JSONL log (daemon mode)
   --power-state FILE.json      Persist hybrid battery fuel-gauge state across restarts
   --critical-shutdown-secs N   Safely power off host after N seconds at critical battery (0=off)
@@ -98,6 +108,12 @@ fn main() -> ExitCode {
     let mut tof = None;
     let mut calibration = None;
     let mut camera = String::from("/dev/video0");
+    let mut acoustic_device: Option<String> = None;
+    let mut acoustic_rate_hz: u32 = DEFAULT_ACOUSTIC_RATE_HZ;
+    let mut acoustic_channels: u16 = DEFAULT_ACOUSTIC_CHANNELS;
+    let mut acoustic_channel = mouse_brain::acoustic::AcousticChannelMode::Auto;
+    let mut acoustic_gain_pct: Option<u8> = None;
+    let mut acoustic_discard_ms: u64 = DEFAULT_ACOUSTIC_DISCARD_MS;
     let mut power_log: Option<PathBuf> = None;
     let mut power_state: Option<PathBuf> = None;
     let mut critical_shutdown_secs: u64 = 0;
@@ -147,6 +163,47 @@ fn main() -> ExitCode {
                 }
                 "--terrain-calibration" => calibration = Some(val()?.to_owned()),
                 "--camera" => camera = val()?.to_owned(),
+                "--acoustic-device" => {
+                    let dev = val()?;
+                    if dev == "none" {
+                        acoustic_device = None;
+                    } else {
+                        acoustic_device = Some(dev.to_owned());
+                    }
+                }
+                "--acoustic-rate" => {
+                    acoustic_rate_hz = val()?
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&r| (8_000..=96_000).contains(&r))
+                        .ok_or("--acoustic-rate requires an integer in 8000..=96000")?;
+                }
+                "--acoustic-channels" => {
+                    acoustic_channels = val()?
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|&c| c == 1 || c == 2)
+                        .ok_or("--acoustic-channels requires 1 or 2")?;
+                }
+                "--acoustic-channel" => {
+                    let raw = val()?;
+                    acoustic_channel = mouse_brain::acoustic::AcousticChannelMode::parse(raw)
+                        .ok_or("--acoustic-channel requires one of: auto, left, right, mix")?;
+                }
+                "--acoustic-gain-pct" => {
+                    acoustic_gain_pct = Some(
+                        val()?
+                            .parse::<u8>()
+                            .ok()
+                            .filter(|&g| g <= 100)
+                            .ok_or("--acoustic-gain-pct requires an integer in 0..=100")?,
+                    );
+                }
+                "--acoustic-discard-ms" => {
+                    acoustic_discard_ms = val()?
+                        .parse::<u64>()
+                        .map_err(|_| "--acoustic-discard-ms requires a non-negative integer")?;
+                }
                 "--power-log" => power_log = Some(PathBuf::from(val()?)),
                 "--power-state" => power_state = Some(PathBuf::from(val()?)),
                 "--critical-shutdown-secs" => {
@@ -183,6 +240,15 @@ fn main() -> ExitCode {
                 }
                 other => return Err(format!("unknown option {other}")),
             }
+        }
+        if acoustic_device.is_some() {
+            if stdio || max_clients.is_some() {
+                return Err(
+                    "--acoustic-device requires persistent --daemon mode (not supported with --stdio or --max-clients)"
+                        .to_owned(),
+                );
+            }
+            daemon_mode = true;
         }
         Ok(())
     })();
@@ -244,6 +310,25 @@ fn main() -> ExitCode {
             },
             None => None,
         };
+        let acoustic = match acoustic_device {
+            Some(dev) => {
+                let acfg = AcousticConfig {
+                    device: dev,
+                    sample_rate_hz: acoustic_rate_hz,
+                    channels: acoustic_channels,
+                    window_samples: DEFAULT_ACOUSTIC_WINDOW,
+                    channel_mode: acoustic_channel,
+                    gain_pct: acoustic_gain_pct,
+                    discard_initial_ms: acoustic_discard_ms,
+                };
+                if let Err(e) = acfg.validate() {
+                    eprintln!("invalid acoustic configuration: {e}");
+                    return ExitCode::from(2);
+                }
+                Some(acfg)
+            }
+            None => None,
+        };
         let cfg = DaemonConfig {
             listen_addr: listen,
             http_addr: http,
@@ -262,6 +347,8 @@ fn main() -> ExitCode {
             tether_gpio_active_low,
             enable_motion,
             effectiveness_policy,
+            acoustic,
+            acoustic_replay_pcm: None,
         };
         if let Err(e) = run_daemon(cfg, stop) {
             eprintln!("moused daemon error: {e}");

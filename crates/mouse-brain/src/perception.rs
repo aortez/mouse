@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Cursor, Error, LIDAR, Mount, Observation, POSE, Payload, Pose, Run, Sample, Scan, Snapshot,
     Stamp, Timing,
-    sensors::{IMU, Imu, WHEELS, Wheels},
+    sensors::{AcousticFeatures, IMU, Imu, WHEELS, Wheels},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -246,6 +246,8 @@ pub struct Report<'a> {
     pub terrain: Option<crate::terrain::Summary>,
     pub imu: Option<&'a Imu>,
     pub wheels: Option<&'a Wheels>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acoustic: Option<&'a AcousticFeatures>,
 }
 
 #[derive(Debug, Serialize)]
@@ -302,6 +304,16 @@ impl Snapshot {
             terrain: terrain.map(|t| t.inspect_parked(self, veto).summary),
             imu: self.fresh::<Imu>(IMU, u64::MAX).ok().map(|r| r.value),
             wheels: self.fresh::<Wheels>(WHEELS, u64::MAX).ok().map(|r| r.value),
+            acoustic: self
+                .channels
+                .latest_events()
+                .filter_map(|event| {
+                    let obs = event.observation.as_ref()?;
+                    let val = obs.value::<AcousticFeatures>().ok()?;
+                    Some((event.cursor.index(), obs.stamp.valid, val))
+                })
+                .max_by_key(|(idx, _, _)| *idx)
+                .and_then(|(_, valid, val)| (valid && !val.clipped).then_some(val)),
         }
     }
 }

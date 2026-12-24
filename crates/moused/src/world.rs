@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const WORLD_HALF_EXTENT_M: f64 = 4.0;
+const WORLD_HISTORY_LEN: usize = 256;
 const MAX_TRAIL_POINTS: usize = 200;
 const MAX_LANDMARKS: usize = 128;
 const VIRTUAL_RING_POINTS: usize = 12;
@@ -246,7 +247,7 @@ impl Navigation {
                 Config {
                     half_extent_m: WORLD_HALF_EXTENT_M,
                     cell_m: DEFAULT_CELL_M,
-                    ..Config::default()
+                    history_len: WORLD_HISTORY_LEN,
                 },
             )
             .expect("built-in rover map dimensions"),
@@ -304,6 +305,26 @@ impl Navigation {
         Ok(())
     }
 
+    pub fn acoustic(
+        &mut self,
+        frame: &crate::acoustic::AcousticFrameEvent,
+    ) -> Result<mouse_brain::Cursor, mouse_brain::Error> {
+        let avail_ms = frame.available_ms.max(self.point().decision_ms());
+        let captured_ms = frame.captured_ms.min(avail_ms);
+        let mut stamp = Stamp::new(
+            &frame.sensor,
+            frame.seq,
+            captured_ms,
+            &frame.physical_frame,
+            &frame.calibration,
+        );
+        stamp.available_ms = avail_ms;
+        stamp.timing = Timing::EstimatedReceipt;
+        stamp.uncertainty_ms = frame.uncertainty_ms;
+        stamp.valid = frame.valid;
+        self.run.publish(stamp, frame.features.clone())
+    }
+
     pub fn lidar(
         &mut self,
         seq: u64,
@@ -343,10 +364,15 @@ impl Navigation {
     }
 
     pub fn reset_map(&mut self, keep_landmarks: bool) {
+        self.reset_map_at(self.point().decision_ms(), keep_landmarks);
+    }
+
+    /// Reset the map epoch at the caller's monotonic time `now_ms` (bounded below by
+    /// the current run clock) so delayed pre-reset observations cannot enter the new epoch.
+    pub fn reset_map_at(&mut self, now_ms: u64, keep_landmarks: bool) {
         let prev_pose = self.pose();
-        self.run
-            .reset_map(self.point().decision_ms())
-            .expect("current run clock");
+        let reset_ms = now_ms.max(self.point().decision_ms());
+        self.run.reset_map(reset_ms).expect("monotonic reset clock");
         self.trail.clear();
         self.trail.push_back(PoseDto::from(Pose::default()));
         if keep_landmarks {

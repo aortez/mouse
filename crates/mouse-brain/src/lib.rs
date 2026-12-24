@@ -20,6 +20,7 @@
 //! # Ok::<(), mouse_brain::Error>(())
 //! ```
 
+pub mod acoustic;
 mod channel;
 mod history;
 pub mod perception;

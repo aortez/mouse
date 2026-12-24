@@ -1,5 +1,6 @@
 //! Core streaming session logic for `moused` (live read-only serial and mock replay).
 
+pub mod acoustic;
 pub mod daemon;
 pub mod devices;
 pub mod effectiveness;
@@ -120,6 +121,24 @@ pub enum StreamEvent {
     Effectiveness {
         mono_ms: u64,
         event: effectiveness::EffectivenessEvent,
+    },
+    Acoustic {
+        mono_ms: u64,
+        sensor: String,
+        seq: u64,
+        captured_ms: u64,
+        valid: bool,
+        features: mouse_brain::sensors::AcousticFeatures,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delta_rms_db: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delta_low_db: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delta_mid_db: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delta_hi_db: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transient: Option<bool>,
     },
 }
 

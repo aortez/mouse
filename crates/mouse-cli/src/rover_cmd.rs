@@ -383,6 +383,19 @@ pub fn run_perception(args: &[String]) -> Result<(), String> {
                 println!("Terrain unavailable · {note}");
             }
         }
+        if let Some(ac) = val.get("acoustic").filter(|v| v.is_object()) {
+            println!(
+                "Acoustic ({}) · {:.1} dBFS · low {:.1} / mid {:.1} / hi {:.1} dB · peak {:.1} Hz (+{:.1} dB) · flux {:.2}",
+                ac["analysis_channel"].as_str().unwrap_or("?"),
+                ac["rms_dbfs"].as_f64().unwrap_or(0.0),
+                ac["low_db"].as_f64().unwrap_or(0.0),
+                ac["mid_db"].as_f64().unwrap_or(0.0),
+                ac["hi_db"].as_f64().unwrap_or(0.0),
+                ac["low_mid_peak_hz"].as_f64().unwrap_or(0.0),
+                ac["low_mid_tonality_db"].as_f64().unwrap_or(0.0),
+                ac["spectral_flux"].as_f64().unwrap_or(0.0),
+            );
+        }
     }
     Ok(())
 }
