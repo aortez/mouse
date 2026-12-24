@@ -6135,6 +6135,8 @@ mod tests {
                 });
                 t += 50;
             }
+            g.started_at = Instant::now() - Duration::from_millis(t_end);
+            g.observe_scan_raw(1, t_end, 0, &crate::motion::tests_helper_clear_scan());
         };
 
         // Case 1 (N2 + B1): Confirmed 12.42 V charging -> /drive 409 must NOT recommend
@@ -6258,6 +6260,8 @@ mod tests {
                 });
                 t += 50;
             }
+            g.started_at = Instant::now() - Duration::from_millis(now);
+            g.observe_scan_raw(1, now, 0, &crate::motion::tests_helper_clear_scan());
         }
         assert_eq!(
             hub_ovf.lock().unwrap().power.snapshot().state,
@@ -6713,5 +6717,104 @@ mod tests {
             .starts_with("HTTP/1.1 409 Conflict")
         );
         assert!(rx_op_load.try_recv().is_err());
+
+        // Case 12 (followup-8 B1/B2 HTTP + zero-UART check): Operator confirmation after an
+        // IR-only load step keeps rapid replug blocked, and an overflow on frame 2 of a loaded
+        // replug preserves the 409 motion veto with zero UART writes.
+        let (hub_sag_post, rx_sag_post) = make_hub();
+        {
+            let mut g = hub_sag_post.lock().unwrap();
+            for i in 0..510u64 {
+                let (v, ma) = if i < 140 {
+                    (1140, 450)
+                } else if i < 340 {
+                    (1190, 450)
+                } else if i < 490 {
+                    (1178, 450)
+                } else {
+                    (1164, 1010)
+                };
+                g.observe_event(make_tel_event(i * 50, v, ma, false));
+            }
+            let last_t = 509 * 50;
+            g.started_at = Instant::now() - Duration::from_millis(last_t);
+            g.observe_scan_raw(1, last_t, 0, &crate::motion::tests_helper_clear_scan());
+        }
+        assert!(
+            post_to_hub(&hub_sag_post, "/tether", r#"{"state":"disconnected"}"#)
+                .starts_with("HTTP/1.1 200 OK")
+        );
+        {
+            let mut g = hub_sag_post.lock().unwrap();
+            for i in 510..660u64 {
+                g.observe_event(make_tel_event(i * 50, 1176, 1010, false));
+            }
+            let last_t = 659 * 50;
+            g.started_at = Instant::now() - Duration::from_millis(last_t);
+            g.observe_scan_raw(1, last_t, 0, &crate::motion::tests_helper_clear_scan());
+        }
+        assert!(
+            post_to_hub(
+                &hub_sag_post,
+                "/drive",
+                r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#
+            )
+            .starts_with("HTTP/1.1 409 Conflict")
+        );
+        assert!(rx_sag_post.try_recv().is_err());
+
+        let (hub_ret_ovf, rx_ret_ovf) = make_hub();
+        {
+            let mut g = hub_ret_ovf.lock().unwrap();
+            for i in 0..480u64 {
+                let v = if i < 140 {
+                    1140
+                } else if i < 340 {
+                    1190
+                } else {
+                    1178
+                };
+                g.observe_event(make_tel_event(i * 50, v, 450, false));
+            }
+            let last_t = 479 * 50;
+            g.started_at = Instant::now() - Duration::from_millis(last_t);
+            g.observe_scan_raw(1, last_t, 0, &crate::motion::tests_helper_clear_scan());
+        }
+        assert!(
+            post_to_hub(&hub_ret_ovf, "/tether", r#"{"state":"disconnected"}"#)
+                .starts_with("HTTP/1.1 200 OK")
+        );
+        {
+            let mut g = hub_ret_ovf.lock().unwrap();
+            for i in 480..540u64 {
+                g.observe_event(make_tel_event(i * 50, 1178, 450, false));
+            }
+            g.observe_event(make_tel_event(540 * 50, 1185, 650, false));
+            g.started_at = Instant::now() - Duration::from_millis(540 * 50);
+            g.observe_scan_raw(1, 540 * 50, 0, &crate::motion::tests_helper_clear_scan());
+        }
+        assert!(
+            post_to_hub(
+                &hub_ret_ovf,
+                "/drive",
+                r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#
+            )
+            .starts_with("HTTP/1.1 409 Conflict")
+        );
+        {
+            let mut g = hub_ret_ovf.lock().unwrap();
+            g.observe_event(make_tel_event(541 * 50, 1185, 650, true));
+            g.started_at = Instant::now() - Duration::from_millis(541 * 50);
+            g.observe_scan_raw(1, 541 * 50, 0, &crate::motion::tests_helper_clear_scan());
+        }
+        assert!(
+            post_to_hub(
+                &hub_ret_ovf,
+                "/drive",
+                r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#
+            )
+            .starts_with("HTTP/1.1 409 Conflict")
+        );
+        assert!(rx_ret_ovf.try_recv().is_err());
     }
 }
