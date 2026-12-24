@@ -2,7 +2,7 @@
 //! opt-in Stage 2 supervised motion/gimbal control (`--enable-motion`), live Pi-side
 //! 2D SLAM map / landmark / viewpoint endpoints, and built-in HTTP endpoints (`/health`,
 //! `/status`, `/events`, `/logs`, `/chat`, `/metrics`, `/snapshot.jpg`, `/motion`, `/step`,
-//! `/waypoint`, `/path`, `/drive`, `/stop`, `/gimbal`, `/tether`, `/lidar/sectors`, `/map`,
+//! `/waypoint`, `/path`, `/drive`, `/stop`, `/gimbal`, `/tether`, `/lidar/sectors`, `/perception`, `/map`,
 //! `/map/reset`, `/viewpoints`, `/landmarks`).
 
 use std::collections::VecDeque;
@@ -37,10 +37,11 @@ use crate::power::{
     PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker, TetherState, append_jsonl_rotating,
     read_tether_gpio,
 };
-use crate::world::{LandmarkUpsert, LiveWorldState};
+use crate::world::{LandmarkUpsert, Navigation};
 use crate::{PROTOCOL_VERSION, RevolutionFramer, StreamEvent, hex_decode, hex_encode};
 #[cfg(unix)]
 use crate::{ReadOnlySerial, ReadWriteSerial, parse_esp32_telemetry};
+use mouse_brain::sensors::{Imu, Wheels};
 
 const CLIENT_QUEUE_CAP: usize = 128;
 const UART_QUEUE_CAP: usize = 64;
@@ -272,7 +273,7 @@ struct HubState {
     host: HostMetricsTracker,
     devices: DeviceHealthTracker,
     motion: MotionSupervisor,
-    world: LiveWorldState,
+    world: Navigation,
     pending_replan: Option<PendingReplan>,
     uart_tx: Option<SyncSender<String>>,
     #[cfg(unix)]
@@ -340,7 +341,14 @@ impl HubState {
             .as_ref()
             .or(power_log.as_ref())
             .map(|p| p.with_file_name("landmarks.json"));
-        let world = LiveWorldState::new(landmarks_path);
+        let world = Navigation::with_source(
+            landmarks_path,
+            if source == "replay" {
+                mouse_brain::Source::Replay
+            } else {
+                mouse_brain::Source::Live
+            },
+        );
         let mut motion = MotionSupervisor::new(enable_motion);
         motion.set_virtual_obstacles(world.low_obstacle_body_points());
         let p = world.pose();
@@ -808,10 +816,25 @@ impl HubState {
     }
 
     fn observe_scan_raw(&mut self, seq: u64, mono_ms: u64, crc_errors: u64, raw: &[u8]) {
-        let actively_driving = !self.motion.is_idle();
-        self.world
-            .observe_lidar_with_activity(mono_ms, raw, actively_driving);
+        let perception = match self.world.lidar(seq, mono_ms, raw, !self.motion.is_idle()) {
+            Ok(()) => {
+                let point = self.world.point();
+                Some(crate::ScanEstimate {
+                    started_unix_s: self.started_unix_s,
+                    cursor: point.cursor().index(),
+                    map_epoch: point.map_epoch(),
+                    map_revision: point.map_revision(),
+                    pose: point.pose(),
+                    integrated: point.last_event().is_some_and(|e| e.integrated.is_some()),
+                })
+            }
+            Err(e) => {
+                log::warn("perception", &format!("scan {seq} rejected: {e}"));
+                None
+            }
+        };
         self.sync_world_to_motion();
+        // Reflex still evaluates the original bytes on every delivery.
         let out = self.motion.observe_lidar(mono_ms, raw);
         self.apply_motion_outputs(mono_ms, out);
         self.scans_total += 1;
@@ -828,6 +851,7 @@ impl HubState {
             mono_ms,
             crc_errors,
             raw_hex: hex_encode(raw),
+            perception,
         };
         self.broadcast_event(&ev);
     }
@@ -851,28 +875,16 @@ impl HubState {
         let mut motion_out: Option<(u64, SupervisorOutputs)> = None;
         match &event {
             StreamEvent::Scan {
+                seq,
                 mono_ms,
                 crc_errors,
                 raw_hex,
                 ..
             } => {
                 if let Some(raw) = hex_decode(raw_hex) {
-                    let actively_driving = !self.motion.is_idle();
-                    self.world
-                        .observe_lidar_with_activity(*mono_ms, &raw, actively_driving);
-                    self.sync_world_to_motion();
-                    let out = self.motion.observe_lidar(*mono_ms, &raw);
-                    motion_out = Some((*mono_ms, out));
+                    self.observe_scan_raw(*seq, *mono_ms, *crc_errors, &raw);
                 }
-                self.scans_total += 1;
-                self.crc_errors_total = *crc_errors;
-                self.last_scan_mono_ms = Some(*mono_ms);
-                if let Some(delta) = self.crc_warn_limiter.check(Instant::now(), *crc_errors) {
-                    log::warn(
-                        "lidar",
-                        &format!("+{delta} LD19 CRC errors (total={crc_errors})"),
-                    );
-                }
+                return;
             }
             StreamEvent::ServoError { .. } => {
                 self.servo_errors_total += 1;
@@ -925,9 +937,20 @@ impl HubState {
                     let out = self.motion.abort_for_esp32_reset(*mono_ms);
                     motion_out = Some((*mono_ms, out));
                 } else {
-                    self.world.observe_telemetry(
-                        *mono_ms, *l_mps, *r_mps, *odl_cm, *odr_cm, *el_ticks, *er_ticks, *gz_raw,
-                    );
+                    let (imu, device_seq) = Imu::from_packet(*gz_raw, raw_esp32.as_deref())
+                        .unwrap_or_else(|_| (Imu::gyro_only(*gz_raw), None));
+                    let wheels = Wheels {
+                        l_mps: *l_mps,
+                        r_mps: *r_mps,
+                        odl_cm: *odl_cm,
+                        odr_cm: *odr_cm,
+                        el_ticks: *el_ticks,
+                        er_ticks: *er_ticks,
+                        device_seq,
+                    };
+                    if let Err(e) = self.world.telemetry(*mono_ms, imu, wheels) {
+                        log::warn("perception", &format!("telemetry rejected: {e}"));
+                    }
                     self.sync_world_to_motion();
                     let out = self.motion.observe_telemetry(TelemetryInput {
                         mono_ms: *mono_ms,
@@ -4111,6 +4134,27 @@ fn handle_http_conn(
                 head_only,
             );
         }
+        "/perception" => {
+            // Release the hub lock before sector computation and serialization.
+            let point = hub.lock().ok().and_then(|g| {
+                let current = g.world.point();
+                current.at(g.mono_ms().max(current.decision_ms())).ok()
+            });
+            match point.and_then(|p| serde_json::to_vec(&p.report()).ok()) {
+                Some(body) => {
+                    let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
+                }
+                None => {
+                    let _ = write_http(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "application/json",
+                        br#"{"error":"perception unavailable"}"#,
+                        head_only,
+                    );
+                }
+            }
+        }
         "/lidar/sectors" => {
             let body = hub
                 .lock()
@@ -4118,8 +4162,9 @@ fn handle_http_conn(
                     let now_ms = g.mono_ms();
                     let scan_age_ms = g
                         .world
-                        .last_scan_mono_ms()
-                        .map(|ms| now_ms.saturating_sub(ms));
+                        .point()
+                        .scan()
+                        .map(|scan| now_ms.saturating_sub(scan.captured_ms));
                     let fwd = g
                         .motion
                         .status(now_ms)
@@ -4129,7 +4174,7 @@ fn handle_http_conn(
                         "ok": true,
                         "scan_age_ms": scan_age_ms,
                         "forward_clearance_m": fwd,
-                        "sectors": g.world.latest_sectors(),
+                        "sectors": g.world.point().sectors(),
                     }))
                     .unwrap_or_default()
                 })
@@ -5097,7 +5142,13 @@ mod tests {
                 let ev: StreamEvent = serde_json::from_str(line.trim()).unwrap();
                 match ev {
                     StreamEvent::Hello { .. } => saw_hello = true,
-                    StreamEvent::Scan { .. } => saw_scan = true,
+                    StreamEvent::Scan { perception, .. } => {
+                        let est = perception.expect("daemon sends authoritative scan decision");
+                        assert!(est.cursor > 0);
+                        assert_eq!(est.map_epoch, 0);
+                        assert!(est.map_revision > 0);
+                        saw_scan = true;
+                    }
                     StreamEvent::Power { .. } => saw_power = true,
                     _ => {}
                 }
@@ -5120,6 +5171,27 @@ mod tests {
         let status = http_get(http_addr, "/status");
         assert!(status.contains("\"scans_total\""), "{status}");
         assert!(status.contains("\"power\""), "{status}");
+
+        let response = http_get(http_addr, "/perception");
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        let report: Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(report["schema"], "mouse.perception.v1");
+        assert_eq!(report["source"], "replay");
+        assert!(report["map_revision"].as_u64().unwrap() > 0);
+        assert_eq!(report["sectors"].as_array().unwrap().len(), 24);
+        assert_eq!(report["wheels"]["el_ticks"], 0);
+        assert_eq!(report["imu"]["gyro_z_raw"], 0);
+        let sensors = report["sensors"].as_array().unwrap();
+        assert_eq!(sensors.len(), 3);
+        for sensor in sensors {
+            assert!(sensor["cursor"].as_u64().unwrap() <= report["cursor"].as_u64().unwrap());
+            assert_eq!(
+                sensor["age_ms"].as_u64().unwrap()
+                    + sensor["stamp"]["captured_ms"].as_u64().unwrap(),
+                report["decision_ms"].as_u64().unwrap()
+            );
+        }
 
         let events = http_get(http_addr, "/events");
         assert!(events.contains("\"boot\""), "{events}");
@@ -5495,7 +5567,7 @@ mod tests {
             now_unix_s(),
         );
 
-        // Seed open 1.1 m room in LiveWorldState + healthy stationary telemetry.
+        // Seed open 1.1 m room in Navigation + healthy stationary telemetry.
         let clear_scan = synthetic_ld19();
         for i in 0..3u64 {
             let t = base_ms + i * 20;

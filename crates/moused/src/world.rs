@@ -1,9 +1,5 @@
-//! Pi-side live 2D SLAM map, 360° LiDAR sector profile, frontier viewpoint planner,
-//! and persistent semantic landmark / visual low-obstacle keep-out store for `moused`.
-//!
-//! Runs lightweight continuous odometry + throttled scan-to-map localization directly on
-//! the rover so agents (Playtime, CLI, or desktop clients) can inspect Mouse's spatial
-//! model and pin below-LiDAR visual obstacles even without `mouse-desktop` attached.
+//! Navigation, landmark persistence and wire views over the Pi's mouse-brain run.
+//! The run owns all pose estimation, sensor windows, map updates and scan fixes.
 
 use std::collections::VecDeque;
 use std::fs;
@@ -14,13 +10,17 @@ use crate::motion::{
     MIN_PIVOT_DEG, MIN_WAYPOINT_M,
 };
 use crate::planner::{PlannedRoute, plan_clearance_path, plan_landmark_orbit};
+use mouse_brain::{
+    Config, LIDAR, Run, Snapshot, Source, Stamp, Timing,
+    perception::Tracking,
+    sensors::{Imu, Wheels},
+};
 use mouse_sim::{
     comparison::bearing_deg,
     effectiveness::Fix,
     frontier::{ExplorePolicy, recommend_views},
     ld19,
     occupancy::{CellState, DEFAULT_CELL_M, Mount, OccupancyGrid, Pose},
-    tracking::OdometryTracker,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,8 +28,6 @@ use serde_json::{Value, json};
 const WORLD_HALF_EXTENT_M: f64 = 4.0;
 const MAX_TRAIL_POINTS: usize = 200;
 const MAX_LANDMARKS: usize = 128;
-const SECTOR_WIDTH_DEG: f64 = 15.0;
-const SECTOR_COUNT: usize = 24;
 const VIRTUAL_RING_POINTS: usize = 12;
 pub const MIN_LANDMARK_RADIUS_M: f64 = 0.025;
 pub const MAX_LANDMARK_RADIUS_M: f64 = 0.50;
@@ -57,20 +55,6 @@ impl From<Pose> for PoseDto {
             heading_deg: (p.heading_deg * 10.0).round() / 10.0,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LidarSector {
-    /// Center bearing in rover frame (`0` = forward, `+90` = right, `-90` = left, `180` = rear).
-    pub bearing_deg: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub min_m: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub p10_m: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub median_m: Option<f64>,
-    pub hits: usize,
-    pub masked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -229,79 +213,20 @@ pub fn recommended_move_for_viewpoint(path_local: &[LocalWaypointDto], turn_deg:
     format!("path:{}", segs.join(";"))
 }
 
-/// Compute 24 rover-centric 15° clearance sectors from one raw LD19 revolution.
-pub fn compute_lidar_sectors(rev_bytes: &[u8], mount: &Mount) -> Vec<LidarSector> {
-    let decoded = ld19::decode(rev_bytes);
-    let mut buckets: [Vec<f64>; SECTOR_COUNT] = std::array::from_fn(|_| Vec::new());
-    let mut masked_hits = [0usize; SECTOR_COUNT];
-    let mut total_hits = [0usize; SECTOR_COUNT];
-
-    for frame in &decoded.frames {
-        for sample in &frame.samples {
-            if !sample.angle_deg.is_finite() {
-                continue;
-            }
-            let b = bearing_deg(sample.angle_deg, mount.forward_deg);
-            let idx = (((b + 180.0 + SECTOR_WIDTH_DEG * 0.5) / SECTOR_WIDTH_DEG).floor() as isize)
-                .rem_euclid(SECTOR_COUNT as isize) as usize;
-            total_hits[idx] += 1;
-            if mount.is_masked(sample.angle_deg) {
-                masked_hits[idx] += 1;
-                continue;
-            }
-            if sample.range_mm < 80 || sample.range_mm > 12_000 {
-                continue;
-            }
-            buckets[idx].push(f64::from(sample.range_mm) / 1000.0);
-        }
-    }
-
-    let mut out = Vec::with_capacity(SECTOR_COUNT);
-    for idx in 0..SECTOR_COUNT {
-        let mut center = -180 + (idx as i32) * (SECTOR_WIDTH_DEG as i32);
-        if center == -180 {
-            center = 180;
-        }
-        let vals = &mut buckets[idx];
-        vals.sort_by(f64::total_cmp);
-        let hits = vals.len();
-        let masked = hits == 0 && masked_hits[idx] > 0 && masked_hits[idx] * 2 >= total_hits[idx];
-        let round3 = |v: f64| (v * 1000.0).round() / 1000.0;
-        let min_m = vals.first().copied().map(round3);
-        let p10_m = (!vals.is_empty()).then(|| round3(vals[(vals.len() - 1) / 10]));
-        let median_m = (!vals.is_empty()).then(|| round3(vals[vals.len() / 2]));
-        out.push(LidarSector {
-            bearing_deg: center,
-            min_m,
-            p10_m,
-            median_m,
-            hits,
-            masked,
-        });
-    }
-    out.sort_by_key(|s| s.bearing_deg);
-    out
-}
-
-pub struct LiveWorldState {
-    mount: Mount,
-    grid: OccupancyGrid,
-    tracker: OdometryTracker,
-    map_revision: u64,
-    scans_seen: u64,
-    last_scan_mono_ms: Option<u64>,
-    /// Latest pose produced strictly by an accepted LiDAR scan-to-map match (never updated by
-    /// wheel-encoder dead-reckoning), used as the independent external fix for motion effectiveness.
-    last_lidar_fix: Option<Fix>,
-    latest_sectors: Vec<LidarSector>,
+pub struct Navigation {
+    run: Run,
     trail: VecDeque<PoseDto>,
     landmarks_path: Option<PathBuf>,
     landmarks: Vec<Landmark>,
     next_landmark_id: u64,
 }
 
-impl LiveWorldState {
+impl Navigation {
     pub fn new(landmarks_path: Option<PathBuf>) -> Self {
+        Self::with_source(landmarks_path, Source::Live)
+    }
+
+    pub fn with_source(landmarks_path: Option<PathBuf>, source: Source) -> Self {
         let mut landmarks = Vec::new();
         let mut next_landmark_id = 1u64;
         if let Some(ref path) = landmarks_path
@@ -316,14 +241,15 @@ impl LiveWorldState {
         let mut trail = VecDeque::with_capacity(MAX_TRAIL_POINTS);
         trail.push_back(PoseDto::from(Pose::default()));
         Self {
-            mount: Mount::mouse(),
-            grid: OccupancyGrid::centered(WORLD_HALF_EXTENT_M, DEFAULT_CELL_M),
-            tracker: OdometryTracker::new(Pose::default()),
-            map_revision: 0,
-            scans_seen: 0,
-            last_scan_mono_ms: None,
-            last_lidar_fix: None,
-            latest_sectors: Vec::new(),
+            run: Run::open(
+                source,
+                Config {
+                    half_extent_m: WORLD_HALF_EXTENT_M,
+                    cell_m: DEFAULT_CELL_M,
+                    ..Config::default()
+                },
+            )
+            .expect("built-in rover map dimensions"),
             trail,
             landmarks_path,
             landmarks,
@@ -331,108 +257,65 @@ impl LiveWorldState {
         }
     }
 
+    pub fn point(&self) -> &Snapshot {
+        self.run.point()
+    }
+
     pub fn pose(&self) -> Pose {
-        self.tracker.pose()
+        self.point().pose()
     }
 
     #[cfg(test)]
     pub fn set_pose_for_test(&mut self, pose: Pose) {
-        self.tracker.set_pose(pose);
+        self.run.correct_pose(pose).unwrap();
     }
 
     pub fn map_revision(&self) -> u64 {
-        self.map_revision
+        u64::from(self.point().map_revision())
     }
 
     pub fn landmarks(&self) -> &[Landmark] {
         &self.landmarks
     }
 
-    pub fn latest_sectors(&self) -> &[LidarSector] {
-        &self.latest_sectors
-    }
-
-    pub fn last_scan_mono_ms(&self) -> Option<u64> {
-        self.last_scan_mono_ms
-    }
-
-    /// Independent position fix from the most recent accepted LiDAR scan-to-map match.
     pub fn last_lidar_fix(&self) -> Option<Fix> {
-        self.last_lidar_fix
+        self.point().last_lidar_fix()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn observe_telemetry(
+    pub fn telemetry(
         &mut self,
-        mono_ms: u64,
-        l_mps: f64,
-        r_mps: f64,
-        odl_cm: f64,
-        odr_cm: f64,
-        el_ticks: Option<i64>,
-        er_ticks: Option<i64>,
-        gz_raw: i64,
-    ) {
-        self.tracker.observe_telemetry(
-            mono_ms, l_mps, r_mps, odl_cm, odr_cm, el_ticks, er_ticks, gz_raw,
-        );
+        ms: u64,
+        imu: Imu,
+        wheels: Wheels,
+    ) -> Result<(), mouse_brain::Error> {
+        self.run.receive_telemetry(ms, imu, wheels)?;
         self.maybe_record_trail();
+        Ok(())
     }
 
-    pub fn observe_lidar(&mut self, mono_ms: u64, rev_bytes: &[u8]) {
-        self.observe_lidar_with_activity(mono_ms, rev_bytes, false);
-    }
-
-    pub fn observe_lidar_with_activity(
+    pub fn lidar(
         &mut self,
-        mono_ms: u64,
-        rev_bytes: &[u8],
-        actively_driving: bool,
-    ) {
-        self.scans_seen += 1;
-        self.last_scan_mono_ms = Some(mono_ms);
-        self.latest_sectors = compute_lidar_sectors(rev_bytes, &self.mount);
-
-        // Run scan-to-map localization at 10 Hz while moving or actively driving so accepted
-        // LiDAR fixes stay fresher than the effectiveness monitor's 175 ms staleness budget,
-        // while staying at 1 Hz when idle to preserve idle power headroom.
-        let need_seed = self.map_revision == 0;
-        let moving = !self.tracker.is_stationary();
-        let should_localize =
-            need_seed || moving || actively_driving || self.scans_seen.is_multiple_of(10);
-        if !should_localize {
-            return;
-        }
-
-        let samples: Vec<_> = ld19::decode(rev_bytes)
+        seq: u64,
+        ms: u64,
+        raw: &[u8],
+        driving: bool,
+    ) -> Result<(), mouse_brain::Error> {
+        let samples = ld19::decode(raw)
             .frames
             .into_iter()
             .flat_map(|f| f.samples)
             .collect();
-        if samples.len() < 40 {
-            return;
-        }
-        let allow_map_update = need_seed || moving || self.scans_seen.is_multiple_of(10);
-        let res = self.tracker.localize_and_fuse_scan(
-            &mut self.grid,
-            &self.mount,
-            &samples,
-            allow_map_update,
-        );
-        if let Some(m) = res.scan_match.as_ref().filter(|m| m.accepted) {
-            self.last_lidar_fix = Some(Fix {
-                at_ms: mono_ms,
-                xy_m: [m.pose.x_m, m.pose.y_m],
-            });
-        }
-        if res.fused.is_some() {
-            self.map_revision += 1;
-        }
+        let mut stamp = Stamp::new(LIDAR, seq, ms, "ld19", "inline");
+        stamp.timing = Timing::Receipt;
+        stamp.available_ms = ms.max(self.point().decision_ms());
+        self.run
+            .track_scan(stamp, Mount::mouse(), samples, Tracking::Rover { driving })?;
         self.maybe_record_trail();
+        Ok(())
     }
 
     fn maybe_record_trail(&mut self) {
-        let p = self.tracker.pose();
+        let p = self.pose();
         let append = match self.trail.back() {
             None => true,
             Some(last) => {
@@ -449,11 +332,10 @@ impl LiveWorldState {
     }
 
     pub fn reset_map(&mut self, keep_landmarks: bool) {
-        let prev_pose = self.tracker.pose();
-        self.grid.reset();
-        self.tracker.rebase_pose(Pose::default());
-        self.map_revision = 0;
-        self.last_lidar_fix = None;
+        let prev_pose = self.pose();
+        self.run
+            .reset_map(self.point().decision_ms())
+            .expect("current run clock");
         self.trail.clear();
         self.trail.push_back(PoseDto::from(Pose::default()));
         if keep_landmarks {
@@ -480,7 +362,7 @@ impl LiveWorldState {
     /// chassis body frame (`+x_right, +y_fwd`) as synthetic keep-out perimeter points for
     /// `moused`'s real-time curved-arc Reflex.
     pub fn low_obstacle_body_points(&self) -> Vec<(f32, f32)> {
-        let pose = self.tracker.pose();
+        let pose = self.pose();
         let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
         let mut pts = Vec::new();
         for lm in &self.landmarks {
@@ -510,7 +392,7 @@ impl LiveWorldState {
     /// Build a planning grid with all `low_obstacle == true` landmarks stamped as occupied
     /// rings so frontier path planning routes around below-LiDAR objects.
     fn grid_with_low_obstacles(&self) -> OccupancyGrid {
-        let mut g = self.grid.clone();
+        let mut g = self.point().grid().clone();
         let has_low = self.landmarks.iter().any(|lm| lm.low_obstacle);
         if !has_low {
             return g;
@@ -563,7 +445,7 @@ impl LiveWorldState {
             return Err("landmark radius_m must be finite".to_owned());
         }
 
-        let pose = self.tracker.pose();
+        let pose = self.pose();
         let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
         let (x_m, y_m) = match (
             req.x_m,
@@ -699,7 +581,7 @@ impl LiveWorldState {
         standoff_m: f64,
     ) -> Result<PlannedRoute, String> {
         let grid = self.grid_with_low_obstacles();
-        plan_clearance_path(&grid, self.tracker.pose(), goal_x_m, goal_y_m, standoff_m)
+        plan_clearance_path(&grid, self.pose(), goal_x_m, goal_y_m, standoff_m)
     }
 
     /// Convert a rover-local `(dx_fwd_m, dy_right_m)` offset into world coordinates.
@@ -707,7 +589,7 @@ impl LiveWorldState {
         if !dx_fwd_m.is_finite() || !dy_right_m.is_finite() {
             return None;
         }
-        let pose = self.tracker.pose();
+        let pose = self.pose();
         let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
         Some([
             pose.x_m + dx_fwd_m * sin_h + dy_right_m * cos_h,
@@ -718,10 +600,10 @@ impl LiveWorldState {
     /// Convert an absolute world `(x_m, y_m)` position into rover-local `(dx_fwd_m, dy_right_m)`
     /// relative to the live SLAM pose. Returns `None` if coordinates are non-finite or map isn't seeded.
     pub fn world_to_local(&self, wx_m: f64, wy_m: f64) -> Option<(f64, f64)> {
-        if !wx_m.is_finite() || !wy_m.is_finite() || self.map_revision == 0 {
+        if !wx_m.is_finite() || !wy_m.is_finite() || self.map_revision() == 0 {
             return None;
         }
-        let pose = self.tracker.pose();
+        let pose = self.pose();
         let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
         let dwx = wx_m - pose.x_m;
         let dwy = wy_m - pose.y_m;
@@ -778,7 +660,7 @@ impl LiveWorldState {
         let grid = self.grid_with_low_obstacles();
         plan_landmark_orbit(
             &grid,
-            self.tracker.pose(),
+            self.pose(),
             cx,
             cy,
             obj_r,
@@ -788,9 +670,9 @@ impl LiveWorldState {
     }
 
     pub fn viewpoints(&self, policy: ExplorePolicy) -> Vec<ViewpointDto> {
-        let pose = self.tracker.pose();
+        let pose = self.pose();
         let grid = self.grid_with_low_obstacles();
-        let cands = recommend_views(&grid, pose, &self.mount, policy);
+        let cands = recommend_views(&grid, pose, &Mount::mouse(), policy);
         let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
 
         cands
@@ -847,23 +729,24 @@ impl LiveWorldState {
     }
 
     pub fn map_json(&self, include_cells: bool) -> Value {
-        let counts = self.grid.counts();
-        let cell_area = self.grid.cell_m() * self.grid.cell_m();
-        let frontier_cells = self.grid.frontiers().len();
+        let grid = self.point().grid();
+        let counts = grid.counts();
+        let cell_area = grid.cell_m() * grid.cell_m();
+        let frontier_cells = grid.frontiers().len();
         let mut grid_obj = json!({
-            "cols": self.grid.cols(),
-            "rows": self.grid.rows(),
-            "cell_m": self.grid.cell_m(),
-            "min_x_m": self.grid.min_x_m(),
-            "min_y_m": self.grid.min_y_m(),
+            "cols": grid.cols(),
+            "rows": grid.rows(),
+            "cell_m": grid.cell_m(),
+            "min_x_m": grid.min_x_m(),
+            "min_y_m": grid.min_y_m(),
         });
         if include_cells {
             // Compact ASCII row-major string ('?' unknown, '.' free, '#' occupied) for fast
             // HTTP transfer to external map renderers (e.g. Playtime / desktop clients).
-            let mut cells = String::with_capacity(self.grid.cols() * self.grid.rows());
-            for r in 0..self.grid.rows() {
-                for c in 0..self.grid.cols() {
-                    let ch = match self.grid.state(c, r) {
+            let mut cells = String::with_capacity(grid.cols() * grid.rows());
+            for r in 0..grid.rows() {
+                for c in 0..grid.cols() {
+                    let ch = match grid.state(c, r) {
                         CellState::Unknown => '?',
                         CellState::Free => '.',
                         CellState::Occupied => '#',
@@ -878,9 +761,9 @@ impl LiveWorldState {
         }
         json!({
             "ok": true,
-            "revision": self.map_revision,
-            "pose": PoseDto::from(self.tracker.pose()),
-            "stationary": self.tracker.is_stationary(),
+            "revision": self.map_revision(),
+            "pose": PoseDto::from(self.pose()),
+            "stationary": self.point().stationary(),
             "known_free_m2": ((counts.free as f64 * cell_area) * 1000.0).round() / 1000.0,
             "known_occupied_m2": ((counts.occupied as f64 * cell_area) * 1000.0).round() / 1000.0,
             "frontier_cells": frontier_cells,
@@ -937,7 +820,9 @@ mod tests {
     #[test]
     fn lidar_sectors_report_24_bins_with_rear_mask() {
         let rev = synth_ld19_rev(1200);
-        let sectors = compute_lidar_sectors(&rev, &Mount::mouse());
+        let mut world = Navigation::new(None);
+        world.lidar(1, 100, &rev, false).unwrap();
+        let sectors = world.point().sectors();
         assert_eq!(sectors.len(), 24);
         let fwd = sectors.iter().find(|s| s.bearing_deg == 0).unwrap();
         assert!(!fwd.masked);
@@ -949,9 +834,9 @@ mod tests {
 
     #[test]
     fn visual_low_obstacle_landmark_vetoes_straight_drive_while_allowing_bypass_curve() {
-        let mut world = LiveWorldState::new(None);
+        let mut world = Navigation::new(None);
         let rev = synth_ld19_rev(1500);
-        world.observe_lidar(100, &rev);
+        world.lidar(1, 100, &rev, false).unwrap();
 
         // Pin a below-LiDAR box (like the LDROBOT flame-person box) 30 cm directly ahead!
         let lm = world
@@ -1025,8 +910,8 @@ mod tests {
 
     #[test]
     fn polar_landmark_transforms_into_world_frame_and_map_json_includes_cells() {
-        let mut world = LiveWorldState::new(None);
-        world.observe_lidar(100, &synth_ld19_rev(1400));
+        let mut world = Navigation::new(None);
+        world.lidar(1, 100, &synth_ld19_rev(1400), false).unwrap();
         let lm = world
             .upsert_landmark(
                 LandmarkUpsert {
@@ -1122,7 +1007,7 @@ mod tests {
 
     #[test]
     fn narrow_pylon_virtual_radius_preserves_32mm_bottle_and_clamps_at_25mm_floor() {
-        let mut world = LiveWorldState::new(None);
+        let mut world = Navigation::new(None);
         let bottle = world
             .upsert_landmark(
                 LandmarkUpsert {
@@ -1176,11 +1061,11 @@ mod tests {
 
     #[test]
     fn clearance_planner_routes_around_low_obstacle_rejects_unreachable_and_plans_orbit() {
-        let mut world = LiveWorldState::new(None);
+        let mut world = Navigation::new(None);
         // Seed a wide open 2.0 m radius free room around origin.
         let open = synth_ld19_rev(2000);
-        world.observe_lidar(100, &open);
-        world.observe_lidar(200, &open);
+        world.lidar(1, 100, &open, false).unwrap();
+        world.lidar(2, 200, &open, false).unwrap();
 
         // Pin a below-LiDAR low_obstacle box dead ahead at (0.0, 0.55) with 12 cm radius.
         world
@@ -1320,8 +1205,8 @@ mod tests {
             (1.20_f64, -0.50_f64, 90.0_f64, 0.182_f64, 0.10_f64),
             (-0.35_f64, 0.65_f64, -135.0_f64, -0.22_f64, 0.30_f64),
         ] {
-            let mut world = LiveWorldState::new(None);
-            world.tracker.reset(Pose {
+            let mut world = Navigation::new(None);
+            world.set_pose_for_test(Pose {
                 x_m: pose_x,
                 y_m: pose_y,
                 heading_deg: pose_heading,
@@ -1362,16 +1247,16 @@ mod tests {
 
     #[test]
     fn last_lidar_fix_tracks_accepted_scan_matches_without_wheel_odometry_leakage() {
-        let mut world = LiveWorldState::new(None);
+        let mut world = Navigation::new(None);
         let rev = synth_ld19_rev(1200);
 
         // Initial seed scan builds the map without a prior match -> no accepted fix yet.
-        world.observe_lidar_with_activity(100, &rev, true);
+        world.lidar(1, 100, &rev, true).unwrap();
         assert_eq!(world.map_revision(), 1);
         assert!(world.last_lidar_fix().is_none());
 
         // Second scan matches against the seeded grid -> genuine accepted LiDAR fix near origin.
-        world.observe_lidar_with_activity(200, &rev, true);
+        world.lidar(2, 200, &rev, true).unwrap();
         let fix = world
             .last_lidar_fix()
             .expect("accepted scan match should publish a LiDAR fix");
@@ -1379,9 +1264,27 @@ mod tests {
         assert!(fix.xy_m[0].hypot(fix.xy_m[1]) < 0.03);
 
         // Spinning wheel encoders advances fused world.pose(), but MUST NOT mutate last_lidar_fix.
-        world.observe_telemetry(220, 0.0, 0.0, 0.0, 0.0, Some(0), Some(0), 0);
-        world.observe_telemetry(270, 0.12, 0.12, 0.6, 0.6, Some(50), Some(50), 0);
-        world.observe_telemetry(320, 0.12, 0.12, 1.2, 1.2, Some(100), Some(100), 0);
+        for (ms, speed, cm, ticks) in [
+            (220, 0., 0., 0),
+            (270, 0.12, 0.6, 50),
+            (320, 0.12, 1.2, 100),
+        ] {
+            world
+                .telemetry(
+                    ms,
+                    Imu::gyro_only(0),
+                    Wheels {
+                        l_mps: speed,
+                        r_mps: speed,
+                        odl_cm: cm,
+                        odr_cm: cm,
+                        el_ticks: Some(ticks),
+                        er_ticks: Some(ticks),
+                        device_seq: None,
+                    },
+                )
+                .unwrap();
+        }
         assert!(
             world.pose().y_m > 0.008,
             "fused pose should track wheel odometry between scans"

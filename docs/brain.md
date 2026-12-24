@@ -5,8 +5,9 @@ know when it made this decision?” A controller, a training example and
 a conversation can use the same evidence. Mouse keeps its knowledge when
 we replace a model. The Pi keeps operating when the host goes away.
 
-The [offline observation API](observations.md) implements a shared timeline
-for LiDAR, IMU, depth and media references. [Adding a sensor](adding-a-sensor.md)
+The [observation API](observations.md) implements a shared timeline.
+The daemon publishes LiDAR, IMU and wheel feedback. Offline adapters also
+support depth and media references. [Adding a sensor](adding-a-sensor.md)
 shows how to extend it. The rest of this document describes the intended design.
 See [Agent memory](agent-memory.md) for the proposed context an LLM could
 receive and the knowledge it could contribute.
@@ -33,16 +34,16 @@ again. Only appropriate physical evidence can clear an obstacle in the map.
 
 | Available today | Reuse it for |
 | --- | --- |
-| [`mouse-brain`](../crates/mouse-brain) | Record and replay typed observations, pin a snapshot and compute sensor windows, projections, polar features and viewpoints offline. |
+| [`mouse-brain`](../crates/mouse-brain) | Own the run, sensor windows, odometry, LiDAR localization, grid, sectors and independent scan fix. Record and replay typed observations. |
 | [`StreamEvent`](../crates/moused/src/lib.rs) and [`SessionRecord`](../crates/moused/src/session.rs) | Live scan and telemetry events, recorded scan order, pose and calibration changes. The formats carry different fields. |
-| [`LiveWorldState`](../crates/moused/src/world.rs) | Pi pose, grid, trail, sectors, landmarks and viewpoints. Named landmarks can persist. Startup builds a fresh grid. |
+| [`Navigation`](../crates/moused/src/world.rs) | Adapt the Pi's run for planning, landmark persistence, virtual obstacles, the trail and HTTP responses. |
 | [`ExperimentRuntime`](../crates/mouse-sim/src/runtime.rs) | Virtual time, commands, checkpoints, perturbations and scoring. |
 | [`PolarObservation`](../crates/mouse-sim/src/polar.rs) and [`NavNet`](../crates/mouse-sim/src/learned_nav.rs) | An existing 111-float feature vector and a trained simulator controller. |
 
-Today live clients join these pieces themselves. For example, matching the
-revision of `/map?cells=1` and `/viewpoints` pairs the map with its choices.
-It says nothing about the age of an independent camera frame or a battery
-reading. Offline we can already project the low box's depth returns and
+[`GET /perception`](moused.md#inspect-perception) reads the pose, map revision,
+laser sectors and sensor ages at one cursor. The existing spatial endpoints
+use the same run. Their separate responses can still span several decisions.
+Offline we can already project the low box's depth returns and
 inspect the preceding IMU window. Tracking it after a turn, planning around
 it and remembering it across conversations are separate steps.
 
@@ -82,9 +83,16 @@ only its declared view. The simulator's full room and scorer remain separate.
   simulation or replay. Seed it with an explicit, versioned selection of
   prior knowledge if the experiment needs it. Writes stay in that namespace.
 
-Start in a host experiment that translates existing types into library
-inputs. Keep the core independent of `moused` and the desktop so each can
-use it later. Keep today's wire formats and Pi endpoints.
+The daemon owns the authoritative rover run. Desktop follows the pose and
+fusion decision carried by each Pi sweep when using Live SLAM and the
+standard mount. It retains a session grid for the sweeps it actually saw.
+Custom calibration and streams without Pi estimates use a separate session
+in the same library. See [Live Rover](desktop.md#live-perception).
+
+Add tracking rules in [`mouse-brain`](../crates/mouse-brain/src/perception.rs).
+Keep the device loop, landmarks, user controls and motion authority in their
+adapters. Reflex reads the original sensor input independently, including
+when localization rejects a sweep.
 
 ## Observation API
 

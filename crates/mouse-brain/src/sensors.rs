@@ -106,3 +106,82 @@ impl Payload for MediaRef {
         Ok(())
     }
 }
+
+pub const WHEELS: &str = "wheels";
+
+/// Wheel feedback from the same ESP32 packet as the IMU reading. The two
+/// host sequences match even if the device counter resets or is absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Wheels {
+    pub l_mps: f64,
+    pub r_mps: f64,
+    pub odl_cm: f64,
+    pub odr_cm: f64,
+    pub el_ticks: Option<i64>,
+    pub er_ticks: Option<i64>,
+    pub device_seq: Option<u64>,
+}
+
+impl Payload for Wheels {
+    const SCHEMA: &'static str = "mouse.wheels.v1";
+
+    fn validate(&self) -> Result<(), Error> {
+        if ![self.l_mps, self.r_mps, self.odl_cm, self.odr_cm]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return Err(Error::Invalid("nonfinite wheel reading"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct Packet {
+    ms: Option<u32>,
+    seq: Option<u64>,
+    gx: Option<i64>,
+    gy: Option<i64>,
+    ax: Option<f64>,
+    ay: Option<f64>,
+    az: Option<f64>,
+}
+
+impl Imu {
+    pub fn gyro_only(gyro_z_raw: i64) -> Self {
+        Self {
+            gyro_z_raw,
+            gyro_xy_raw: None,
+            accel_raw: None,
+            device_ms: None,
+        }
+    }
+
+    /// Decode optional axes without confusing the device clock with the run clock.
+    pub fn from_packet(gyro_z_raw: i64, raw: Option<&str>) -> Result<(Self, Option<u64>), Error> {
+        let packet: Packet = raw
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| Error::Invalid("invalid IMU packet"))?
+            .unwrap_or_default();
+        let gyro_xy_raw = match (packet.gx, packet.gy) {
+            (Some(x), Some(y)) => Some([x, y]),
+            (None, None) => None,
+            _ => return Err(Error::Invalid("partial gyro X/Y pair")),
+        };
+        let accel_raw = match (packet.ax, packet.ay, packet.az) {
+            (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+            (None, None, None) => None,
+            _ => return Err(Error::Invalid("partial accelerometer vector")),
+        };
+        Ok((
+            Self {
+                gyro_z_raw,
+                gyro_xy_raw,
+                accel_raw,
+                device_ms: packet.ms,
+            },
+            packet.seq,
+        ))
+    }
+}

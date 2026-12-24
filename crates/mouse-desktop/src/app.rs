@@ -188,6 +188,16 @@ impl MouseApp {
     pub fn new(config: DesktopConfig) -> Result<Self, String> {
         let sim_extent = config.extent_m.unwrap_or(2.0);
         let rec_extent = config.extent_m.unwrap_or(3.5);
+        if !(rec_extent.is_finite()
+            && config.cell_m.is_finite()
+            && config.cell_m >= 0.01
+            && rec_extent > 0.0
+            && 2.0 * rec_extent / config.cell_m <= 1024.0)
+        {
+            return Err(
+                "live map requires positive dimensions and at most 1024 cells per side".into(),
+            );
+        }
         let mut patrol = TimelinePlayer::simulated(
             &config.physical_mount,
             &config.mount,
@@ -409,7 +419,7 @@ impl MouseApp {
                 .as_ref()
                 .map_or_else(|| self.patrol.grid(), TimelinePlayer::grid),
             WorkbenchMode::Playground => self.runtime.grid(),
-            WorkbenchMode::Live => &self.live.grid,
+            WorkbenchMode::Live => self.live.grid(),
         }
     }
 
@@ -451,7 +461,7 @@ impl MouseApp {
     fn active_pose(&self) -> Pose {
         match self.mode {
             WorkbenchMode::Playground => self.runtime.pose(),
-            WorkbenchMode::Live => self.live.pose,
+            WorkbenchMode::Live => self.live.pose(),
             _ => self
                 .active_timeline()
                 .and_then(TimelinePlayer::current_frame)
@@ -1274,23 +1284,28 @@ impl MouseApp {
                     .size(12.0)
                     .color(Color32::from_rgb(162, 182, 199)),
             );
+            let mut edited_pose = self.live.pose();
             ui.add(
-                egui::DragValue::new(&mut self.live.pose.x_m)
+                egui::DragValue::new(&mut edited_pose.x_m)
                     .speed(0.02)
                     .prefix("x ")
                     .suffix(" m"),
             );
             ui.add(
-                egui::DragValue::new(&mut self.live.pose.y_m)
+                egui::DragValue::new(&mut edited_pose.y_m)
                     .speed(0.02)
                     .prefix("y ")
                     .suffix(" m"),
             );
             ui.add(
-                egui::DragValue::new(&mut self.live.pose.heading_deg)
+                egui::DragValue::new(&mut edited_pose.heading_deg)
                     .speed(1.0)
                     .suffix("°"),
             );
+            if edited_pose != self.live.pose() {
+                self.live.set_pose_with_label(edited_pose, "Manual pose");
+                self.candidates_key = None;
+            }
             if let Some(cand) = self.cached_candidates.get(self.selected_candidate).cloned()
                 && ui
                     .button(format!("Set pose = {}", cand.id))
@@ -1306,7 +1321,7 @@ impl MouseApp {
             }
             if ui
                 .add_enabled(
-                    !self.live.last_samples.is_empty() && self.live.grid.counts().occupied >= 8,
+                    !self.live.last_samples().is_empty() && self.live.grid().counts().occupied >= 8,
                     egui::Button::new("Align pose"),
                 )
                 .on_hover_text(
@@ -1333,7 +1348,7 @@ impl MouseApp {
             }
             if ui
                 .add_enabled(
-                    !self.live.last_samples.is_empty() && self.live.grid.counts().occupied >= 8,
+                    !self.live.last_samples().is_empty() && self.live.grid().counts().occupied >= 8,
                     egui::Button::new("Align turn"),
                 )
                 .on_hover_text(
@@ -1443,7 +1458,7 @@ impl MouseApp {
                         );
                     ui.checkbox(&mut self.live.live_slam_enabled, "Live SLAM")
                         .on_hover_text(
-                            "Track pose at 20 Hz via 0.12 mm wheel ticks + gyro and fuse 10 Hz scan-matched sweeps while driving",
+                            "Follow the Pi pose and map updates. Custom calibration or a raw stream uses the same estimator locally.",
                         );
                     ui.checkbox(&mut self.live.allow_reverse_drive, "Allow reverse")
                         .on_hover_text(
@@ -1501,7 +1516,7 @@ impl MouseApp {
                                 }
                             }
                         }
-                        if let Some(spec) = next_step_spec_for_candidate(self.live.pose, &cand)
+                        if let Some(spec) = next_step_spec_for_candidate(self.live.pose(), &cand)
                             && ui
                                 .add_enabled(
                                     can_step,
@@ -1642,7 +1657,7 @@ impl MouseApp {
         let (pose, phase, metrics, cell_m, total_cells) = match self.mode {
             WorkbenchMode::Live => {
                 let m = self.live.series.last().copied().unwrap_or_default();
-                let g = &self.live.grid;
+                let g = self.live.grid();
                 let title = match &self.live.status {
                     LiveStatus::Streaming(src) if self.live.stage2_motion_enabled => {
                         format!("Live stream ({src}) · Stage 2 motion")
@@ -1652,7 +1667,7 @@ impl MouseApp {
                     LiveStatus::Disconnected => "Live stream · disconnected".to_owned(),
                     LiveStatus::Error(_) => "Live stream · error".to_owned(),
                 };
-                (self.live.pose, title, m, g.cell_m(), g.cols() * g.rows())
+                (self.live.pose(), title, m, g.cell_m(), g.cols() * g.rows())
             }
             WorkbenchMode::Playground => {
                 let m = self.runtime.series().last().copied().unwrap_or_default();
@@ -2490,7 +2505,7 @@ impl MouseApp {
             .map(|c| (c.pose.x_m, c.pose.y_m));
         let active_samples: &[Sample] = match self.mode {
             WorkbenchMode::Playground => self.runtime.last_samples(),
-            WorkbenchMode::Live => &self.live.last_samples,
+            WorkbenchMode::Live => self.live.last_samples(),
             _ => self
                 .active_timeline()
                 .and_then(TimelinePlayer::current_frame)
@@ -2567,7 +2582,7 @@ impl MouseApp {
             WorkbenchMode::Live => (
                 self.live.series.as_slice(),
                 self.live.series.len().saturating_sub(1),
-                self.live.grid.cell_m(),
+                self.live.grid().cell_m(),
             ),
             _ => {
                 let tl = self.active_timeline().unwrap();
@@ -2670,7 +2685,7 @@ impl MouseApp {
     fn build_grid_image(&self) -> ColorImage {
         let (grid, frontiers) = match self.mode {
             WorkbenchMode::Playground => (self.runtime.grid(), self.runtime.frontiers()),
-            WorkbenchMode::Live => (&self.live.grid, self.live.frontiers.as_slice()),
+            WorkbenchMode::Live => (self.live.grid(), self.live.frontiers.as_slice()),
             _ => {
                 let tl = self.active_timeline().unwrap();
                 (tl.grid(), tl.frontiers())
@@ -2942,8 +2957,8 @@ impl MouseApp {
                     self.runtime.room().segments(),
                 ),
                 WorkbenchMode::Live => (
-                    self.live.pose,
-                    &self.live.last_samples,
+                    self.live.pose(),
+                    self.live.last_samples(),
                     self.live.trail.clone(),
                     Vec::new(),
                 ),

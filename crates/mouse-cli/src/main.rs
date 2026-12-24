@@ -28,6 +28,7 @@ const HELP: &str = "Usage: mouse status [HOST[:7421]] [--rover HOST[:7421]] [--j
        mouse doctor [HOST[:7421]] [--rover HOST[:7421]] [--json]
        mouse logs [HOST[:7421]] [--rover HOST[:7421]] [--daemon|--power|--chat] [--lines N] [--follow] [--json]
        mouse attach [HOST[:7421]] [--rover HOST[:7421]] [--vlm-url URL] [--vlm-model ID]
+       mouse perception [HOST[:7421]] [--rover HOST[:7421]] [--json]
        mouse sectors [HOST[:7421]] [--rover HOST[:7421]] [--json]
        mouse map [HOST[:7421]] [--rover HOST[:7421]] [--ascii] [--reset [--wipe-landmarks]] [--json]
        mouse viewpoints [HOST[:7421]] [--rover HOST[:7421]] [--policy geometry|nearest] [--json]
@@ -123,6 +124,12 @@ fn main() -> ExitCode {
         }
         [cmd, rest @ ..] if cmd == "attach" => {
             if let Err(message) = ops::run_attach(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "perception" => {
+            if let Err(message) = rover_cmd::run_perception(rest) {
                 eprintln!("{message}");
                 return ExitCode::from(2);
             }

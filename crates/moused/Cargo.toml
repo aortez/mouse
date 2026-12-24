@@ -8,6 +8,7 @@ description = "Read-only LiDAR and telemetry streaming daemon for Mouse"
 
 [dependencies]
 libc = "0.2"
+mouse-brain.workspace = true
 mouse-sim.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

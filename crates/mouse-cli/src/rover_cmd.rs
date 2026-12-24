@@ -327,6 +327,53 @@ pub fn format_landmarks_report(v: &Value) -> String {
     out
 }
 
+/// Inspect one pinned decision point.
+pub fn run_perception(args: &[String]) -> Result<(), String> {
+    let (rover_opt, as_json) = parse_simple_rover_args(args, "perception")?;
+    let resolved = resolve_rover_readonly(rover_opt)?;
+    let val = rover_get_json(&resolved.base_url, "/perception", Duration::from_secs(3))?;
+    if val["schema"] != "mouse.perception.v1" {
+        return Err("expected mouse.perception.v1".into());
+    }
+    record_verified_rover_host(&resolved);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+        );
+    } else {
+        let pose = &val["pose"];
+        println!(
+            "Cursor {} · map {}.{} · ({}, {}) m · {}°",
+            val["cursor"],
+            val["map_epoch"],
+            val["map_revision"],
+            pose["x_m"],
+            pose["y_m"],
+            pose["heading_deg"]
+        );
+        if let Some(sensors) = val["sensors"].as_array() {
+            for item in sensors {
+                let stamp = &item["stamp"];
+                println!(
+                    "{} #{} · {} ms old ({}) · {} missing · {}",
+                    stamp["sensor"].as_str().unwrap_or("?"),
+                    stamp["seq"],
+                    item["age_ms"],
+                    stamp["timing"].as_str().unwrap_or("?"),
+                    item["missing_before"],
+                    if stamp["valid"] == true {
+                        "valid"
+                    } else {
+                        "invalid"
+                    }
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `mouse sectors [HOST[:7421]] [--rover HOST[:7421]] [--json]`
 pub fn run_sectors(args: &[String]) -> Result<(), String> {
     let (rover_opt, as_json) = parse_simple_rover_args(args, "sectors")?;

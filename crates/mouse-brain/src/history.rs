@@ -29,17 +29,36 @@ impl Channel {
 pub(super) struct History(BTreeMap<String, Channel>);
 
 impl History {
-    pub fn check(&self, obs: &Observation) -> Result<u64, Error> {
-        let stamp = &obs.stamp;
-        let ty = obs.data.as_ref().type_id();
+    pub fn latest_events(&self) -> impl Iterator<Item = &Event> {
+        self.0
+            .values()
+            .filter_map(|ch| ch.events.back().map(Arc::as_ref))
+    }
+
+    pub fn require_room(&self, ids: &[&str]) -> Result<(), Error> {
+        let new_ids = ids.iter().filter(|id| !self.0.contains_key(**id)).count();
+        if self.0.len() + new_ids > MAX_CHANNELS {
+            return Err(Error::Invalid("too many sensor IDs in one run"));
+        }
+        Ok(())
+    }
+
+    pub fn next_sequence(&self, sensor: &str) -> Result<u64, Error> {
+        self.0.get(sensor).map_or(Ok(1), |ch| {
+            ch.last_seq
+                .checked_add(1)
+                .ok_or(Error::Invalid("sensor sequence exhausted"))
+        })
+    }
+
+    pub fn check<T: Payload>(&self, stamp: &crate::Stamp) -> Result<u64, Error> {
+        let ty = TypeId::of::<T>();
         let Some(channel) = self.0.get(&stamp.sensor) else {
-            if self.0.len() >= MAX_CHANNELS {
-                return Err(Error::Invalid("too many sensor IDs in one run"));
-            }
+            self.require_room(&[&stamp.sensor])?;
             if self
                 .0
                 .values()
-                .any(|ch| ch.schema == obs.schema() && ch.ty != ty)
+                .any(|ch| ch.schema == T::SCHEMA && ch.ty != ty)
             {
                 return Err(Error::TypeMismatch);
             }

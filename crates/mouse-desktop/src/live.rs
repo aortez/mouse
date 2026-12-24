@@ -11,13 +11,18 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mouse_brain::{
+    Config, LIDAR, Run, Scan, Source, Stamp, Timing,
+    perception::Tracking,
+    sensors::{Imu, Wheels},
+};
 use mouse_sim::{
     comparison::bearing_deg,
     frontier::{CandidateView, ExplorePolicy, recommend_views},
     ld19::{self, Sample},
-    occupancy::{DEFAULT_CELL_M, Mount, OccupancyGrid, Pose},
+    occupancy::{DEFAULT_CELL_M, IntegrateStats, Mount, OccupancyGrid, Pose},
     scan_match::{ScanMatchResult, SearchWindow, match_scan_to_grid},
-    tracking::{ArcCommand, ArcFollower, OdometryTracker},
+    tracking::{ArcCommand, ArcFollower},
 };
 use mouse_vlm::{
     VlmAdvisorRequest, VlmCandidateSummary, VlmDecision, VlmFrame,
@@ -27,7 +32,7 @@ use mouse_vlm::{
     },
 };
 use moused::{
-    StreamEvent, hex_decode,
+    ScanEstimate, StreamEvent, hex_decode,
     motion::{
         CompletedStep as Stage2CompletedStep, GIMBAL_PAN_MAX_DEG, GIMBAL_PAN_MIN_DEG,
         GIMBAL_TILT_MAX_DEG, GIMBAL_TILT_MIN_DEG, LidarClearance, evaluate_ld19_clearance,
@@ -108,6 +113,7 @@ enum WorkerMsg {
         crc_errors: u64,
         raw: Vec<u8>,
         samples: Vec<Sample>,
+        perception: Option<ScanEstimate>,
     },
     Telemetry {
         tel: LiveTelemetry,
@@ -871,14 +877,52 @@ impl Drop for ActiveWorker {
     }
 }
 
+// A new stream can restart both counters (notably after a one-shot SSH step).
+// Rebase once per hello. Never repair a reversal mid-connection.
+#[derive(Default)]
+struct StreamClock {
+    ms_offset: Option<u64>,
+    seq_offset: Option<u64>,
+}
+
+impl StreamClock {
+    fn time(&mut self, raw: u64, previous: u64) -> u64 {
+        let offset = self.ms_offset.get_or_insert_with(|| {
+            if raw < previous {
+                // Leave a discontinuity outside the tracker's integration window.
+                previous.saturating_add(1000).saturating_sub(raw)
+            } else {
+                0
+            }
+        });
+        raw.saturating_add(*offset)
+    }
+
+    fn sequence(&mut self, raw: u64, previous: u64) -> u64 {
+        let offset = self.seq_offset.get_or_insert_with(|| {
+            if previous == 0 {
+                0
+            } else {
+                previous.saturating_add(1).saturating_sub(raw)
+            }
+        });
+        raw.saturating_add(*offset)
+    }
+}
+
+enum ScanMode {
+    Match { integrate: bool },
+    Known { pose: Pose, integrate: bool },
+}
+
 pub struct LiveRoverState {
     pub target: String,
     pub status: LiveStatus,
-    pub pose: Pose,
+    perception: Run,
+    pi_frame: Option<(u64, u64)>,
+    stream_clock: StreamClock,
     pub integrate_map: bool,
-    pub grid: OccupancyGrid,
     pub frontiers: Vec<(usize, usize)>,
-    pub last_samples: Vec<Sample>,
     pub trail: Vec<Pose>,
     pub series: Vec<StepMetrics>,
     pub scans_received: u64,
@@ -916,7 +960,6 @@ pub struct LiveRoverState {
     pub vlm_pending_logs: Vec<(String, VlmDecision)>,
     /// Full step JSON reports captured during live supervised steps (for Motion Lab).
     pub captured_step_reports: Vec<(String, String)>,
-    odometry: OdometryTracker,
     active_glide: Option<ActiveGlide>,
     camera_worker: Option<CameraWorker>,
     last_cam_frame_at: Option<Instant>,
@@ -955,11 +998,19 @@ impl LiveRoverState {
         Self {
             target: initial_target.unwrap_or_else(|| "127.0.0.1:7420".to_owned()),
             status: LiveStatus::Disconnected,
-            pose: Pose::default(),
+            pi_frame: None,
+            stream_clock: StreamClock::default(),
+            perception: Run::open(
+                Source::Live,
+                Config {
+                    half_extent_m: extent_m,
+                    cell_m,
+                    ..Config::default()
+                },
+            )
+            .expect("validated desktop map dimensions"),
             integrate_map: true,
-            grid: OccupancyGrid::centered(extent_m, cell_m),
             frontiers: Vec::new(),
-            last_samples: Vec::new(),
             trail: vec![Pose::default()],
             series: Vec::new(),
             scans_received: 0,
@@ -994,7 +1045,6 @@ impl LiveRoverState {
             vlm_history: Vec::new(),
             vlm_pending_logs: Vec::new(),
             captured_step_reports: Vec::new(),
-            odometry: OdometryTracker::new(Pose::default()),
             active_glide: None,
             camera_worker: None,
             last_cam_frame_at: None,
@@ -1092,8 +1142,8 @@ impl LiveRoverState {
             api_key: std::env::var("MOUSE_VLM_API_KEY").ok(),
             session_id: std::env::var("MOUSE_VLM_SESSION_ID").ok(),
         };
-        let cell_m = self.grid.cell_m();
-        let pose = self.pose;
+        let cell_m = self.grid().cell_m();
+        let pose = self.pose();
         let cand_summaries: Vec<VlmCandidateSummary> = candidates
             .iter()
             .take(5)
@@ -1195,7 +1245,7 @@ impl LiveRoverState {
     }
 
     pub fn yaw_rate_dps(&self) -> f64 {
-        self.odometry.yaw_rate_dps()
+        self.perception.point().yaw_rate_dps()
     }
 
     pub fn auto_steps_remaining(&self) -> usize {
@@ -1281,7 +1331,7 @@ impl LiveRoverState {
         if count == 0 {
             return Err("explore budget must be at least 1".into());
         }
-        let views = recommend_views(&self.grid, self.pose, mount, policy);
+        let views = recommend_views(self.grid(), self.pose(), mount, policy);
         let cand = views
             .first()
             .filter(|c| !c.path.is_empty())
@@ -1470,10 +1520,10 @@ impl LiveRoverState {
     }
 
     fn plan_next_auto_step(&self, policy: ExplorePolicy, mount: &Mount) -> Option<String> {
-        let views = recommend_views(&self.grid, self.pose, mount, policy);
+        let views = recommend_views(self.grid(), self.pose(), mount, policy);
         views
             .iter()
-            .find_map(|cand| next_step_spec_for_candidate(self.pose, cand))
+            .find_map(|cand| next_step_spec_for_candidate(self.pose(), cand))
     }
 
     /// Convert a clicked world map point `(wx, wy)` into a rover-local `(dx_m, dy_m)` target
@@ -1489,13 +1539,13 @@ impl LiveRoverState {
         if self.is_stepping() {
             return Err("a supervised step is already running".into());
         }
-        let dw_x = wx - self.pose.x_m;
-        let dw_y = wy - self.pose.y_m;
+        let dw_x = wx - self.pose().x_m;
+        let dw_y = wy - self.pose().y_m;
         let raw_dist = dw_x.hypot(dw_y);
         if raw_dist < 0.06 {
             return Err("Click at least 6 cm away from Mouse".into());
         }
-        let (sin_h, cos_h) = self.pose.heading_deg.to_radians().sin_cos();
+        let (sin_h, cos_h) = self.pose().heading_deg.to_radians().sin_cos();
         let dx_m = dw_x * sin_h + dw_y * cos_h;
         let dy_m = dw_x * cos_h - dw_y * sin_h;
 
@@ -1630,22 +1680,156 @@ impl LiveRoverState {
         }
     }
 
+    pub fn point(&self) -> &mouse_brain::Snapshot {
+        self.perception.point()
+    }
+
+    pub fn pose(&self) -> Pose {
+        self.point().pose()
+    }
+
+    pub fn grid(&self) -> &OccupancyGrid {
+        self.point().grid()
+    }
+
+    pub fn last_samples(&self) -> &[Sample] {
+        self.point()
+            .scan()
+            .map_or(&[], |scan| scan.samples.as_slice())
+    }
+
+    /// Switching Pi frames invalidates both cells and outstanding world targets.
+    fn enter_pi_frame(&mut self, est: ScanEstimate) {
+        let frame = (est.started_unix_s, est.map_epoch);
+        if self.pi_frame != Some(frame)
+            && (self.pi_frame.is_some() || self.point().scan().is_some())
+        {
+            if self.is_gliding()
+                || self.is_stepping()
+                || self.is_live_driving()
+                || self.auto_steps_remaining > 0
+            {
+                self.emergency_stop();
+            }
+            self.click_waypoint_world = None;
+            self.landmarks.clear();
+            self.clear_map();
+            self.trail.clear();
+        }
+        self.pi_frame = Some(frame);
+        self.pi_pose = Some(est.pose);
+    }
+
+    fn receive_scan(
+        &mut self,
+        seq: u64,
+        ms: u64,
+        mount: &Mount,
+        samples: Vec<Sample>,
+        mode: ScanMode,
+    ) -> Result<Option<IntegrateStats>, mouse_brain::Error> {
+        let mut stamp = Stamp::new(LIDAR, seq, ms, "ld19", "inline");
+        stamp.timing = Timing::Receipt;
+        stamp.available_ms = ms.max(self.point().decision_ms());
+        match mode {
+            ScanMode::Match { integrate } => {
+                self.perception.track_scan(
+                    stamp,
+                    mount.clone(),
+                    samples,
+                    Tracking::Session {
+                        prior: self.pose(),
+                        integrate,
+                    },
+                )?;
+            }
+            ScanMode::Known { pose, integrate } => {
+                self.perception.publish(
+                    stamp,
+                    Scan {
+                        seq,
+                        captured_ms: ms,
+                        pose,
+                        mount: mount.clone(),
+                        samples,
+                        integrate_map: integrate,
+                    },
+                )?;
+            }
+        }
+        Ok(self.point().last_event().and_then(|e| e.integrated))
+    }
+
+    /// Only an unlocalized source or custom calibration needs a session prior.
+    fn session_scan_mode(&mut self) -> (ScanMode, bool) {
+        let active = !self.point().stationary()
+            || self.is_stepping()
+            || self.is_live_driving()
+            || self.is_gliding();
+        if active || self.pose() != self.last_recorded_pose {
+            self.stationary_scans_fused = 0;
+            self.last_stationary_fuse_at = None;
+        }
+        let needs_seed = self.integrate_map && self.stationary_scans_fused < STATIONARY_SEED_SCANS;
+        let due = self
+            .last_stationary_fuse_at
+            .is_none_or(|t| t.elapsed() >= IDLE_STATIONARY_FUSE_INTERVAL);
+        let process = active || needs_seed || due;
+        let integrate = process && self.integrate_map;
+        let mode = if process && self.live_slam_enabled && self.stage2_active_step.is_none() {
+            ScanMode::Match { integrate }
+        } else {
+            ScanMode::Known {
+                pose: self.pose(),
+                integrate,
+            }
+        };
+        (mode, process && !active)
+    }
+
+    fn record_integration(&mut self, seq: u64, ms: u64, last_scan: IntegrateStats) {
+        self.frontiers = self.grid().frontiers();
+        let pose = self.pose();
+        if self.trail.last().is_none_or(|p| {
+            (p.x_m - pose.x_m).hypot(p.y_m - pose.y_m) > 0.02
+                || bearing_deg(pose.heading_deg, p.heading_deg).abs() > 2.0
+        }) {
+            self.trail.push(pose);
+        }
+        if self.series.len() >= 600 {
+            self.series.remove(0);
+        }
+        self.series.push(StepMetrics {
+            scan_seq: seq,
+            time_s: ms as f64 / 1000.0,
+            counts: self.grid().counts(),
+            frontiers: self.frontiers.len(),
+            cleared_obstacles: self.grid().cleared_obstacle_count(),
+            last_scan,
+        });
+    }
+
     pub fn set_pose_with_label(&mut self, pose: Pose, label: impl Into<String>) {
-        self.pose = pose;
-        self.odometry.set_pose(pose);
+        if let Err(e) = self.perception.correct_pose(pose) {
+            self.saved_notice = Some(format!("Pose rejected: {e}"));
+            return;
+        }
+        if self.pi_frame.take().is_some() {
+            self.live_slam_enabled = false;
+        }
         self.pending_pose_label = Some(label.into());
         self.stationary_scans_fused = 0;
         self.last_stationary_fuse_at = None;
     }
 
-    /// Align the latest live scan against the current occupancy map and snap `self.pose`
+    /// Align the latest live scan against the current occupancy map and snap `self.pose()`
     /// if the correlative scan match passes its confidence gate.
     pub fn align_pose(&mut self, mount: &Mount, window: SearchWindow) -> Option<ScanMatchResult> {
-        if self.last_samples.is_empty() {
+        if self.last_samples().is_empty() {
             self.saved_notice = Some("Align skipped: no live scan received yet".into());
             return None;
         }
-        let res = match_scan_to_grid(&self.grid, mount, &self.last_samples, self.pose, window);
+        let res = match_scan_to_grid(self.grid(), mount, self.last_samples(), self.pose(), window);
         if res.accepted {
             self.set_pose_with_label(res.pose, "Aligned");
             self.sync_session_controls(mount);
@@ -1689,11 +1873,11 @@ impl LiveRoverState {
             source: self.stream_source.clone(),
             extent_m: self.extent_m,
             cell_m: self.cell_m,
-            pose: self.pose.into(),
+            pose: self.pose().into(),
             integrate_map: self.integrate_map,
             mount: mount.into(),
         });
-        self.last_recorded_pose = self.pose;
+        self.last_recorded_pose = self.pose();
         self.last_recorded_integrate = self.integrate_map;
         self.last_recorded_mount = Some(mount.clone());
         self.pending_pose_label = None;
@@ -1712,13 +1896,13 @@ impl LiveRoverState {
             });
             self.last_recorded_mount = Some(mount.clone());
         }
-        if self.pose != self.last_recorded_pose || self.pending_pose_label.is_some() {
+        if self.pose() != self.last_recorded_pose || self.pending_pose_label.is_some() {
             self.session_events.push(SessionEvent::Pose {
                 mono_ms: self.last_stream_mono_ms,
-                pose: self.pose.into(),
+                pose: self.pose().into(),
                 label: self.pending_pose_label.take(),
             });
-            self.last_recorded_pose = self.pose;
+            self.last_recorded_pose = self.pose();
         }
         if self.integrate_map != self.last_recorded_integrate {
             self.session_events.push(SessionEvent::Integration {
@@ -1806,6 +1990,9 @@ impl LiveRoverState {
     /// through Mouse's rover-local frame so landmarks align accurately even when the
     /// desktop connected mid-session or cleared its local map.
     pub fn landmark_desktop_xy(&self, lm: &LiveLandmark) -> (f64, f64) {
+        if self.pi_frame.is_some() {
+            return (lm.x_m, lm.y_m);
+        }
         let Some(pi) = self.pi_pose else {
             return (lm.x_m, lm.y_m);
         };
@@ -1815,30 +2002,36 @@ impl LiveRoverState {
         let dx_fwd = dwx * sin_p + dwy * cos_p;
         let dy_right = dwx * cos_p - dwy * sin_p;
 
-        let (sin_d, cos_d) = self.pose.heading_deg.to_radians().sin_cos();
+        let (sin_d, cos_d) = self.pose().heading_deg.to_radians().sin_cos();
         (
-            self.pose.x_m + dx_fwd * sin_d + dy_right * cos_d,
-            self.pose.y_m + dx_fwd * cos_d - dy_right * sin_d,
+            self.pose().x_m + dx_fwd * sin_d + dy_right * cos_d,
+            self.pose().y_m + dx_fwd * cos_d - dy_right * sin_d,
         )
     }
 
     /// Relative `(bearing_deg clockwise, range_m)` from Mouse to a Pi-side landmark.
     pub fn landmark_relative_polar(&self, lm: &LiveLandmark) -> (f64, f64) {
         let (wx, wy) = self.landmark_desktop_xy(lm);
-        let dwx = wx - self.pose.x_m;
-        let dwy = wy - self.pose.y_m;
+        let dwx = wx - self.pose().x_m;
+        let dwy = wy - self.pose().y_m;
         let range_m = dwx.hypot(dwy);
         let world_deg = dwx.atan2(dwy).to_degrees();
-        (bearing_deg(world_deg, self.pose.heading_deg), range_m)
+        (bearing_deg(world_deg, self.pose().heading_deg), range_m)
     }
 
     pub fn clear_map(&mut self) {
-        self.grid.reset();
+        let pose = self.pose();
+        let at = self.perception.point().decision_ms();
+        self.perception
+            .reset_map(at)
+            .expect("current session clock");
+        self.perception.correct_pose(pose).expect("known pose");
+        self.last_scan_received_at = None;
+        self.last_lidar_clearance = None;
         self.frontiers.clear();
         self.trail.clear();
-        self.trail.push(self.pose);
+        self.trail.push(self.pose());
         self.series.clear();
-        self.odometry.reset(self.pose);
         self.stationary_scans_fused = 0;
         self.last_stationary_fuse_at = None;
         if !self.session_events.is_empty() {
@@ -1850,7 +2043,7 @@ impl LiveRoverState {
 
     pub fn clear_recording(&mut self) {
         self.session_events.clear();
-        self.last_stream_mono_ms = 0;
+        self.last_stream_mono_ms = self.point().decision_ms();
         self.last_recorded_mount = None;
         self.scans_received = 0;
         self.saved_notice = None;
@@ -2060,6 +2253,9 @@ impl LiveRoverState {
                     if let LiveStatus::Streaming(src) = &st {
                         let was_connecting = matches!(self.status, LiveStatus::Connecting);
                         self.stream_source = src.clone();
+                        self.stream_clock = StreamClock::default();
+                        self.last_tel_received_at = None;
+                        self.last_scan_received_at = None;
                         if was_connecting && let Some(client) = &self.stage2_client {
                             let _ = client.tx.send(Stage2Cmd::Probe);
                         }
@@ -2075,28 +2271,38 @@ impl LiveRoverState {
                 WorkerMsg::Motion(step) => {
                     completed_stage2_steps.push(step);
                 }
-                WorkerMsg::Telemetry { tel, raw_esp32 } => {
+                WorkerMsg::Telemetry { mut tel, raw_esp32 } => {
+                    let last_ms = self.last_stream_mono_ms.max(self.point().decision_ms());
+                    tel.mono_ms = self.stream_clock.time(tel.mono_ms, last_ms);
                     self.ensure_session_meta(mount);
                     self.sync_session_controls(mount);
                     self.last_stream_mono_ms = self.last_stream_mono_ms.max(tel.mono_ms);
+                    let prior = self.pose();
+                    let (imu, device_seq) = Imu::from_packet(tel.gz_raw, raw_esp32.as_deref())
+                        .unwrap_or_else(|_| (Imu::gyro_only(tel.gz_raw), None));
+                    let wheels = Wheels {
+                        l_mps: tel.l_mps,
+                        r_mps: tel.r_mps,
+                        odl_cm: tel.odl_cm,
+                        odr_cm: tel.odr_cm,
+                        el_ticks: tel.el_ticks,
+                        er_ticks: tel.er_ticks,
+                        device_seq,
+                    };
+                    if let Err(e) = self.perception.receive_telemetry(tel.mono_ms, imu, wheels) {
+                        self.saved_notice = Some(format!("Telemetry rejected: {e}"));
+                        continue;
+                    }
                     self.last_tel_received_at = Some(Instant::now());
                     self.telemetry = Some(tel);
-                    let predicted = self.odometry.observe_telemetry(
-                        tel.mono_ms,
-                        tel.l_mps,
-                        tel.r_mps,
-                        tel.odl_cm,
-                        tel.odr_cm,
-                        tel.el_ticks,
-                        tel.er_ticks,
-                        tel.gz_raw,
-                    );
-                    if !self.odometry.is_stationary() {
+                    if !self.perception.point().stationary() {
                         self.stationary_scans_fused = 0;
                         self.last_stationary_fuse_at = None;
                     }
-                    if self.live_slam_enabled && self.active_step.is_none() {
-                        self.pose = predicted;
+                    if (!self.live_slam_enabled || self.active_step.is_some())
+                        && self.pose() != prior
+                    {
+                        self.perception.correct_pose(prior).expect("known pose");
                     }
                     self.session_events
                         .push(SessionEvent::Telemetry(SessionTelemetry {
@@ -2118,14 +2324,47 @@ impl LiveRoverState {
                     crc_errors,
                     raw,
                     samples,
+                    perception,
                 } => {
+                    let last_ms = self.last_stream_mono_ms.max(self.point().decision_ms());
+                    let mono_ms = self.stream_clock.time(mono_ms, last_ms);
+                    let Ok(next) = self.perception.next_sequence(LIDAR) else {
+                        self.saved_notice = Some("Scan sequence exhausted".into());
+                        continue;
+                    };
+                    let first_on_connection = self.stream_clock.seq_offset.is_none();
+                    let seq = self.stream_clock.sequence(seq, next - 1);
+                    if seq < next || self.point().scan().is_some_and(|s| mono_ms < s.captured_ms) {
+                        self.saved_notice = Some("Repeated or late scan dropped".into());
+                        continue;
+                    }
                     self.ensure_session_meta(mount);
-                    self.last_scan_received_at = Some(Instant::now());
                     self.last_stream_mono_ms = self.last_stream_mono_ms.max(mono_ms);
                     self.scans_received = seq;
                     self.crc_errors = crc_errors;
 
-                    let skip_backlog_scan = total_scans > SCAN_BACKLOG_COALESCE_THRESHOLD
+                    // A Pi decision needs no local matching. Keep every integrated
+                    // sweep, including those received while the UI was busy.
+                    if first_on_connection
+                        && perception.is_some()
+                        && self.point().scan().is_none()
+                        && *mount == Mount::mouse()
+                    {
+                        self.live_slam_enabled = true;
+                    }
+                    if first_on_connection && perception.is_none() {
+                        self.pi_frame = None;
+                    }
+                    let follow = self.live_slam_enabled && *mount == Mount::mouse();
+                    let estimate = perception.filter(|_| follow);
+                    if follow && self.pi_frame.is_some() && estimate.is_none() {
+                        // A rejected scan is still sent to Reflex, but must not seed a
+                        // second estimate or refresh Desktop's motion freshness clock.
+                        self.saved_notice = Some("Missing Pi estimate for scan".into());
+                        continue;
+                    }
+                    let skip_backlog_scan = estimate.is_none()
+                        && total_scans > SCAN_BACKLOG_COALESCE_THRESHOLD
                         && Some(msg_idx) != last_scan_idx;
                     if skip_backlog_scan {
                         let saved_integrate = self.integrate_map;
@@ -2137,49 +2376,30 @@ impl LiveRoverState {
                         continue;
                     }
 
-                    self.last_lidar_clearance = Some(evaluate_ld19_clearance(&raw));
-                    self.last_samples = samples;
-
-                    if self.pose != self.last_recorded_pose {
-                        self.stationary_scans_fused = 0;
-                        self.last_stationary_fuse_at = None;
-                    }
-                    let is_active_motion = !self.odometry.is_stationary()
-                        || self.is_stepping()
-                        || self.is_live_driving()
-                        || self.is_gliding();
-                    if is_active_motion {
-                        self.stationary_scans_fused = 0;
-                        self.last_stationary_fuse_at = None;
-                    }
-                    let needs_seed =
-                        self.integrate_map && self.stationary_scans_fused < STATIONARY_SEED_SCANS;
-                    let stationary_due = self
-                        .last_stationary_fuse_at
-                        .is_none_or(|t| t.elapsed() >= IDLE_STATIONARY_FUSE_INTERVAL);
-                    let run_slam = is_active_motion || needs_seed || stationary_due;
-
-                    let fused_update = if !run_slam {
-                        None
-                    } else if self.live_slam_enabled && self.stage2_active_step.is_none() {
-                        self.odometry.set_pose(self.pose);
-                        let res = self.odometry.localize_and_fuse_scan(
-                            &mut self.grid,
-                            mount,
-                            &self.last_samples,
-                            self.integrate_map,
-                        );
-                        self.pose = res.pose;
-                        res.fused
-                    } else if self.integrate_map {
-                        Some(
-                            self.grid
-                                .integrate_scan(self.pose, mount, &self.last_samples),
+                    let (mode, count_idle) = if let Some(est) = estimate {
+                        self.enter_pi_frame(est);
+                        (
+                            ScanMode::Known {
+                                pose: est.pose,
+                                integrate: est.integrated && self.integrate_map,
+                            },
+                            false,
                         )
                     } else {
-                        None
+                        self.pi_frame = None;
+                        self.session_scan_mode()
                     };
-                    if run_slam && !is_active_motion {
+                    let update = self.receive_scan(seq, mono_ms, mount, samples, mode);
+                    let fused_update = match update {
+                        Ok(result) => result,
+                        Err(e) => {
+                            self.saved_notice = Some(format!("Scan rejected: {e}"));
+                            continue;
+                        }
+                    };
+                    self.last_scan_received_at = Some(Instant::now());
+                    self.last_lidar_clearance = Some(evaluate_ld19_clearance(&raw));
+                    if count_idle {
                         self.last_stationary_fuse_at = Some(Instant::now());
                         if fused_update.is_some() {
                             self.stationary_scans_fused =
@@ -2197,24 +2417,7 @@ impl LiveRoverState {
                         .push(SessionRecord::scan_event(seq, mono_ms, crc_errors, &raw));
 
                     if let Some(last_scan) = fused_update {
-                        self.frontiers = self.grid.frontiers();
-                        if self.trail.last().is_none_or(|p| {
-                            (p.x_m - self.pose.x_m).hypot(p.y_m - self.pose.y_m) > 0.02
-                                || bearing_deg(self.pose.heading_deg, p.heading_deg).abs() > 2.0
-                        }) {
-                            self.trail.push(self.pose);
-                        }
-                        if self.series.len() >= 600 {
-                            self.series.remove(0);
-                        }
-                        self.series.push(StepMetrics {
-                            scan_seq: seq,
-                            time_s: mono_ms as f64 / 1000.0,
-                            counts: self.grid.counts(),
-                            frontiers: self.frontiers.len(),
-                            cleared_obstacles: self.grid.cleared_obstacle_count(),
-                            last_scan,
-                        });
+                        self.record_integration(seq, mono_ms, last_scan);
                     }
                 }
             }
@@ -2332,7 +2535,7 @@ impl LiveRoverState {
                 let g = self.active_glide.as_ref().unwrap();
                 (g.explore_remaining, g.policy)
             };
-            let views = recommend_views(&self.grid, self.pose, mount, policy);
+            let views = recommend_views(self.grid(), self.pose(), mount, policy);
             if let Some(cand) = views.first().filter(|c| !c.path.is_empty()) {
                 let label = format!("Smooth Explore -> {} ({remaining} left)", cand.id);
                 self.saved_notice =
@@ -2394,7 +2597,7 @@ impl LiveRoverState {
             .last_lidar_clearance
             .and_then(|c| c.forward_clearance_m);
         let veto = self.last_lidar_clearance.is_some_and(|c| c.reflex_veto);
-        let pose = self.pose;
+        let pose = self.pose();
         // Drive ArcFollower's stall timer on host monotonic wall-clock instead of stream mono_ms
         // so a stalled remote timestamp cannot disable stall detection.
         let wall_ms = self.active_glide.as_ref().map_or(0, |g| {
@@ -2484,17 +2687,16 @@ impl LiveRoverState {
                     }
                 );
                 let has_post_scan = !done.post_samples.is_empty();
-                let align_required = self.grid.counts().occupied >= 8;
+                let align_required = self.grid().counts().occupied >= 8;
                 let mut align_accepted = false;
 
                 if has_post_scan {
-                    self.last_samples = done.post_samples;
                     if align_required {
                         let m = match_scan_to_grid(
-                            &self.grid,
+                            self.grid(),
                             mount,
-                            &self.last_samples,
-                            self.pose,
+                            &done.post_samples,
+                            self.pose(),
                             SearchWindow::wide_turn(),
                         );
                         align_accepted = m.accepted;
@@ -2546,30 +2748,29 @@ impl LiveRoverState {
                             &raw,
                         ));
                     }
-                    if can_fuse {
+                    let post = self.perception.next_sequence(LIDAR).and_then(|seq| {
+                        self.receive_scan(
+                            seq,
+                            self.last_stream_mono_ms,
+                            mount,
+                            done.post_samples,
+                            ScanMode::Known {
+                                pose: self.pose(),
+                                integrate: can_fuse,
+                            },
+                        )
+                    });
+                    if let Err(e) = &post {
+                        notice.push_str(&format!(" · post-scan rejected: {e}"));
+                    }
+                    if let Ok(Some(last_scan)) = post {
                         self.stationary_scans_fused = 0;
                         self.last_stationary_fuse_at = None;
-                        let last_scan =
-                            self.grid
-                                .integrate_scan(self.pose, mount, &self.last_samples);
-                        self.frontiers = self.grid.frontiers();
-                        if self.trail.last().is_none_or(|p| {
-                            (p.x_m - self.pose.x_m).hypot(p.y_m - self.pose.y_m) > 0.02
-                                || bearing_deg(self.pose.heading_deg, p.heading_deg).abs() > 2.0
-                        }) {
-                            self.trail.push(self.pose);
-                        }
-                        if self.series.len() >= 600 {
-                            self.series.remove(0);
-                        }
-                        self.series.push(StepMetrics {
-                            scan_seq: self.scans_received,
-                            time_s: self.last_stream_mono_ms as f64 / 1000.0,
-                            counts: self.grid.counts(),
-                            frontiers: self.frontiers.len(),
-                            cleared_obstacles: self.grid.cleared_obstacle_count(),
+                        self.record_integration(
+                            self.scans_received,
+                            self.last_stream_mono_ms,
                             last_scan,
-                        });
+                        );
                     }
                 }
 
@@ -2663,6 +2864,7 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
             mono_ms,
             crc_errors,
             raw_hex,
+            perception,
         } => {
             if let Some(raw) = hex_decode(&raw_hex) {
                 let rec = ld19::decode(&raw);
@@ -2674,6 +2876,7 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
                         crc_errors,
                         raw,
                         samples,
+                        perception,
                     });
                 }
             }
@@ -3133,8 +3336,7 @@ mod tests {
         assert!(can_continue_auto_step("target_reached", true, true, true, false).is_err());
     }
 
-    #[test]
-    fn live_rover_client_connects_to_stage2_moused_and_captures_motion_trace() {
+    fn ring_bytes() -> Vec<u8> {
         fn crc8(bytes: &[u8]) -> u8 {
             let mut crc = 0u8;
             for &b in bytes {
@@ -3171,6 +3373,88 @@ mod tests {
             }
         }
 
+        raw
+    }
+
+    #[test]
+    fn pi_sweeps_survive_backlog_pause_epoch_change_and_restart() {
+        let mut live = LiveRoverState::default();
+        let tx = attach_mock_worker(&mut live);
+        let mount = Mount::mouse();
+        let raw_hex = moused::hex_encode(&ring_bytes());
+        let send = |seq: u64, boot, epoch, x, integrated| {
+            let est = ScanEstimate {
+                started_unix_s: boot,
+                cursor: seq * 3,
+                map_epoch: epoch,
+                map_revision: seq as u32,
+                pose: Pose {
+                    x_m: x,
+                    y_m: 0.1,
+                    heading_deg: 25.,
+                },
+                integrated,
+            };
+            let event = StreamEvent::Scan {
+                seq,
+                mono_ms: 100 * seq,
+                crc_errors: 0,
+                raw_hex: raw_hex.clone(),
+                perception: Some(est),
+            };
+            process_ndjson_line(&serde_json::to_string(&event).unwrap(), &tx);
+        };
+
+        for i in 1..=10 {
+            send(i, 5, 0, 0.3, i % 2 == 0);
+        }
+        live.poll(&mount);
+        assert_eq!(
+            live.grid().epoch(),
+            5,
+            "consume every Pi integration decision"
+        );
+        assert_eq!(live.pose().x_m, 0.3);
+        assert_eq!(
+            live.point().last_event().unwrap().tracking,
+            None,
+            "no second scan match"
+        );
+        live.integrate_map = false;
+        send(11, 5, 0, 0.4, true);
+        live.poll(&mount);
+        assert_eq!(live.grid().epoch(), 5);
+        assert_eq!(live.pose().x_m, 0.4);
+        live.integrate_map = true;
+        live.click_waypoint_world = Some((0.4, 0.5));
+        send(12, 5, 1, 0., true);
+        live.poll(&mount);
+        assert_eq!(live.grid().epoch(), 1);
+        assert_eq!(live.point().map_epoch(), 1);
+        assert_eq!(live.click_waypoint_world, None);
+        assert_eq!(live.pose().x_m, 0.);
+
+        tx.send(WorkerMsg::Status(LiveStatus::Streaming("serial".into())))
+            .unwrap();
+        send(1, 6, 0, -0.1, true);
+        live.poll(&mount);
+        assert_eq!(live.grid().epoch(), 1);
+        assert_eq!(live.point().map_epoch(), 2);
+        assert_eq!(live.pose().x_m, -0.1);
+        assert!(live.point().decision_ms() > 1200);
+        let replay = live.session_record().replay_final().unwrap();
+        assert_eq!(replay.pose, live.pose());
+        assert_eq!(replay.grid.counts(), live.grid().counts());
+        for y in 0..replay.grid.rows() {
+            for x in 0..replay.grid.cols() {
+                assert_eq!(replay.grid.log_odds(x, y), live.grid().log_odds(x, y));
+            }
+        }
+    }
+
+    #[test]
+    fn live_rover_client_connects_to_stage2_moused_and_captures_motion_trace() {
+        let raw = ring_bytes();
         let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
         let tcp_addr = tcp_l.local_addr().unwrap();
         let http_l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3392,6 +3676,7 @@ mod tests {
                 crc_errors: 0,
                 raw: Vec::new(),
                 samples: samples.clone(),
+                perception: None,
             })
             .unwrap();
         }
@@ -3399,7 +3684,7 @@ mod tests {
         assert!(live.poll(&mount));
         assert_eq!(live.scans_received, 15);
         assert_eq!(
-            live.grid.epoch(),
+            live.grid().epoch(),
             1,
             "15 queued backlog scans should coalesce so only the newest scan fuses"
         );
@@ -3435,6 +3720,7 @@ mod tests {
                 crc_errors: 0,
                 raw: Vec::new(),
                 samples: samples.clone(),
+                perception: None,
             })
             .unwrap();
             assert!(live.poll(&mount));
@@ -3442,7 +3728,7 @@ mod tests {
 
         assert_eq!(live.scans_received, 10);
         assert_eq!(
-            live.grid.epoch(),
+            live.grid().epoch(),
             STATIONARY_SEED_SCANS,
             "stationary SLAM should fuse initial seed scans at full rate and then throttle"
         );
@@ -3459,11 +3745,7 @@ mod tests {
             heading_deg: 90.0,
         });
         // Desktop connected fresh at (0, 0) facing 0° (north, +y).
-        live.pose = Pose {
-            x_m: 0.0,
-            y_m: 0.0,
-            heading_deg: 0.0,
-        };
+        assert_eq!(live.pose(), Pose::default());
         let lm = LiveLandmark {
             id: 1,
             name: "pylon".to_owned(),

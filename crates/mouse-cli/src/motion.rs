@@ -308,6 +308,7 @@ mod tests {
             mono_ms: t,
             crc_errors: seq + 1,
             raw_hex: String::new(),
+            perception: None,
         })
         .unwrap()
     }

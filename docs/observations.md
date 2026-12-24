@@ -1,10 +1,16 @@
-# Observe Mouse offline
+# Observe Mouse live and offline
 
 Give a policy the scan, pose, calibration and map that were available at
 one decision. The [Rust library](../crates/mouse-brain/src/lib.rs) takes
 decoded measurements on a shared timeline. Use [Adding a sensor](adding-a-sensor.md)
 to supply additional inputs, inspect raw windows and build a processor.
 The offline commands leave the rover, model servers and agent memory alone.
+
+For a running daemon use [`mouse perception`](moused.md#inspect-perception).
+The same `Run` type owns the estimator in live, replay and simulation modes.
+Use `run.point()` to borrow its current state or `run.snapshot()` to keep
+that state across writes. A pinned point's `at(ms)` ages its evidence without
+advancing the writer or admitting later observations.
 
 ## Compare simulation with replay
 
@@ -93,7 +99,11 @@ shows the complete call sequence.
 | Call | Contract |
 | --- | --- |
 | `run.publish(stamp, value)` | Accept a typed payload in delivery order. A duplicate sequence, reversed clock or future capture fails before any state changes. |
+| `run.receive_telemetry(ms, imu, wheels)` | Publish a matched packet under two IDs, then predict the next pose using the wheel counters and gyro. |
+| `run.track_scan(stamp, mount, samples, policy)` | Use the shared scan matcher and record the resulting pose and actual integration decision. |
 | `run.ingest(available_ms, scan)` | Publish a primary laser sweep with a known capture time. |
+| `point.report()` | Inspect the same versioned view served by the Pi. Check each input's age and validity before use. |
+| `point.pose()`, `point.last_lidar_fix()` | The current pose can advance on wheels. Only an accepted laser match supplies an independent fix. |
 | `run.advance_to(ms)` | Age all inputs while the event cursor stays fixed. |
 | `run.events(cursor, limit)` | Read the next events. Save the final cursor or use a fresh snapshot after `Expired`. The default buffer holds 32 events. |
 | `run.reset_map(ms)` | Start a new epoch, clear the map and all sensor windows and keep the source sequences. A restarted sensor needs a new run. |
@@ -109,3 +119,20 @@ that version alive even after its cursor expires. Release old snapshots
 when processing long recordings. The library accepts grids up to 1,024 cells
 per side with cells at least 1 mm wide. See the [brain design](brain.md)
 for the wider system and planned interfaces.
+
+## Track a sweep or replay a known pose
+
+Use `Tracking::Rover { driving }` for a moving rover. The estimator seeds
+the map from a sweep with at least 40 samples, checks every sweep during
+motion or a drive command and every tenth sweep at rest. A command while
+stationary can refresh an accepted fix without forcing integration. The
+[tracker](../crates/mouse-sim/src/tracking.rs) applies scan matching, motion
+and spin gates before updating the grid. A reset clears the scan fix and
+rebases the pose, retaining gyro calibration and encoder baselines.
+
+Use `Tracking::Session` for a session with an explicit pose prior and
+an integration switch. The recorder includes the tracking policy on those
+sweeps so replay runs the estimator again. For a scan whose pose and
+integration decision are already known, publish a `Scan` directly. It
+applies that exact decision once. This is how Desktop consumes Pi sweeps
+and how historical desktop v1 sessions reproduce their original map.

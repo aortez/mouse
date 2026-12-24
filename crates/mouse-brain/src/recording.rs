@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Config, Cursor, Error, Payload, Run, Scan, Source, Stamp,
-    sensors::{DepthFrame, Imu, MediaRef},
+    Config, Cursor, Error, Payload, Pose, Run, Scan, Source, Stamp,
+    perception::Tracking,
+    sensors::{DepthFrame, Imu, MediaRef, Wheels},
 };
 
 pub const FORMAT: &str = "mouse.observations.v1";
@@ -31,6 +32,8 @@ enum Row {
         stamp: Stamp,
         schema: String,
         value: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tracking: Option<Tracking>,
     },
     Reset {
         index: u64,
@@ -85,6 +88,7 @@ impl<W: Write> Recorder<W> {
                     index,
                     stamp: obs.stamp.clone(),
                     schema: obs.schema().into(),
+                    tracking: event.tracking,
                     value: obs.data.encode().map_err(|e| e.to_string())?,
                 },
                 None => Row::Reset {
@@ -115,6 +119,8 @@ impl Default for Registry {
     fn default() -> Self {
         let mut registry = Self(BTreeMap::new());
         registry.register::<Scan>().unwrap();
+        registry.register::<Wheels>().unwrap();
+        registry.register::<Pose>().unwrap();
         registry.register::<Imu>().unwrap();
         registry.register::<DepthFrame>().unwrap();
         registry.register::<MediaRef>().unwrap();
@@ -175,6 +181,21 @@ impl Registry {
             }
             Row::Reset { available_ms, .. } => {
                 run.reset_map(available_ms).map_err(|e| e.to_string())?;
+            }
+            Row::Sample {
+                stamp,
+                schema,
+                value,
+                tracking: Some(policy),
+                ..
+            } => {
+                if schema != Scan::SCHEMA {
+                    return Err("only a primary scan can request tracking".into());
+                }
+                let scan: Scan = serde_json::from_value(value).map_err(|e| e.to_string())?;
+                run.check(&stamp, &scan).map_err(|e| e.to_string())?;
+                run.track_scan(stamp, scan.mount, scan.samples, policy)
+                    .map_err(|e| e.to_string())?;
             }
             Row::Sample {
                 stamp,

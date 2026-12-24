@@ -64,6 +64,26 @@ and install at `~/.local/bin/moused`) or locally in `--replay FILE.bin` mock mod
   requires `target_reached`, verified stationary rest (`5` quiet reports), and
   accepted scan alignment before queuing another move.
 
+## Live perception
+
+Live Rover uses a [`mouse-brain` run](observations.md) for its session.
+With **Live SLAM** and the standard mount, Desktop takes the pose and
+integration decision directly from each annotated Pi scan. This includes
+sweeps queued while the window was busy. A missing decision while following
+the Pi cannot refresh scan freshness. A new daemon or map epoch invalidates
+the old map and route.
+
+The session grid covers sweeps received since connection. It can have fewer
+cells observed and a different revision than the Pi. **Integrate into map**
+can pause local updates. Use [`GET /perception`](moused.md#inspect-perception)
+for the rover's own revision and current pose.
+
+Editing the pose leaves Pi tracking. A custom mount or a raw stream without
+Pi estimates can use the shared estimator locally. Recorded sessions keep
+the selected poses, mounts and actual fusion decisions. On reconnect the
+session rebases restarted counters to preserve delivery order, with a clock
+gap to prevent extrapolating wheel travel across a lost connection.
+
 ## Modes and controls
 
 - **Simulated Patrol:** Scrub or play (`Space`, `←`/`→`, `0.5x`–`5x`) through
