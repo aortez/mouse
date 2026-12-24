@@ -26,6 +26,12 @@ use mouse_sim::{comparison, frontier::ExplorePolicy, ld19};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+use crate::acoustic::run_live_acoustic_worker;
+use crate::acoustic::{
+    AcousticConfig, AcousticFrameEvent, AcousticTracker, AcousticWorkerEvent,
+    run_replay_acoustic_worker,
+};
 use crate::devices::{CameraHealth, DeviceEvalInput, DeviceHealthTracker, DevicesReport};
 use crate::effectiveness::EffectivenessPolicy;
 use crate::host::HostMetricsTracker;
@@ -47,7 +53,7 @@ use crate::{PROTOCOL_VERSION, RevolutionFramer, StreamEvent, hex_decode, hex_enc
 use crate::{ReadOnlySerial, ReadWriteSerial, parse_esp32_telemetry};
 use mouse_brain::sensors::{Imu, Wheels};
 
-const CLIENT_QUEUE_CAP: usize = 128;
+const CLIENT_QUEUE_CAP: usize = 256;
 const UART_QUEUE_CAP: usize = 64;
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const POWER_HEARTBEAT_MS: u64 = 5_000;
@@ -79,6 +85,8 @@ pub struct DaemonConfig {
     pub tether_gpio_active_low: bool,
     pub enable_motion: bool,
     pub effectiveness_policy: EffectivenessPolicy,
+    pub acoustic: Option<AcousticConfig>,
+    pub acoustic_replay_pcm: Option<Vec<u8>>,
 }
 
 impl Default for DaemonConfig {
@@ -101,6 +109,8 @@ impl Default for DaemonConfig {
             tether_gpio_active_low: false,
             enable_motion: false,
             effectiveness_policy: EffectivenessPolicy::default(),
+            acoustic: None,
+            acoustic_replay_pcm: None,
         }
     }
 }
@@ -280,6 +290,9 @@ struct HubState {
     next_chat_seq: u64,
     host: HostMetricsTracker,
     devices: DeviceHealthTracker,
+    acoustic: Option<AcousticTracker>,
+    gimbal_quiet_after_ms: u64,
+    last_motion_active_ms: Option<u64>,
     motion: MotionSupervisor,
     world: Navigation,
     terrain: Option<Terrain>,
@@ -394,6 +407,9 @@ impl HubState {
             next_chat_seq,
             host: HostMetricsTracker::new(),
             devices,
+            acoustic: None,
+            gimbal_quiet_after_ms: 0,
+            last_motion_active_ms: None,
             motion,
             world,
             terrain: None,
@@ -958,6 +974,10 @@ impl HubState {
                         er_ticks: *er_ticks,
                         device_seq,
                     };
+                    if l_mps.abs() > 0.005 || r_mps.abs() > 0.005 || !self.motion.is_idle() {
+                        self.last_motion_active_ms =
+                            Some(self.last_motion_active_ms.unwrap_or(0).max(*mono_ms));
+                    }
                     if let Err(e) = self.world.telemetry(*mono_ms, imu, wheels) {
                         log::warn("perception", &format!("telemetry rejected: {e}"));
                     }
@@ -1047,12 +1067,149 @@ impl HubState {
             StreamEvent::Hello { .. }
             | StreamEvent::Power { .. }
             | StreamEvent::Motion { .. }
-            | StreamEvent::Effectiveness { .. } => {}
+            | StreamEvent::Effectiveness { .. }
+            | StreamEvent::Acoustic { .. } => {}
         }
         self.broadcast_event(&event);
         if let Some((ms, out)) = motion_out {
             self.apply_motion_outputs(ms, out);
         }
+    }
+
+    fn observe_acoustic_worker_event(&mut self, ev: AcousticWorkerEvent) {
+        if let Some(ref mut ac) = self.acoustic {
+            ac.observe_worker_event(&ev);
+        }
+    }
+
+    fn observe_acoustic(&mut self, mut frame: AcousticFrameEvent) {
+        let now_ms = self.mono_ms();
+        frame.available_ms = frame
+            .available_ms
+            .max(now_ms)
+            .max(self.world.point().decision_ms());
+        frame.captured_ms = frame.captured_ms.min(frame.available_ms);
+        if !self.motion.is_idle() {
+            self.last_motion_active_ms = Some(
+                self.last_motion_active_ms
+                    .unwrap_or(0)
+                    .max(frame.available_ms),
+            );
+        }
+        let win_dur_ms = (u64::from(frame.features.window_samples) * 1_000)
+            .div_ceil(u64::from(frame.features.sample_rate_hz));
+        let window_start_ms = frame.captured_ms.saturating_sub(win_dur_ms);
+
+        // Require verified stationary evidence covering the ENTIRE captured window
+        // [window_start_ms, captured_ms]:
+        //   1. A fresh valid zero-speed wheel reading captured at or before `window_start_ms`
+        //      (<= 500 ms prior) so future stationary telemetry cannot retroactively bless an
+        //      earlier window captured while moving or unverified.
+        //   2. Every wheel reading captured during [window_start_ms, captured_ms] is valid,
+        //      zero-speed, and shows no odometer/tick motion relative to that prior reading.
+        //   3. Motion supervisor is idle and no active motion/wheel timestamp overlaps the window.
+        let is_zero_wheels = |w: &Wheels| w.l_mps.abs() <= 0.005 && w.r_mps.abs() <= 0.005;
+        let verified_wheels = self
+            .world
+            .point()
+            .at(frame.available_ms)
+            .ok()
+            .is_some_and(|pt| {
+                let Ok(wheels) = pt.between::<Wheels>(
+                    mouse_brain::sensors::WHEELS,
+                    window_start_ms.saturating_sub(500),
+                    frame.captured_ms,
+                ) else {
+                    return false;
+                };
+                let Some(prev_idx) = wheels
+                    .iter()
+                    .rposition(|r| r.stamp.captured_ms <= window_start_ms)
+                else {
+                    return false;
+                };
+                let prev = &wheels[prev_idx];
+                if !prev.stamp.valid || !is_zero_wheels(prev.value) {
+                    return false;
+                }
+                let mut min_odl = prev.value.odl_cm;
+                let mut max_odl = prev.value.odl_cm;
+                let mut min_odr = prev.value.odr_cm;
+                let mut max_odr = prev.value.odr_cm;
+                let mut seen_el = prev.value.el_ticks;
+                let mut seen_er = prev.value.er_ticks;
+                for r in &wheels[prev_idx + 1..] {
+                    if !r.stamp.valid || !is_zero_wheels(r.value) {
+                        return false;
+                    }
+                    min_odl = min_odl.min(r.value.odl_cm);
+                    max_odl = max_odl.max(r.value.odl_cm);
+                    min_odr = min_odr.min(r.value.odr_cm);
+                    max_odr = max_odr.max(r.value.odr_cm);
+                    if (max_odl - min_odl) > 0.05 || (max_odr - min_odr) > 0.05 {
+                        return false;
+                    }
+                    if let Some(el) = r.value.el_ticks {
+                        if let Some(base) = seen_el {
+                            if el != base {
+                                return false;
+                            }
+                        } else {
+                            seen_el = Some(el);
+                        }
+                    }
+                    if let Some(er) = r.value.er_ticks {
+                        if let Some(base) = seen_er {
+                            if er != base {
+                                return false;
+                            }
+                        } else {
+                            seen_er = Some(er);
+                        }
+                    }
+                }
+                true
+            });
+        let verified_stationary = verified_wheels
+            && self.world.point().stationary()
+            && self.motion.is_idle()
+            && self
+                .last_motion_active_ms
+                .is_none_or(|t| window_start_ms > t);
+        let gimbal_idle = window_start_ms >= self.gimbal_quiet_after_ms;
+
+        if let Err(e) = self.world.acoustic(&frame) {
+            if e == mouse_brain::Error::PreviousEpoch {
+                log::debug(
+                    "perception",
+                    &format!("acoustic {} predates map reset", frame.seq),
+                );
+            } else {
+                log::warn(
+                    "perception",
+                    &format!("acoustic {} rejected: {e}", frame.seq),
+                );
+            }
+            return;
+        }
+        let delta = self
+            .acoustic
+            .as_mut()
+            .and_then(|ac| ac.observe_frame(&frame, verified_stationary, gimbal_idle));
+        let ev = StreamEvent::Acoustic {
+            mono_ms: frame.available_ms,
+            sensor: frame.sensor,
+            seq: frame.seq,
+            captured_ms: frame.captured_ms,
+            valid: frame.valid,
+            features: frame.features,
+            delta_rms_db: delta.map(|d| d.delta_rms_db),
+            delta_low_db: delta.map(|d| d.delta_low_db),
+            delta_mid_db: delta.map(|d| d.delta_mid_db),
+            delta_hi_db: delta.map(|d| d.delta_hi_db),
+            transient: delta.map(|d| d.transient),
+        };
+        self.broadcast_event(&ev);
     }
 
     fn add_client(&mut self) -> (u64, mpsc::Receiver<Arc<String>>, Vec<StreamEvent>) {
@@ -1207,6 +1364,7 @@ impl HubState {
             ctrl_missed_deadlines: diag.and_then(|d| d.ctrl_missed_deadlines),
             ina219_overflow: diag.and_then(|d| d.ina219_overflow),
             camera: camera_health,
+            acoustic: self.acoustic.as_ref().map(|ac| ac.snapshot(now_ms)),
             motion_enabled: motion.motion_enabled,
             pan_deg: motion.gimbal.pan_deg,
             tilt_deg: motion.gimbal.tilt_deg,
@@ -1224,7 +1382,7 @@ impl HubState {
         let motion = self.motion.status(now_ms);
         let recent_events: Vec<PowerEvent> =
             self.power.events().into_iter().rev().take(20).collect();
-        json!({
+        let mut out = json!({
             "version": PROTOCOL_VERSION,
             "source": self.source,
             "started_unix_s": self.started_unix_s,
@@ -1240,7 +1398,11 @@ impl HubState {
             "esp32": self.esp32_diag,
             "recent_power_events": recent_events,
             "last_telemetry": self.last_telemetry,
-        })
+        });
+        if let Some(ref ac) = self.acoustic {
+            out["acoustic"] = json!(ac.snapshot(now_ms));
+        }
+        out
     }
 
     fn metrics_text(&mut self) -> String {
@@ -1969,6 +2131,9 @@ impl HubState {
             let _ = writeln!(out, "# TYPE mouse_ina219_overflow gauge");
             let _ = writeln!(out, "mouse_ina219_overflow {}", if ovf { 1 } else { 0 });
         }
+        if let Some(ref ac) = self.acoustic {
+            ac.write_prometheus_metrics(&mut out);
+        }
         out
     }
 }
@@ -2160,14 +2325,51 @@ pub fn run_daemon_with_listeners(
     hub_init.terrain = config.tof_dev.as_ref().map(|_| Terrain {
         alignment: config.terrain_alignment,
     });
+    if let Some(ref acfg) = config.acoustic {
+        hub_init.acoustic = Some(AcousticTracker::new(acfg));
+    }
     let hub = Arc::new(Mutex::new(hub_init));
+    let camera = Arc::new(CameraStream::new(config.camera_dev.clone()));
+
+    // Complete fallible listener setup BEFORE spawning worker threads so setup errors
+    // never leave detached background workers running.
+    tcp_listener.set_nonblocking(true)?;
+
     #[cfg(target_os = "linux")]
     let depth_handle = config.tof_dev.map(|device| {
         let hub = Arc::clone(&hub);
         let stop = Arc::clone(&stop);
         thread::spawn(move || depth::run(&device, started_at, hub, stop))
     });
-    let camera = Arc::new(CameraStream::new(config.camera_dev.clone()));
+
+    // 1b. Optional live (or mock replay) USB acoustic capture + STFT worker thread.
+    let acoustic_handle = config.acoustic.map(|acfg| {
+        let hub_ac = Arc::clone(&hub);
+        let stop_ac = Arc::clone(&stop);
+        let replay_pcm = config.acoustic_replay_pcm;
+        thread::spawn(move || {
+            let on_event = |ev: AcousticWorkerEvent| {
+                if let Ok(mut g) = hub_ac.lock() {
+                    g.observe_acoustic_worker_event(ev);
+                }
+            };
+            let on_frame = |frame: AcousticFrameEvent| {
+                if let Ok(mut g) = hub_ac.lock() {
+                    g.observe_acoustic(frame);
+                }
+            };
+            if let Some(pcm) = replay_pcm {
+                run_replay_acoustic_worker(acfg, pcm, started_at, stop_ac, on_event, on_frame);
+            } else {
+                #[cfg(unix)]
+                run_live_acoustic_worker(acfg, started_at, stop_ac, on_event, on_frame);
+                #[cfg(not(unix))]
+                {
+                    let _ = (acfg, on_event, on_frame);
+                }
+            }
+        })
+    });
 
     // 1. Sensor reader & motion writer thread (continuous even when 0 TCP clients are attached).
     let hub_sensor = Arc::clone(&hub);
@@ -2235,7 +2437,7 @@ pub fn run_daemon_with_listeners(
     });
 
     // 4. Multi-client NDJSON TCP accept loop on the current thread.
-    tcp_listener.set_nonblocking(true)?;
+    let mut accept_err: Option<io::Error> = None;
     while !stop.load(Ordering::Relaxed) {
         match tcp_listener.accept() {
             Ok((stream, _peer)) => {
@@ -2248,13 +2450,20 @@ pub fn run_daemon_with_listeners(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                stop.store(true, Ordering::Relaxed);
+                accept_err = Some(e);
+                break;
+            }
         }
     }
 
     let _ = sensor_handle.join();
     #[cfg(target_os = "linux")]
     if let Some(h) = depth_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = acoustic_handle {
         let _ = h.join();
     }
     if let Some(h) = status_handle {
@@ -2268,7 +2477,10 @@ pub fn run_daemon_with_listeners(
         let summary = guard.format_status_line();
         log::info("boot", &format!("moused stopping ({summary})"));
     }
-    Ok(())
+    match accept_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn handle_stream_client(mut stream: TcpStream, hub: Arc<Mutex<HubState>>, stop: Arc<AtomicBool>) {
@@ -3845,6 +4057,12 @@ fn handle_http_conn(
                             };
                             match g.motion.set_gimbal(greq) {
                                 Ok((state, cmd, estimated_settle_ms)) => {
+                                    let now_ms = g.mono_ms();
+                                    g.gimbal_quiet_after_ms = g.gimbal_quiet_after_ms.max(
+                                        now_ms
+                                            .saturating_add(estimated_settle_ms)
+                                            .saturating_add(250),
+                                    );
                                     g.queue_uart_line(cmd);
                                     log::info(
                                         "gimbal",
@@ -3952,7 +4170,8 @@ fn handle_http_conn(
                 let keep_landmarks = query_param(&query, "keep_landmarks") != Some("0");
                 let (code, body) = match hub.lock() {
                     Ok(mut g) => {
-                        g.world.reset_map(keep_landmarks);
+                        let reset_ms = g.mono_ms();
+                        g.world.reset_map_at(reset_ms, keep_landmarks);
                         g.sync_world_to_motion();
                         log::info(
                             "world",
@@ -6947,5 +7166,588 @@ mod tests {
             .starts_with("HTTP/1.1 409 Conflict")
         );
         assert!(rx_ret_ovf.try_recv().is_err());
+    }
+
+    #[test]
+    fn live_acoustic_daemon_streams_perception_status_metrics_devices_and_handles_resets() {
+        let rate = 48_000u32;
+        let n = 1024usize;
+        // 3 windows: two clean 1078 Hz tone windows followed by one clipped window.
+        let mut pcm = Vec::with_capacity(n * 3 * 4);
+        for w in 0..3 {
+            let amp = if w == 2 { 32_767.0 } else { 4_000.0 };
+            for i in 0..n {
+                let t = (w * n + i) as f64 / f64::from(rate);
+                let s = (amp * (2.0 * std::f64::consts::PI * 1078.125 * t).sin()).round() as i16;
+                pcm.extend_from_slice(&s.to_le_bytes());
+                pcm.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let mut acfg = AcousticConfig::new("hw:CARD=Camera,DEV=0");
+        acfg.discard_initial_ms = 0;
+
+        let handle = thread::spawn(move || {
+            let cfg = DaemonConfig {
+                listen_addr: tcp_addr.to_string(),
+                http_addr: Some(http_addr.to_string()),
+                replay_bytes: Some(crate::motion::tests_helper_clear_scan()),
+                status_interval_secs: 0,
+                acoustic: Some(acfg),
+                acoustic_replay_pcm: Some(pcm),
+                ..DaemonConfig::default()
+            };
+            run_daemon_with_listeners(cfg, tcp_listener, Some(http_listener), stop_bg).unwrap();
+        });
+
+        let client = TcpStream::connect(tcp_addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+
+        let mut valid_seen = 0usize;
+        let mut clipped_seen = 0usize;
+        let mut prev_seq = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && (valid_seen < 3 || clipped_seen < 1) {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if let Ok(StreamEvent::Acoustic {
+                mono_ms,
+                sensor,
+                seq,
+                captured_ms,
+                valid,
+                features,
+                ..
+            }) = serde_json::from_str::<StreamEvent>(line.trim())
+            {
+                assert_eq!(sensor, "camera_mic");
+                assert!(seq > prev_seq);
+                assert!(captured_ms <= mono_ms);
+                assert_eq!(features.sample_rate_hz, 48_000);
+                assert_eq!(features.window_samples, 1024);
+                assert_eq!(features.hop_samples, 1024);
+                prev_seq = seq;
+                if features.clipped {
+                    assert!(!valid);
+                    clipped_seen += 1;
+                } else {
+                    assert!(valid);
+                    assert!((features.low_mid_peak_hz - 1078.1).abs() <= 1.0);
+                    valid_seen += 1;
+                }
+            }
+        }
+        assert!(
+            valid_seen >= 3,
+            "expected valid StreamEvent::Acoustic frames"
+        );
+        assert!(
+            clipped_seen >= 1,
+            "expected clipped StreamEvent::Acoustic frame"
+        );
+
+        // HTTP /perception exposes camera_mic in sensors[].
+        let perc_resp = http_get(http_addr, "/perception");
+        assert!(perc_resp.starts_with("HTTP/1.1 200 OK"), "{perc_resp}");
+        let perc_body = perc_resp.split("\r\n\r\n").nth(1).unwrap();
+        let perc: Value = serde_json::from_str(perc_body).unwrap();
+        assert_eq!(perc["schema"], "mouse.perception.v1");
+        assert!(
+            perc["sensors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["stamp"]["sensor"] == "camera_mic"
+                    && s["schema"] == "mouse.acoustic.features.v1"),
+            "expected camera_mic in /perception sensors: {perc}"
+        );
+
+        // HTTP /status exposes acoustic tracker diagnostics.
+        let status_resp = http_get(http_addr, "/status");
+        assert!(status_resp.starts_with("HTTP/1.1 200 OK"), "{status_resp}");
+        let status_body = status_resp.split("\r\n\r\n").nth(1).unwrap();
+        let status: Value = serde_json::from_str(status_body).unwrap();
+        assert_eq!(status["acoustic"]["sensor"], "camera_mic");
+        assert!(status["acoustic"]["frames_total"].as_u64().unwrap() >= 4);
+        assert!(status["acoustic"]["clipped_frames_total"].as_u64().unwrap() >= 1);
+        assert_eq!(status["acoustic"]["xruns_total"], 0);
+
+        // HTTP /metrics exposes mouse_acoustic_* series.
+        let metrics = http_get(http_addr, "/metrics");
+        assert!(metrics.contains("mouse_acoustic_connected 1"), "{metrics}");
+        assert!(
+            metrics.contains("mouse_acoustic_frames_total "),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("mouse_acoustic_dsp_microseconds "),
+            "{metrics}"
+        );
+        assert!(metrics.contains("mouse_acoustic_rms_dbfs "), "{metrics}");
+
+        // HTTP /devices exposes acoustic health check.
+        let dev_resp = http_get(http_addr, "/devices");
+        assert!(dev_resp.starts_with("HTTP/1.1 200 OK"), "{dev_resp}");
+        let dev_body = dev_resp.split("\r\n\r\n").nth(1).unwrap();
+        let dev: Value = serde_json::from_str(dev_body).unwrap();
+        assert_eq!(dev["acoustic"]["sensor"], "camera_mic");
+        assert!(
+            dev["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["subsystem"] == "acoustic" && c["status"] == "ok"),
+            "expected ok acoustic doctor check: {dev}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        drop(client);
+        handle.join().unwrap();
+
+        // Direct HubState verification: AcousticWithImu joins on world.point(), and a
+        // pre-reset acoustic frame straddling map reset is rejected cleanly with missing_before=1.
+        let started = Instant::now() - Duration::from_millis(2_000);
+        let mut hub = HubState::new(
+            "live".to_owned(),
+            started,
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            false,
+            None,
+        );
+        let mut acfg_direct = AcousticConfig::new("hw:CARD=Camera,DEV=0");
+        acfg_direct.discard_initial_ms = 0;
+        hub.acoustic = Some(AcousticTracker::new(&acfg_direct));
+        let mut pump = crate::acoustic::AcousticPcmPump::new(acfg_direct).unwrap();
+        let mut tone_w = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            let t = i as f64 / f64::from(rate);
+            let s = (3_000.0 * (2.0 * std::f64::consts::PI * 1078.125 * t).sin()).round() as i16;
+            tone_w.extend_from_slice(&s.to_le_bytes());
+            tone_w.extend_from_slice(&s.to_le_bytes());
+        }
+        // Publish stationary IMU + wheels, then two acoustic frames -> AcousticWithImu succeeds.
+        hub.world
+            .telemetry(
+                1000,
+                Imu::gyro_only(12),
+                Wheels {
+                    l_mps: 0.0,
+                    r_mps: 0.0,
+                    ..Wheels::default()
+                },
+            )
+            .unwrap();
+        hub.started_at = Instant::now() - Duration::from_millis(1022);
+        let f1 = pump.push_bytes(&tone_w, 1022, 1_022_000_000).pop().unwrap();
+        hub.observe_acoustic(f1);
+        let joined = mouse_brain::processing::AcousticWithImu {
+            acoustic: mouse_brain::processing::AcousticWindow {
+                sensor: mouse_brain::sensors::CAMERA_MIC,
+                length_ms: 250,
+                max_age_ms: 100,
+            },
+            imu: mouse_brain::processing::ImuWindow {
+                sensor: mouse_brain::sensors::IMU,
+                length_ms: 250,
+                max_age_ms: 100,
+            },
+        };
+        let (ac_sum, imu_sum) = hub
+            .world
+            .point()
+            .process(&joined)
+            .expect("live AcousticWithImu join on daemon world.point()");
+        assert_eq!(ac_sum.samples, 1);
+        assert_eq!(imu_sum.samples, 1);
+        assert!(hub.world.point().report().acoustic.is_some());
+
+        // Map reset at decision_ms >= 1022: a frame captured at 1010 ms (pre-reset) is
+        // cleanly rejected without panicking; next frame at 1044 ms succeeds with missing_before=1.
+        hub.world.reset_map(true);
+        let mut pre_reset = pump.push_bytes(&tone_w, 1044, 1_044_000_000).pop().unwrap();
+        pre_reset.captured_ms = 1010;
+        hub.observe_acoustic(pre_reset);
+        assert!(hub.world.point().report().acoustic.is_none());
+
+        hub.started_at = Instant::now() - Duration::from_millis(1066);
+        let post_reset = pump.push_bytes(&tone_w, 1066, 1_066_000_000).pop().unwrap();
+        hub.observe_acoustic(post_reset);
+        let report_after = hub.world.point().report();
+        assert!(report_after.acoustic.is_some());
+        let cam_status = report_after
+            .sensors
+            .iter()
+            .find(|s| s.stamp.sensor == "camera_mic")
+            .unwrap();
+        assert_eq!(cam_status.missing_before, 1);
+    }
+
+    #[test]
+    fn hub_acoustic_enforces_causal_imu_join_gimbal_wheel_gating_and_reset_epoch() {
+        let rate = 48_000u32;
+        let mk_pcm = |frames: usize, hz: f64, amp: f64| {
+            let mut out = Vec::with_capacity(frames * 4);
+            for i in 0..frames {
+                let t = i as f64 / f64::from(rate);
+                let s = (amp * (2.0 * std::f64::consts::PI * hz * t).sin()).round() as i16;
+                out.extend_from_slice(&s.to_le_bytes());
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            out
+        };
+
+        // 1. B2: Window 1 ends at 21 ms (delivered at 40 ms); IMU at 30 ms must NOT join!
+        let mut hub = HubState::new(
+            "live".to_owned(),
+            Instant::now() - Duration::from_millis(40),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            false,
+            None,
+        );
+        let mut acfg = AcousticConfig::new("hw:CARD=Camera,DEV=0");
+        acfg.discard_initial_ms = 0;
+        hub.acoustic = Some(AcousticTracker::new(&acfg));
+        let mut pump = crate::acoustic::AcousticPcmPump::new(acfg.clone()).unwrap();
+        let period = mk_pcm(960, 400.0, 200.0);
+        assert!(pump.push_bytes(&period, 20, 20_000_000).is_empty());
+        hub.world
+            .telemetry(30, Imu::gyro_only(50), Wheels::default())
+            .unwrap();
+        let w1 = pump.push_bytes(&period, 40, 40_000_000).pop().unwrap();
+        assert_eq!(w1.captured_ms, 21);
+        hub.observe_acoustic(w1);
+        let joined = mouse_brain::processing::AcousticWithImu {
+            acoustic: mouse_brain::processing::AcousticWindow {
+                sensor: mouse_brain::sensors::CAMERA_MIC,
+                length_ms: 250,
+                max_age_ms: 100,
+            },
+            imu: mouse_brain::processing::ImuWindow {
+                sensor: mouse_brain::sensors::IMU,
+                length_ms: 250,
+                max_age_ms: 100,
+            },
+        };
+        assert_eq!(
+            hub.world.point().process(&joined).unwrap_err(),
+            mouse_brain::Error::Unavailable,
+            "IMU at 30 ms must not join window captured at 21 ms"
+        );
+
+        // 2. B4: Without wheel telemetry, 20 quiet frames must NOT build a baseline.
+        let mut hub_b4 = HubState::new(
+            "live".to_owned(),
+            Instant::now() - Duration::from_millis(5_000),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            false,
+            None,
+        );
+        hub_b4.acoustic = Some(AcousticTracker::new(&acfg));
+        let mut pump_b4 = crate::acoustic::AcousticPcmPump::new(acfg).unwrap();
+        let quiet_w = mk_pcm(1024, 300.0, 200.0);
+        let loud_w = mk_pcm(1024, 220.0, 20_000.0);
+        for i in 1..=20u64 {
+            let ms = i * 22;
+            hub_b4.started_at = Instant::now() - Duration::from_millis(ms);
+            let f = pump_b4
+                .push_bytes(&quiet_w, ms, ms * 1_000_000)
+                .pop()
+                .unwrap();
+            hub_b4.observe_acoustic(f);
+        }
+        assert!(
+            !hub_b4
+                .acoustic
+                .as_ref()
+                .unwrap()
+                .snapshot(450)
+                .baseline_ready,
+            "baseline must not warm up without fresh stationary wheel telemetry"
+        );
+
+        // Even after a LATER stationary sample at 450 ms, delivering 20 delayed windows
+        // captured earlier (1..=440 ms) must NOT retroactively warm up the baseline!
+        let mut pump_retro = crate::acoustic::AcousticPcmPump::new(AcousticConfig {
+            discard_initial_ms: 0,
+            ..AcousticConfig::new("hw:CARD=Camera,DEV=0")
+        })
+        .unwrap();
+        let mut hub_retro = HubState::new(
+            "live".to_owned(),
+            Instant::now() - Duration::from_millis(500),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            false,
+            None,
+        );
+        hub_retro.acoustic = Some(AcousticTracker::new(&AcousticConfig::new(
+            "hw:CARD=Camera,DEV=0",
+        )));
+        hub_retro
+            .world
+            .telemetry(450, Imu::gyro_only(0), Wheels::default())
+            .unwrap();
+        for i in 1..=20u64 {
+            let cap = i * 22;
+            let mut f = pump_retro
+                .push_bytes(&quiet_w, cap, cap * 1_000_000)
+                .pop()
+                .unwrap();
+            f.captured_ms = cap;
+            f.available_ms = 460 + i;
+            hub_retro.started_at = Instant::now() - Duration::from_millis(460 + i);
+            hub_retro.observe_acoustic(f);
+        }
+        assert!(
+            !hub_retro
+                .acoustic
+                .as_ref()
+                .unwrap()
+                .snapshot(500)
+                .baseline_ready,
+            "future stationary sample at 450 ms must not retroactively warm baseline from earlier windows"
+        );
+
+        // Now provide fresh stationary wheel telemetry BEFORE window 21's start (426 ms)
+        // and across 20 frames -> baseline warms up.
+        hub_b4
+            .world
+            .telemetry(420, Imu::gyro_only(0), Wheels::default())
+            .unwrap();
+        for i in 21..=40u64 {
+            let ms = i * 22;
+            hub_b4.started_at = Instant::now() - Duration::from_millis(ms);
+            hub_b4
+                .world
+                .telemetry(ms, Imu::gyro_only(0), Wheels::default())
+                .unwrap();
+            let f = pump_b4
+                .push_bytes(&quiet_w, ms, ms * 1_000_000)
+                .pop()
+                .unwrap();
+            hub_b4.observe_acoustic(f);
+        }
+        let base_before = hub_b4
+            .acoustic
+            .as_ref()
+            .unwrap()
+            .snapshot(900)
+            .baseline_rms_dbfs
+            .expect("baseline ready after 20 verified stationary frames");
+
+        // B4 delayed wheel telemetry: moving at 900 ms, loud window captured 913..935 ms,
+        // first stationary telemetry arrives LATER at 950 ms, then acoustic arrives at 955 ms.
+        // Future stationary telemetry at 950 ms MUST NOT authorize updating the baseline!
+        hub_b4
+            .world
+            .telemetry(
+                900,
+                Imu::gyro_only(0),
+                Wheels {
+                    l_mps: 0.2,
+                    r_mps: 0.2,
+                    ..Wheels::default()
+                },
+            )
+            .unwrap();
+        hub_b4
+            .world
+            .telemetry(950, Imu::gyro_only(0), Wheels::default())
+            .unwrap();
+        hub_b4.started_at = Instant::now() - Duration::from_millis(955);
+        let mut moved_then_stopped = pump_b4.push_bytes(&loud_w, 902, 902_000_000).pop().unwrap();
+        moved_then_stopped.captured_ms = 935;
+        moved_then_stopped.available_ms = 955;
+        hub_b4.observe_acoustic(moved_then_stopped);
+        assert_eq!(
+            hub_b4
+                .acoustic
+                .as_ref()
+                .unwrap()
+                .snapshot(955)
+                .baseline_rms_dbfs,
+            Some(base_before),
+            "future stationary telemetry at 950 ms must not bless 913..935 ms window after 900 ms motion"
+        );
+
+        // Gimbal settle deadline at 1010 ms: a delayed loud frame captured at 985 ms
+        // (window_start=963 < 1010) delivered at 1020 ms must NOT alter baseline or flag transient.
+        hub_b4.gimbal_quiet_after_ms = 1010;
+        hub_b4.started_at = Instant::now() - Duration::from_millis(1020);
+        hub_b4
+            .world
+            .telemetry(1020, Imu::gyro_only(0), Wheels::default())
+            .unwrap();
+        let mut delayed_gimbal = pump_b4.push_bytes(&loud_w, 924, 924_000_000).pop().unwrap();
+        delayed_gimbal.captured_ms = 985;
+        delayed_gimbal.available_ms = 1020;
+        hub_b4.observe_acoustic(delayed_gimbal);
+        let snap_after_gimbal = hub_b4.acoustic.as_ref().unwrap().snapshot(1020);
+        assert_eq!(snap_after_gimbal.baseline_rms_dbfs, Some(base_before));
+        assert!(
+            !snap_after_gimbal.delta.unwrap().transient,
+            "gimbal-settling frame must suppress transient cue"
+        );
+
+        // 3. N1: Map reset at daemon time 1060 ms (after last decision 1020 ms) rejects a
+        // delayed frame captured at 1040 ms and counts missing_before=1 on the next frame.
+        hub_b4.started_at = Instant::now() - Duration::from_millis(1060);
+        hub_b4.world.reset_map_at(1060, true);
+        let mut pre_reset = pump_b4
+            .push_bytes(&quiet_w, 946, 946_000_000)
+            .pop()
+            .unwrap();
+        pre_reset.captured_ms = 1040;
+        pre_reset.available_ms = 1070;
+        hub_b4.started_at = Instant::now() - Duration::from_millis(1070);
+        hub_b4.observe_acoustic(pre_reset);
+        assert!(hub_b4.world.point().report().acoustic.is_none());
+
+        let mut post_reset = pump_b4
+            .push_bytes(&quiet_w, 968, 968_000_000)
+            .pop()
+            .unwrap();
+        post_reset.captured_ms = 1085;
+        post_reset.available_ms = 1090;
+        hub_b4.started_at = Instant::now() - Duration::from_millis(1090);
+        hub_b4.observe_acoustic(post_reset);
+        let report_after = hub_b4.world.point().report();
+        assert!(report_after.acoustic.is_some());
+        let cam = report_after
+            .sensors
+            .iter()
+            .find(|s| s.stamp.sensor == "camera_mic")
+            .unwrap();
+        assert_eq!(cam.missing_before, 1);
+
+        // 4. Pass 3 N2: Missing encoder ticks on the pre-window reading must NOT mask
+        // subsequent encoder tick movement across the window (e.g. None -> 24 -> 25).
+        let mut cfg_8k = AcousticConfig::new("hw:CARD=Camera,DEV=0");
+        cfg_8k.sample_rate_hz = 8_000;
+        cfg_8k.discard_initial_ms = 0;
+        let mut hub_n2 = HubState::new(
+            "live".to_owned(),
+            Instant::now() - Duration::from_millis(5_000),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            false,
+            None,
+        );
+        hub_n2.acoustic = Some(AcousticTracker::new(&cfg_8k));
+        let mut pump_8k = crate::acoustic::AcousticPcmPump::new(cfg_8k).unwrap();
+        let quiet_8k = vec![0u8; 4096];
+        let mut loud_8k = Vec::with_capacity(4096);
+        for i in 0..1024 {
+            let t = i as f64 / 8_000.0;
+            let s = (14_000.0 * (2.0 * std::f64::consts::PI * 1_000.0 * t).sin()).round() as i16;
+            loud_8k.extend_from_slice(&s.to_le_bytes());
+            loud_8k.extend_from_slice(&s.to_le_bytes());
+        }
+        hub_n2
+            .world
+            .telemetry(100, Imu::gyro_only(0), Wheels::default())
+            .unwrap();
+        for i in 1..=20u64 {
+            let ms = 100 + i * 128;
+            hub_n2.started_at = Instant::now() - Duration::from_millis(ms);
+            hub_n2
+                .world
+                .telemetry(ms, Imu::gyro_only(0), Wheels::default())
+                .unwrap();
+            let f = pump_8k
+                .push_bytes(&quiet_8k, ms, ms * 1_000_000)
+                .pop()
+                .unwrap();
+            hub_n2.observe_acoustic(f);
+        }
+        let n2_base = hub_n2
+            .acoustic
+            .as_ref()
+            .unwrap()
+            .snapshot(2_700)
+            .baseline_rms_dbfs
+            .expect("8 kHz baseline ready");
+
+        // Pre-window sample at 2700 ms lacks encoder ticks; in-window samples at 2750 ms
+        // and 2800 ms move from 24 to 25 ticks with 0.0 m/s speed and unchanged odl_cm.
+        hub_n2
+            .world
+            .telemetry(2_700, Imu::gyro_only(0), Wheels::default())
+            .unwrap();
+        hub_n2
+            .world
+            .telemetry(
+                2_750,
+                Imu::gyro_only(0),
+                Wheels {
+                    el_ticks: Some(24),
+                    ..Wheels::default()
+                },
+            )
+            .unwrap();
+        hub_n2
+            .world
+            .telemetry(
+                2_800,
+                Imu::gyro_only(0),
+                Wheels {
+                    el_ticks: Some(25),
+                    ..Wheels::default()
+                },
+            )
+            .unwrap();
+        hub_n2.started_at = Instant::now() - Duration::from_millis(2_840);
+        let mut moved_ticks = pump_8k
+            .push_bytes(&loud_8k, 2_840, 2_840_000_000)
+            .pop()
+            .unwrap();
+        moved_ticks.captured_ms = 2_835;
+        moved_ticks.available_ms = 2_840;
+        hub_n2.observe_acoustic(moved_ticks);
+        assert_eq!(
+            hub_n2
+                .acoustic
+                .as_ref()
+                .unwrap()
+                .snapshot(2_840)
+                .baseline_rms_dbfs,
+            Some(n2_base),
+            "subsequent encoder tick movement (None -> 24 -> 25) must reject stationary baseline update"
+        );
     }
 }

@@ -33,7 +33,7 @@ const DEFAULT_HOP_SAMPLES: usize = 512;
 const DEFAULT_MAX_TEL_AGE_MS: u64 = 500;
 const DEFAULT_MAX_STATUS_AGE_MS: u64 = 1_500;
 const POWER_FLOOR: f64 = 1e-12;
-const CLIP_THRESHOLD: i16 = 32_760;
+const CLIP_THRESHOLD: i16 = mouse_brain::acoustic::CLIP_THRESHOLD_I16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1403,27 +1403,17 @@ pub(crate) fn extract_bundle_for_brain(dir: &Path) -> Result<BrainAcousticBundle
         ));
     }
 
-    // Causal channel calibration: decide auto channel solely from the initial
-    // window [0..n) already available at frame 0, then freeze it for the run so
-    // future audio samples can never alter earlier observations.
-    let (_, _, lr_corr_init, lr_bal_init) =
-        stereo_stats(&wav.left[..n], wav.right.as_deref().map(|r| &r[..n]));
-    let (_, analysis_channel_name, mono_samples, _) = select_analysis_channel(
-        &wav.left,
-        wav.right.as_deref(),
-        ChannelMode::Auto,
-        None,
-        lr_bal_init,
-        lr_corr_init,
-    )?;
-
+    let mut extractor = mouse_brain::acoustic::AcousticExtractor::new(
+        mouse_brain::acoustic::AcousticExtractorConfig {
+            sample_rate_hz: wav.sample_rate_hz,
+            channels: wav.channels,
+            window_samples: n,
+            hop_samples: hop,
+            channel_mode: mouse_brain::acoustic::AcousticChannelMode::Auto,
+        },
+    )
+    .map_err(|e| format!("acoustic extractor init: {e}"))?;
     let sr = wav.sample_rate_hz as f64;
-    let df = sr / n as f64;
-    let bins = n / 2 + 1;
-    let hann: Vec<f64> = (0..n)
-        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f64 / (n - 1) as f64).cos()))
-        .collect();
-    let win_energy: f64 = hann.iter().map(|w| w * w).sum();
 
     for e in &manifest.audio.xrun_events {
         if e.frame_index > wav.left.len() {
@@ -1480,8 +1470,6 @@ pub(crate) fn extract_bundle_for_brain(dir: &Path) -> Result<BrainAcousticBundle
         loss_positions.iter().copied().min()
     };
 
-    let clip_thresh = f32::from(CLIP_THRESHOLD) / 32_768.0;
-    let mut prev_log_mag: Option<Vec<f64>> = None;
     let mut prev_window_start: Option<usize> = None;
     let mut prev_avail_ns = 0u64;
     let mut frames = Vec::new();
@@ -1489,7 +1477,7 @@ pub(crate) fn extract_bundle_for_brain(dir: &Path) -> Result<BrainAcousticBundle
     let mut start = 0usize;
 
     while let Some(end) = start.checked_add(n) {
-        if end > mono_samples.len() {
+        if end > wav.left.len() {
             break;
         }
         seq += 1;
@@ -1509,6 +1497,17 @@ pub(crate) fn extract_bundle_for_brain(dir: &Path) -> Result<BrainAcousticBundle
             return Err("audio timestamp overflow".to_owned());
         };
         let Some(rel_cap_ns) = nominal_end_ns.checked_sub(moused_epoch_mono_ns) else {
+            // Calibrate channel causally from clean window 0 even if pre-epoch (using the
+            // actual `in_gap` flag so clean pre-epoch audio locks Auto calibration while
+            // genuine discontinuities defer it), without carrying pre-epoch flux forward.
+            if extractor.analysis_channel().is_none() {
+                let _ = extractor.process_window_f32(
+                    &wav.left[start..end],
+                    wav.right.as_deref().map(|r| &r[start..end]),
+                    in_gap,
+                );
+            }
+            extractor.reset_continuity();
             prev_window_start = Some(start);
             start = match start.checked_add(hop) {
                 Some(next) => next,
@@ -1530,75 +1529,17 @@ pub(crate) fn extract_bundle_for_brain(dir: &Path) -> Result<BrainAcousticBundle
         let captured_ms = rel_cap_ns / 1_000_000;
         let available_ms = rel_avail_ns.div_ceil(1_000_000).max(captured_ms);
 
-        let clipped = wav.left[start..end].iter().any(|&x| x.abs() >= clip_thresh)
-            || wav
-                .right
-                .as_deref()
-                .is_some_and(|r| r[start..end].iter().any(|&x| x.abs() >= clip_thresh));
-
-        let (rms_mono_dbfs, _, _, _) = stereo_stats(&mono_samples[start..end], None);
-        let mean_seg: f64 = mono_samples[start..end]
-            .iter()
-            .map(|&v| f64::from(v))
-            .sum::<f64>()
-            / n as f64;
-        let mut buf: Vec<(f64, f64)> = (0..n)
-            .map(|i| {
-                (
-                    (f64::from(mono_samples[start + i]) - mean_seg) * hann[i],
-                    0.0,
-                )
-            })
-            .collect();
-        fft_in_place(&mut buf);
-
-        let mut psd = vec![0.0f64; bins];
-        for k in 0..bins {
-            let (re, im) = buf[k];
-            let mag2 = re * re + im * im;
-            let scale = if k == 0 || k == n / 2 { 1.0 } else { 2.0 };
-            psd[k] = scale * mag2 / (n as f64 * win_energy);
+        if crossed_gap_since_prev {
+            extractor.reset_continuity();
         }
-
-        let sub_db = band_power_db(&psd, df, 20.0, 100.0);
-        let low_db = band_power_db(&psd, df, 100.0, 400.0);
-        let mid_db = band_power_db(&psd, df, 400.0, 1500.0);
-        let hi_db = band_power_db(&psd, df, 1500.0, 6000.0);
-        let ultra_db = band_power_db(&psd, df, 6000.0, 20000.0);
-        let (peak_hz, _, _) = tonal_peak(&psd, df, 100.0, 20000.0);
-        let (low_mid_peak_hz, _, low_mid_tonality_db) = tonal_peak(&psd, df, 100.0, 6000.0);
-
-        let mut cur_log = Vec::with_capacity(bins);
-        for &p in &psd {
-            cur_log.push(10.0 * (p + POWER_FLOOR).log10());
-        }
-        let spectral_flux = if in_gap {
-            prev_log_mag = None;
-            0.0
-        } else {
-            if crossed_gap_since_prev {
-                prev_log_mag = None;
-            }
-            let flux = if let Some(ref prev) = prev_log_mag {
-                let mut sum = 0.0;
-                let mut count = 0usize;
-                for k in 1..bins {
-                    let f = k as f64 * df;
-                    if (100.0..6000.0).contains(&f) {
-                        let diff = cur_log[k] - prev[k];
-                        if diff > 0.0 {
-                            sum += diff;
-                        }
-                        count += 1;
-                    }
-                }
-                if count > 0 { sum / count as f64 } else { 0.0 }
-            } else {
-                0.0
-            };
-            prev_log_mag = if clipped { None } else { Some(cur_log) };
-            flux
-        };
+        let features = extractor
+            .process_window_f32(
+                &wav.left[start..end],
+                wav.right.as_deref().map(|r| &r[start..end]),
+                in_gap,
+            )
+            .map_err(|e| format!("acoustic frame {seq}: {e}"))?;
+        let clipped = features.clipped;
         prev_window_start = Some(start);
 
         frames.push(BrainAcousticFrame {
@@ -1606,23 +1547,7 @@ pub(crate) fn extract_bundle_for_brain(dir: &Path) -> Result<BrainAcousticBundle
             captured_ms,
             available_ms,
             valid: !in_gap && !clipped,
-            features: mouse_brain::sensors::AcousticFeatures {
-                sample_rate_hz: wav.sample_rate_hz,
-                window_samples: n as u32,
-                hop_samples: hop as u32,
-                analysis_channel: analysis_channel_name.clone(),
-                rms_dbfs: round2(rms_mono_dbfs),
-                sub_db: round2(sub_db),
-                low_db: round2(low_db),
-                mid_db: round2(mid_db),
-                hi_db: round2(hi_db),
-                ultra_db: round2(ultra_db),
-                peak_hz: round1(peak_hz),
-                low_mid_peak_hz: round1(low_mid_peak_hz),
-                low_mid_tonality_db: round2(low_mid_tonality_db),
-                spectral_flux: round3(spectral_flux),
-                clipped,
-            },
+            features,
         });
 
         if in_gap {
@@ -1725,10 +1650,7 @@ pub(crate) fn extract_bundle_for_brain(dir: &Path) -> Result<BrainAcousticBundle
     } else {
         ("audio_mic".to_owned(), "usb_audio_mic".to_owned())
     };
-    let calibration = format!(
-        "{}hz_{}_n{}_h{}",
-        wav.sample_rate_hz, analysis_channel_name, n, hop
-    );
+    let calibration = extractor.calibration_string_or_default();
     let wav_calibration = format!("{}hz_{}ch_pcm16", wav.sample_rate_hz, wav.channels);
     let uncertainty_ms = manifest
         .clock

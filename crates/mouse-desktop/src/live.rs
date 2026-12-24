@@ -2918,6 +2918,7 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
             let _ = tx.send(WorkerMsg::Motion(step));
         }
         StreamEvent::Effectiveness { .. } => {}
+        StreamEvent::Acoustic { .. } => {}
         StreamEvent::Telemetry {
             mono_ms,
             v_volts,

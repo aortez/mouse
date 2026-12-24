@@ -3,6 +3,7 @@
 
 use serde::Serialize;
 
+use crate::acoustic::AcousticStatusSnapshot;
 use crate::host::HostSnapshot;
 use crate::power::{BatteryLevel, PowerSnapshot};
 
@@ -56,6 +57,8 @@ pub struct DevicesReport {
     pub lidar: LidarDeviceReport,
     pub esp32: Esp32DeviceReport,
     pub camera: CameraHealth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acoustic: Option<AcousticStatusSnapshot>,
     pub gimbal: GimbalDeviceReport,
     pub host_health: HostDeviceReport,
 }
@@ -135,6 +138,7 @@ pub struct DeviceEvalInput<'a> {
     pub ctrl_missed_deadlines: Option<u64>,
     pub ina219_overflow: Option<bool>,
     pub camera: CameraHealth,
+    pub acoustic: Option<AcousticStatusSnapshot>,
     pub motion_enabled: bool,
     pub pan_deg: f64,
     pub tilt_deg: f64,
@@ -523,6 +527,54 @@ impl DeviceHealthTracker {
             push_check("network", net_status, net_msg);
         }
 
+        // 6. Optional live USB acoustic stream
+        if let Some(ref ac) = input.acoustic {
+            let (ac_status, ac_msg) = if !ac.connected {
+                (
+                    "warn",
+                    ac.last_error
+                        .clone()
+                        .unwrap_or_else(|| format!("{} ({})", ac.device, ac.state)),
+                )
+            } else if ac.frames_total == 0 {
+                (
+                    "warn",
+                    format!(
+                        "{} ({}) waiting for first acoustic frame",
+                        ac.sensor, ac.device
+                    ),
+                )
+            } else if ac.age_ms.is_none_or(|age| age > SENSOR_STALE_WARN_MS) {
+                (
+                    "warn",
+                    format!(
+                        "{} stale ({} ms) · {} frames · {} xruns",
+                        ac.sensor,
+                        ac.age_ms.unwrap_or(0),
+                        ac.frames_total,
+                        ac.xruns_total
+                    ),
+                )
+            } else if ac.xruns_total > 0 {
+                (
+                    "warn",
+                    format!(
+                        "{} ({}) · {} frames · {} xruns · dsp {:.0}us",
+                        ac.sensor, ac.device, ac.frames_total, ac.xruns_total, ac.dsp_us_ema
+                    ),
+                )
+            } else {
+                (
+                    "ok",
+                    format!(
+                        "{} ({}) · {} frames · 0 xruns · dsp {:.0}us",
+                        ac.sensor, ac.device, ac.frames_total, ac.dsp_us_ema
+                    ),
+                )
+            };
+            push_check("acoustic", ac_status, ac_msg);
+        }
+
         DevicesReport {
             ok: true,
             healthy: errors.is_empty(),
@@ -548,6 +600,7 @@ impl DeviceHealthTracker {
                 age_ms: tel_age,
             },
             camera: input.camera.clone(),
+            acoustic: input.acoustic.clone(),
             gimbal: GimbalDeviceReport {
                 enabled: input.motion_enabled,
                 pan_deg: input.pan_deg,
@@ -640,6 +693,7 @@ mod tests {
                 errors_total: 0,
                 last_error: None,
             },
+            acoustic: None,
             motion_enabled: true,
             pan_deg: 0.0,
             tilt_deg: 0.0,

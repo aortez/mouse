@@ -132,6 +132,9 @@ fn analyze(reader: impl BufRead) -> Result<Baseline, String> {
         let event = line?;
         let ms = match &event {
             StreamEvent::Hello { .. } => return Err("multiple sessions in one file".into()),
+            // Live acoustic frames come from an independent capture thread and may arrive
+            // out of order with respect to serial timestamps; ignore them in motion analysis.
+            StreamEvent::Acoustic { .. } => continue,
             StreamEvent::Power { mono_ms, .. }
             | StreamEvent::Motion { mono_ms, .. }
             | StreamEvent::Effectiveness { mono_ms, .. } => *mono_ms,
@@ -414,5 +417,49 @@ mod tests {
         ] {
             assert!(analyze(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn ignores_interleaved_live_acoustic_events_with_higher_timestamps() {
+        let acoustic = serde_json::to_string(&StreamEvent::Acoustic {
+            mono_ms: 40,
+            sensor: "camera_mic".to_owned(),
+            seq: 1,
+            captured_ms: 21,
+            valid: true,
+            features: mouse_brain::sensors::AcousticFeatures {
+                sample_rate_hz: 48_000,
+                window_samples: 1024,
+                hop_samples: 1024,
+                analysis_channel: "mix(auto)".to_owned(),
+                rms_dbfs: -45.0,
+                sub_db: -50.0,
+                low_db: -50.0,
+                mid_db: -50.0,
+                hi_db: -50.0,
+                ultra_db: -60.0,
+                peak_hz: 1000.0,
+                low_mid_peak_hz: 1000.0,
+                low_mid_tonality_db: 5.0,
+                spectral_flux: 0.5,
+                clipped: false,
+            },
+            delta_rms_db: None,
+            delta_low_db: None,
+            delta_mid_db: None,
+            delta_hi_db: None,
+            transient: None,
+        })
+        .unwrap();
+        let data = [
+            HELLO.to_owned(),
+            feedback(30, 0., 100, -1),
+            acoustic,
+            feedback(38, 0., 100, 0),
+        ]
+        .join("\n");
+        let b = analyze(data.as_bytes()).expect("interleaved acoustic event must be ignored");
+        assert_eq!(b.telemetry.samples, 2);
+        assert_eq!(b.telemetry.max_gap_ms, 8);
     }
 }

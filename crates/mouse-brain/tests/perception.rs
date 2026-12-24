@@ -177,3 +177,59 @@ fn tracked_scan_rejection_precedes_all_map_mutations() {
     assert_eq!(r.point().pose(), before.pose());
     assert_eq!(r.point().scan(), before.scan());
 }
+
+#[test]
+fn perception_report_acoustic_picks_newest_channel_and_omits_invalid_or_clipped() {
+    use mouse_brain::sensors::{AcousticFeatures, CAMERA_MIC, CHASSIS_MIC};
+
+    let mk_feat = |rms: f64, clipped: bool| AcousticFeatures {
+        sample_rate_hz: 48_000,
+        window_samples: 1024,
+        hop_samples: 1024,
+        analysis_channel: "mix(auto)".to_owned(),
+        rms_dbfs: rms,
+        sub_db: -50.0,
+        low_db: -50.0,
+        mid_db: -50.0,
+        hi_db: -50.0,
+        ultra_db: -60.0,
+        peak_hz: 1000.0,
+        low_mid_peak_hz: 1000.0,
+        low_mid_tonality_db: 5.0,
+        spectral_flux: 0.5,
+        clipped,
+    };
+
+    let mut r = run();
+    assert!(r.point().report().acoustic.is_none());
+
+    // Valid chassis reading -> exposed.
+    r.publish(
+        Stamp::new(CHASSIS_MIC, 1, 100, "chassis_audio_hat", "48000hz"),
+        mk_feat(-40.0, false),
+    )
+    .unwrap();
+    assert_eq!(r.point().report().acoustic.unwrap().rms_dbfs, -40.0);
+
+    // Newer invalid camera reading must NOT silently fall back to older valid chassis reading.
+    let mut bad_cam = Stamp::new(CAMERA_MIC, 1, 120, "gimbal_camera_mic", "48000hz");
+    bad_cam.valid = false;
+    r.publish(bad_cam, mk_feat(-10.0, false)).unwrap();
+    assert!(r.point().report().acoustic.is_none());
+
+    // Newer valid camera reading with clipped=true is also omitted (matching AcousticWindow).
+    r.publish(
+        Stamp::new(CAMERA_MIC, 2, 140, "gimbal_camera_mic", "48000hz"),
+        mk_feat(-0.1, true),
+    )
+    .unwrap();
+    assert!(r.point().report().acoustic.is_none());
+
+    // Recovery to valid unclipped camera reading re-exposes Report.acoustic.
+    r.publish(
+        Stamp::new(CAMERA_MIC, 3, 160, "gimbal_camera_mic", "48000hz"),
+        mk_feat(-35.0, false),
+    )
+    .unwrap();
+    assert_eq!(r.point().report().acoustic.unwrap().rms_dbfs, -35.0);
+}

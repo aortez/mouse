@@ -199,3 +199,55 @@ resolved channel across all trials.
 | `delta_*_db` | Band log-power ratio relative to the baseline's integrated median-bin band power |
 | `excess_100_6000_db`, `excess_peak_hz` | Integrated positive bin-wise excess `max(P_trial[k] - P_base[k], 0)` across `100–6000` Hz and its peak bin (`None` when zero excess) |
 | `telemetry` | Causally joined `telemetry_age_ms`, `status_age_ms`, `l_mps`, `r_mps`, `cmd_left_mps`, `cmd_right_mps`, `motion_mode`, `fan_rpm`, `gimbal_pan_deg`, `gimbal_tilt_deg`, `bus_power_w`, `bus_current_a` (omitted when `ina219_overflow` is true), `stall_mask` |
+
+## Live Pi Streaming in `moused` (Phase 2)
+
+`moused` supports live USB audio capture and real-time Hann STFT feature
+extraction on the Pi using the exact same preallocated extractor
+(`mouse_brain::acoustic::AcousticExtractor`) as the offline `mouse gym sensors
+--acoustic` importer. `deploy/moused.service` enables `--acoustic-device
+hw:CARD=Camera,DEV=0` by default on Mouse (standalone `moused` invocations keep
+it off unless `--acoustic-device DEV` is passed; `--acoustic-device none`
+disables it explicitly):
+
+```sh
+moused --daemon --enable-motion \
+  --listen 0.0.0.0:7420 --http 0.0.0.0:7421 \
+  --acoustic-device hw:CARD=Camera,DEV=0 \
+  --acoustic-rate 48000 --acoustic-channels 2 \
+  --acoustic-gain-pct 50 --acoustic-discard-ms 150
+```
+
+- **Zero C dependencies:** Capture streams raw `S16_LE` PCM from `arecord`
+  (`20 ms` period / `200 ms` buffer, `LC_ALL=C`) using `libc::poll` over
+  non-blocking stdout and stderr in a dedicated worker thread, keeping `moused`
+  a static ARM64 musl binary. On Linux, `PR_SET_PDEATHSIG` ensures recorder
+  subprocesses exit even if the daemon is killed with `SIGKILL`.
+- **Strict isolation & causality:** All FFT computation runs off the hub mutex.
+  Startup DC-pop frames (`--acoustic-discard-ms`, default `150 ms`) are dropped
+  before anchoring the sample-index clock; capture timestamps reflect actual
+  sample indices (separate from receipt `available_ms`) so future IMU packets
+  cannot join earlier acoustic windows. ALSA stderr `overrun` messages discard
+  ambiguous queued PCM, reset spectral flux, and publish an invalid
+  discontinuity frame (`valid: false`); negotiated rate/channel mismatches or
+  stalled recorders trigger a clean restart instead of publishing mislabeled
+  audio. Map resets anchor the new epoch at the reset request's monotonic time
+  so delayed pre-reset acoustic frames are rejected and surfaced via
+  `missing_before`.
+- **Causal stationary-idle baseline:** A rolling linear-power idle baseline
+  (`AcousticBaseline`) updates *only* when the frame is valid, unclipped, fresh
+  wheel telemetry confirms zero speed, and the entire captured window falls
+  after any wheel motion or gimbal settle period. Frames captured during gimbal
+  settling suppress `transient` cues; comparisons are computed before updating
+  the baseline, keeping live `delta_*_db` and `transient` cues strictly causal
+  and observational.
+- **Surfaces:**
+  - `GET /perception` (`mouse perception`): includes the active mic (`camera_mic`
+    or `chassis_mic`) in `sensors[]` and the newest acoustic reading in
+    `acoustic` only when it is valid and unclipped (omitted when the newest
+    reading is invalid or clipped, matching `AcousticWindow`).
+  - TCP `:7420` stream: broadcasts `StreamEvent::Acoustic` (`type: "acoustic"`).
+  - `GET /status` & `GET /devices`: exposes frame/clip/xrun counters, EMA/peak
+    DSP time in microseconds, and baseline readiness.
+  - `GET /metrics`: exports `mouse_acoustic_*` Prometheus metrics (including
+    `mouse_acoustic_dsp_microseconds` for Pi 5 overhead benchmarking).

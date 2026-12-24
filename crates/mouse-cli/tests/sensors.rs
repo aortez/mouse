@@ -1136,6 +1136,55 @@ fn acoustic_prefix_causality_discontinuity_bounds_and_nested_validation() {
         .map(|r| r["stamp"]["seq"].as_u64().unwrap())
         .collect();
     assert_eq!(imu_seqs, vec![0, 1]);
+
+    // B5/N6: Clean pre-epoch window 0 (right-only) must lock Auto channel to right(auto)
+    // for all subsequent post-epoch windows (left-only -> -120 dBFS on right(auto)).
+    let mut pre_samples = Vec::with_capacity(3072);
+    for i in 0..3072 {
+        let t = i as f64 / f64::from(rate);
+        let s = (10_000.0 * (2.0 * std::f64::consts::PI * 1_000.0 * t).sin()).round() as i16;
+        if i < 1024 {
+            pre_samples.push((0, s));
+        } else {
+            pre_samples.push((s, 0));
+        }
+    }
+    let d_pre = Fixture::new("b5_pre_epoch_cal");
+    d_pre.write("audio.wav", synthetic_wav_pcm16_stereo(rate, &pre_samples));
+    d_pre.write("telemetry.ndjson", "");
+    d_pre.write(
+        "manifest.json",
+        serde_json::to_string(&json!({
+            "schema": "mouse.acoustic.recording.v1",
+            "label": "pre_epoch_cal",
+            "audio_file": "audio.wav",
+            "telemetry_file": "telemetry.ndjson",
+            "clock": {
+                "domain": "pi_clock_monotonic",
+                "moused_epoch_mono_ns": epoch_ns + 30_000_000,
+                "audio_start_mono_ns": epoch_ns
+            },
+            "audio": {"device": "hw:CARD=Camera,DEV=0", "card": "Camera", "sample_rate_hz": rate, "channels": 2, "frames": 3072}
+        }))
+        .unwrap(),
+    );
+    let r_pre = rows(&[
+        "sensors",
+        "--acoustic",
+        d_pre.0.to_str().unwrap(),
+        "--ndjson",
+    ]);
+    let ac_pre: Vec<_> = r_pre
+        .iter()
+        .filter(|r| r["type"] == "mouse.acoustic.features.v1")
+        .collect();
+    assert_eq!(ac_pre.len(), 2);
+    assert_eq!(
+        ac_pre[0]["stamp"]["calibration"],
+        "48000hz_right(auto)_n1024_h1024"
+    );
+    assert_eq!(ac_pre[0]["acoustic"]["analysis_channel"], "right(auto)");
+    assert!(ac_pre[0]["acoustic"]["rms_dbfs"].as_f64().unwrap() <= -119.0);
 }
 
 #[test]

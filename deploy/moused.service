@@ -17,6 +17,7 @@ ExecStart=__MOUSE_HOME__/.local/bin/moused \
   --lidar /dev/mouse-lidar \
   --uart /dev/ttyAMA0 \
   --camera /dev/mouse-camera \
+  --acoustic-device hw:CARD=Camera,DEV=0 \
   --status-interval-secs 900 \
   --power-log __MOUSE_HOME__/.local/state/mouse/power.jsonl \
   --power-state __MOUSE_HOME__/.local/state/mouse/power_state.json \
