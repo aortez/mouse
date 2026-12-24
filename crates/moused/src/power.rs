@@ -24,6 +24,10 @@ const CRIT_LEVEL_HOLD_MS: u64 = 1_000;
 /// 1 Hz rolling `(mono_ms, ema_v)` history over the last 120 seconds (idle samples only).
 const IDLE_SETTLE_MS: u64 = 3_000;
 const CHARGER_JUMP_V: f64 = 0.25;
+/// IR-compensated OCV + raw jump threshold for fast plug-in detection at high SoC (~85-95%,
+/// where real 3S charger attachment jumps +0.20 to +0.24 V) when synchronized INA219 current
+/// proves the rise is not a load decrease; symmetric with `DETACH_DROP_OCV_V`.
+const CHARGER_JUMP_OCV_V: f64 = 0.20;
 const CHARGER_HIGH_V: f64 = 12.35;
 const CHARGER_RISE_V_PER_MIN: f64 = 0.045;
 const DETACH_DROP_V: f64 = -0.25;
@@ -80,9 +84,11 @@ const DETACH_MIN_DROP_FROM_PEAK_V: f64 = 0.08;
 const FAST_TRANSITION_HOLD_MS: u64 = 3_000;
 const SLOPE_ATTACH_HOLD_MS: u64 = 10_000;
 const SLOPE_DETACH_HOLD_MS: u64 = 15_000;
-/// Suppress slope-based charger inference briefly whenever electrical bus load steps abruptly
-/// (e.g., starting live camera MJPEG or a Pi CPU burst).
-const LOAD_STEP_W: f64 = 0.75;
+/// Suppress slope-based raw-voltage charger inference briefly whenever electrical bus load steps
+/// abruptly (e.g., starting live camera MJPEG at +1.5..2.0 W or a Pi CPU burst). Set to 1.20 W
+/// (matching `LOAD_STEP_A = 0.10 A` at 12 V) so routine ~0.8-0.9 W idle Pi 5 jitter does not
+/// continuously re-arm the 15 s transient timer.
+const LOAD_STEP_W: f64 = 1.20;
 const LOAD_STEP_SETTLE_MS: u64 = 15_000;
 const FULL_V: f64 = 12.50;
 /// Realistic 3S charger float plateau under Pi + peripheral load (~12.18-12.23 V bus /
@@ -954,10 +960,12 @@ impl PowerTracker {
         already_suspected: bool,
     ) -> bool {
         if has_cur && base_has_cur {
-            (cur_v - bv >= CHARGER_JUMP_V - V_EPS
+            (cur_v - bv >= CHARGER_JUMP_OCV_V - V_EPS
+                && cur_ocv - bocv >= CHARGER_JUMP_OCV_V - V_EPS)
+                || (cur_v - bv >= CHARGER_JUMP_V - V_EPS
+                    && cur_ocv - bocv >= CORROBORATE_OCV_V - V_EPS)
                 || (cur_ocv - bocv >= CHARGER_JUMP_V - V_EPS
-                    && cur_v - bv >= CORROBORATE_OCV_V - V_EPS))
-                && cur_ocv - bocv >= CORROBORATE_OCV_V - V_EPS
+                    && cur_v - bv >= CORROBORATE_OCV_V - V_EPS)
         } else if !has_cur && already_suspected {
             cur_v - bv >= CORROBORATE_OCV_V - V_EPS
         } else if spans_load_decrease {
@@ -1169,7 +1177,7 @@ impl PowerTracker {
             let spans_ld = self
                 .last_load_decrease_ms
                 .is_some_and(|ts| ts >= base.p2_mono_ms);
-            let full_jump = Self::matches_full_attach_jump(
+            let filt_full = Self::matches_full_attach_jump(
                 cur_v,
                 cur_ocv,
                 eff_has_cur,
@@ -1178,7 +1186,8 @@ impl PowerTracker {
                 base.has_bus_current,
                 spans_ld,
                 false,
-            ) || Self::matches_full_attach_jump(
+            );
+            let inst_full = Self::matches_full_attach_jump(
                 inst_v,
                 inst_ocv,
                 inst_has_cur,
@@ -1188,7 +1197,7 @@ impl PowerTracker {
                 spans_ld,
                 false,
             );
-            let plateau_return = self.matches_plateau_return(
+            let filt_return = self.matches_plateau_return(
                 cur_v,
                 cur_ocv,
                 eff_has_cur,
@@ -1198,7 +1207,8 @@ impl PowerTracker {
                 spans_ld,
                 false,
                 now_ms,
-            ) || self.matches_plateau_return(
+            );
+            let inst_return = self.matches_plateau_return(
                 inst_v,
                 inst_ocv,
                 inst_has_cur,
@@ -1209,8 +1219,10 @@ impl PowerTracker {
                 false,
                 now_ms,
             );
+            let full_jump = filt_full || inst_full;
+            let plateau_return = filt_return || inst_return;
             if full_jump || plateau_return {
-                let corroborated = if inst_has_cur {
+                let corroborated = if (inst_full || inst_return) && inst_has_cur {
                     Some((inst_v, inst_ocv))
                 } else {
                     eff_has_cur.then_some((cur_v, cur_ocv))
@@ -1245,7 +1257,7 @@ impl PowerTracker {
             let spans_ld = self
                 .last_load_decrease_ms
                 .is_some_and(|ts| ts >= p0.mono_ms);
-            let full_ok = win.iter().all(|p| {
+            let filt_full_ok = win.iter().all(|p| {
                 let p_ld = spans_ld || p.in_load_decrease_transient;
                 Self::matches_full_attach_jump(
                     cur_v,
@@ -1257,7 +1269,8 @@ impl PowerTracker {
                     p_ld,
                     false,
                 )
-            }) || win.iter().all(|p| {
+            });
+            let inst_full_ok = win.iter().all(|p| {
                 let p_ld = spans_ld || p.in_load_decrease_transient;
                 Self::matches_full_attach_jump(
                     inst_v,
@@ -1270,7 +1283,7 @@ impl PowerTracker {
                     false,
                 )
             });
-            let return_ok = win.iter().all(|p| {
+            let filt_return_ok = win.iter().all(|p| {
                 let p_ld = spans_ld || p.in_load_decrease_transient;
                 self.matches_plateau_return(
                     cur_v,
@@ -1283,7 +1296,8 @@ impl PowerTracker {
                     false,
                     now_ms,
                 )
-            }) || win.iter().all(|p| {
+            });
+            let inst_return_ok = win.iter().all(|p| {
                 let p_ld = spans_ld || p.in_load_decrease_transient;
                 self.matches_plateau_return(
                     inst_v,
@@ -1297,6 +1311,8 @@ impl PowerTracker {
                     now_ms,
                 )
             });
+            let full_ok = filt_full_ok || inst_full_ok;
+            let return_ok = filt_return_ok || inst_return_ok;
             if full_ok || return_ok {
                 let bv = win
                     .iter()
@@ -1307,7 +1323,7 @@ impl PowerTracker {
                     .map(|p| p.ocv_v)
                     .fold(f64::NEG_INFINITY, f64::max);
                 let all_cur = win.iter().all(|p| p.has_bus_current);
-                let corroborated = if inst_has_cur {
+                let corroborated = if (inst_full_ok || inst_return_ok) && inst_has_cur {
                     Some((inst_v, inst_ocv))
                 } else {
                     has_cur.then_some((cur_v, cur_ocv))
@@ -2064,6 +2080,7 @@ impl PowerTracker {
                                 k,
                                 PendingStateKind::AttachFast | PendingStateKind::AttachSlope
                             ))
+                            || (k == PendingStateKind::AttachSlope && self.has_fresh_bus_current())
                             || (k == PendingStateKind::AttachFast
                                 && self.attach_suspected_baseline.is_some());
                         !keep
@@ -2601,13 +2618,16 @@ impl PowerTracker {
                     .is_some_and(|ts| ts >= p0.mono_ms);
                 let spans_detach_uncert = self.spans_detach_uncertainty(p0.mono_ms);
 
-                // IR-compensated fast attach (+0.25 V raw AND +0.15 V OCV on every point,
-                // immune to concurrent camera/CPU load steps during attach debounce).
+                // IR-compensated fast attach (+0.20 V raw AND +0.20 V OCV, or +0.25 V raw AND
+                // +0.15 V OCV on every point, immune to concurrent camera/CPU load steps during
+                // attach debounce; catches high-SoC charger plug-ins like 11.84 -> 12.08 V).
                 if has_fresh_current
                     && win.iter().all(|p| {
                         p.has_bus_current
-                            && ema - p.ema_v >= CHARGER_JUMP_V - V_EPS
-                            && idle_ocv - p.ocv_v >= CORROBORATE_OCV_V - V_EPS
+                            && ((ema - p.ema_v >= CHARGER_JUMP_OCV_V - V_EPS
+                                && idle_ocv - p.ocv_v >= CHARGER_JUMP_OCV_V - V_EPS)
+                                || (ema - p.ema_v >= CHARGER_JUMP_V - V_EPS
+                                    && idle_ocv - p.ocv_v >= CORROBORATE_OCV_V - V_EPS))
                     })
                 {
                     let base_v = win
@@ -2827,7 +2847,7 @@ impl PowerTracker {
                             })
                     })
                     .flatten();
-                let high_trigger = (!in_load_decrease_transient
+                let high_trigger = ((!in_load_decrease_transient || has_fresh_current)
                     && ema >= CHARGER_HIGH_V - V_EPS
                     && slope_v_per_min >= -0.02)
                     .then(|| {
@@ -2837,8 +2857,8 @@ impl PowerTracker {
                             format!("bus {:.2} V >= {:.2} V", ema, CHARGER_HIGH_V),
                         )
                     });
-                let slope_trigger = (!in_load_decrease_transient
-                    && allow_inferred_attach
+                let slope_trigger = (allow_inferred_attach
+                    && (!in_load_decrease_transient || slope_ocv_per_min.is_some())
                     && (!slope_spans_load_decrease || slope_ocv_per_min.is_some())
                     && slope_v_per_min >= CHARGER_RISE_V_PER_MIN - V_EPS
                     && slope_ocv_per_min.is_none_or(|s| s >= CHARGER_RISE_V_PER_MIN - V_EPS))
@@ -5379,7 +5399,11 @@ mod tests {
         feed(&mut spike, 10_000, 10_500, 11.78, Some(0.50));
         assert!(spike.motion_block_reason_at(10_500).is_some());
         feed(&mut spike, 10_500, 12_000, 11.50, Some(0.50));
-        assert!(spike.motion_block_reason_at(12_000).is_none());
+        assert!(
+            spike.motion_block_reason_at(12_000).is_none(),
+            "unexpected block: {:?}",
+            spike.motion_block_reason_at(12_000)
+        );
     }
 
     #[test]
@@ -6715,5 +6739,68 @@ mod tests {
                 .operator_disconnect_block_reason_at(399 * 50)
                 .is_none()
         );
+
+        // Live hardware regression: high-SoC charger plug-in (11.84 -> 12.08 V, +0.24 V) and
+        // slower slope attach (+0.15 V over 45 s) under routine Pi 5 idle jitter (5.12 <-> 6.66 W,
+        // ~0.9 W swings every ~2 s) must both latch Charging promptly instead of getting blanked
+        // indefinitely by `LOAD_STEP_W`.
+        let mut live_hi_soc = PowerTracker::new(None);
+        for i in 0..140u64 {
+            let t = i * 50;
+            let a = if (i / 20) % 2 == 0 { 0.43 } else { 0.51 };
+            live_hi_soc.observe_with_bus(
+                t,
+                unix0 + t / 1000,
+                11.84,
+                true,
+                Some(a),
+                Some(11.84 * a),
+            );
+        }
+        let _ = live_hi_soc.set_tether_state(
+            TetherState::Disconnected,
+            "operator",
+            139 * 50,
+            unix0 + 7,
+        );
+        for i in 140..340u64 {
+            let t = i * 50;
+            let v = if i < 200 { 11.84 } else { 12.08 };
+            let a = if (i / 15) % 2 == 0 { 0.43 } else { 0.51 };
+            live_hi_soc.observe_with_bus(t, unix0 + t / 1000, v, true, Some(a), Some(v * a));
+            if i >= 200 {
+                assert!(
+                    live_hi_soc.motion_block_reason_at(t).is_some(),
+                    "high-SoC +0.24 V plug-in must block motion immediately at frame {i}"
+                );
+            }
+        }
+        assert_eq!(live_hi_soc.snapshot().state, PowerState::Charging);
+        assert_eq!(live_hi_soc.snapshot().tether_state, TetherState::Connected);
+
+        // OCV-corroborated slope attach (+0.15 V ramp over 60 s) under larger 1.5 W CPU bursts
+        // must still latch `Charging` via `AttachSlope` rather than resetting hold on every burst.
+        let mut slope_jitter = PowerTracker::new(None);
+        for i in 0..200u64 {
+            let t = i * 50;
+            slope_jitter.observe_with_bus(t, unix0 + t / 1000, 11.85, true, Some(0.45), Some(5.33));
+        }
+        let _ = slope_jitter.set_tether_state(
+            TetherState::Disconnected,
+            "operator",
+            199 * 50,
+            unix0 + 10,
+        );
+        for i in 200..1_700u64 {
+            let t = i * 50;
+            let prog = ((i - 200) as f64 / 1_200.0).min(1.0);
+            let burst = (i % 100) < 10; // periodic +1.5 W / 0.13 A Pi CPU burst every 5 s
+            let a = if burst { 0.58 } else { 0.45 };
+            let ocv = 11.9625 + 0.15 * prog;
+            let v = ocv - a * PACK_R_INT_OHM;
+            slope_jitter.observe_with_bus(t, unix0 + t / 1000, v, true, Some(a), Some(v * a));
+        }
+        assert_eq!(slope_jitter.snapshot().state, PowerState::Charging);
+        assert_eq!(slope_jitter.snapshot().tether_state, TetherState::Connected);
     }
 }
