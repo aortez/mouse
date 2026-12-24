@@ -706,3 +706,40 @@ fn effectiveness_sim_and_trace_replay_validate_faults_controls_and_lead_time() {
         "must detect frozen left encoder well before the corrective pivot: {r}"
     );
 }
+
+#[test]
+fn acoustic_sim_separates_regimes_in_json() {
+    let run = Command::new(env!("CARGO_BIN_EXE_mouse"))
+        .args(["gym", "acoustic", "--sim", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let results: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    let arr = results.as_array().expect("sim json should be an array");
+    assert_eq!(arr.len(), 4);
+    assert_eq!(arr[0]["label"], "idle");
+    assert_eq!(arr[0]["analysis_channel"], "left(auto)");
+    assert_eq!(arr[1]["label"], "rolling");
+    assert!(
+        arr[1]["median_excess_snr_db"].as_f64().unwrap() > 10.0,
+        "rolling should show clear excess SNR above idle: {}",
+        arr[1]
+    );
+    assert_eq!(arr[2]["label"], "stall_whine");
+    assert!(
+        arr[2]["median_low_mid_tonality_db"].as_f64().unwrap() > 15.0,
+        "stall whine should show strong narrowband tonality: {}",
+        arr[2]
+    );
+    assert_eq!(arr[3]["label"], "bump_tap");
+    assert!(
+        arr[3]["max_spectral_flux"].as_f64().unwrap()
+            > arr[0]["max_spectral_flux"].as_f64().unwrap() + 10.0,
+        "bump tap should spike spectral flux above idle: {}",
+        arr[3]
+    );
+}
