@@ -86,6 +86,64 @@ pub(super) fn demo(mut visit: impl FnMut(&Run) -> Result<(), String>) -> Result<
     Ok(run)
 }
 
+/// Synthetic parked stations. Supply only raw samples and the registered
+/// turn-centre poses. The observer gets no visibility or removal labels.
+pub(super) fn tracks(mut visit: impl FnMut(&Run) -> Result<(), String>) -> Result<Run, String> {
+    use mouse_brain::{sensors::Wheels, terrain::BURST};
+    let mut run = Run::open(Source::Simulation, Config::default()).map_err(|e| e.to_string())?;
+    let mut floor = [[4000; 8]; 8];
+    floor[5][2..=4].fill(430);
+    floor[6][2..=4].fill(300);
+    let mut face = floor;
+    face[5][2..=4].fill(305);
+    let mut partial = floor;
+    partial[5][3] = 305;
+    let mut seq = 0;
+    for (at, heading_deg, grid) in [
+        (0, 0., face),
+        (3000, 90., floor),
+        (6000, 90., [[4000; 8]; 8]),
+        (12000, 0., partial),
+        (12600, 0., face),
+        (13200, 0., floor),
+        (13800, 0., floor),
+        (14400, 0., floor),
+    ] {
+        run.advance_to(at).map_err(|e| e.to_string())?;
+        run.correct_pose(Pose {
+            heading_deg,
+            ..Pose::default()
+        })
+        .map_err(|e| e.to_string())?;
+        visit(&run)?;
+        for i in 0..BURST {
+            let ms = at + i as u64 * 66;
+            seq += 1;
+            run.receive_telemetry(
+                ms,
+                Imu {
+                    gyro_z_raw: 0,
+                    gyro_xy_raw: None,
+                    accel_raw: Some([0., 0., 8200. + (i % 3) as f64 - 1.]),
+                    device_ms: Some(ms as u32),
+                },
+                Wheels {
+                    device_seq: Some(seq),
+                    el_ticks: Some(0),
+                    er_ticks: Some(0),
+                    ..Wheels::default()
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            visit(&run)?;
+            run.receive_depth(ms, Some(grid))
+                .map_err(|e| e.to_string())?;
+            visit(&run)?;
+        }
+    }
+    Ok(run)
+}
+
 /// An ideal synthetic IMU with body-aligned axes. This calibration is
 /// only supplied to the simulated source, never loaded for a recording.
 pub(super) fn alignment() -> Result<mouse_brain::terrain::Alignment, String> {

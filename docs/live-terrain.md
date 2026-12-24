@@ -60,6 +60,81 @@ same IMU reference file for direct and replay comparisons. Ordinary parked
 imports now publish both IMU and wheels. Older journals without wheel
 feedback still replay, but cannot establish a parked terrain window.
 
+## Follow a low obstacle across views
+
+The offline [tracker](../crates/mouse-brain/src/terrain/tracks.rs)
+keeps the position of a low surface when Mouse turns away or a change
+of viewpoint leaves just one depth zone on it. Try the eight simulated
+stations, then compare a parked recording with its journal replay.
+
+```sh
+cargo run --quiet --locked -- gym sensors --tracks --ndjson \
+  | jq -c 'select(.window.cursor == .cursor) | .tracks[] |
+      [.id, .state, .evidence, .hits, .age_ms, .beyond_windows]'
+mouse gym sensors --capture TEST --tracks --calibration imu.json --ndjson
+mouse gym sensors --replay events.ndjson --tracks --calibration imu.json --ndjson
+```
+
+The demo sees a box, turns right, loses depth and returns to a single
+stable zone. That zone requests a recheck. The next full sighting updates
+the original ID. Three separate views of the floor after removal retire
+it. The demo supplies poses and synthetic sensor readings, with no
+object labels in the observer input.
+
+Use the same IMU calibration as the recording. A parked capture has
+its own origin. To follow a track across positions, replay **one** run
+with poses in a common frame. Each accepted burst needs a valid primary
+sweep with a pose or an explicit map correction during the burst. The
+tracker trusts that registration. A sweep alone cannot certify its accuracy.
+The API accepts one run per instance and clears all IDs on a map reset.
+It never writes the navigation grid or supplies motion authorization.
+
+```rust
+let mut tracker = mouse_brain::terrain::tracks::Tracker::new(run.point(), alignment);
+// After each event delivered to the run
+let updated = tracker.advance(run.point())?;
+let report = tracker.report(run.point())?;
+```
+
+The `mouse.low_obstacles.v1` report describes the final decision unless
+`--ndjson` requests every depth delivery and reset. `window` identifies
+the last accepted burst and its pose source cursor. Its cursor equals
+the report cursor only when the current event contributed a new vote.
+A non-null `unavailable` explains a veto or stale input. Old tracks may
+still be present. Inspect `state`, `evidence` and `age_ms` together.
+
+* `observed` requires a recent hit. `remembered` keeps a prior hit during
+  a turn or a loss of coverage. `recheck` marks a nearby isolated return,
+  conflicting evidence or ten seconds without a hit. An isolated return
+  within 45 mm of a prior support point cannot create, move or refresh a track.
+* `center_mm` is the mean sampled surface position in the map frame,
+  right, forward and nominal height. `body_mm` is right and forward from
+  the current chassis pivot. These describe the visible face. The tracker
+  has no measurement of the hidden extent. `last_hit_support` is the fraction
+  of frames supporting the weakest zone in the last hit, not a probability
+  that the object is still there.
+* `retired` keeps a historical ID. A later sighting starts a new one.
+  Removal requires three consecutive disjoint windows. Every stored
+  support point must project into a measurable zone, spanning at least
+  two zones in total. They need repeated plausible depth at least 60 mm
+  beyond the old surface and nearby floor support consistent with gravity.
+  An outage or incompatible observation breaks the streak. Age, a laser
+  return over the box and a single clear-looking frame cannot erase it.
+  Retirement never establishes clearance.
+
+The [association code](../crates/mouse-sim/src/spatial_memory.rs)
+uses the same nine-frame parked checks and 650 mm forward range as the
+terrain summary. Only connected low patches qualify. If gravity places
+an entire candidate within or below the floor band, the burst is withheld.
+Raw evidence is still available via `--terrain`. Nearest compatible
+patches match once per window within 90 mm horizontally and 80 mm
+vertically. Nearby objects can be confused, and registration drift can
+split one object across IDs. The offline limit is 128 IDs per epoch,
+including retired ones. An update exceeding it is withheld. After 256
+distinct support points on one track, further points can extend its
+bounds but `support_truncated` prevents retirement. There is no persistence
+between runs and no connection to agent memory.
+
 ## Enable a live reader
 
 The default is off. On Linux add `--tof auto --terrain-calibration FILE`

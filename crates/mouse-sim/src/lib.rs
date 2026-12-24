@@ -18,6 +18,7 @@ pub mod reflex;
 pub mod room;
 pub mod runtime;
 pub mod scan_match;
+pub mod spatial_memory;
 pub mod stress;
 pub mod terrain;
 pub mod tof;

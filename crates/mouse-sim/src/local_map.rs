@@ -9,6 +9,8 @@ pub const HALF_WIDTH_MM: f64 = 750.;
 pub const LENGTH_MM: f64 = 1200.;
 pub const FLOOR_BAND_MM: f64 = 20.;
 pub const LOW_LIMIT_MM: f64 = 100.;
+/// Forward range of the parked terrain summary, measured from the ToF window.
+pub const NEAR_MM: f64 = 650.;
 const MATCH_MM: f64 = 45.;
 pub(crate) const DEPTH_BAND_MM: u16 = 30;
 

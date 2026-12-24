@@ -44,6 +44,7 @@ const HELP: &str = "Usage: mouse status [HOST[:7421]] [--rover HOST[:7421]] [--j
        mouse gym brain [--session FILE.ndjson | --replay EVENTS] [--goal X,Y] [--ndjson]
        mouse gym sensors [--session FILE.ndjson | --capture DIR | --acoustic DIR | --replay EVENTS] [--record | --ndjson]
        mouse gym sensors --terrain [--scene COURSE] [--position N] [--ndjson]
+       mouse gym sensors --tracks [(--capture DIR | --replay EVENTS) --calibration FILE] [--ndjson]
        mouse gym sensors --calibrate-terrain LEVEL FRONT_UP LEFT_UP
        mouse gym sensors (--capture DIR | --replay EVENTS) --terrain [--calibration FILE] [--ndjson]
        mouse gym two-boxes [--recording FILE] [--scans FIRST-LAST] [--forward-deg N] [--html]
