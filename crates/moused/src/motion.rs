@@ -3371,6 +3371,7 @@ pub struct OledStatus<'a> {
     pub cpu_temp_c: Option<f64>,
     pub fw_ver: Option<u64>,
     pub critical_shutdown_in_s: Option<u64>,
+    pub standby: bool,
 }
 
 impl MotionSupervisor {
@@ -3392,6 +3393,23 @@ impl MotionSupervisor {
             };
             let l3 = status.ipv4.unwrap_or("SAFE STOP ACTIVE").to_owned();
             [l0, l1, l2, l3]
+        } else if status.standby {
+            let l0 = "MOUSE STANDBY".to_owned();
+            let l1 = match (status.v_volts, status.soc_pct) {
+                (Some(v), Some(soc)) => {
+                    let tail = if status.power_state == "full" {
+                        "FULL"
+                    } else if status.power_state == "charging" {
+                        "CHG"
+                    } else {
+                        "NAP"
+                    };
+                    format!("{soc:>3.0}% {v:.2}V {tail}")
+                }
+                (Some(v), None) => format!("{v:.2}V NAP"),
+                _ => "LOW POWER".to_owned(),
+            };
+            [l0, l1, String::new(), String::new()]
         } else {
             let l0 = match (status.v_volts, status.soc_pct) {
                 (Some(v), Some(soc)) => {

@@ -56,7 +56,35 @@ and resuming a stock background service on every connection.
     observational.
   - Supports safe pan/tilt gimbal control (`POST /gimbal` → `T=133`, clamped to
     `pan ∈ [-90°, 90°]`, `tilt ∈ [-25°, 80°]`) while keeping `module 0` active,
-    plus idle-only OLED status updates (`T=3` every 10 s).
+    plus idle-only OLED status updates (`T=3` every 10 s; compact 2-line
+    `MOUSE STANDBY` screen while asleep).
+- **Low-power standby & automatic inactivity timer (`--idle-standby-secs N`, #22):**
+  Enabled by default in `deploy/moused.service` (`--idle-standby-secs 300` =
+  5 minutes; standalone `moused` CLI defaults to `0`/disabled). When no TCP
+  stream clients are connected, the motion supervisor is idle, and the on-demand
+  camera stream is inactive for the configured timeout—or on explicit
+  `POST /standby {"enabled": true}`—`moused` cleanly pauses all USB-backed
+  sensor workers (`lidar`, `front_depth`, `acoustic`, `camera`) before disabling
+  all Pi 5 root-hub USB-A ports (`usb*-port*/disable` under `/sys/bus/usb/devices`,
+  gated via `--usb-power-control auto|none`). This cuts USB VBUS power (~1.5–2.0 W)
+  with zero ALSA xruns or serial disconnect errors while keeping the Pi 5, Wi-Fi,
+  HTTP/TCP listeners, and GPIO UART ESP32 battery monitor (`/dev/ttyAMA0`,
+  including critical-battery safe shutdown) 100% live. `deploy/moused.service`
+  grants `plugdev` write permission to root-hub `disable` files via
+  `ExecStartPre=+` (so `moused` never runs as root) and unconditionally writes
+  `0` back via `ExecStopPost=+` alongside `moused`'s RAII `Drop` restore.
+  - **Auto-wake:** New TCP `:7420` stream clients, `POST /wake`,
+    `POST /standby {"enabled": false}`, active motion `POST` routes (`/step`,
+    `/waypoint`, `/path`, `/path/queue`, `/goto`, `/orbit`, `/drive`, `/gimbal`),
+    and `GET /snapshot.jpg` immediately restore USB VBUS and resume workers
+    (motion and snapshot routes return `503 Service Unavailable` with
+    `{"waking": true}` so the rover never moves or captures before USB
+    re-enumerates in ~2–3 s).
+  - **Passive routes never wake standby:** `GET /health`, `/status`, `/metrics`,
+    `/devices`, `/events`, `/logs`, `/chat`, `/perception`, `/terrain`,
+    `/motion`, `/lidar/sectors`, `/map`, `/viewpoints`, `/landmarks`, and
+    `POST /stop` never reset the idle timer or wake a sleeping rover.
+  - Control from CLI via `mouse standby [on|off|status]` and `mouse wake`.
 - **Live USB acoustic DSP (`--acoustic-device DEV`, #25 Phase 2):**
   Enabled by default in `deploy/moused.service` (`--acoustic-device
   hw:CARD=Camera,DEV=0`). Streams raw `S16_LE` PCM from ALSA (`arecord`, 20 ms
@@ -102,8 +130,10 @@ and resuming a stock background service on every connection.
   `deploy-moused.sh` also installs `deploy/mouse-journald.conf`
   (`SystemMaxUse=100M`, `30day` retention, burst rate limit) to protect the Pi SD card.
 - **Built-in HTTP endpoints (`--http 0.0.0.0:7421`):**
-  - `GET /health` — compact JSON health, motion mode, & sensor freshness summary
-  - `GET /status` — full JSON status (uptime, motion, power snapshot, host CPU/RAM/net/Wi-Fi, ESP32 diagnostics, recent events, latest telemetry)
+  - `GET /health` — compact JSON health, `power_mode` (`active`|`standby`), motion mode, & sensor freshness summary
+  - `GET /status` — full JSON status (uptime, `standby` state/countdown, motion, power snapshot, host CPU/RAM/net/Wi-Fi, ESP32 diagnostics, recent events, latest telemetry)
+  - `POST /standby` — enter or exit low-power standby (`{"enabled": true|false}`; returns `409 Conflict` while motion is active)
+  - `POST /wake` — immediately wake from low-power standby and restore USB VBUS
   - `GET /motion` — Stage 2 motion & gimbal state, active step, LiDAR clearance, last stop reason, latched `motion_fault`, and active/recent `effectiveness` events
   - `GET /motion/last-trace` — Motion Lab JSON trace of the most recent completed step (including `moused_version`, `esp32_fw`, `requested_distance_m`, `requested_speed_mps`, `effectiveness_policy`, `effectiveness_events`, and `stop_request`/`tx`/`uart_tx` microsecond timestamps)
   - `POST /step` — start one bounded step (`{"move":"forward:0.15"}`, `{"move":"forward:0.40@0.12"}` or `{"move":"forward:0.40","speed_mps":0.12}` in `0.08..=0.20 m/s` up to `0.60 m`, or `{"move":"pivot:45"}`) → `202 Accepted`
@@ -114,6 +144,8 @@ and resuming a stock background service on every connection.
   - `GET /events` — JSON array of recorded power events
   - `GET /metrics` — Prometheus exposition format (`mouse_battery_*` including
     `mouse_battery_remaining_to_low_minutes` and 5V-branch INA219 metrics,
+    `mouse_power_standby`, `mouse_power_usb_vbus_off`,
+    `mouse_power_standby_entries_total`,
     `mouse_host_cpu_*`, `mouse_host_cpu_freq_mhz`, `mouse_host_cpu_max_freq_ratio`,
     `mouse_host_fan_*`, `mouse_host_pmic_*`, `mouse_host_ext5v_volts`,
     `mouse_host_memory_*`, `mouse_host_net_*`, `mouse_host_wifi_*`, `mouse_esp32_*`,

@@ -196,6 +196,25 @@ impl LiveMotorStall {
     }
 }
 
+/// Low-power standby state parsed from `GET /status`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveStandbyStatus {
+    pub mode: String,
+    pub usb_vbus_off: bool,
+    pub usb_ports_controlled: usize,
+    pub idle_standby_secs: u64,
+    pub idle_remaining_s: Option<f64>,
+    pub standby_for_s: Option<f64>,
+    pub entries_total: u64,
+    pub last_reason: Option<String>,
+}
+
+impl LiveStandbyStatus {
+    pub fn is_standby(&self) -> bool {
+        self.mode == "standby"
+    }
+}
+
 /// Pi 5 host power/thermal metrics and `/devices` subsystem health summary.
 #[derive(Clone, Debug, Default)]
 pub struct LiveHostHealth {
@@ -328,6 +347,7 @@ enum Stage2Cmd {
         center: bool,
     },
     SetTether(TetherState),
+    SetStandby(bool),
     FetchLastTrace {
         label: String,
     },
@@ -619,6 +639,38 @@ impl Stage2Client {
                             }
                         }
                     }
+                    Stage2Cmd::SetStandby(enabled) => {
+                        let body = serde_json::json!({ "enabled": enabled }).to_string();
+                        match stage2_http_request_with_timeout(
+                            &addr_bg,
+                            "POST",
+                            "/standby",
+                            Some(&body),
+                            Duration::from_millis(2_500),
+                        ) {
+                            Ok((200, _)) => {
+                                let msg = if enabled {
+                                    "Entered low-power standby"
+                                } else {
+                                    "Woke from low-power standby (USB sensors recovering ~3s)"
+                                };
+                                let _ = rep_tx.send(Stage2Reply::Notice(msg.to_owned()));
+                                let _ = rep_tx.send(Stage2Reply::RefreshDiagnostics);
+                            }
+                            Ok((code, resp)) => {
+                                let err = serde_json::from_str::<serde_json::Value>(&resp)
+                                    .ok()
+                                    .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
+                                    .unwrap_or_else(|| format!("HTTP {code}"));
+                                let _ = rep_tx
+                                    .send(Stage2Reply::Notice(format!("Standby error: {err}")));
+                            }
+                            Err(err) => {
+                                let _ = rep_tx
+                                    .send(Stage2Reply::Notice(format!("Standby error: {err}")));
+                            }
+                        }
+                    }
                     Stage2Cmd::FetchLastTrace { label } => {
                         if let Ok((200, body)) =
                             stage2_http_request(&addr_bg, "GET", "/motion/last-trace", None)
@@ -723,6 +775,16 @@ fn stage2_http_request(
     path: &str,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
+    stage2_http_request_with_timeout(addr, method, path, body, Duration::from_millis(750))
+}
+
+fn stage2_http_request_with_timeout(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    read_timeout: Duration,
+) -> Result<(u16, String), String> {
     let sock = addr
         .to_socket_addrs()
         .ok()
@@ -730,7 +792,7 @@ fn stage2_http_request(
         .ok_or_else(|| format!("cannot resolve {addr}"))?;
     let mut stream =
         TcpStream::connect_timeout(&sock, Duration::from_millis(450)).map_err(|e| e.to_string())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
+    let _ = stream.set_read_timeout(Some(read_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(450)));
     let payload = body.unwrap_or("");
     let req = if body.is_some() {
@@ -851,6 +913,7 @@ impl Drop for CameraWorker {
 
 struct StatusDiag {
     host: LiveHostHealth,
+    standby: Option<LiveStandbyStatus>,
     acoustic: Option<LiveAcousticHealth>,
     motion_policy: Option<String>,
     last_stop_reason: Option<String>,
@@ -1054,6 +1117,41 @@ fn parse_motor_stall(v: &serde_json::Value) -> Option<LiveMotorStall> {
     })
 }
 
+fn parse_standby_status(v: &serde_json::Value) -> Option<LiveStandbyStatus> {
+    let obj = v.as_object()?;
+    Some(LiveStandbyStatus {
+        mode: obj
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("active")
+            .to_owned(),
+        usb_vbus_off: obj
+            .get("usb_vbus_off")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        usb_ports_controlled: obj
+            .get("usb_ports_controlled")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize,
+        idle_standby_secs: obj
+            .get("idle_standby_secs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        idle_remaining_s: obj
+            .get("idle_remaining_s")
+            .and_then(serde_json::Value::as_f64),
+        standby_for_s: obj.get("standby_for_s").and_then(serde_json::Value::as_f64),
+        entries_total: obj
+            .get("entries_total")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        last_reason: obj
+            .get("last_reason")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+    })
+}
+
 fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
     let host_v = &v["host"];
     let esp_v = &v["esp32"];
@@ -1136,9 +1234,14 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         .get("acoustic")
         .filter(|x| x.is_object())
         .and_then(parse_acoustic_health);
+    let standby = v
+        .get("standby")
+        .filter(|x| x.is_object())
+        .and_then(parse_standby_status);
 
     DiagMsg::Status(Box::new(StatusDiag {
         host,
+        standby,
         acoustic,
         motion_policy,
         last_stop_reason,
@@ -1589,6 +1692,7 @@ pub struct LiveRoverState {
     pub camera_error: Option<String>,
     pub acoustic: LiveAcousticState,
     pub terrain: Option<LiveTerrainState>,
+    pub standby: Option<LiveStandbyStatus>,
     pub host_health: Option<LiveHostHealth>,
     pub motion_diag: LiveMotionDiagnostics,
     pub last_lidar_clearance: Option<LidarClearance>,
@@ -1683,6 +1787,7 @@ impl LiveRoverState {
             camera_error: None,
             acoustic: LiveAcousticState::default(),
             terrain: None,
+            standby: None,
             host_health: None,
             motion_diag: LiveMotionDiagnostics::default(),
             last_lidar_clearance: None,
@@ -2112,6 +2217,22 @@ impl LiveRoverState {
     pub fn set_tether_state(&mut self, state: TetherState) {
         if let Some(client) = &self.stage2_client {
             let _ = client.tx.send(Stage2Cmd::SetTether(state));
+        }
+        self.request_diagnostics_refresh();
+    }
+
+    /// Enter or exit low-power standby over `POST /standby`.
+    /// When entering standby, pauses local `/snapshot.jpg` polling immediately so the
+    /// camera preview loop does not immediately wake the rover back up.
+    pub fn set_standby(&mut self, enabled: bool) {
+        if enabled {
+            self.camera_enabled = false;
+            if let Some(cam) = &self.camera_worker {
+                cam.enabled.store(false, Ordering::Relaxed);
+            }
+        }
+        if let Some(client) = &self.stage2_client {
+            let _ = client.tx.send(Stage2Cmd::SetStandby(enabled));
         }
         self.request_diagnostics_refresh();
     }
@@ -2642,6 +2763,7 @@ impl LiveRoverState {
         self.last_stationary_fuse_at = None;
         self.acoustic = LiveAcousticState::default();
         self.terrain = None;
+        self.standby = None;
         self.host_health = None;
         self.motion_diag = LiveMotionDiagnostics::default();
         if let Some(http_addr) = http_target {
@@ -2670,6 +2792,7 @@ impl LiveRoverState {
         self.camera_fps = 0.0;
         self.acoustic = LiveAcousticState::default();
         self.terrain = None;
+        self.standby = None;
         self.host_health = None;
         self.motion_diag = LiveMotionDiagnostics::default();
         if matches!(
@@ -2819,6 +2942,7 @@ impl LiveRoverState {
                     DiagMsg::Status(st) => {
                         let StatusDiag {
                             host,
+                            standby,
                             acoustic,
                             motion_policy,
                             last_stop_reason,
@@ -2826,6 +2950,9 @@ impl LiveRoverState {
                             motor_stall,
                             recent_effectiveness,
                         } = *st;
+                        if standby.is_some() {
+                            self.standby = standby;
+                        }
                         if let Some(prev) = &mut self.host_health {
                             prev.cpu_pct = host.cpu_pct;
                             prev.cpu_freq_mhz = host.cpu_freq_mhz;
@@ -4897,6 +5024,16 @@ mod tests {
                                     "motor_stall": stall,
                                     "active_effectiveness_events": [],
                                     "recent_effectiveness_events": []
+                                },
+                                "standby": {
+                                    "mode": "active",
+                                    "usb_vbus_off": false,
+                                    "usb_ports_controlled": 6,
+                                    "idle_standby_secs": 300,
+                                    "idle_for_s": 12.0,
+                                    "idle_remaining_s": 288.0,
+                                    "entries_total": 1,
+                                    "last_reason": "wake:tcp_client"
                                 }
                             })
                             .to_string(),
@@ -5047,6 +5184,10 @@ mod tests {
         assert_eq!(h.checks.len(), 2);
         assert_eq!(h.pmic_watts, Some(1.92));
         assert_eq!(h.bus_power_w, Some(5.54));
+        let sb = live.standby.as_ref().expect("standby status polled");
+        assert!(!sb.is_standby());
+        assert_eq!(sb.usb_ports_controlled, 6);
+        assert_eq!(sb.idle_standby_secs, 300);
         assert!(live.motion_diag.motion_fault.is_some());
         assert_eq!(live.motion_diag.motor_stall.unwrap().side_label(), "left");
 

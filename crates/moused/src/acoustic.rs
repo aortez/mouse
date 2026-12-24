@@ -154,6 +154,7 @@ pub struct AcousticFrameEvent {
 #[derive(Clone, Debug)]
 pub enum AcousticWorkerEvent {
     Connected,
+    Standby,
     Xrun { message: String },
     Disconnected { error: String },
 }
@@ -558,6 +559,11 @@ impl AcousticTracker {
                 self.opens_total += 1;
                 self.connected = true;
                 self.state = "running";
+                self.last_error = None;
+            }
+            AcousticWorkerEvent::Standby => {
+                self.connected = false;
+                self.state = "standby";
                 self.last_error = None;
             }
             AcousticWorkerEvent::Xrun { message } => {
@@ -1107,7 +1113,7 @@ pub fn run_live_acoustic_worker(
     on_event: impl FnMut(AcousticWorkerEvent),
     on_frame: impl FnMut(AcousticFrameEvent),
 ) {
-    run_live_acoustic_worker_with_bins(
+    run_live_acoustic_worker_inner(
         "arecord",
         "amixer",
         Duration::from_millis(DEFAULT_STALL_TIMEOUT_MS),
@@ -1115,12 +1121,36 @@ pub fn run_live_acoustic_worker(
         cfg,
         started_at,
         stop,
+        None,
         on_event,
         on_frame,
     );
 }
 
 #[cfg(unix)]
+pub fn run_live_acoustic_worker_with_standby(
+    cfg: AcousticConfig,
+    started_at: Instant,
+    stop: Arc<AtomicBool>,
+    standby: Arc<crate::standby::StandbyCoordinator>,
+    on_event: impl FnMut(AcousticWorkerEvent),
+    on_frame: impl FnMut(AcousticFrameEvent),
+) {
+    run_live_acoustic_worker_inner(
+        "arecord",
+        "amixer",
+        Duration::from_millis(DEFAULT_STALL_TIMEOUT_MS),
+        RECONNECT_BACKOFF_MS,
+        cfg,
+        started_at,
+        stop,
+        Some(standby),
+        on_event,
+        on_frame,
+    );
+}
+
+#[cfg(all(unix, test))]
 #[allow(clippy::too_many_arguments)]
 fn run_live_acoustic_worker_with_bins(
     arecord_bin: &str,
@@ -1130,6 +1160,34 @@ fn run_live_acoustic_worker_with_bins(
     cfg: AcousticConfig,
     started_at: Instant,
     stop: Arc<AtomicBool>,
+    on_event: impl FnMut(AcousticWorkerEvent),
+    on_frame: impl FnMut(AcousticFrameEvent),
+) {
+    run_live_acoustic_worker_inner(
+        arecord_bin,
+        amixer_bin,
+        stall_timeout,
+        reconnect_backoff_ms,
+        cfg,
+        started_at,
+        stop,
+        None,
+        on_event,
+        on_frame,
+    );
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn run_live_acoustic_worker_inner(
+    arecord_bin: &str,
+    amixer_bin: &str,
+    stall_timeout: Duration,
+    reconnect_backoff_ms: u64,
+    cfg: AcousticConfig,
+    started_at: Instant,
+    stop: Arc<AtomicBool>,
+    standby: Option<Arc<crate::standby::StandbyCoordinator>>,
     mut on_event: impl FnMut(AcousticWorkerEvent),
     mut on_frame: impl FnMut(AcousticFrameEvent),
 ) {
@@ -1159,14 +1217,31 @@ fn run_live_acoustic_worker_with_bins(
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SessionExit {
         Stop,
+        Standby,
         XrunRestart,
         Error,
     }
 
+    let is_standby = || standby.as_ref().is_some_and(|s| s.is_standby());
+    let in_wake_grace = || standby.as_ref().is_some_and(|s| s.in_wake_grace());
+
     while !stop.load(Ordering::Relaxed) {
+        if is_standby() {
+            on_event(AcousticWorkerEvent::Standby);
+            if let Some(ref sb) = standby {
+                sb.set_acoustic_paused(true);
+            }
+            while !stop.load(Ordering::Relaxed) && is_standby() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if let Some(ref sb) = standby {
+                sb.set_acoustic_paused(false);
+            }
+            continue;
+        }
         apply_fixed_mic_gain(amixer_bin, &cfg, &stop);
-        if stop.load(Ordering::Relaxed) {
-            break;
+        if stop.load(Ordering::Relaxed) || is_standby() {
+            continue;
         }
         pump.on_stream_open();
 
@@ -1203,19 +1278,19 @@ fn run_live_acoustic_worker_with_bins(
                     crate::log::warn("acoustic", &msg);
                 }
                 on_event(AcousticWorkerEvent::Disconnected { error: msg });
-                sleep_interruptible(&stop, reconnect_backoff_ms);
+                sleep_interruptible(&stop, standby.as_deref(), reconnect_backoff_ms);
                 continue;
             }
         };
 
         let Some(mut stdout) = child.stdout.take() else {
             terminate_child(&mut child);
-            sleep_interruptible(&stop, reconnect_backoff_ms);
+            sleep_interruptible(&stop, standby.as_deref(), reconnect_backoff_ms);
             continue;
         };
         let Some(mut stderr) = child.stderr.take() else {
             terminate_child(&mut child);
-            sleep_interruptible(&stop, reconnect_backoff_ms);
+            sleep_interruptible(&stop, standby.as_deref(), reconnect_backoff_ms);
             continue;
         };
         if let Err(e) =
@@ -1225,7 +1300,7 @@ fn run_live_acoustic_worker_with_bins(
             crate::log::warn("acoustic", &msg);
             terminate_child(&mut child);
             on_event(AcousticWorkerEvent::Disconnected { error: msg });
-            sleep_interruptible(&stop, reconnect_backoff_ms);
+            sleep_interruptible(&stop, standby.as_deref(), reconnect_backoff_ms);
             continue;
         }
 
@@ -1273,6 +1348,10 @@ fn run_live_acoustic_worker_with_bins(
         };
 
         while !stop.load(Ordering::Relaxed) {
+            if is_standby() {
+                session_exit = SessionExit::Standby;
+                break;
+            }
             let active_timeout = if connected_reported {
                 stall_timeout
             } else {
@@ -1546,9 +1625,12 @@ fn run_live_acoustic_worker_with_bins(
         if stop.load(Ordering::Relaxed) || session_exit == SessionExit::Stop {
             break;
         }
+        if session_exit == SessionExit::Standby || is_standby() {
+            continue;
+        }
         if session_exit == SessionExit::XrunRestart {
             // Brief settle before restarting arecord cleanly without counting a disconnect.
-            sleep_interruptible(&stop, 20);
+            sleep_interruptible(&stop, standby.as_deref(), 20);
             continue;
         }
         if !stderr_state.buf.is_empty() {
@@ -1559,6 +1641,10 @@ fn run_live_acoustic_worker_with_bins(
                 }
                 _ => {}
             }
+        }
+        if in_wake_grace() {
+            sleep_interruptible(&stop, standby.as_deref(), 300);
+            continue;
         }
         errors_seen += 1;
         let err_msg = stderr_state
@@ -1571,7 +1657,7 @@ fn run_live_acoustic_worker_with_bins(
             );
         }
         on_event(AcousticWorkerEvent::Disconnected { error: err_msg });
-        sleep_interruptible(&stop, reconnect_backoff_ms);
+        sleep_interruptible(&stop, standby.as_deref(), reconnect_backoff_ms);
     }
 }
 
@@ -1623,9 +1709,16 @@ pub fn run_replay_acoustic_worker(
 }
 
 #[cfg(unix)]
-fn sleep_interruptible(stop: &AtomicBool, total_ms: u64) {
+fn sleep_interruptible(
+    stop: &AtomicBool,
+    standby: Option<&crate::standby::StandbyCoordinator>,
+    total_ms: u64,
+) {
     let mut remaining = total_ms;
-    while remaining > 0 && !stop.load(Ordering::Relaxed) {
+    while remaining > 0
+        && !stop.load(Ordering::Relaxed)
+        && !standby.is_some_and(crate::standby::StandbyCoordinator::is_standby)
+    {
         let step = remaining.min(50);
         std::thread::sleep(Duration::from_millis(step));
         remaining -= step;
