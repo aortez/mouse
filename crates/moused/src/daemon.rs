@@ -6264,5 +6264,181 @@ mod tests {
             crate::power::PowerState::Charging,
             "INA219 overflow frame must not trigger false DetachFastOcv"
         );
+
+        // Case 6 (B1): Charger attachment (11.80 -> 12.18 V) with missing or overflowed INA219
+        // current must still cancel 1-shot automatic replanning with zero replacement step.
+        for (raw_attach, label) in [
+            (None, "bare_frame"),
+            (Some(r#"{"fw":6}"#.to_owned()), "missing_ma"),
+            (
+                Some(r#"{"fw":6,"ma":500,"mw":6090,"ovf":true}"#.to_owned()),
+                "overflow_ma",
+            ),
+        ] {
+            let (uart_tx, _uart_rx) = mpsc::sync_channel::<String>(64);
+            let started_at = Instant::now() - Duration::from_secs(30);
+            let mut hub = HubState::new(
+                "replay".to_owned(),
+                started_at,
+                None,
+                None,
+                0,
+                None,
+                false,
+                None,
+                true,
+                Some(uart_tx),
+            );
+            let base_ms = hub.mono_ms();
+            let unix0 = now_unix_s().saturating_sub(30);
+            let mut t = 0u64;
+            while t < base_ms {
+                hub.power.observe_with_bus(
+                    t,
+                    unix0 + t / 1000,
+                    11.80,
+                    true,
+                    Some(0.50),
+                    Some(5.90),
+                );
+                t += 50;
+            }
+            let _ = hub.power.set_tether_state(
+                TetherState::Disconnected,
+                "operator",
+                base_ms,
+                now_unix_s(),
+            );
+            let clear_scan = synthetic_ld19();
+            for i in 0..3u64 {
+                let ts = base_ms + i * 20;
+                hub.observe_event(StreamEvent::Telemetry {
+                    mono_ms: ts,
+                    v_volts: 11.80,
+                    pan_deg: Some(0.0),
+                    tilt_deg: Some(0.0),
+                    odl_cm: 0.0,
+                    odr_cm: 0.0,
+                    el_ticks: Some(0),
+                    er_ticks: Some(0),
+                    l_mps: 0.0,
+                    r_mps: 0.0,
+                    gz_raw: 0,
+                    raw_esp32: Some(r#"{"fw":6,"ma":500,"mw":5900,"ovf":false}"#.to_owned()),
+                });
+                hub.observe_scan_raw(i + 1, ts, 0, &clear_scan);
+            }
+            let t_start = base_ms + 80;
+            let (step1_id, start_out) = hub
+                .motion
+                .start_step(t_start, StepMove::parse_spec("forward:0.20").unwrap())
+                .unwrap();
+            hub.pending_replan = Some(PendingReplan {
+                step_id: step1_id,
+                target: ReplanTarget::World {
+                    goal_world: [0.0, 0.75],
+                    standoff_m: 0.0,
+                },
+                remaining_attempts: 1,
+            });
+            hub.apply_motion_outputs(t_start, start_out);
+            hub.world
+                .upsert_landmark(
+                    crate::world::LandmarkUpsert {
+                        name: "box".to_owned(),
+                        x_m: Some(0.0),
+                        y_m: Some(0.28),
+                        dx_m: None,
+                        dy_m: None,
+                        bearing_deg: None,
+                        range_m: None,
+                        kind: "low_obstacle".to_owned(),
+                        note: String::new(),
+                        radius_m: 0.08,
+                        low_obstacle: true,
+                    },
+                    now_unix_s(),
+                )
+                .unwrap();
+            hub.motion
+                .set_virtual_obstacles(hub.world.low_obstacle_body_points());
+            for i in 1..=8u64 {
+                let ts = t_start + i * 50;
+                hub.observe_scan_raw(10 + i, ts, 0, &clear_scan);
+                hub.observe_event(StreamEvent::Telemetry {
+                    mono_ms: ts,
+                    v_volts: 12.18,
+                    pan_deg: Some(0.0),
+                    tilt_deg: Some(0.0),
+                    odl_cm: 0.0,
+                    odr_cm: 0.0,
+                    el_ticks: Some(0),
+                    er_ticks: Some(0),
+                    l_mps: 0.0,
+                    r_mps: 0.0,
+                    gz_raw: 0,
+                    raw_esp32: raw_attach.clone(),
+                });
+                let tick_out = hub.motion.tick(ts);
+                hub.apply_motion_outputs(ts, tick_out);
+            }
+            let status = hub.motion.status(t_start + 450);
+            assert_eq!(status.mode, "idle", "{label}: replan must stay idle");
+            assert_eq!(
+                status.last_step.unwrap().replaced_by_step_id,
+                None,
+                "{label}: replacement step must not launch on charger attach"
+            );
+            assert!(hub.pending_replan.is_none(), "{label}");
+        }
+
+        // Case 7 (B4): Stale HTTP POST /tether disconnected after automatic detach during a 36 s
+        // outage returns 409 and prevents /drive after telemetry resumes at 11.80 V.
+        let (hub_stale, rx_stale) = make_hub();
+        {
+            let mut g = hub_stale.lock().unwrap();
+            g.started_at = Instant::now() - Duration::from_millis(72_000);
+            let unix0 = now_unix_s().saturating_sub(72);
+            for t in (0..10_000u64).step_by(50) {
+                g.power
+                    .observe_with_bus(t, unix0 + t / 1000, 11.40, true, Some(0.50), Some(5.70));
+            }
+            for t in (10_000..30_000u64).step_by(50) {
+                g.power
+                    .observe_with_bus(t, unix0 + t / 1000, 11.80, true, Some(0.50), Some(5.90));
+            }
+            for t in (30_000..=36_000u64).step_by(50) {
+                g.power
+                    .observe_with_bus(t, unix0 + t / 1000, 11.40, true, Some(0.50), Some(5.70));
+            }
+            assert_eq!(
+                g.power.snapshot().state,
+                crate::power::PowerState::Discharging
+            );
+        }
+        let stale_teth = post_to_hub(&hub_stale, "/tether", r#"{"state":"disconnected"}"#);
+        assert!(
+            stale_teth.starts_with("HTTP/1.1 409 Conflict"),
+            "stale post after auto-detach must return 409: {stale_teth}"
+        );
+        {
+            let mut g = hub_stale.lock().unwrap();
+            let unix0 = now_unix_s().saturating_sub(74);
+            for t in (72_100..=74_000u64).step_by(50) {
+                g.power
+                    .observe_with_bus(t, unix0 + t / 1000, 11.80, true, Some(0.50), Some(5.90));
+            }
+            g.started_at = Instant::now() - Duration::from_millis(74_000);
+        }
+        let stale_drv = post_to_hub(
+            &hub_stale,
+            "/drive",
+            r#"{"v_mps":0.0,"omega_rps":0.8,"lease_ms":150}"#,
+        );
+        assert!(
+            stale_drv.starts_with("HTTP/1.1 409 Conflict"),
+            "drive after stale outage + 11.80 V resume must return 409: {stale_drv}"
+        );
+        assert!(rx_stale.try_recv().is_err());
     }
 }
