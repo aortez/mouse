@@ -1,0 +1,11 @@
+[package]
+name = "mouse-brain"
+description = "Read-only decision snapshots for Mouse experiments"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+mouse-sim.workspace = true

@@ -5,9 +5,10 @@ chooses where to look and learns to navigate. Each gym poses a small question
 that we can investigate in a 2D simulation and repeat with cardboard walls
 and a physical rover.
 
-The [Mouse brain design](docs/brain.md) describes how a controller, a
-neural network and a conversational agent can share observations. See
-[agent memory](docs/agent-memory.md) for what Mouse can carry across chats.
+Try the [offline observation API](docs/observations.md) to compare a
+neural controller's inputs in simulation and replay. The [Mouse brain
+design](docs/brain.md) and [agent memory](docs/agent-memory.md) describe
+how future clients can share evidence across decisions and conversations.
 
 ## Try One More Scan
 
@@ -193,6 +194,7 @@ This example runs without a rover connection.
 
 ## Development
 
+- [mouse-brain](crates/mouse-brain) pins read-only observations for a decision. Run `cargo run --locked -- gym brain` for the offline replay check.
 - [mouse-sim](crates/mouse-sim) contains the deterministic `ExperimentRuntime`, Reflex supervisor, swept-footprint frontier planner, LD19 decoder and occupancy grid.
 - [mouse](crates/mouse-cli) runs headless experiments from the command line.
 - [mouse-desktop](crates/mouse-desktop) provides the interactive native GUI workbench.

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/mouse-cli", "crates/mouse-desktop", "crates/mouse-motion", "crates/mouse-sim", "crates/mouse-vlm", "crates/moused"]
+members = ["crates/mouse-brain", "crates/mouse-cli", "crates/mouse-desktop", "crates/mouse-motion", "crates/mouse-sim", "crates/mouse-vlm", "crates/moused"]
 default-members = ["crates/mouse-cli"]
 
 [workspace.package]
@@ -10,6 +10,7 @@ license = "MIT"
 repository = "https://github.com/aortez/mouse"
 
 [workspace.dependencies]
+mouse-brain = { path = "crates/mouse-brain" }
 mouse-sim = { path = "crates/mouse-sim" }
 mouse-motion = { path = "crates/mouse-motion" }
 mouse-vlm = { path = "crates/mouse-vlm" }

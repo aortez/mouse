@@ -30,7 +30,7 @@ pub struct FrontierCluster {
     pub normal_y: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CandidateView {
     /// Letter identifier ('A', 'B', 'C', ...).
     pub id: char,

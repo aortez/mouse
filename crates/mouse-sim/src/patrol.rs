@@ -271,6 +271,21 @@ impl DynamicRoom {
     /// (the true hardware placement and rear gimbal obstruction, independent of the
     /// robot's estimated calibration).
     pub fn simulate_scan(&self, chassis_pose: Pose, physical_mount: &Mount) -> Vec<Sample> {
+        self.simulate_scan_at(
+            chassis_pose,
+            physical_mount,
+            (0..RAY_COUNT).map(|i| 360.0 * i as f64 / RAY_COUNT as f64),
+        )
+    }
+
+    /// Cast the same rays at caller-supplied raw LiDAR angles, e.g. the exact
+    /// sampling grid of a packet recording used for a replay comparison.
+    pub fn simulate_scan_at(
+        &self,
+        chassis_pose: Pose,
+        physical_mount: &Mount,
+        angles_deg: impl IntoIterator<Item = f64>,
+    ) -> Vec<Sample> {
         let scanner = physical_mount.scanner_pose(chassis_pose);
         let origin = Vector::new(scanner.x_m as f32, scanner.y_m as f32);
         let walls: Vec<Segment> = self
@@ -279,9 +294,9 @@ impl DynamicRoom {
             .map(|[x1, y1, x2, y2]| Segment::new(Vector::new(x1, y1), Vector::new(x2, y2)))
             .collect();
 
-        (0..RAY_COUNT)
-            .map(|i| {
-                let angle_deg = 360.0 * i as f64 / RAY_COUNT as f64;
+        angles_deg
+            .into_iter()
+            .map(|angle_deg| {
                 if physical_mount.is_masked(angle_deg) {
                     return Sample {
                         angle_deg,
