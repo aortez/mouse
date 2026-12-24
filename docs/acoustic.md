@@ -202,10 +202,13 @@ resolved channel across all trials.
 
 ## Live Pi Streaming in `moused` (Phase 2)
 
-`moused` supports opt-in live USB audio capture and real-time Hann STFT feature
+`moused` supports live USB audio capture and real-time Hann STFT feature
 extraction on the Pi using the exact same preallocated extractor
 (`mouse_brain::acoustic::AcousticExtractor`) as the offline `mouse gym sensors
---acoustic` importer:
+--acoustic` importer. `deploy/moused.service` enables `--acoustic-device
+hw:CARD=Camera,DEV=0` by default on Mouse (standalone `moused` invocations keep
+it off unless `--acoustic-device DEV` is passed; `--acoustic-device none`
+disables it explicitly):
 
 ```sh
 moused --daemon --enable-motion \

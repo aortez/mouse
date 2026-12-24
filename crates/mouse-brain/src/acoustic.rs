@@ -238,8 +238,8 @@ impl AcousticExtractor {
         let mut clipped = false;
         let clip_u16 = CLIP_THRESHOLD_I16 as u16;
         if ch == 1 {
-            for (i, chunk) in pcm_bytes.chunks_exact(2).enumerate() {
-                let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+            for (i, chunk) in pcm_bytes.as_chunks::<2>().0.iter().enumerate() {
+                let s = i16::from_le_bytes(*chunk);
                 if s.unsigned_abs() >= clip_u16 {
                     clipped = true;
                 }
@@ -247,7 +247,7 @@ impl AcousticExtractor {
             }
             self.compute_window(false, clipped, discontinuity)
         } else {
-            for (i, chunk) in pcm_bytes.chunks_exact(4).enumerate() {
+            for (i, chunk) in pcm_bytes.as_chunks::<4>().0.iter().enumerate() {
                 let l = i16::from_le_bytes([chunk[0], chunk[1]]);
                 let r = i16::from_le_bytes([chunk[2], chunk[3]]);
                 if l.unsigned_abs() >= clip_u16 || r.unsigned_abs() >= clip_u16 {

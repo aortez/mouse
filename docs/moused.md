@@ -57,19 +57,22 @@ and resuming a stock background service on every connection.
   - Supports safe pan/tilt gimbal control (`POST /gimbal` → `T=133`, clamped to
     `pan ∈ [-90°, 90°]`, `tilt ∈ [-25°, 80°]`) while keeping `module 0` active,
     plus idle-only OLED status updates (`T=3` every 10 s).
-- **Opt-in live USB acoustic DSP (`--acoustic-device DEV`, #25 Phase 2):**
-  Streams raw `S16_LE` PCM from ALSA (`arecord`, 20 ms periods, zero C library
-  dependencies so static musl cross-compiles stay intact) on a dedicated worker
-  thread, runs the shared preallocated `1024`-sample Hann STFT extractor
-  (`mouse_brain::acoustic::AcousticExtractor`) outside the hub lock, publishes
-  `AcousticFeatures` (`mouse.acoustic.features.v1`) into the rover's
-  `mouse-brain` run, maintains a strictly causal stationary/gimbal-idle
-  linear-power baseline, broadcasts `StreamEvent::Acoustic`, and exports
-  `mouse_acoustic_*` Prometheus metrics (disabled by default when
-  `--acoustic-device` is omitted; passing `--acoustic-device` implies `--daemon`
-  and is rejected with `--stdio` or `--max-clients`; companion flags
-  `--acoustic-rate`, `--acoustic-channels`, `--acoustic-channel`,
-  `--acoustic-gain-pct`, `--acoustic-discard-ms`).
+- **Live USB acoustic DSP (`--acoustic-device DEV`, #25 Phase 2):**
+  Enabled by default in `deploy/moused.service` (`--acoustic-device
+  hw:CARD=Camera,DEV=0`). Streams raw `S16_LE` PCM from ALSA (`arecord`, 20 ms
+  periods, zero C library dependencies so static musl cross-compiles stay
+  intact) on a dedicated worker thread, runs the shared preallocated
+  `1024`-sample Hann STFT extractor (`mouse_brain::acoustic::AcousticExtractor`)
+  outside the hub lock, publishes `AcousticFeatures`
+  (`mouse.acoustic.features.v1`) into the rover's `mouse-brain` run, maintains
+  a strictly causal stationary/gimbal-idle linear-power baseline, broadcasts
+  `StreamEvent::Acoustic`, and exports `mouse_acoustic_*` Prometheus metrics
+  (standalone `moused` CLI invocations keep acoustic off unless
+  `--acoustic-device DEV` is passed, and `--acoustic-device none` disables it;
+  passing an active `--acoustic-device` implies `--daemon` and is rejected with
+  `--stdio` or `--max-clients`; companion flags `--acoustic-rate`,
+  `--acoustic-channels`, `--acoustic-channel`, `--acoustic-gain-pct`,
+  `--acoustic-discard-ms`).
 - **Multi-client NDJSON stream (`--listen 0.0.0.0:7420`):** Broadcasts live
   10 Hz `scan`, 20 Hz `telemetry`, `servo_error`, `power`, `motion`,
   `effectiveness`, and (when enabled) `acoustic` events to
