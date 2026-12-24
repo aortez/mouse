@@ -804,3 +804,341 @@ fn inspector_cards_fold_reorder_move_across_columns_persist_and_reset() {
     assert!(reloaded_after_reset.inspector_layout().is_default());
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn live_rover_renders_acoustic_front_terrain_fault_banner_and_motion_lab_effectiveness() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+
+    let latched = Arc::new(AtomicBool::new(true));
+    let latched_srv = Arc::clone(&latched);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_http = Arc::clone(&stop);
+    let _ = http_listener.set_nonblocking(true);
+
+    let http_srv = std::thread::spawn(move || {
+        let mut raw_grid = [[500u16; 8]; 8];
+        raw_grid[7][4] = 230;
+        raw_grid[4][4] = 320;
+        while !stop_http.load(Ordering::Relaxed) {
+            let Ok((mut s, _)) = http_listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+            let (status, body) = match (method, path) {
+                ("GET", "/motion") => (
+                    "200 OK",
+                    serde_json::json!({
+                        "motion_enabled": true,
+                        "gimbal": {"pan_deg": 0.0, "tilt_deg": 0.0}
+                    })
+                    .to_string(),
+                ),
+                ("POST", "/stop") => {
+                    latched_srv.store(false, Ordering::Relaxed);
+                    ("200 OK", serde_json::json!({"ok": true}).to_string())
+                }
+                ("GET", "/status") => {
+                    let is_latched = latched_srv.load(Ordering::Relaxed);
+                    let fault = if is_latched {
+                        serde_json::json!({
+                            "id": 1,
+                            "maneuver": "forward:0.20",
+                            "kind": "no_encoder_progress",
+                            "affected_side": "both",
+                            "severity": "critical",
+                            "action": "protective_stop",
+                            "onset_ms": 100,
+                            "detected_ms": 350,
+                            "confirmed_ms": 600,
+                            "last_seen_ms": 600,
+                            "duration_ms": 500,
+                            "detection_delay_ms": 500,
+                            "estimated_displacement_cm": 0.0,
+                            "displacement_source": "encoders",
+                            "evidence": {
+                                "start_ms": 100,
+                                "span_ms": 500,
+                                "commanded_cm": [8.0, 8.0],
+                                "encoder_cm": [0.0, 0.0],
+                                "mean_abs_pwm": [180.0, 180.0],
+                                "commanded_deg": 0.0,
+                                "encoder_deg": 0.0,
+                                "gyro_deg": 0.0,
+                                "turn_fraction": null,
+                                "fix_age_ms": null,
+                                "position_span_ms": null,
+                                "displacement_cm": 0.0
+                            },
+                            "possible_causes": ["wheel_jam"],
+                            "sensor_freshness": {
+                                "telemetry": "fresh",
+                                "encoders": "fresh",
+                                "gyro": "fresh",
+                                "pwm": "fresh",
+                                "position_fix": "unavailable"
+                            },
+                            "outcome": "protective_stop_triggered",
+                            "detail": "zero encoder ticks under drive"
+                        })
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "host": {
+                                "cpu_usage_ratio": 0.025,
+                                "cpu_freq_mhz": 1500.0,
+                                "cpu_governor": "schedutil",
+                                "cpu_temp_c": 49.0,
+                                "fan": {"rpm": 3500},
+                                "pmic_power": {"total_watts": 1.98}
+                            },
+                            "esp32": {
+                                "fw": 7,
+                                "ctrl_missed_deadlines": 0,
+                                "power_w": 5.62,
+                                "ina219_overflow": false
+                            },
+                            "acoustic": {
+                                "device": "hw:CARD=Camera,DEV=0",
+                                "state": "running",
+                                "connected": true,
+                                "dsp_us_ema": 100.0,
+                                "dsp_us_max": 135,
+                                "xruns_total": 0,
+                                "discontinuities_total": 0,
+                                "baseline_ready": true,
+                                "baseline_rms_dbfs": -46.0
+                            },
+                            "motion": {
+                                "effectiveness_policy": "protect_validated",
+                                "motion_fault": fault,
+                                "motor_stall": null,
+                                "active_effectiveness_events": [],
+                                "recent_effectiveness_events": []
+                            }
+                        })
+                        .to_string(),
+                    )
+                }
+                ("GET", "/devices") => (
+                    "200 OK",
+                    serde_json::json!({
+                        "healthy": true,
+                        "warnings": [],
+                        "errors": [],
+                        "checks": [
+                            {"subsystem": "lidar", "status": "ok", "summary": "online"},
+                            {"subsystem": "acoustic", "status": "ok", "summary": "running"}
+                        ]
+                    })
+                    .to_string(),
+                ),
+                ("GET", "/terrain") => (
+                    "200 OK",
+                    serde_json::json!({
+                        "schema": "mouse.terrain.v1",
+                        "stamp": {"seq": 15, "valid": true},
+                        "depth": {"raw_mm": raw_grid},
+                        "summary": {
+                            "state": "observed",
+                            "finding": "low",
+                            "age_ms": 22,
+                            "supported": 24,
+                            "low": 1,
+                            "raised": 0,
+                            "nearest_low_mm": 320.0,
+                            "lidar_sweeps": 4,
+                            "tilt": {"pitch_deg": 0.2, "roll_deg": 1.1}
+                        },
+                        "observation": {
+                            "estimate": {
+                                "evidence": [{"row": 4, "col": 4, "kind": "low"}]
+                            }
+                        }
+                    })
+                    .to_string(),
+                ),
+                ("GET", "/landmarks") => {
+                    ("200 OK", serde_json::json!({"landmarks": []}).to_string())
+                }
+                _ => ("404 Not Found", "{}".to_owned()),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let tcp_srv = std::thread::spawn(move || {
+        let Ok((mut s, _)) = tcp_listener.accept() else {
+            return;
+        };
+        let hello = serde_json::to_string(&moused::StreamEvent::Hello {
+            version: 1,
+            source: "live".to_owned(),
+        })
+        .unwrap();
+        let ac = serde_json::to_string(&moused::StreamEvent::Acoustic {
+            mono_ms: 100,
+            sensor: "camera_mic".to_owned(),
+            seq: 1,
+            captured_ms: 98,
+            valid: true,
+            features: mouse_brain::sensors::AcousticFeatures {
+                sample_rate_hz: 48_000,
+                window_samples: 1024,
+                hop_samples: 1024,
+                analysis_channel: "mix(auto)".to_owned(),
+                rms_dbfs: -34.0,
+                sub_db: -50.0,
+                low_db: -33.0,
+                mid_db: -42.0,
+                hi_db: -46.0,
+                ultra_db: -54.0,
+                peak_hz: 234.4,
+                low_mid_peak_hz: 234.4,
+                low_mid_tonality_db: 18.0,
+                spectral_flux: 7.2,
+                clipped: false,
+            },
+            delta_rms_db: Some(12.0),
+            delta_low_db: Some(16.0),
+            delta_mid_db: Some(4.0),
+            delta_hi_db: Some(2.0),
+            transient: Some(true),
+        })
+        .unwrap();
+        let _ = writeln!(s, "{hello}");
+        let _ = writeln!(s, "{ac}");
+        let _ = s.flush();
+        std::thread::sleep(Duration::from_millis(900));
+    });
+
+    // Write a step trace containing effectiveness_events to verify Motion Lab overlay rendering.
+    let tmp_dir = std::env::temp_dir().join(format!("mouse-ui-eff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let trace_path = tmp_dir.join("fault-trace.json");
+    let base_ms = 5_000u64;
+    let trace_json = serde_json::json!({
+        "move": "forward:0.20",
+        "enabled": true,
+        "stop_reason": "motion_fault",
+        "veto_detail": "no_encoder_progress (both)",
+        "effectiveness_policy": "protect_validated",
+        "effectiveness_events": [{
+            "id": 1,
+            "kind": "no_encoder_progress",
+            "severity": "critical",
+            "action": "protective_stop",
+            "affected_side": "both",
+            "onset_ms": base_ms + 150,
+            "confirmed_ms": base_ms + 650,
+            "last_seen_ms": base_ms + 650,
+            "duration_ms": 500,
+            "detection_delay_ms": 500,
+            "estimated_displacement_cm": 0.0,
+            "displacement_source": "encoders",
+            "detail": "zero encoder ticks under drive",
+            "possible_causes": ["wheel_jam"]
+        }],
+        "events": [
+            {"us": base_ms * 1000, "kind": "rx", "raw": "{\"T\":1001,\"L\":0.0,\"R\":0.0,\"odl\":0,\"odr\":0,\"gz\":0,\"v\":1140}\r\n"},
+            {"us": (base_ms + 100) * 1000, "kind": "tx", "raw": "{\"T\":1,\"L\":0.160,\"R\":0.160}\n"},
+            {"us": (base_ms + 650) * 1000, "kind": "rx", "raw": "{\"T\":1001,\"L\":0.0,\"R\":0.0,\"odl\":0,\"odr\":0,\"gz\":0,\"v\":1135}\r\n"},
+            {"us": (base_ms + 660) * 1000, "kind": "tx", "raw": "{\"T\":1,\"L\":0.000,\"R\":0.000}\n"}
+        ]
+    });
+    std::fs::write(&trace_path, trace_json.to_string()).unwrap();
+
+    let mut app = MouseApp::new(DesktopConfig {
+        connect_target: Some(tcp_addr.to_string()),
+        trace_paths: vec![trace_path],
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+    app.live_state_mut()
+        .set_http_control_addr_override(Some(http_addr.to_string()));
+    app.live_state_mut().connect();
+
+    let mut harness = Harness::builder()
+        .with_size([1440.0, 1080.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+
+    for _ in 0..45 {
+        harness.step();
+        let st = harness.state().live_state();
+        if st.acoustic.frames_received >= 1
+            && st.terrain.is_some()
+            && st.motion_diag.motion_fault.is_some()
+            && st.stage2_motion_enabled
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    harness.step();
+
+    // Verify new cards and fault banner render cleanly, then acknowledge latch via the UI button.
+    harness.get_by_label("Live Acoustic");
+    harness.get_by_label("Front Terrain (8x8 ToF)");
+    harness
+        .get_by_label("Acknowledge & Clear (POST /stop)")
+        .click();
+    for _ in 0..40 {
+        harness.step();
+        if harness
+            .state()
+            .live_state()
+            .motion_diag
+            .motion_fault
+            .is_none()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        harness
+            .state()
+            .live_state()
+            .motion_diag
+            .motion_fault
+            .is_none(),
+        "clicking Acknowledge & Clear must send POST /stop and refresh diagnostics to clear fault"
+    );
+
+    // Switch to Motion Lab and verify trace with effectiveness_events renders without panic.
+    harness.get_by_label("Motion Lab").click();
+    harness.step();
+    assert_eq!(harness.state().mode(), WorkbenchMode::MotionLab);
+
+    harness.state_mut().live_state_mut().disconnect();
+    stop.store(true, Ordering::Relaxed);
+    let _ = http_srv.join();
+    let _ = tcp_srv.join();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

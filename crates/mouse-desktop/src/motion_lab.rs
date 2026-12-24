@@ -346,6 +346,77 @@ impl MotionLabState {
                     .font(FontId::monospace(11.5))
                     .color(Color32::from_rgb(142, 162, 180)),
             );
+            if let Some(detail) = loaded.trace.veto_detail.as_deref() {
+                ui.label(
+                    RichText::new(format!("Detail: {detail}"))
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(255, 187, 105)),
+                );
+            }
+            if let Some(policy) = loaded.trace.effectiveness_policy.as_deref() {
+                ui.label(
+                    RichText::new(format!(
+                        "Effectiveness: {policy} ({} event(s))",
+                        loaded.trace.effectiveness_events.len()
+                    ))
+                    .font(FontId::monospace(10.5))
+                    .color(Color32::from_rgb(142, 162, 180)),
+                );
+            }
+            if !loaded.trace.effectiveness_events.is_empty() {
+                ui.add_space(4.0);
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(38, 22, 28))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(220, 110, 96)))
+                    .show(ui, |ui| {
+                        for ev in &loaded.trace.effectiveness_events {
+                            let col = match ev.severity.as_str() {
+                                "critical" | "fault" => Color32::from_rgb(255, 128, 128),
+                                "warn" | "warning" => Color32::from_rgb(255, 187, 105),
+                                _ => Color32::from_rgb(142, 198, 214),
+                            };
+                            let side = ev
+                                .affected_side
+                                .as_deref()
+                                .map_or_else(String::new, |s| format!(" ({s})"));
+                            let disp = ev
+                                .estimated_displacement_cm
+                                .map_or_else(String::new, |cm| format!(" · Δ{cm:.1}cm"));
+                            ui.label(
+                                RichText::new(format!(
+                                    "[{}] {}{side} · {} · +{:.0}→{:.0}ms{disp}",
+                                    ev.severity,
+                                    ev.kind,
+                                    ev.action,
+                                    ev.onset_t_ms,
+                                    ev.confirmed_t_ms
+                                ))
+                                .font(FontId::monospace(10.0))
+                                .strong()
+                                .color(col),
+                            );
+                            if !ev.detail.is_empty() {
+                                ui.label(
+                                    RichText::new(&ev.detail)
+                                        .font(FontId::monospace(9.5))
+                                        .color(Color32::from_rgb(212, 194, 194)),
+                                );
+                            }
+                            if !ev.possible_causes.is_empty() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Causes: {}",
+                                        ev.possible_causes.join(", ")
+                                    ))
+                                    .font(FontId::monospace(9.5))
+                                    .color(Color32::from_rgb(196, 174, 174)),
+                                );
+                            }
+                        }
+                    });
+            }
 
             // Live crosshair readout when hovering any of the 3 plots.
             if let Some(ht) = self.hover_t_ms {
@@ -687,7 +758,43 @@ fn draw_common_grid_and_markers(
         t += step_ms;
     }
 
-    // Event markers: First Drive (t=0), Zero Stop, Settled at Rest.
+    // Event markers: First Drive (t=0), Zero Stop, Settled at Rest, Effectiveness Windows.
+    for ev in &trace.effectiveness_events {
+        let xa = x_of(ev.onset_t_ms).clamp(inner.left(), inner.right());
+        let xb = x_of(ev.last_seen_t_ms.max(ev.confirmed_t_ms)).clamp(inner.left(), inner.right());
+        let xc = x_of(ev.confirmed_t_ms);
+        let (fill, line_col) = if matches!(ev.severity.as_str(), "critical" | "fault") {
+            (
+                Color32::from_rgba_unmultiplied(235, 86, 86, 36),
+                Color32::from_rgb(255, 118, 118),
+            )
+        } else {
+            (
+                Color32::from_rgba_unmultiplied(255, 187, 105, 32),
+                Color32::from_rgb(255, 187, 105),
+            )
+        };
+        if xb > xa {
+            painter.rect_filled(
+                Rect::from_min_max(pos2(xa, inner.top()), pos2(xb, inner.bottom())),
+                CornerRadius::ZERO,
+                fill,
+            );
+        }
+        if xc >= inner.left() && xc <= inner.right() {
+            painter.line_segment(
+                [pos2(xc, inner.top()), pos2(xc, inner.bottom())],
+                Stroke::new(1.4_f32, line_col),
+            );
+            painter.text(
+                pos2(xc + 3.0, inner.bottom() - 12.0),
+                Align2::LEFT_BOTTOM,
+                ev.kind.to_uppercase(),
+                FontId::monospace(9.0),
+                line_col,
+            );
+        }
+    }
     let x0 = x_of(0.0);
     if x0 >= inner.left() && x0 <= inner.right() {
         painter.line_segment(

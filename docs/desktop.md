@@ -103,13 +103,27 @@ gap to prevent extrapolating wheel travel across a lost connection.
   separate from the sidebar's estimated calibration so toggling the rear mask
   or forward offset tests real miscalibration without altering simulated
   hardware returns.
-- **Motion Lab:** Inspect recorded `step_guard.py` JSON traces (loaded from
-  `work/floor-test`, passed via `--trace FILE.json`, or captured live from
-  **Live Rover**) across three time-synchronized plots—commanded vs. measured
-  wheel velocities, encoder travel + steering trim, and gyro yaw rate /
-  integrated heading against independent 2D LiDAR ground truth—alongside
-  quantitative breakaway asymmetry, coast, settling time, and verified-rest
-  metrics.
+- **Live Acoustic & Front Terrain inspector cards:** When connected to `moused`,
+  the **Live Acoustic** card renders the live `StreamEvent::Acoustic` 5-band
+  spectrum (`SUB`/`LOW`/`MID`/`HI`/`ULTRA`), stationary-idle baseline deltas,
+  transient/clip/gap indicators, rolling ~4 s RMS sparkline, and DSP/xrun health.
+  The **Front Terrain (8x8 ToF)** card polls `GET /terrain` at ~2 Hz while open
+  (pausing automatically when folded or collapsed) and draws the 8×8 depth
+  heatmap with per-cell `floor` / `low` / `raised` / `drop` classification
+  borders and IMU pitch/roll tilt.
+- **Fault latches, effectiveness feed & Pi 5 health:** **Rover status**
+  surfaces latched Stage 2 `motion_fault` (`#19`) and ESP32 v7 `motor_stall`
+  (`#20`) banners with a one-click **Acknowledge & Clear (`POST /stop`)**
+  action, recent `StreamEvent::Effectiveness` detections, Pi 5 `schedutil`
+  frequency / CPU / temperature / fan / PMIC + 5V INA219 power telemetry, and
+  the `/devices` subsystem health summary.
+- **Motion Lab:** Inspect recorded `step_guard.py` or `GET /motion/last-trace`
+  JSON traces (loaded from `work/floor-test`, passed via `--trace FILE.json`, or
+  captured live from **Live Rover**) across three time-synchronized plots—commanded
+  vs. measured wheel velocities, encoder travel + steering trim, and gyro yaw
+  rate / integrated heading against independent 2D LiDAR ground truth—alongside
+  quantitative breakaway asymmetry, coast, settling time, verified-rest metrics,
+  and shaded `effectiveness_events` detection windows (`onset` → `confirmed`).
 - **Recorded Captures:** Enabled automatically when `--session FILE.ndjson` or
   one or more `--station` captures are supplied. First-class `.ndjson` sessions
   replay recorded pose updates, calibration history, map-integration pauses,
