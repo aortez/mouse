@@ -581,7 +581,7 @@ impl HubState {
                 if completed_reason == StopReason::ObstacleVeto
                     && completed_settled
                     && pending.remaining_attempts > 0
-                    && self.power.motion_block_reason().is_none()
+                    && self.power.motion_block_reason_at(mono_ms).is_none()
                 {
                     let replanned = match pending.target {
                         ReplanTarget::World {
@@ -641,7 +641,7 @@ impl HubState {
         if !self.motion.is_enabled() || !self.motion.is_actively_driving() {
             return;
         }
-        if let Some(reason) = self.power.motion_block_reason() {
+        if let Some(reason) = self.power.motion_block_reason_at(now_ms) {
             self.pending_replan = None;
             let stop_out = self.motion.stop(now_ms, StopReason::TetherBlocked);
             self.apply_motion_outputs(now_ms, stop_out);
@@ -2961,7 +2961,7 @@ fn start_step_http_with_lease(
             g.enforce_tether_motion_veto(now_ms);
             let p = g.power.snapshot();
             if g.motion.status(now_ms).motion_enabled
-                && let Some(err) = g.power.motion_block_reason()
+                && let Some(err) = g.power.motion_block_reason_at(now_ms)
             {
                 (
                     409u16,
@@ -3102,7 +3102,7 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
                     g.enforce_tether_motion_veto(now_ms);
                     let p = g.power.snapshot();
                     if g.motion.status(now_ms).motion_enabled
-                        && let Some(err) = g.power.motion_block_reason()
+                        && let Some(err) = g.power.motion_block_reason_at(now_ms)
                     {
                         return (
                             409u16,
@@ -3153,7 +3153,7 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
             g.enforce_tether_motion_veto(now_ms);
             let p = g.power.snapshot();
             if g.motion.status(now_ms).motion_enabled
-                && let Some(err) = g.power.motion_block_reason()
+                && let Some(err) = g.power.motion_block_reason_at(now_ms)
             {
                 return (
                     409u16,
@@ -3309,7 +3309,8 @@ fn handle_http_conn(
                             };
                             if src == "operator"
                                 && req.state == TetherState::Disconnected
-                                && let Some(reason) = g.power.operator_disconnect_block_reason()
+                                && let Some(reason) =
+                                    g.power.operator_disconnect_block_reason_at(now_ms)
                             {
                                 let snap = g.power.snapshot();
                                 return write_http(
@@ -3516,7 +3517,7 @@ fn handle_http_conn(
                                     let now_ms = g.mono_ms();
                                     let p = g.power.snapshot();
                                     if g.motion.status(now_ms).motion_enabled
-                                        && let Some(err) = g.power.motion_block_reason()
+                                        && let Some(err) = g.power.motion_block_reason_at(now_ms)
                                     {
                                         (
                                             409u16,
@@ -3626,7 +3627,7 @@ fn handle_http_conn(
                                     let now_ms = g.mono_ms();
                                     let p = g.power.snapshot();
                                     if g.motion.status(now_ms).motion_enabled
-                                        && let Some(err) = g.power.motion_block_reason()
+                                        && let Some(err) = g.power.motion_block_reason_at(now_ms)
                                     {
                                         (
                                             409u16,
@@ -3704,7 +3705,7 @@ fn handle_http_conn(
                             let now_ms = g.mono_ms();
                             let p = g.power.snapshot();
                             if g.motion.status(now_ms).motion_enabled
-                                && let Some(err) = g.power.motion_block_reason()
+                                && let Some(err) = g.power.motion_block_reason_at(now_ms)
                             {
                                 (
                                     409u16,
