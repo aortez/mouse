@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::devices::{CameraHealth, DeviceEvalInput, DeviceHealthTracker, DevicesReport};
+use crate::effectiveness::EffectivenessPolicy;
 use crate::host::HostMetricsTracker;
 use crate::log::{self, LogLevel, RateLimitedCounter};
 use crate::motion::{
@@ -70,6 +71,7 @@ pub struct DaemonConfig {
     pub tether_gpio_file: Option<PathBuf>,
     pub tether_gpio_active_low: bool,
     pub enable_motion: bool,
+    pub effectiveness_policy: EffectivenessPolicy,
 }
 
 impl Default for DaemonConfig {
@@ -89,6 +91,7 @@ impl Default for DaemonConfig {
             tether_gpio_file: None,
             tether_gpio_active_low: false,
             enable_motion: false,
+            effectiveness_policy: EffectivenessPolicy::default(),
         }
     }
 }
@@ -283,6 +286,7 @@ struct HubState {
     last_telemetry: Option<StreamEvent>,
     esp32_diag: Option<Esp32Diag>,
     last_scan_mono_ms: Option<u64>,
+    last_slam_pose_mono_ms: Option<u64>,
     scans_total: u64,
     crc_errors_total: u64,
     telemetry_total: u64,
@@ -389,6 +393,7 @@ impl HubState {
             last_telemetry: None,
             esp32_diag: None,
             last_scan_mono_ms: None,
+            last_slam_pose_mono_ms: None,
             scans_total: 0,
             crc_errors_total: 0,
             telemetry_total: 0,
@@ -512,6 +517,18 @@ impl HubState {
     fn apply_motion_outputs(&mut self, mono_ms: u64, out: SupervisorOutputs) {
         for line in out.uart_lines {
             self.queue_uart_line(line);
+        }
+        for ev in out.effectiveness_events {
+            let lvl = match ev.action {
+                crate::effectiveness::EffectivenessAction::ProtectiveStop => LogLevel::Error,
+                crate::effectiveness::EffectivenessAction::Observe => LogLevel::Warn,
+            };
+            log::log(lvl, "motion", &ev.detail);
+            if ev.action == crate::effectiveness::EffectivenessAction::ProtectiveStop {
+                self.pending_replan = None;
+            }
+            let stream_ev = StreamEvent::Effectiveness { mono_ms, event: ev };
+            self.broadcast_event(&stream_ev);
         }
         if let Some(mut step) = out.completed_step {
             let slam_suffix = if step.slam_corrections > 0 {
@@ -793,16 +810,24 @@ impl HubState {
         self.motion
             .set_virtual_obstacles(self.world.low_obstacle_body_points());
         let p = self.world.pose();
-        self.motion.set_world_pose(Some(WorldPoseSample {
-            x_m: p.x_m,
-            y_m: p.y_m,
-            heading_deg: p.heading_deg,
-            map_revision: self.world.map_revision(),
-        }));
+        let rev = self.world.map_revision();
+        let pose_ms = (rev > 0).then_some(self.last_slam_pose_mono_ms).flatten();
+        self.motion.set_world_pose_at(
+            pose_ms,
+            Some(WorldPoseSample {
+                x_m: p.x_m,
+                y_m: p.y_m,
+                heading_deg: p.heading_deg,
+                map_revision: rev,
+            }),
+        );
     }
 
     fn observe_scan_raw(&mut self, seq: u64, mono_ms: u64, crc_errors: u64, raw: &[u8]) {
         self.world.observe_lidar(mono_ms, raw);
+        if self.world.map_revision() > 0 {
+            self.last_slam_pose_mono_ms = Some(mono_ms);
+        }
         self.sync_world_to_motion();
         let out = self.motion.observe_lidar(mono_ms, raw);
         self.apply_motion_outputs(mono_ms, out);
@@ -850,6 +875,9 @@ impl HubState {
             } => {
                 if let Some(raw) = hex_decode(raw_hex) {
                     self.world.observe_lidar(*mono_ms, &raw);
+                    if self.world.map_revision() > 0 {
+                        self.last_slam_pose_mono_ms = Some(*mono_ms);
+                    }
                     self.sync_world_to_motion();
                     let out = self.motion.observe_lidar(*mono_ms, &raw);
                     motion_out = Some((*mono_ms, out));
@@ -1000,7 +1028,10 @@ impl HubState {
                     self.broadcast_event(&power_ev);
                 }
             }
-            StreamEvent::Hello { .. } | StreamEvent::Power { .. } | StreamEvent::Motion { .. } => {}
+            StreamEvent::Hello { .. }
+            | StreamEvent::Power { .. }
+            | StreamEvent::Motion { .. }
+            | StreamEvent::Effectiveness { .. } => {}
         }
         self.broadcast_event(&event);
         if let Some((ms, out)) = motion_out {
@@ -1264,6 +1295,35 @@ impl HubState {
             _ => 0,
         };
         let _ = writeln!(out, "mouse_motion_mode {mode_code}");
+        let _ = writeln!(
+            out,
+            "# HELP mouse_motion_fault_latched 1 when a protective motion effectiveness fault is latched awaiting POST /stop acknowledgement."
+        );
+        let _ = writeln!(out, "# TYPE mouse_motion_fault_latched gauge");
+        let _ = writeln!(
+            out,
+            "mouse_motion_fault_latched {}",
+            if motion.motion_fault.is_some() { 1 } else { 0 }
+        );
+        let eff_counts = self.motion.effectiveness_counts();
+        if !eff_counts.is_empty() {
+            let _ = writeln!(
+                out,
+                "# HELP mouse_motion_effectiveness_events_total Total confirmed motion effectiveness events by fault kind and action."
+            );
+            let _ = writeln!(
+                out,
+                "# TYPE mouse_motion_effectiveness_events_total counter"
+            );
+            for ((kind, action), count) in eff_counts {
+                let _ = writeln!(
+                    out,
+                    "mouse_motion_effectiveness_events_total{{kind=\"{}\",action=\"{}\"}} {count}",
+                    kind.as_str(),
+                    action.as_str()
+                );
+            }
+        }
         if let Some(clr) = motion.lidar.and_then(|l| l.forward_clearance_m) {
             let _ = writeln!(
                 out,
@@ -2052,6 +2112,9 @@ pub fn run_daemon_with_listeners(
         config.enable_motion,
         uart_tx,
     );
+    hub_init
+        .motion
+        .set_effectiveness_policy(config.effectiveness_policy);
     #[cfg(unix)]
     {
         hub_init.uart_wake = uart_wake_tx;
@@ -5795,5 +5858,120 @@ mod tests {
                 "moving map reset signed yaw diverged for {turn_dps:+.0} dps: reset={reset_delta:+.2}° vs ctrl={ctrl_delta:+.2}°"
             );
         }
+    }
+
+    #[test]
+    fn protective_motion_fault_cancels_replan_broadcasts_stream_event_and_exports_metrics() {
+        let (tx, _rx) = mpsc::sync_channel::<String>(64);
+        let mut hub = HubState::new(
+            "replay".to_owned(),
+            Instant::now() - Duration::from_secs(30),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            Some(tx),
+        );
+        let (_cid, client_rx, _init) = hub.add_client();
+        let clear = crate::motion::tests_helper_clear_scan();
+        let t0 = hub.mono_ms();
+        hub.power
+            .set_tether_state(TetherState::Disconnected, "operator", t0, now_unix_s());
+        hub.observe_scan_raw(1, t0, 0, &clear);
+        hub.observe_event(StreamEvent::Telemetry {
+            mono_ms: t0,
+            v_volts: 11.80,
+            pan_deg: Some(0.0),
+            tilt_deg: Some(0.0),
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: Some(format!(
+                "{{\"T\":1001,\"L\":0,\"R\":0,\"odl\":0,\"odr\":0,\"el\":0,\"er\":0,\"pl\":0,\"pr\":0,\"gz\":0,\"v\":1180,\"fw\":7,\"ms\":{t0},\"stall\":0,\"stalls\":0,\"rec_l\":0,\"rec_r\":0}}\r\n"
+            )),
+        });
+        let (sid, start_out) = hub
+            .motion
+            .start_step(
+                t0,
+                StepMove::Forward {
+                    distance_m: 0.40,
+                    speed_mps: Some(0.12),
+                },
+            )
+            .unwrap();
+        hub.apply_motion_outputs(t0, start_out);
+        hub.pending_replan = Some(PendingReplan {
+            step_id: sid,
+            target: ReplanTarget::World {
+                goal_world: [0.0, 0.8],
+                standoff_m: 0.0,
+            },
+            remaining_attempts: 1,
+        });
+
+        let mut er = 0.0_f64;
+        for step in 1..=24_u64 {
+            let t = t0 + step * 50;
+            if step % 2 == 0 {
+                hub.observe_scan_raw(1 + step, t, 0, &clear);
+            }
+            let r = hub.motion.status(t).cmd_right_mps;
+            er += (r * 0.05 * 100.0) / crate::motion::CM_PER_TICK;
+            hub.observe_event(StreamEvent::Telemetry {
+                mono_ms: t,
+                v_volts: 11.80,
+                pan_deg: Some(0.0),
+                tilt_deg: Some(0.0),
+                odl_cm: 0.0,
+                odr_cm: er * crate::motion::CM_PER_TICK,
+                el_ticks: Some(0),
+                er_ticks: Some(er.round() as i64),
+                l_mps: 0.0,
+                r_mps: r,
+                gz_raw: 0,
+                raw_esp32: Some(format!(
+                    "{{\"T\":1001,\"L\":0,\"R\":{r:.3},\"odl\":0,\"odr\":{:.1},\"el\":0,\"er\":{},\"pl\":0,\"pr\":130,\"gz\":0,\"v\":1180,\"fw\":7,\"ms\":{t},\"stall\":0,\"stalls\":0,\"rec_l\":0,\"rec_r\":0}}\r\n",
+                    er * crate::motion::CM_PER_TICK,
+                    er.round() as i64,
+                )),
+            });
+            let tick_out = hub.motion.tick(t);
+            hub.apply_motion_outputs(t, tick_out);
+            if hub.motion.status(t).motion_fault.is_some() {
+                break;
+            }
+        }
+
+        assert!(
+            hub.pending_replan.is_none(),
+            "protective fault must cancel pending replan"
+        );
+        let metrics = hub.metrics_text();
+        assert!(metrics.contains("mouse_motion_fault_latched 1"));
+        assert!(metrics.contains(
+            "mouse_motion_effectiveness_events_total{kind=\"no_encoder_progress\",action=\"protective_stop\"} 1"
+        ));
+
+        let mut saw_eff_stream = false;
+        while let Ok(line) = client_rx.try_recv() {
+            if let Ok(StreamEvent::Effectiveness { event, .. }) =
+                serde_json::from_str::<StreamEvent>(line.trim())
+                && event.kind == crate::effectiveness::EffectivenessFaultKind::NoEncoderProgress
+            {
+                saw_eff_stream = true;
+            }
+        }
+        assert!(
+            saw_eff_stream,
+            "expected StreamEvent::Effectiveness broadcast"
+        );
     }
 }

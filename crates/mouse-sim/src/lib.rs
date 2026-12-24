@@ -2,6 +2,7 @@
 
 pub mod comparison;
 pub mod drivetrain;
+pub mod effectiveness;
 pub mod frontier;
 pub mod landmarks;
 pub mod ld19;

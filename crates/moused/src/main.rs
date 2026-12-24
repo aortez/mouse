@@ -14,6 +14,7 @@ use std::time::Duration;
 use moused::{BoundedFdWriter, DEFAULT_WRITE_TIMEOUT};
 use moused::{
     daemon::{DEFAULT_STATUS_INTERVAL_SECS, DaemonConfig, run_daemon},
+    effectiveness::EffectivenessPolicy,
     log::{self, LogLevel},
     serve_replay_tcp, stream_replay_session,
 };
@@ -27,6 +28,7 @@ Opens serial ports strictly O_RDONLY unless --enable-motion is explicitly passed
 Options:
   --daemon                     Run persistent multi-client sensor hub (recommended for systemd)
   --enable-motion              Opt-in Stage 2 supervised motion, gimbal & OLED control over UART
+  --effectiveness-mode MODE    Motion effectiveness policy: protect (default) or observe
   --stdio                      Stream NDJSON over stdout (for on-demand SSH sessions)
   --listen ADDR:PORT           Listen for NDJSON TCP clients (default: 127.0.0.1:7420)
   --http ADDR:PORT             Enable HTTP status/metrics/snapshot server (implies --daemon)
@@ -85,6 +87,7 @@ fn main() -> ExitCode {
 
     let mut daemon_mode = false;
     let mut enable_motion = false;
+    let mut effectiveness_policy = EffectivenessPolicy::default();
     let mut stdio = false;
     let mut listen = String::from("127.0.0.1:7420");
     let mut http: Option<String> = None;
@@ -120,6 +123,11 @@ fn main() -> ExitCode {
                 "--enable-motion" => {
                     enable_motion = true;
                     daemon_mode = true;
+                }
+                "--effectiveness-mode" => {
+                    let raw = val()?;
+                    effectiveness_policy = EffectivenessPolicy::parse(raw)
+                        .ok_or("--effectiveness-mode requires one of: observe, protect")?;
                 }
                 "--stdio" => stdio = true,
                 "--listen" => listen = val()?.to_owned(),
@@ -217,6 +225,7 @@ fn main() -> ExitCode {
             tether_gpio_file,
             tether_gpio_active_low,
             enable_motion,
+            effectiveness_policy,
         };
         if let Err(e) = run_daemon(cfg, stop) {
             eprintln!("moused daemon error: {e}");

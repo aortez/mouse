@@ -2714,6 +2714,7 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
         StreamEvent::Motion { step, .. } => {
             let _ = tx.send(WorkerMsg::Motion(step));
         }
+        StreamEvent::Effectiveness { .. } => {}
         StreamEvent::Telemetry {
             mono_ms,
             v_volts,
@@ -3572,6 +3573,7 @@ mod tests {
             veto_detail: Some("forward obstacle veto".to_owned()),
             replaced_by_step_id: Some(2),
             replaced_by_move: Some("path:+0.12,+0.28;+0.55,+0.00".to_owned()),
+            effectiveness_events: Vec::new(),
             pre_scan_hex: None,
             post_scan_hex: None,
         }))
@@ -3609,6 +3611,7 @@ mod tests {
             veto_detail: None,
             replaced_by_step_id: None,
             replaced_by_move: None,
+            effectiveness_events: Vec::new(),
             pre_scan_hex: None,
             post_scan_hex: None,
         }))

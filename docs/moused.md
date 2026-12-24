@@ -43,11 +43,23 @@ and resuming a stock background service on every connection.
     acknowledge. Confirm `status.motor_stall` is absent in the reply before
     issuing a new request. Neither a normal zero-speed lease nor an early
     stop while the wheels are still moving acknowledges the stall.
+  - **Continuous motion effectiveness monitor (#19):** Runs deterministically
+    alongside `MotionSupervisor` (`--effectiveness-mode protect|observe`,
+    default `protect`; see [motion-effectiveness.md](motion-effectiveness.md)).
+    Evaluates a 500 ms trailing window + 250 ms persistence gate across wheel
+    encoders, calibrated gyro, ESP32 PWM effort, and fresh SLAM fixes. Under
+    `protect`, only validated persistent `no_encoder_progress` triggers a
+    `StopReason::MotionFault` stop and HTTP `409` latch (cleared via stationary
+    `POST /stop`, cancelling pending replans and refusing auto-resume); all
+    other detections (`weak_turn`, `low_translation`, `unexpected_yaw`,
+    `oscillating_yaw`, `oscillatory_steering`, `high_effort`) remain strictly
+    observational.
   - Supports safe pan/tilt gimbal control (`POST /gimbal` → `T=133`, clamped to
     `pan ∈ [-90°, 90°]`, `tilt ∈ [-25°, 80°]`) while keeping `module 0` active,
     plus idle-only OLED status updates (`T=3` every 10 s).
 - **Multi-client NDJSON stream (`--listen 0.0.0.0:7420`):** Broadcasts live
-  10 Hz `scan`, 20 Hz `telemetry`, `servo_error`, `power`, and `motion` events to
+  10 Hz `scan`, 20 Hz `telemetry`, `servo_error`, `power`, `motion`, and
+  `effectiveness` events to
   any number of simultaneous TCP clients using bounded non-blocking queues (a
   slow client is dropped without stalling sensor acquisition or other clients).
 - **Continuous 3S battery & power-event tracker (`--power-log FILE.jsonl`):**
@@ -76,8 +88,8 @@ and resuming a stock background service on every connection.
 - **Built-in HTTP endpoints (`--http 0.0.0.0:7421`):**
   - `GET /health` — compact JSON health, motion mode, & sensor freshness summary
   - `GET /status` — full JSON status (uptime, motion, power snapshot, host CPU/RAM/net/Wi-Fi, ESP32 diagnostics, recent events, latest telemetry)
-  - `GET /motion` — Stage 2 motion & gimbal state, active step, LiDAR clearance, last stop reason
-  - `GET /motion/last-trace` — Motion Lab JSON trace of the most recent completed step (including `moused_version`, `esp32_fw`, `requested_distance_m`, `requested_speed_mps`, and `stop_request`/`tx`/`uart_tx` microsecond timestamps)
+  - `GET /motion` — Stage 2 motion & gimbal state, active step, LiDAR clearance, last stop reason, latched `motion_fault`, and active/recent `effectiveness` events
+  - `GET /motion/last-trace` — Motion Lab JSON trace of the most recent completed step (including `moused_version`, `esp32_fw`, `requested_distance_m`, `requested_speed_mps`, `effectiveness_policy`, `effectiveness_events`, and `stop_request`/`tx`/`uart_tx` microsecond timestamps)
   - `POST /step` — start one bounded step (`{"move":"forward:0.15"}`, `{"move":"forward:0.40@0.12"}` or `{"move":"forward:0.40","speed_mps":0.12}` in `0.08..=0.20 m/s` up to `0.60 m`, or `{"move":"pivot:45"}`) → `202 Accepted`
   - `POST /path` or `POST /path/queue` — follow blended waypoints with an [optional final approach heading](#final-approach-heading)
   - `POST /drive` — start/renew a leased smooth arc drive (`{"v_mps":0.12,"omega_rps":0.3,"lease_ms":200}`)
@@ -89,7 +101,7 @@ and resuming a stock background service on every connection.
     `mouse_host_cpu_*`, `mouse_host_cpu_freq_mhz`, `mouse_host_cpu_max_freq_ratio`,
     `mouse_host_fan_*`, `mouse_host_pmic_*`, `mouse_host_ext5v_volts`,
     `mouse_host_memory_*`, `mouse_host_net_*`, `mouse_host_wifi_*`, `mouse_esp32_*`,
-    `mouse_motion_*`, `mouse_forward_clearance_meters`, `mouse_lidar_scans_total`, etc.)
+    `mouse_motion_*` (including `mouse_motion_fault_latched` and `mouse_motion_effectiveness_events_total`), `mouse_forward_clearance_meters`, `mouse_lidar_scans_total`, etc.)
   - `GET /snapshot.jpg` — on-demand 640×480 hardware-MJPEG stream cache (`X-Frame-Seq` header, ~2 ms cached response, releases `--camera /dev/video0` automatically after 10 s idle)
 
 ## Camera use during floor trials
