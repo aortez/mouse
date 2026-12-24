@@ -104,6 +104,40 @@ and resuming a stock background service on every connection.
     `mouse_motion_*` (including `mouse_motion_fault_latched` and `mouse_motion_effectiveness_events_total`), `mouse_forward_clearance_meters`, `mouse_lidar_scans_total`, etc.)
   - `GET /snapshot.jpg` — on-demand 640×480 hardware-MJPEG stream cache (`X-Frame-Seq` header, ~2 ms cached response, releases `--camera /dev/video0` automatically after 10 s idle)
 
+## Inspect perception
+
+The daemon owns one [`mouse-brain` run](observations.md) for its wheel,
+IMU and LiDAR inputs. It supplies the pose and grid used by navigation,
+landmarks, `/map`, `/viewpoints` and `/lidar/sectors`. Reflex independently
+checks raw scans and wheel feedback. Reading a snapshot has no motion
+authority.
+
+With a daemon running on the local host, inspect one snapshot with either
+command.
+
+```sh
+cargo run --locked -- perception 127.0.0.1:7421
+cargo run --locked -- perception 127.0.0.1:7421 --json
+```
+
+The JSON comes from `GET /perception`. The daemon pins the decision under
+the sensor lock, then computes sectors and serializes after releasing it.
+
+| Field in `mouse.perception.v1` | Meaning |
+| --- | --- |
+| `source`, `run_id`, `cursor`, `decision_ms` | Run source, process-local run identity, event index and read time on the daemon clock. Treat a daemon restart as a new run. |
+| `map_epoch`, `map_revision` | Coordinate frame and number of fused sweeps since reset. A new sensor event need not change the map. |
+| `pose`, `stationary`, `yaw_rate_dps` | Latest estimate in metres and clockwise degrees. Check input ages before relying on it. |
+| `last_lidar_fix` | Accepted laser match with time and position. Null until a match is accepted. Wheel prediction never refreshes this fix. |
+| `sensors` | Last stamp, cursor, age and sequence gap per observed sensor. Receipt age excludes unknown physical acquisition latency. |
+| `imu`, `wheels`, `sectors` | Latest valid packet values and 24 clearance sectors when available. Old data can still appear. Apply application-specific freshness limits. |
+
+The v1 stream adds an optional `perception` field to a scan. It contains
+the daemon start time, event cursor, map epoch, revision, pose and whether
+this sweep was integrated. [Desktop](desktop.md#live-perception) follows
+these decisions. Clients reading the original raw fields can ignore it.
+The short-lived serial reader still sends raw data alone.
+
 ## Camera use during floor trials
 
 Keep the camera centered by default while the mount and cable harness are fragile.

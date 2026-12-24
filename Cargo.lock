@@ -1777,6 +1777,7 @@ dependencies = [
  "eframe",
  "egui_kittest",
  "image",
+ "mouse-brain",
  "mouse-motion",
  "mouse-sim",
  "mouse-vlm",
@@ -1818,6 +1819,7 @@ name = "moused"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "mouse-brain",
  "mouse-sim",
  "serde",
  "serde_json",

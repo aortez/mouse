@@ -5,8 +5,9 @@ chooses where to look and learns to navigate. Each gym poses a small question
 that we can investigate in a 2D simulation and repeat with cardboard walls
 and a physical rover.
 
-Try the [offline observation API](docs/observations.md) to compare a
-neural controller's inputs in simulation and replay. The [Mouse brain
+The [observation API](docs/observations.md) powers live state estimation,
+simulation and replay. Use [`mouse perception`](docs/moused.md#inspect-perception)
+to inspect one decision point on a running daemon. The [Mouse brain
 design](docs/brain.md) and [agent memory](docs/agent-memory.md) describe
 how future clients can share evidence across decisions and conversations.
 

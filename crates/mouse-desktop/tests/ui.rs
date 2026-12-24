@@ -354,9 +354,9 @@ fn live_session_ndjson_round_trip_reproduces_exact_map_recommendations_and_contr
 
     // Snapshot exact live state (grid log-odds, viewpoints, polar ring, scripted & learned outputs).
     let live_grid = harness.state().active_grid().clone();
-    let live_pose = harness.state().live_state().pose;
+    let live_pose = harness.state().live_state().pose();
     let live_mount = harness.state().active_mount().clone();
-    let live_samples = harness.state().live_state().last_samples.clone();
+    let live_samples = harness.state().live_state().last_samples().to_vec();
     let live_views = recommend_views(&live_grid, live_pose, &live_mount, ExplorePolicy::Geometry);
     assert!(!live_views.is_empty());
 

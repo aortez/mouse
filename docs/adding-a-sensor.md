@@ -17,9 +17,10 @@ cargo run --locked -p mouse-brain --example add_sensor
 | A new measurement | Define a [`Payload`](../crates/mouse-brain/src/channel.rs) in your experiment. Put decoding, clock conversion and I/O in the source adapter. |
 | A derived feature or model input | Implement [`Processor`](../crates/mouse-brain/src/processing.rs) over a read-only `Snapshot`. Multiple processors can use the same reading. |
 | A new recording source | Follow the [simulation](../crates/mouse-cli/src/sensors/simulation.rs) or [parked import](../crates/mouse-cli/src/sensors/capture.rs). Both feed one `Run` and call the observer after each change. |
+| A live input on the Pi | Decode it in [the daemon](../crates/moused/src/daemon.rs) and publish through [the rover's run](../crates/moused/src/world.rs). Use [the shared estimator](../crates/mouse-brain/src/perception.rs) for rules that update pose or the grid. |
 | A type everyone should be able to replay in the CLI | Add the shared [payload](../crates/mouse-brain/src/sensors.rs), its decoder in [`Registry::default`](../crates/mouse-brain/src/recording.rs) and a [CLI view](../crates/mouse-cli/src/sensors.rs) if needed. |
 
-The offline adapter owns the mutable run. Give callers a snapshot, or only
+The adapter owns the mutable run. Give callers a snapshot, or only
 the result of a processor if a policy needs a restricted view. The library
 does no device discovery, scheduling, actuation or persistent agent memory.
 
@@ -35,8 +36,9 @@ does no device discovery, scheduling, actuation or persistent agent memory.
    mount so a later recalibration cannot alter an earlier projection.
 3. Call `run.publish(stamp, value)?` in delivery order. A second motor uses
    `right_motor` with its own sequence, even if both use `Temperature`.
-   Keep the type fixed per ID. Only the reserved `lidar` stream updates the
-   occupancy grid, and only for valid scans with integration enabled.
+   Keep the type fixed per ID. The primary IDs `lidar`, `imu`, `wheels`
+   and `pose` have defined types. Only valid `lidar` sweeps with integration
+   enabled update the occupancy grid.
 
 Use monotonic milliseconds in the run clock. `Stamp::new` assumes synchronous
 capture. For a delayed reading, pass its capture time and set `available_ms`
@@ -51,7 +53,10 @@ then `missing_before` counts skipped sequence numbers. A known bad reading
 can still carry a well-formed payload with `valid = false`. It supersedes
 the old success. Malformed input fails before changing the run. A map
 reset clears all windows and keeps the sequence counters. Start a new run
-if a device restarts its counter.
+if a device restarts its counter. For live ESP32 feedback use
+`run.receive_telemetry(ms, imu, wheels)`. Both readings share a host packet
+sequence, with the optional hardware sequence on `Wheels::device_seq`.
+A gap in the hardware sequence is distinct from a gap in the host journal.
 
 ## Compute a view
 
@@ -108,7 +113,8 @@ Use `Recorder::new(writer, &run)` and call `flush_run(&run)` before the
 journal rolls over, after any quiet clock advance you want to preserve,
 and at the end. The NDJSON header has schema `mouse.observations.v1` and
 the run config. Indexed `sample` rows carry a stamp, payload schema and
-value. Indexed `reset` rows start a map epoch. An `advance` row changes
+value. A tracked sweep also carries its `tracking` policy. Indexed
+`reset` rows start a map epoch. An `advance` row changes
 decision time while keeping the cursor fixed.
 
 Register your own decoder with `registry.register::<Temperature>()?`

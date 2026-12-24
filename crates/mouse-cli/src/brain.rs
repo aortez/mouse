@@ -124,8 +124,8 @@ fn emit(
         let candidates = p.map(|v| v.candidates.iter().map(candidate_json).collect::<Vec<_>>());
         let row = json!({
             "schema": "mouse.polar.v1",
-            "source": match point.source() { Source::Simulation => "simulation", Source::Replay => "replay" },
-            "availability": match point.source() { Source::Simulation => "simulated", Source::Replay => match stamp.timing {
+            "source": match point.source() { Source::Live => "live", Source::Simulation => "simulation", Source::Replay => "replay" },
+            "availability": match point.source() { Source::Simulation => "simulated", Source::Live | Source::Replay => match stamp.timing {
                 Timing::Capture => "capture",
                 Timing::SessionHighWater => "session_high_water",
                 Timing::Receipt => "receipt",

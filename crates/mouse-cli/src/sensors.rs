@@ -17,7 +17,6 @@ use mouse_brain::{
     recording::{Recorder, Registry},
     sensors::{DepthFrame, IMU, Imu, MediaRef},
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 enum Input<'a> {
@@ -43,18 +42,6 @@ impl Input<'_> {
     }
 }
 
-#[derive(Deserialize, Default)]
-struct Packet {
-    #[serde(rename = "ms")]
-    device_ms: Option<u32>,
-    seq: Option<u64>,
-    gx: Option<i64>,
-    gy: Option<i64>,
-    ax: Option<f64>,
-    ay: Option<f64>,
-    az: Option<f64>,
-}
-
 #[derive(Default)]
 struct InertialInput {
     count: u64,
@@ -75,48 +62,22 @@ impl InertialInput {
         gyro_z_raw: i64,
         raw: Option<&str>,
     ) -> Result<(), String> {
-        let packet: Packet = raw
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|e| format!("invalid IMU packet: {e}"))?
-            .unwrap_or_default();
-        let gyro_xy_raw = match (packet.gx, packet.gy) {
-            (Some(x), Some(y)) => Some([x, y]),
-            (None, None) => None,
-            _ => return Err("partial gyro X/Y pair".into()),
-        };
-        let accel_raw = match (packet.ax, packet.ay, packet.az) {
-            (Some(x), Some(y), Some(z)) => Some([x, y, z]),
-            (None, None, None) => None,
-            _ => return Err("partial accelerometer vector".into()),
-        };
-        if self
-            .hardware_seq
-            .is_some_and(|hw| hw != packet.seq.is_some())
-        {
+        let (imu, seq) = Imu::from_packet(gyro_z_raw, raw).map_err(|e| e.to_string())?;
+        if self.hardware_seq.is_some_and(|hw| hw != seq.is_some()) {
             return Err("IMU sequence source changed within the recording".into());
         }
-        self.hardware_seq = Some(packet.seq.is_some());
+        self.hardware_seq = Some(seq.is_some());
         self.count += 1;
         let mut stamp = Stamp::new(
             IMU,
-            packet.seq.unwrap_or(self.count),
+            seq.unwrap_or(self.count),
             ms,
             "esp32_imu",
             "raw_counts",
         );
         stamp.available_ms = available_ms;
         stamp.timing = timing;
-        run.publish(
-            stamp,
-            Imu {
-                gyro_z_raw,
-                gyro_xy_raw,
-                accel_raw,
-                device_ms: packet.device_ms,
-            },
-        )
-        .map_err(|e| format!("IMU: {e}"))?;
+        run.publish(stamp, imu).map_err(|e| format!("IMU: {e}"))?;
         Ok(())
     }
 }

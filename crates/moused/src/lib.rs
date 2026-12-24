@@ -35,6 +35,18 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const FRAME_LEN: usize = 47;
 const HEADER: [u8; 2] = [0x54, 0x2c];
 
+/// The Pi's decision for exactly the sweep carried by a stream event.
+/// Older producers and raw, on-demand serial sessions omit this field.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScanEstimate {
+    pub started_unix_s: u64,
+    pub cursor: u64,
+    pub map_epoch: u64,
+    pub map_revision: u32,
+    pub pose: mouse_brain::Pose,
+    pub integrated: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
@@ -47,6 +59,8 @@ pub enum StreamEvent {
         mono_ms: u64,
         crc_errors: u64,
         raw_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        perception: Option<ScanEstimate>,
     },
     ServoError {
         mono_ms: u64,
@@ -434,6 +448,7 @@ pub fn stream_replay_session(
                 mono_ms,
                 crc_errors: 0,
                 raw_hex: hex_encode(rev),
+                perception: None,
             },
         )?;
         write_event(
@@ -916,6 +931,7 @@ pub fn stream_live_session(
                             mono_ms,
                             crc_errors: framer.crc_errors,
                             raw_hex: hex_encode(&rev),
+                            perception: None,
                         },
                     )?;
                 }

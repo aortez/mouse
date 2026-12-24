@@ -1039,7 +1039,7 @@ impl Default for GimbalState {
     }
 }
 
-/// Snapshot of `LiveWorldState`'s LiDAR-corrected 2D SLAM pose used to close
+/// Snapshot of `mouse_brain::Snapshot`'s LiDAR-corrected 2D SLAM pose used to close
 /// `Waypoint` and `Path` tracking on real ground position instead of wheel dead-reckoning.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldPoseSample {
@@ -1508,7 +1508,7 @@ pub struct MotionSupervisor {
     last_lidar: Option<LastLidarScan>,
     /// Synthetic body-frame keep-out points projected from visual-only `low_obstacle` landmarks.
     virtual_obstacles: Vec<(f32, f32)>,
-    /// Latest 2D SLAM world pose from `LiveWorldState` (`map_revision > 0` once seeded).
+    /// Latest 2D SLAM world pose from `mouse_brain::Snapshot` (`map_revision > 0` once seeded).
     last_world_pose: Option<WorldPoseSample>,
     /// Independent external position fix from the latest accepted LiDAR scan-to-map match
     /// (never overwritten by wheel-encoder dead-reckoning).
@@ -1615,7 +1615,7 @@ impl MotionSupervisor {
         self.virtual_obstacles = pts;
     }
 
-    /// Supply the latest LiDAR-corrected 2D SLAM pose from `LiveWorldState`.
+    /// Supply the latest LiDAR-corrected 2D SLAM pose from `mouse_brain::Snapshot`.
     /// Whenever a fresh 5 Hz scan-match advances `map_revision` during a `Waypoint` or `Path`
     /// step, projects the world pose back into the step-start local `(fwd, right, unwrapped yaw)`
     /// frame so carpet wheel scrub never accumulates across curved orbits.
