@@ -215,26 +215,64 @@ impl Decoder {
     }
 }
 
+// Scan matching can hold the hub for longer than one 15 Hz frame. Keep
+// reading the tty, preserving receipt times independently of publication.
+const MAX_PENDING: usize = 4;
+
+#[derive(Default)]
+struct Pending(Vec<(u64, Option<Grid>)>);
+
+impl Pending {
+    fn push(&mut self, receipt_ms: u64, frame: Option<Grid>) {
+        if self.0.len() == MAX_PENDING {
+            // Never bridge an overrun, even if it happened within one read.
+            self.0.clear();
+            self.0.push((receipt_ms, None));
+        } else {
+            self.0.push((receipt_ms, frame));
+        }
+    }
+
+    fn flush(&mut self, hub: &Mutex<HubState>) {
+        if self.0.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = hub.try_lock() {
+            let available_ms = g.mono_ms();
+            for (receipt_ms, frame) in self.0.drain(..) {
+                if let Err(e) = g.world.depth(receipt_ms, available_ms, frame) {
+                    log::warn("tof", &e.to_string());
+                }
+            }
+        }
+    }
+}
+
 fn listen(
     port: &mut Port,
+    started_at: Instant,
     stop: &AtomicBool,
-    mut emit: impl FnMut(Option<Grid>),
+    hub: &Mutex<HubState>,
 ) -> io::Result<()> {
     let mut decoder = Decoder::default();
+    let mut pending = Pending::default();
     let mut data = [0u8; 2048];
     let mut last = Instant::now();
     while !stop.load(Ordering::Relaxed) {
+        pending.flush(hub);
         match port.file.read(&mut data) {
             Ok(0) => return Err(io::Error::other("depth port disconnected")),
             Ok(n) => {
+                let now = Instant::now();
+                let ms = now.duration_since(started_at).as_millis() as u64;
                 // Do not assemble a grid across an extended pause. If frames
                 // arrive in a batch, their identical receipt times veto fusion.
-                if last.elapsed() > Duration::from_millis(150) {
+                if now.duration_since(last) > Duration::from_millis(150) {
                     decoder = Decoder::default();
-                    emit(None);
+                    pending.push(ms, None);
                 }
-                last = Instant::now();
-                decoder.send(&data[..n], &mut emit);
+                last = now;
+                decoder.send(&data[..n], |frame| pending.push(ms, frame));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(3))
@@ -246,25 +284,27 @@ fn listen(
     Ok(())
 }
 
-pub(super) fn run(name: &str, hub: Arc<Mutex<HubState>>, stop: Arc<AtomicBool>) {
-    let publish = |frame| {
-        if let Ok(mut g) = hub.lock() {
-            let ms = g.mono_ms();
-            if let Err(e) = g.world.depth(ms, frame) {
-                log::warn("tof", &e.to_string());
-            }
-        }
-    };
+pub(super) fn run(
+    name: &str,
+    started_at: Instant,
+    hub: Arc<Mutex<HubState>>,
+    stop: Arc<AtomicBool>,
+) {
     let mut warned = false;
     while !stop.load(Ordering::Relaxed) {
         let result = Port::open(name).and_then(|mut port| {
             warned = false;
             log::info("tof", "opened 8x8 depth bridge read-only");
-            listen(&mut port, &stop, publish)
+            listen(&mut port, started_at, &stop, &hub)
         });
         if let Err(e) = result {
             if !warned {
-                publish(None);
+                if let Ok(mut g) = hub.lock() {
+                    let ms = g.mono_ms();
+                    if let Err(e) = g.world.depth(ms, ms, None) {
+                        log::warn("tof", &e.to_string());
+                    }
+                }
                 log::warn("tof", &format!("depth unavailable, retrying: {e}"));
                 warned = true;
             }
@@ -286,6 +326,54 @@ mod tests {
         (0..8)
             .map(|i| format!("y{i}:0,1,2,3,4,5,6,{i},\r\n"))
             .collect()
+    }
+
+    #[test]
+    fn busy_hub_delays_delivery_without_retiming_or_refreshing_frames() {
+        use mouse_brain::sensors::{DepthFrame, FRONT_DEPTH};
+        let hub = Mutex::new(HubState::new(
+            "replay".into(),
+            Instant::now() - Duration::from_secs(1),
+            None,
+            None,
+            5,
+            None,
+            false,
+            None,
+            false,
+            None,
+        ));
+        let mut pending = Pending::default();
+        let held = hub.lock().unwrap();
+        for ms in [600, 667, 734] {
+            pending.push(ms, Some([[300; 8]; 8]));
+            pending.flush(&hub);
+        }
+        drop(held);
+        pending.flush(&hub);
+        let g = hub.lock().unwrap();
+        let point = g.world.point();
+        let rows = point
+            .between::<DepthFrame>(FRONT_DEPTH, 0, point.decision_ms())
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.stamp.captured_ms).collect::<Vec<_>>(),
+            [600, 667, 734]
+        );
+        assert!(
+            rows.iter()
+                .all(|r| r.stamp.available_ms == point.decision_ms())
+        );
+        assert!(point.fresh::<DepthFrame>(FRONT_DEPTH, 150).is_err());
+    }
+
+    #[test]
+    fn overrun_marks_the_depth_window_invalid() {
+        let mut pending = Pending::default();
+        for _ in 0..=MAX_PENDING {
+            pending.push(200, Some([[300; 8]; 8]));
+        }
+        assert_eq!(pending.0, [(200, None)]);
     }
 
     #[test]
