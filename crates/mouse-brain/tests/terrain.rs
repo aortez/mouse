@@ -151,6 +151,93 @@ fn later_feedback_vetoes_motion_without_leaking_into_tilt() {
     assert!(r.point().process(&t).is_err());
 }
 
+/// Two 50 ms device samples are read together while a scan match finishes.
+/// The short history before the burst contains motion and a different tilt.
+fn batched_feedback(history_len: usize, delay_ms: u64, moving: bool) -> Run {
+    let mut run = Run::open(
+        Source::Live,
+        Config {
+            history_len,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let mut packets = (0..22)
+        .map(|i| {
+            let device = i * 50;
+            let (mut imu, mut wheels) = feedback(i);
+            imu.device_ms = Some(1_000 + device as u32);
+            if device < 600 {
+                imu.accel_raw = Some([8000., 0., 0.]);
+                imu.gyro_z_raw = 300;
+                wheels.l_mps = 0.15;
+            } else if device == 700 && moving {
+                wheels.er_ticks = Some(6);
+            }
+            let receipt = if device > 600 {
+                device.max(650 + delay_ms)
+            } else {
+                device
+            };
+            (receipt, imu, wheels)
+        })
+        .peekable();
+    for ms in (600..=1080).step_by(60) {
+        while packets.peek().is_some_and(|p| p.0 <= ms) {
+            let (t, imu, wheels) = packets.next().unwrap();
+            run.receive_telemetry(t, imu, wheels).unwrap();
+        }
+        run.receive_depth(ms, Some([[300; 8]; 8])).unwrap();
+    }
+    run
+}
+
+#[test]
+fn delayed_pair_uses_prior_timestamps_but_only_current_gravity() {
+    let fit = |delay| {
+        batched_feedback(32, delay, false)
+            .point()
+            .process(&processor())
+            .unwrap()
+            .estimate
+            .imu
+            .unwrap()
+    };
+    let expected = fit(0);
+    let actual = fit(88);
+    assert!(actual.tilt.is_some(), "{:?}", actual.error);
+    assert_eq!(
+        actual.gravity.unwrap().mean_counts,
+        expected.gravity.unwrap().mean_counts
+    );
+    assert_eq!(actual.gravity.unwrap().samples, 10);
+}
+
+#[test]
+fn prior_timestamps_never_override_parked_feedback_checks() {
+    let motion = batched_feedback(32, 88, true);
+    assert!(motion.point().process(&processor()).is_err());
+    // 50 ms cadence plus 103 ms of delay violates the receipt limit.
+    let gap = batched_feedback(32, 103, false);
+    assert!(gap.point().process(&processor()).is_err());
+}
+
+#[test]
+fn evicted_clock_history_falls_back_to_the_burst_alone() {
+    // All ten in-window packets fit. The earlier timestamps do not.
+    let fit = |delay| {
+        batched_feedback(10, delay, false)
+            .point()
+            .process(&processor())
+            .unwrap()
+            .estimate
+            .imu
+            .unwrap()
+    };
+    assert!(fit(0).tilt.is_some());
+    assert_eq!(fit(88).error, Some("Gap in IMU coverage"));
+}
+
 #[test]
 fn skipped_packets_motion_and_unreliable_gravity_cannot_produce_a_transition() {
     for fault in 0..6 {
