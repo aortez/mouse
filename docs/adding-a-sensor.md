@@ -124,11 +124,12 @@ the cursor if you want one result per event. Unknown schemas, skipped
 event indices and expired recorder cursors fail explicitly. Discard
 partial output on failure.
 
-The built-in payloads cover decoded scans, IMU readings, depth frames
-and `MediaRef`. JPEG references carry a relative filename. WAV references
-also specify a start frame, frame count, sample rate and channel count.
-Keep assets beside the recording. Replay never opens them. Keep the
-original source files, including any raw packets, for later reprocessing.
+The built-in payloads cover decoded scans, IMU readings, depth frames,
+acoustic feature frames (`mouse.acoustic.features.v1`) and `MediaRef`. JPEG references
+carry a relative filename. WAV references also specify a start frame, frame
+count, sample rate and channel count. Keep assets beside the recording. Replay
+never opens them. Keep the original source files, including any raw packets,
+for later reprocessing.
 
 ### Import existing recordings
 
@@ -143,6 +144,20 @@ original source files, including any raw packets, for later reprocessing.
   receipt times with rounded-up depth and photo receipt estimates.
   Ties process depth first, then photos, then daemon events. This estimates
   order across files. Actual exposure times remain unknown.
+* `gym sensors --acoustic DIR` imports a `mouse.acoustic.recording.v1`
+  trial directory (`manifest.json`, `audio.wav`, `telemetry.ndjson`) in the
+  `pi_clock_monotonic` clock domain (with a daemon epoch, audio start time,
+  and at least one complete 1024-sample frame on or after the epoch) into one
+  `Run` with `history_len = 256`. It merges non-overlapping 1024-sample Hann
+  STFT `AcousticFeatures` frames (`mouse.acoustic.features.v1`), a raw PCM
+  `MediaRef::Wav` asset reference (truncated to the aligned prefix on
+  positioned loss once cutoff arrival is known, or omitted if unpositioned or
+  unbounded), and separate IMU and unposed LiDAR (`integrate_map = false`)
+  streams in Pi monotonic receipt order. `AcousticWithImu` joins acoustic and
+  IMU observations strictly causally while LiDAR stays an independent stream;
+  channel selection calibrates from the initial window only; recovered chunk
+  delays bound frame availability; and ties publish acoustic frames first while
+  preserving daemon event order.
 
 ## Before sharing a change
 
