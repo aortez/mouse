@@ -284,10 +284,12 @@ impl Navigation {
 
     pub fn depth(
         &mut self,
-        ms: u64,
+        receipt_ms: u64,
+        available_ms: u64,
         frame: Option<mouse_sim::tof::Grid>,
     ) -> Result<(), mouse_brain::Error> {
-        self.run.receive_depth(ms, frame)?;
+        self.run.advance_to(available_ms)?;
+        self.run.receive_depth(receipt_ms, frame)?;
         Ok(())
     }
 

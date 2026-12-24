@@ -2165,7 +2165,7 @@ pub fn run_daemon_with_listeners(
     let depth_handle = config.tof_dev.map(|device| {
         let hub = Arc::clone(&hub);
         let stop = Arc::clone(&stop);
-        thread::spawn(move || depth::run(&device, hub, stop))
+        thread::spawn(move || depth::run(&device, started_at, hub, stop))
     });
     let camera = Arc::new(CameraStream::new(config.camera_dev.clone()));
 
