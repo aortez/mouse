@@ -107,6 +107,8 @@ struct ManifestClock {
     #[serde(default)]
     audio_start_mono_ns: Option<u64>,
     #[serde(default)]
+    audio_end_mono_ns: Option<u64>,
+    #[serde(default)]
     audio_start_moused_ms: Option<f64>,
     #[serde(default)]
     clock_uncertainty_ms: Option<f64>,
@@ -117,9 +119,13 @@ struct ManifestAudio {
     #[serde(default)]
     device: String,
     #[serde(default)]
+    card: Option<String>,
+    #[serde(default)]
     sample_rate_hz: u32,
     #[serde(default)]
     channels: u16,
+    #[serde(default)]
+    frames: Option<u64>,
     #[serde(default)]
     xruns: u64,
     #[serde(default)]
@@ -132,12 +138,16 @@ struct ManifestAudio {
 struct AudioXrunEvent {
     #[serde(default)]
     frame_index: usize,
+    #[serde(default)]
+    arrival_mono_ns: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct AudioGapEvent {
     #[serde(default)]
     frame_index: usize,
+    #[serde(default)]
+    arrival_mono_ns: Option<u64>,
     #[serde(default)]
     sample_loss_suspected: Option<bool>,
 }
@@ -1254,6 +1264,490 @@ fn analyze_in_memory(
         psds,
         excess_psds,
         baseline_profile: profile,
+    })
+}
+
+pub(crate) struct BrainAcousticFrame {
+    pub seq: u64,
+    pub captured_ms: u64,
+    pub available_ms: u64,
+    pub valid: bool,
+    pub features: mouse_brain::sensors::AcousticFeatures,
+}
+
+pub(crate) struct BrainWavRef {
+    pub file: String,
+    pub frames: u64,
+    pub captured_ms: u64,
+    pub available_ms: u64,
+}
+
+pub(crate) struct BrainAcousticBundle {
+    pub sensor_id: String,
+    pub physical_frame: String,
+    pub calibration: String,
+    pub wav_calibration: String,
+    pub uncertainty_ms: Option<u32>,
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+    pub moused_epoch_mono_ns: u64,
+    pub telemetry_path: PathBuf,
+    pub frames: Vec<BrainAcousticFrame>,
+    pub wav_ref: Option<BrainWavRef>,
+}
+
+fn validate_bundle_rel_path(field: &str, file: &str) -> Result<(), String> {
+    if file.contains([':', '\\', '\0'])
+        || file.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(format!(
+            "manifest {field} '{file}' must be a clean bundle-relative path"
+        ));
+    }
+    Ok(())
+}
+
+/// Extract causally timestamped `mouse.acoustic.features.v1` frames and clock metadata
+/// from a `mouse.acoustic.recording.v1` trial directory for ingestion into `mouse-brain`.
+pub(crate) fn extract_bundle_for_brain(dir: &Path) -> Result<BrainAcousticBundle, String> {
+    if !dir.is_dir() {
+        return Err(format!(
+            "acoustic bundle path {} is not a directory",
+            dir.display()
+        ));
+    }
+    let mpath = dir.join("manifest.json");
+    if !mpath.is_file() {
+        return Err(format!(
+            "missing manifest.json in acoustic bundle {}",
+            dir.display()
+        ));
+    }
+    let raw = fs::read_to_string(&mpath)
+        .map_err(|e| format!("failed reading {}: {e}", mpath.display()))?;
+    let manifest: RecordingManifest =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", mpath.display()))?;
+    if manifest.schema != RECORDING_SCHEMA {
+        return Err(format!(
+            "unsupported manifest schema '{}' in {} (expected '{RECORDING_SCHEMA}')",
+            manifest.schema,
+            mpath.display()
+        ));
+    }
+    if manifest.clock.domain != "pi_clock_monotonic" {
+        return Err(format!(
+            "unsupported manifest clock domain '{}' in {} (expected 'pi_clock_monotonic')",
+            manifest.clock.domain,
+            mpath.display()
+        ));
+    }
+    validate_bundle_rel_path("audio_file", &manifest.audio_file)?;
+    validate_bundle_rel_path("telemetry_file", &manifest.telemetry_file)?;
+
+    let wpath = dir.join(&manifest.audio_file);
+    let tpath = dir.join(&manifest.telemetry_file);
+    if !wpath.is_file() {
+        return Err(format!("missing audio file {}", wpath.display()));
+    }
+    if !tpath.is_file() {
+        return Err(format!("missing telemetry file {}", tpath.display()));
+    }
+
+    let moused_epoch_mono_ns = manifest.clock.moused_epoch_mono_ns.ok_or_else(|| {
+        "manifest.clock.moused_epoch_mono_ns is required for brain replay".to_owned()
+    })?;
+    let resolved_audio_start_mono_ns = manifest
+        .clock
+        .audio_start_mono_ns
+        .or_else(|| {
+            let start_ms = manifest.clock.audio_start_moused_ms?;
+            if !start_ms.is_finite() || start_ms.abs() > 1e12 {
+                return None;
+            }
+            let offset_ns = (start_ms * 1_000_000.0).round() as i128;
+            let total = i128::from(moused_epoch_mono_ns).checked_add(offset_ns)?;
+            u64::try_from(total).ok()
+        })
+        .ok_or_else(|| {
+            "manifest.clock.audio_start_mono_ns is required for brain replay".to_owned()
+        })?;
+
+    let wav = read_wav_pcm16(&wpath)?;
+    if manifest.audio.sample_rate_hz != 0 && manifest.audio.sample_rate_hz != wav.sample_rate_hz {
+        return Err(format!(
+            "manifest sample_rate_hz ({}) does not match WAV ({})",
+            manifest.audio.sample_rate_hz, wav.sample_rate_hz
+        ));
+    }
+    if manifest.audio.channels != 0 && manifest.audio.channels != wav.channels {
+        return Err(format!(
+            "manifest channels ({}) does not match WAV ({})",
+            manifest.audio.channels, wav.channels
+        ));
+    }
+    if let Some(declared_frames) = manifest.audio.frames
+        && declared_frames != wav.left.len() as u64
+    {
+        return Err(format!(
+            "manifest audio.frames ({declared_frames}) does not match WAV ({})",
+            wav.left.len()
+        ));
+    }
+
+    let n = DEFAULT_WINDOW_SAMPLES;
+    let hop = DEFAULT_WINDOW_SAMPLES; // Non-overlapping 21.3 ms frames (~46.9 Hz at 48 kHz)
+    if wav.left.len() < n {
+        return Err(format!(
+            "audio too short ({} samples) for window size {n}",
+            wav.left.len()
+        ));
+    }
+
+    // Causal channel calibration: decide auto channel solely from the initial
+    // window [0..n) already available at frame 0, then freeze it for the run so
+    // future audio samples can never alter earlier observations.
+    let (_, _, lr_corr_init, lr_bal_init) =
+        stereo_stats(&wav.left[..n], wav.right.as_deref().map(|r| &r[..n]));
+    let (_, analysis_channel_name, mono_samples, _) = select_analysis_channel(
+        &wav.left,
+        wav.right.as_deref(),
+        ChannelMode::Auto,
+        None,
+        lr_bal_init,
+        lr_corr_init,
+    )?;
+
+    let sr = wav.sample_rate_hz as f64;
+    let df = sr / n as f64;
+    let bins = n / 2 + 1;
+    let hann: Vec<f64> = (0..n)
+        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f64 / (n - 1) as f64).cos()))
+        .collect();
+    let win_energy: f64 = hann.iter().map(|w| w * w).sum();
+
+    for e in &manifest.audio.xrun_events {
+        if e.frame_index > wav.left.len() {
+            return Err(format!(
+                "manifest audio.xrun_events frame_index ({}) exceeds WAV length ({})",
+                e.frame_index,
+                wav.left.len()
+            ));
+        }
+    }
+    for g in &manifest.audio.gap_events {
+        if g.frame_index > wav.left.len() {
+            return Err(format!(
+                "manifest audio.gap_events frame_index ({}) exceeds WAV length ({})",
+                g.frame_index,
+                wav.left.len()
+            ));
+        }
+    }
+    if manifest.audio.xrun_events.len() as u64 > manifest.audio.xruns {
+        return Err(format!(
+            "manifest audio.xruns ({}) is smaller than audio.xrun_events count ({})",
+            manifest.audio.xruns,
+            manifest.audio.xrun_events.len()
+        ));
+    }
+
+    let mut loss_positions: Vec<usize> = manifest
+        .audio
+        .xrun_events
+        .iter()
+        .map(|e| e.frame_index)
+        .collect();
+    let mut delivery_bounds: Vec<(usize, u64)> = manifest
+        .audio
+        .xrun_events
+        .iter()
+        .filter_map(|e| e.arrival_mono_ns.map(|ns| (e.frame_index, ns)))
+        .collect();
+    for g in &manifest.audio.gap_events {
+        if let Some(ns) = g.arrival_mono_ns {
+            delivery_bounds.push((g.frame_index, ns));
+        }
+        if g.sample_loss_suspected != Some(false) {
+            loss_positions.push(g.frame_index);
+        }
+    }
+    // Any missing xrun position (xruns > xrun_events.len()) conservatively invalidates
+    // timeline alignment from sample 0 so unpositioned loss never yields valid audio.
+    let unpositioned_xrun = manifest.audio.xruns > manifest.audio.xrun_events.len() as u64;
+    let timeline_invalid_from: Option<usize> = if unpositioned_xrun {
+        Some(0)
+    } else {
+        loss_positions.iter().copied().min()
+    };
+
+    let clip_thresh = f32::from(CLIP_THRESHOLD) / 32_768.0;
+    let mut prev_log_mag: Option<Vec<f64>> = None;
+    let mut prev_window_start: Option<usize> = None;
+    let mut prev_avail_ns = 0u64;
+    let mut frames = Vec::new();
+    let mut seq = 0u64;
+    let mut start = 0usize;
+
+    while let Some(end) = start.checked_add(n) {
+        if end > mono_samples.len() {
+            break;
+        }
+        seq += 1;
+        let captured_ns = (end as f64 * 1_000_000_000.0 / sr).floor() as u64;
+        let in_gap =
+            unpositioned_xrun || loss_positions.iter().any(|&pos| pos >= start && pos < end);
+        let crossed_gap_since_prev = prev_window_start
+            .is_some_and(|pstart| loss_positions.iter().any(|&pos| pos >= pstart && pos < end));
+        let timeline_lost = timeline_invalid_from.is_some_and(|cut| end > cut);
+
+        if timeline_lost && !in_gap {
+            // Stop publishing after sample loss because sample-to-wall alignment is unknown.
+            break;
+        }
+
+        let Some(nominal_end_ns) = resolved_audio_start_mono_ns.checked_add(captured_ns) else {
+            return Err("audio timestamp overflow".to_owned());
+        };
+        let Some(rel_cap_ns) = nominal_end_ns.checked_sub(moused_epoch_mono_ns) else {
+            prev_window_start = Some(start);
+            start = match start.checked_add(hop) {
+                Some(next) => next,
+                None => break,
+            };
+            continue;
+        };
+        // Raise frame availability to any recorded chunk/xrun arrival covering samples in [0..end).
+        let mut effective_avail_ns = nominal_end_ns.max(prev_avail_ns);
+        for &(pos, arr_ns) in &delivery_bounds {
+            if pos < end {
+                effective_avail_ns = effective_avail_ns.max(arr_ns);
+            }
+        }
+        prev_avail_ns = effective_avail_ns;
+        let rel_avail_ns = effective_avail_ns
+            .checked_sub(moused_epoch_mono_ns)
+            .ok_or_else(|| "audio arrival precedes moused_epoch_mono_ns".to_owned())?;
+        let captured_ms = rel_cap_ns / 1_000_000;
+        let available_ms = rel_avail_ns.div_ceil(1_000_000).max(captured_ms);
+
+        let clipped = wav.left[start..end].iter().any(|&x| x.abs() >= clip_thresh)
+            || wav
+                .right
+                .as_deref()
+                .is_some_and(|r| r[start..end].iter().any(|&x| x.abs() >= clip_thresh));
+
+        let (rms_mono_dbfs, _, _, _) = stereo_stats(&mono_samples[start..end], None);
+        let mean_seg: f64 = mono_samples[start..end]
+            .iter()
+            .map(|&v| f64::from(v))
+            .sum::<f64>()
+            / n as f64;
+        let mut buf: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                (
+                    (f64::from(mono_samples[start + i]) - mean_seg) * hann[i],
+                    0.0,
+                )
+            })
+            .collect();
+        fft_in_place(&mut buf);
+
+        let mut psd = vec![0.0f64; bins];
+        for k in 0..bins {
+            let (re, im) = buf[k];
+            let mag2 = re * re + im * im;
+            let scale = if k == 0 || k == n / 2 { 1.0 } else { 2.0 };
+            psd[k] = scale * mag2 / (n as f64 * win_energy);
+        }
+
+        let sub_db = band_power_db(&psd, df, 20.0, 100.0);
+        let low_db = band_power_db(&psd, df, 100.0, 400.0);
+        let mid_db = band_power_db(&psd, df, 400.0, 1500.0);
+        let hi_db = band_power_db(&psd, df, 1500.0, 6000.0);
+        let ultra_db = band_power_db(&psd, df, 6000.0, 20000.0);
+        let (peak_hz, _, _) = tonal_peak(&psd, df, 100.0, 20000.0);
+        let (low_mid_peak_hz, _, low_mid_tonality_db) = tonal_peak(&psd, df, 100.0, 6000.0);
+
+        let mut cur_log = Vec::with_capacity(bins);
+        for &p in &psd {
+            cur_log.push(10.0 * (p + POWER_FLOOR).log10());
+        }
+        let spectral_flux = if in_gap {
+            prev_log_mag = None;
+            0.0
+        } else {
+            if crossed_gap_since_prev {
+                prev_log_mag = None;
+            }
+            let flux = if let Some(ref prev) = prev_log_mag {
+                let mut sum = 0.0;
+                let mut count = 0usize;
+                for k in 1..bins {
+                    let f = k as f64 * df;
+                    if (100.0..6000.0).contains(&f) {
+                        let diff = cur_log[k] - prev[k];
+                        if diff > 0.0 {
+                            sum += diff;
+                        }
+                        count += 1;
+                    }
+                }
+                if count > 0 { sum / count as f64 } else { 0.0 }
+            } else {
+                0.0
+            };
+            prev_log_mag = if clipped { None } else { Some(cur_log) };
+            flux
+        };
+        prev_window_start = Some(start);
+
+        frames.push(BrainAcousticFrame {
+            seq,
+            captured_ms,
+            available_ms,
+            valid: !in_gap && !clipped,
+            features: mouse_brain::sensors::AcousticFeatures {
+                sample_rate_hz: wav.sample_rate_hz,
+                window_samples: n as u32,
+                hop_samples: hop as u32,
+                analysis_channel: analysis_channel_name.clone(),
+                rms_dbfs: round2(rms_mono_dbfs),
+                sub_db: round2(sub_db),
+                low_db: round2(low_db),
+                mid_db: round2(mid_db),
+                hi_db: round2(hi_db),
+                ultra_db: round2(ultra_db),
+                peak_hz: round1(peak_hz),
+                low_mid_peak_hz: round1(low_mid_peak_hz),
+                low_mid_tonality_db: round2(low_mid_tonality_db),
+                spectral_flux: round3(spectral_flux),
+                clipped,
+            },
+        });
+
+        if in_gap {
+            // Emit the invalid discontinuity reading and stop before post-loss samples.
+            break;
+        }
+
+        start = match start.checked_add(hop) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+
+    if frames.is_empty() {
+        return Err("no acoustic frames fall on or after moused_epoch_mono_ns".to_owned());
+    }
+
+    // Build MediaRef::Wav only over the causally aligned sample prefix, timestamped at
+    // that interval's actual end/arrival time (never before the referenced samples and
+    // any cutoff-establishing discontinuity event have arrived).
+    let aligned_wav_frames: usize = match timeline_invalid_from {
+        None => wav.left.len(),
+        Some(cut) => cut.min(wav.left.len()),
+    };
+    let prefix_events_timed = manifest
+        .audio
+        .xrun_events
+        .iter()
+        .filter(|e| e.frame_index <= aligned_wav_frames)
+        .all(|e| e.arrival_mono_ns.is_some())
+        && manifest
+            .audio
+            .gap_events
+            .iter()
+            .filter(|g| g.frame_index <= aligned_wav_frames)
+            .all(|g| g.arrival_mono_ns.is_some());
+    let wav_avail_bounded = if timeline_invalid_from.is_some() {
+        // Truncated prefixes require arrival timestamps on the cutoff event at pos == cut
+        // and every prior delivery/discontinuity event so post-cut info cannot leak.
+        prefix_events_timed
+    } else {
+        prefix_events_timed || manifest.clock.audio_end_mono_ns.is_some()
+    };
+    let wav_ref = if aligned_wav_frames > 0 && wav_avail_bounded {
+        let wav_dur_ns = (aligned_wav_frames as f64 * 1_000_000_000.0 / sr).floor() as u64;
+        let nominal_wav_end_ns = resolved_audio_start_mono_ns
+            .checked_add(wav_dur_ns)
+            .ok_or_else(|| "WAV end timestamp overflow".to_owned())?;
+        if let Some(rel_cap_ns) = nominal_wav_end_ns.checked_sub(moused_epoch_mono_ns) {
+            let mut wav_avail_ns = nominal_wav_end_ns;
+            if aligned_wav_frames == wav.left.len()
+                && let Some(end_ns) = manifest.clock.audio_end_mono_ns
+            {
+                wav_avail_ns = wav_avail_ns.max(end_ns);
+            }
+            if timeline_invalid_from.is_none() {
+                wav_avail_ns = wav_avail_ns.max(prev_avail_ns);
+            }
+            // Include pos == aligned_wav_frames so truncated prefixes wait for the
+            // discontinuity event that establishes the cutoff.
+            for &(pos, arr_ns) in &delivery_bounds {
+                if pos <= aligned_wav_frames {
+                    wav_avail_ns = wav_avail_ns.max(arr_ns);
+                }
+            }
+            let rel_avail_ns = wav_avail_ns
+                .checked_sub(moused_epoch_mono_ns)
+                .ok_or_else(|| "WAV availability precedes moused_epoch_mono_ns".to_owned())?;
+            let captured_ms = rel_cap_ns / 1_000_000;
+            let available_ms = rel_avail_ns.div_ceil(1_000_000).max(captured_ms);
+            Some(BrainWavRef {
+                file: manifest.audio_file,
+                frames: aligned_wav_frames as u64,
+                captured_ms,
+                available_ms,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let card_hint = manifest
+        .audio
+        .card
+        .as_deref()
+        .unwrap_or(&manifest.audio.device)
+        .to_ascii_lowercase();
+    let (sensor_id, physical_frame) = if card_hint.contains("camera") {
+        (
+            mouse_brain::sensors::CAMERA_MIC.to_owned(),
+            "gimbal_camera_mic".to_owned(),
+        )
+    } else if card_hint.contains("device") {
+        (
+            mouse_brain::sensors::CHASSIS_MIC.to_owned(),
+            "chassis_audio_hat".to_owned(),
+        )
+    } else {
+        ("audio_mic".to_owned(), "usb_audio_mic".to_owned())
+    };
+    let calibration = format!(
+        "{}hz_{}_n{}_h{}",
+        wav.sample_rate_hz, analysis_channel_name, n, hop
+    );
+    let wav_calibration = format!("{}hz_{}ch_pcm16", wav.sample_rate_hz, wav.channels);
+    let uncertainty_ms = manifest
+        .clock
+        .clock_uncertainty_ms
+        .filter(|u| u.is_finite() && *u >= 0.0)
+        .map(|u| u.ceil().min(u32::MAX as f64) as u32);
+
+    Ok(BrainAcousticBundle {
+        sensor_id,
+        physical_frame,
+        calibration,
+        wav_calibration,
+        uncertainty_ms,
+        sample_rate_hz: wav.sample_rate_hz,
+        channels: wav.channels,
+        moused_epoch_mono_ns,
+        telemetry_path: tpath,
+        frames,
+        wav_ref,
     })
 }
 
@@ -2434,6 +2928,7 @@ fn run_sim_suite(cfg: &AnalysisConfig, json_out: bool) -> Result<(), String> {
             domain: "synthetic_clock".to_owned(),
             moused_epoch_mono_ns: Some(1_000_000_000),
             audio_start_mono_ns: Some(1_000_000_000),
+            audio_end_mono_ns: None,
             audio_start_moused_ms: Some(0.0),
             clock_uncertainty_ms: Some(2.0),
         },
@@ -2816,6 +3311,7 @@ mod tests {
                 domain: "pi_clock_monotonic".to_owned(),
                 moused_epoch_mono_ns: Some(2_000_000_000),
                 audio_start_mono_ns: Some(1_900_000_000), // -100 ms before epoch
+                audio_end_mono_ns: None,
                 audio_start_moused_ms: Some(-100.0),
                 clock_uncertainty_ms: Some(2.0),
             },
@@ -2861,15 +3357,21 @@ mod tests {
                 domain: "pi_clock_monotonic".to_owned(),
                 moused_epoch_mono_ns: Some(1_000_000_000),
                 audio_start_mono_ns: Some(1_000_000_000),
+                audio_end_mono_ns: None,
                 audio_start_moused_ms: Some(0.0),
                 clock_uncertainty_ms: Some(2.0),
             },
             audio: ManifestAudio {
                 device: "test".to_owned(),
+                card: None,
                 sample_rate_hz: 48_000,
                 channels: 2,
+                frames: None,
                 xruns: 1,
-                xrun_events: vec![AudioXrunEvent { frame_index: 2048 }],
+                xrun_events: vec![AudioXrunEvent {
+                    frame_index: 2048,
+                    arrival_mono_ns: None,
+                }],
                 gap_events: Vec::new(),
             },
             ..RecordingManifest::default()
@@ -3044,10 +3546,15 @@ mod tests {
             telemetry_file: default_telemetry_file(),
             audio: ManifestAudio {
                 device: "test".to_owned(),
+                card: None,
                 sample_rate_hz: 48_000,
                 channels: 2,
+                frames: None,
                 xruns: 1,
-                xrun_events: vec![AudioXrunEvent { frame_index: 128 }],
+                xrun_events: vec![AudioXrunEvent {
+                    frame_index: 128,
+                    arrival_mono_ns: None,
+                }],
                 gap_events: Vec::new(),
             },
             ..RecordingManifest::default()

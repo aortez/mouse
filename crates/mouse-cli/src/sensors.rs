@@ -1,5 +1,6 @@
 //! Offline adapters for the shared sensor timeline. All sources feed the
 //! same observer. The command has no connection to the rover.
+mod acoustic;
 mod capture;
 pub(crate) mod desktop;
 mod simulation;
@@ -12,10 +13,10 @@ use std::{
 };
 
 use mouse_brain::{
-    Run, Snapshot, Stamp, Timing,
-    processing::{DepthWithImu, ImuWindow, ProjectDepth},
+    Payload, Run, Snapshot, Stamp, Timing,
+    processing::{AcousticWindow, AcousticWithImu, DepthWithImu, ImuWindow, ProjectDepth},
     recording::{Recorder, Registry},
-    sensors::{DepthFrame, IMU, Imu, MediaRef},
+    sensors::{AcousticFeatures, DepthFrame, IMU, Imu, MediaRef},
 };
 use serde_json::{Value, json};
 
@@ -23,6 +24,7 @@ enum Input<'a> {
     Simulation,
     Desktop(&'a Path),
     Parked(&'a Path),
+    Acoustic(&'a Path),
     Recording(&'a Path),
 }
 
@@ -37,6 +39,7 @@ impl Input<'_> {
             Self::Simulation => simulation::demo(visit),
             Self::Desktop(path) => desktop::read(open(path)?, true, visit),
             Self::Parked(path) => capture::parked(path, visit),
+            Self::Acoustic(path) => acoustic::acoustic(path, visit),
             Self::Recording(path) => Registry::default().replay(open(path)?, visit),
         }
     }
@@ -46,11 +49,43 @@ impl Input<'_> {
 struct InertialInput {
     count: u64,
     hardware_seq: Option<bool>,
+    last_seq: Option<u64>,
 }
 
 impl InertialInput {
     fn has_readings(&self) -> bool {
         self.count > 0
+    }
+
+    fn prepare(
+        &mut self,
+        ms: u64,
+        available_ms: u64,
+        timing: Timing,
+        gyro_z_raw: i64,
+        raw: Option<&str>,
+    ) -> Result<(Stamp, Imu), String> {
+        let (imu, hw_seq) = Imu::from_packet(gyro_z_raw, raw).map_err(|e| e.to_string())?;
+        if self.hardware_seq.is_some_and(|hw| hw != hw_seq.is_some()) {
+            return Err("IMU sequence source changed within the recording".into());
+        }
+        let next_count = self.count + 1;
+        let seq = hw_seq.unwrap_or(next_count);
+        if let Some(prev) = self.last_seq
+            && seq <= prev
+        {
+            return Err(format!(
+                "IMU: sequence did not advance ({seq} after {prev})"
+            ));
+        }
+        let mut stamp = Stamp::new(IMU, seq, ms, "esp32_imu", "raw_counts");
+        stamp.available_ms = available_ms;
+        stamp.timing = timing;
+        imu.validate().map_err(|e| format!("IMU: {e}"))?;
+        self.hardware_seq = Some(hw_seq.is_some());
+        self.count = next_count;
+        self.last_seq = Some(seq);
+        Ok((stamp, imu))
     }
 
     fn add(
@@ -62,21 +97,7 @@ impl InertialInput {
         gyro_z_raw: i64,
         raw: Option<&str>,
     ) -> Result<(), String> {
-        let (imu, seq) = Imu::from_packet(gyro_z_raw, raw).map_err(|e| e.to_string())?;
-        if self.hardware_seq.is_some_and(|hw| hw != seq.is_some()) {
-            return Err("IMU sequence source changed within the recording".into());
-        }
-        self.hardware_seq = Some(seq.is_some());
-        self.count += 1;
-        let mut stamp = Stamp::new(
-            IMU,
-            seq.unwrap_or(self.count),
-            ms,
-            "esp32_imu",
-            "raw_counts",
-        );
-        stamp.available_ms = available_ms;
-        stamp.timing = timing;
+        let (stamp, imu) = self.prepare(ms, available_ms, timing, gyro_z_raw, raw)?;
         run.publish(stamp, imu).map_err(|e| format!("IMU: {e}"))?;
         Ok(())
     }
@@ -131,6 +152,26 @@ fn view(point: &Snapshot) -> Result<Value, String> {
             }
             Err(e) => row["unavailable"] = json!(e.to_string()),
         }
+    } else if obs.value::<AcousticFeatures>().is_ok() {
+        let acoustic = AcousticWindow {
+            sensor: &obs.stamp.sensor,
+            length_ms: 250,
+            max_age_ms: 150,
+        };
+        match point.process(&acoustic) {
+            Ok(summary) => {
+                row["acoustic"] = json!(summary);
+                let joined = AcousticWithImu {
+                    acoustic,
+                    imu: IMU_WINDOW,
+                };
+                match point.process(&joined) {
+                    Ok((_, imu)) => row["imu"] = json!(imu),
+                    Err(e) => row["imu_unavailable"] = json!(e.to_string()),
+                }
+            }
+            Err(e) => row["unavailable"] = json!(e.to_string()),
+        }
     } else if obs.value::<Imu>().is_ok() {
         let window = ImuWindow {
             sensor: &obs.stamp.sensor,
@@ -156,13 +197,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         match arg.as_str() {
             "--record" if !ndjson && !record => record = true,
             "--ndjson" if !ndjson && !record => ndjson = true,
-            opt @ ("--session" | "--capture" | "--replay") if input.is_none() => {
+            opt @ ("--session" | "--capture" | "--acoustic" | "--replay") if input.is_none() => {
                 let path = Path::new(
                     args.next()
                         .ok_or_else(|| format!("missing path for {opt}"))?,
                 );
                 input = Some(match opt {
                     "--capture" => Input::Parked(path),
+                    "--acoustic" => Input::Acoustic(path),
                     "--session" => Input::Desktop(path),
                     _ => Input::Recording(path),
                 });
@@ -184,7 +226,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let mut out = io::stdout().lock();
     let mut counts = BTreeMap::<String, usize>::new();
-    let (mut gaps, mut paired, mut depths) = (0u128, 0, 0);
+    let (mut gaps, mut paired, mut depths, mut acoustic_paired, mut acoustics) =
+        (0u128, 0, 0, 0, 0);
     let mut last_index = 0;
     let run = input.read(|run| {
         let point = run.snapshot();
@@ -200,6 +243,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
             if obs.value::<DepthFrame>().is_ok() {
                 depths += 1;
                 paired += usize::from(!row["imu"].is_null());
+            } else if obs.value::<AcousticFeatures>().is_ok() {
+                acoustics += 1;
+                acoustic_paired += usize::from(!row["imu"].is_null());
             }
         }
         if ndjson {
@@ -228,6 +274,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
             writeln!(
                 out,
                 "{paired}/{depths} depth frames paired with a preceding IMU window"
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if acoustics > 0 {
+            writeln!(
+                out,
+                "{acoustic_paired}/{acoustics} acoustic frames paired with a preceding IMU window"
             )
             .map_err(|e| e.to_string())?;
         }

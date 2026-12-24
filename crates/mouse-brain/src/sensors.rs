@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 pub const IMU: &str = "imu";
 pub const FRONT_DEPTH: &str = "front_depth";
+pub const CAMERA_MIC: &str = "camera_mic";
+pub const CHASSIS_MIC: &str = "chassis_mic";
 
 /// Gyro and accelerometer in native counts. Preserve a device clock without
 /// interpreting its epoch as the host clock. Older sessions may lack acceleration.
@@ -183,5 +185,85 @@ impl Imu {
             },
             packet.seq,
         ))
+    }
+}
+
+/// One causal Hann-windowed STFT feature frame (`mouse.acoustic.features.v1`).
+/// Band powers are one-sided Hann-energy-normalized power per bin integrated
+/// across each band in dB (minimum floor `-120.0 dB`). Window geometry travels
+/// with each frame so changing FFT settings cannot rewrite earlier readings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcousticFeatures {
+    pub sample_rate_hz: u32,
+    pub window_samples: u32,
+    pub hop_samples: u32,
+    pub analysis_channel: String,
+    pub rms_dbfs: f64,
+    pub sub_db: f64,
+    pub low_db: f64,
+    pub mid_db: f64,
+    pub hi_db: f64,
+    pub ultra_db: f64,
+    pub peak_hz: f64,
+    pub low_mid_peak_hz: f64,
+    pub low_mid_tonality_db: f64,
+    pub spectral_flux: f64,
+    pub clipped: bool,
+}
+
+impl Payload for AcousticFeatures {
+    const SCHEMA: &'static str = "mouse.acoustic.features.v1";
+
+    fn validate(&self) -> Result<(), Error> {
+        if self.sample_rate_hz == 0 {
+            return Err(Error::Invalid("acoustic sample_rate_hz must be positive"));
+        }
+        if self.window_samples < 64 || !self.window_samples.is_power_of_two() {
+            return Err(Error::Invalid(
+                "acoustic window_samples must be a power of two >= 64",
+            ));
+        }
+        if self.hop_samples == 0 {
+            return Err(Error::Invalid("acoustic hop_samples must be positive"));
+        }
+        if self.analysis_channel.trim().is_empty()
+            || self.analysis_channel.len() > 64
+            || self.analysis_channel.contains(char::is_control)
+        {
+            return Err(Error::Invalid("invalid acoustic analysis_channel"));
+        }
+        let levels = [
+            self.rms_dbfs,
+            self.sub_db,
+            self.low_db,
+            self.mid_db,
+            self.hi_db,
+            self.ultra_db,
+        ];
+        let all_finite = levels
+            .into_iter()
+            .all(|v| v.is_finite() && (-120.0..=100.0).contains(&v))
+            && [
+                self.peak_hz,
+                self.low_mid_peak_hz,
+                self.low_mid_tonality_db,
+                self.spectral_flux,
+            ]
+            .into_iter()
+            .all(f64::is_finite);
+        if !all_finite {
+            return Err(Error::Invalid("nonfinite or out-of-range acoustic feature"));
+        }
+        let nyquist = f64::from(self.sample_rate_hz) * 0.5;
+        if self.peak_hz < 0.0
+            || self.peak_hz > nyquist
+            || self.low_mid_peak_hz < 0.0
+            || self.low_mid_peak_hz > nyquist
+            || !(0.0..=200.0).contains(&self.low_mid_tonality_db)
+            || !(0.0..=1_000.0).contains(&self.spectral_flux)
+        {
+            return Err(Error::Invalid("acoustic feature out of valid range"));
+        }
+        Ok(())
     }
 }

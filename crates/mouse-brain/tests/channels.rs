@@ -1,7 +1,8 @@
 use mouse_brain::{
     Config, Error, LIDAR, Mount, PolarV1, Pose, Run, Sample, Scan, Source, Stamp,
-    processing::{DepthWithImu, ImuWindow, ProjectDepth},
-    sensors::{DepthFrame, FRONT_DEPTH, IMU, Imu},
+    processing::{AcousticWindow, AcousticWithImu, DepthWithImu, ImuWindow, ProjectDepth},
+    recording::{Recorder, Registry},
+    sensors::{AcousticFeatures, CAMERA_MIC, DepthFrame, FRONT_DEPTH, IMU, Imu},
 };
 use mouse_sim::tof;
 
@@ -231,4 +232,194 @@ fn stale_invalid_and_mixed_calibration_do_not_become_fresh_observations() {
         run.snapshot().fresh::<Imu>(IMU, 100).unwrap_err(),
         Error::InvalidReading
     );
+}
+
+fn acoustic_sample(low_db: f64, tonality_db: f64, flux: f64, clipped: bool) -> AcousticFeatures {
+    AcousticFeatures {
+        sample_rate_hz: 48_000,
+        window_samples: 1024,
+        hop_samples: 1024,
+        analysis_channel: "mix(auto)".into(),
+        rms_dbfs: -25.0,
+        sub_db: -52.0,
+        low_db,
+        mid_db: -38.0,
+        hi_db: -34.0,
+        ultra_db: -30.0,
+        peak_hz: 1078.0,
+        low_mid_peak_hz: 1078.0,
+        low_mid_tonality_db: tonality_db,
+        spectral_flux: flux,
+        clipped,
+    }
+}
+
+#[test]
+fn acoustic_window_pairs_causally_with_imu_round_trips_and_rejects_invalid_frames() {
+    const AC_WIN: AcousticWindow<'static> = AcousticWindow {
+        sensor: CAMERA_MIC,
+        length_ms: 200,
+        max_age_ms: 100,
+    };
+    const AC_JOIN: AcousticWithImu<'static> = AcousticWithImu {
+        acoustic: AC_WIN,
+        imu: WINDOW,
+    };
+
+    // Payload validation rejects nonfinite, out-of-range dB, bad window size, and >Nyquist peaks.
+    let mut bad = acoustic_sample(-45.0, 20.0, 3.0, false);
+    bad.window_samples = 1000;
+    assert!(matches!(
+        open(8).publish(stamp(CAMERA_MIC, 1, 10), bad),
+        Err(Error::Invalid(_))
+    ));
+    let mut bad_nyq = acoustic_sample(-45.0, 20.0, 3.0, false);
+    bad_nyq.peak_hz = 25_000.0;
+    assert!(matches!(
+        open(8).publish(stamp(CAMERA_MIC, 1, 10), bad_nyq),
+        Err(Error::Invalid(_))
+    ));
+    let mut bad_db = acoustic_sample(-160.0, 20.0, 3.0, false);
+    bad_db.low_db = -160.0;
+    assert!(matches!(
+        open(8).publish(stamp(CAMERA_MIC, 1, 10), bad_db),
+        Err(Error::Invalid(_))
+    ));
+    let mut bad_flux = acoustic_sample(-45.0, 20.0, 1e308, false);
+    bad_flux.spectral_flux = 1e308;
+    assert!(matches!(
+        open(8).publish(stamp(CAMERA_MIC, 1, 10), bad_flux),
+        Err(Error::Invalid(_))
+    ));
+
+    // Causal pairing: delayed acoustic frame captured at 150 ms arriving at 200 ms must join
+    // IMU packet at 120 ms (NOT later motion at 175 ms!), while leaving front_depth untouched.
+    let mut run = open(32);
+    let mut bytes = Vec::new();
+    let mut rec = Recorder::new(&mut bytes, &run).unwrap();
+
+    run.publish(stamp(FRONT_DEPTH, 1, 100), frame()).unwrap();
+    rec.flush_run(&run).unwrap();
+    run.publish(stamp(IMU, 8, 120), imu(-10)).unwrap();
+    rec.flush_run(&run).unwrap();
+    run.publish(
+        stamp(CAMERA_MIC, 1, 120),
+        acoustic_sample(-50.0, 14.0, 2.0, false),
+    )
+    .unwrap();
+    rec.flush_run(&run).unwrap();
+    run.publish(stamp(IMU, 9, 175), imu(-50)).unwrap();
+    rec.flush_run(&run).unwrap();
+
+    let mut delayed = stamp(CAMERA_MIC, 2, 150);
+    delayed.available_ms = 200;
+    run.publish(delayed, acoustic_sample(-30.0, 24.0, 6.5, false))
+        .unwrap();
+    rec.flush_run(&run).unwrap();
+
+    let direct_point = run.snapshot();
+    let (direct_ac, direct_imu) = direct_point.process(&AC_JOIN).unwrap();
+    assert_eq!(direct_ac.samples, 2);
+    assert_eq!(direct_ac.last_ms, 150);
+    // Verify exact linear-power average of -50.0 dB and -30.0 dB: 10*log10((1e-5 + 1e-3)/2).
+    let expected_low_db = 10.0 * ((1e-5_f64 + 1e-3_f64) / 2.0).log10();
+    assert!(
+        (direct_ac.low_db - expected_low_db).abs() < 1e-9,
+        "low_db={} expected={expected_low_db}",
+        direct_ac.low_db
+    );
+    assert_eq!(direct_ac.max_low_db, -30.0);
+    assert_eq!(direct_ac.max_tonality_db, 24.0);
+    assert_eq!(direct_ac.dominant_low_mid_peak_hz, 1078.0);
+    assert_eq!(direct_ac.max_spectral_flux, 6.5);
+    assert_eq!(direct_imu.first_seq, 8);
+    assert_eq!(direct_imu.last_seq, 8);
+    assert_eq!(direct_imu.gyro_z_cw_dps, 10. / 16.384);
+    assert!(direct_point.fresh::<DepthFrame>(FRONT_DEPTH, 200).is_ok());
+
+    // B4 strict receipt-time cutoff: (a) IMU captured at 120 ms but received at 180 ms MUST be
+    // excluded from an acoustic frame captured at 150 ms (available at 200 ms); (b) a same-ms
+    // IMU delivered at a later cursor MUST NOT leak when reprocessing the same acoustic frame.
+    let mut strict_run = open(16);
+    strict_run.publish(stamp(IMU, 1, 110), imu(-10)).unwrap();
+    let mut delayed_imu = stamp(IMU, 2, 120);
+    delayed_imu.available_ms = 180;
+    strict_run.publish(delayed_imu, imu(-80)).unwrap();
+    let mut ac_at_150 = stamp(CAMERA_MIC, 1, 150);
+    ac_at_150.available_ms = 200;
+    strict_run
+        .publish(ac_at_150, acoustic_sample(-40.0, 18.0, 3.0, false))
+        .unwrap();
+    let (_, strict_imu) = strict_run.snapshot().process(&AC_JOIN).unwrap();
+    assert_eq!(
+        strict_imu.last_seq, 1,
+        "IMU received at 180 ms must not join acoustic captured at 150 ms"
+    );
+
+    let mut tie_run = open(16);
+    tie_run.publish(stamp(IMU, 1, 100), imu(-10)).unwrap();
+    tie_run
+        .publish(
+            stamp(CAMERA_MIC, 1, 150),
+            acoustic_sample(-40.0, 18.0, 3.0, false),
+        )
+        .unwrap();
+    let at_ac = tie_run.snapshot().process(&AC_JOIN).unwrap();
+    assert_eq!(at_ac.1.last_seq, 1);
+    tie_run.publish(stamp(IMU, 2, 150), imu(-99)).unwrap();
+    let after_same_ms_imu = tie_run.snapshot().process(&AC_JOIN).unwrap();
+    assert_eq!(
+        after_same_ms_imu.1.last_seq, 1,
+        "same-ms IMU arriving after acoustic cursor must not leak on reprocessing"
+    );
+
+    // Replay through Registry::default() must produce identical AcousticSummary + InertialSummary.
+    let mut replayed = None;
+    Registry::default()
+        .replay(bytes.as_slice(), |r| {
+            let p = r.snapshot();
+            if p.last_event()
+                .and_then(|e| e.observation.as_ref())
+                .is_some_and(|o| o.stamp.sensor == CAMERA_MIC && o.stamp.seq == 2)
+            {
+                replayed = Some(p.process(&AC_JOIN).map_err(|e| e.to_string())?);
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(replayed, Some((direct_ac, direct_imu)));
+
+    // A clipped frame supersedes earlier valid readings and invalidates the acoustic window.
+    run.publish(
+        stamp(CAMERA_MIC, 3, 210),
+        acoustic_sample(-10.0, 30.0, 9.0, true),
+    )
+    .unwrap();
+    assert_eq!(run.snapshot().process(&AC_WIN), Err(Error::InvalidReading));
+
+    // Changing FFT geometry inside a window fails explicitly.
+    let mut run2 = open(16);
+    run2.publish(
+        stamp(CAMERA_MIC, 1, 100),
+        acoustic_sample(-50.0, 14.0, 2.0, false),
+    )
+    .unwrap();
+    let mut changed = acoustic_sample(-48.0, 15.0, 2.5, false);
+    changed.hop_samples = 512;
+    run2.publish(stamp(CAMERA_MIC, 2, 120), changed).unwrap();
+    assert!(matches!(
+        run2.snapshot().process(&AC_WIN),
+        Err(Error::Invalid(_))
+    ));
+
+    // Map reset clears the acoustic window cleanly without breaking subsequent sequence tracking.
+    run.reset_map(250).unwrap();
+    assert_eq!(run.snapshot().process(&AC_WIN), Err(Error::Unavailable));
+    run.publish(
+        stamp(CAMERA_MIC, 5, 260),
+        acoustic_sample(-49.0, 12.0, 1.5, false),
+    )
+    .unwrap();
+    assert_eq!(run.snapshot().last_event().unwrap().missing_before, 1);
+    assert_eq!(run.snapshot().process(&AC_WIN).unwrap().samples, 1);
 }

@@ -125,7 +125,56 @@ cargo run --locked -- gym acoustic --compare \
   recordings/acoustic/floor_drive
 ```
 
-### Feature schema (`mouse.acoustic.v1`)
+## Importing into `mouse-brain` (`mouse gym sensors --acoustic`)
+
+`mouse.acoustic.recording.v1` trial directories recorded in the Pi monotonic
+clock domain (`clock.domain == "pi_clock_monotonic"`) with a valid
+`moused_epoch_mono_ns`, an audio start timestamp, clean bundle-relative
+`audio_file`/`telemetry_file` paths, matching WAV metadata, and at least one
+complete `1024`-sample frame on or after the daemon epoch can be imported into
+the shared causal `mouse-brain` timeline, recorded as `mouse.observations.v1`,
+and replayed deterministically through `AcousticWindow` and `AcousticWithImu`.
+
+Unlike the standalone `mouse gym acoustic --ndjson` exporter (`mouse.acoustic.v1`,
+default `512`-sample hop with embedded telemetry and baseline deltas), the
+`mouse-brain` payload uses a separate schema (**`mouse.acoustic.features.v1`**)
+with non-overlapping `1024`-sample frames (`~21.3 ms` at `48 kHz`) and causal
+initial-window channel selection. IMU and unposed LiDAR (`integrate_map = false`)
+are imported as separate streams on the same timeline; `AcousticWithImu` joins
+acoustic and IMU observations strictly causally (enforcing both capture-time and
+receipt-time eligibility), while LiDAR remains an independent stream.
+
+Discontinuities and delivery delays are handled conservatively:
+
+- **Recovered delivery delays** (`gap_events` with `sample_loss_suspected: false`)
+  raise frame and WAV `available_ms` to at least the recorded `arrival_mono_ns`
+  while keeping nominal `captured_ms`.
+- **Positioned xruns or suspected sample loss** publish one invalid
+  discontinuity frame when a complete `1024`-sample analysis window contains
+  the discontinuity (with `available_ms` no earlier than nominal frame
+  completion and applicable delivery/discontinuity arrival bounds) and stop
+  further STFT frames; discontinuities falling only in an incomplete trailing
+  window or at exact EOF emit no invalid frame. `MediaRef::Wav` (stamped with
+  raw PCM calibration independent of STFT channel selection) is emitted only
+  for the causally aligned prefix `0..cut` at or after the cutoff event's
+  arrival time (and `audio_end_mono_ns` when `cut` reaches EOF), and omitted
+  if prefix/cutoff arrival timestamps are missing.
+- **Unpositioned xruns** (`xruns > xrun_events.len()`) emit an invalid initial
+  frame and omit `MediaRef::Wav`. Inconsistent counts (`xrun_events.len() > xruns`)
+  and out-of-range event indices (`> wav_frames`) are rejected before output.
+
+Keep private recordings and exported observation streams under `umask 077`,
+and place exported `events.ndjson` beside `audio.wav` inside the trial
+directory when preserving relative `MediaRef::Wav` paths:
+
+```sh
+umask 077
+cargo run --locked -- gym sensors --acoustic recordings/acoustic/drive
+cargo run --quiet --locked -- gym sensors --acoustic recordings/acoustic/drive --record > recordings/acoustic/drive/events.ndjson
+cargo run --quiet --locked -- gym sensors --replay recordings/acoustic/drive/events.ndjson --ndjson > recordings/acoustic/drive/views.ndjson
+```
+
+### Standalone feature schema (`mouse.acoustic.v1`)
 
 Each STFT frame (default `1024` samples ≈ `21.3 ms` at 48 kHz, `512`-sample hop
 ≈ `10.7 ms`, Hann window) computes Hann-window-energy-normalized one-sided

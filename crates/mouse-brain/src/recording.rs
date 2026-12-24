@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::{
     Config, Cursor, Error, Payload, Pose, Run, Scan, Source, Stamp,
     perception::Tracking,
-    sensors::{DepthFrame, Imu, MediaRef, Wheels},
+    sensors::{AcousticFeatures, DepthFrame, Imu, MediaRef, Wheels},
 };
 
 pub const FORMAT: &str = "mouse.observations.v1";
@@ -124,6 +124,7 @@ impl Default for Registry {
         registry.register::<Imu>().unwrap();
         registry.register::<DepthFrame>().unwrap();
         registry.register::<MediaRef>().unwrap();
+        registry.register::<AcousticFeatures>().unwrap();
         registry
     }
 }
