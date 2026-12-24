@@ -26,7 +26,7 @@ pub struct Frame {
     pub samples: [Sample; SAMPLE_COUNT],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Sample {
     /// Clockwise from the scanner's zero direction, in [0, 360).
     pub angle_deg: f64,

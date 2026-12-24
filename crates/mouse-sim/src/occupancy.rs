@@ -15,7 +15,7 @@ const FREE_THRESHOLD: f32 = -0.35;
 const OCCUPIED_THRESHOLD: f32 = 0.60;
 
 /// Chassis or sensor pose in world coordinates.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Pose {
     pub x_m: f64,
     pub y_m: f64,
@@ -24,7 +24,7 @@ pub struct Pose {
 }
 
 /// LiDAR mounting geometry and static self-occlusion mask on the rover.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Mount {
     /// Raw sensor angle pointing along rover forward (+y at heading 0°).
     pub forward_deg: f64,

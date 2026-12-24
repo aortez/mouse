@@ -10,6 +10,10 @@ neural controller's inputs in simulation and replay. The [Mouse brain
 design](docs/brain.md) and [agent memory](docs/agent-memory.md) describe
 how future clients can share evidence across decisions and conversations.
 
+To [add a sensor or processor](docs/adding-a-sensor.md), start with
+`cargo run --locked -- gym sensors`. It simulates a low box in front of
+Mouse and lets you replay LiDAR, depth and IMU readings on one timeline.
+
 ## Try One More Scan
 
 A cardboard screen hides a spot where someone might have placed a second

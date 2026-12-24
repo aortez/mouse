@@ -5,8 +5,9 @@ know when it made this decision?” A controller, a training example and
 a conversation can use the same evidence. Mouse keeps its knowledge when
 we replace a model. The Pi keeps operating when the host goes away.
 
-The first [offline observation API](observations.md) implements the read
-path for LiDAR. The rest of this document describes the intended design.
+The [offline observation API](observations.md) implements a shared timeline
+for LiDAR, IMU, depth and media references. [Adding a sensor](adding-a-sensor.md)
+shows how to extend it. The rest of this document describes the intended design.
 See [Agent memory](agent-memory.md) for the proposed context an LLM could
 receive and the knowledge it could contribute.
 
@@ -32,16 +33,18 @@ again. Only appropriate physical evidence can clear an obstacle in the map.
 
 | Available today | Reuse it for |
 | --- | --- |
-| [`mouse-brain`](../crates/mouse-brain) | Pin a sensor snapshot and compare polar features, network outputs and viewpoints across offline runs. |
+| [`mouse-brain`](../crates/mouse-brain) | Record and replay typed observations, pin a snapshot and compute sensor windows, projections, polar features and viewpoints offline. |
 | [`StreamEvent`](../crates/moused/src/lib.rs) and [`SessionRecord`](../crates/moused/src/session.rs) | Live scan and telemetry events, recorded scan order, pose and calibration changes. The formats carry different fields. |
 | [`LiveWorldState`](../crates/moused/src/world.rs) | Pi pose, grid, trail, sectors, landmarks and viewpoints. Named landmarks can persist. Startup builds a fresh grid. |
 | [`ExperimentRuntime`](../crates/mouse-sim/src/runtime.rs) | Virtual time, commands, checkpoints, perturbations and scoring. |
 | [`PolarObservation`](../crates/mouse-sim/src/polar.rs) and [`NavNet`](../crates/mouse-sim/src/learned_nav.rs) | An existing 111-float feature vector and a trained simulator controller. |
 
-Today clients join these pieces themselves. For example, matching the
+Today live clients join these pieces themselves. For example, matching the
 revision of `/map?cells=1` and `/viewpoints` pairs the map with its choices.
 It says nothing about the age of an independent camera frame or a battery
-reading. The box example needs a depth input and memory beyond that map.
+reading. Offline we can already project the low box's depth returns and
+inspect the preceding IMU window. Tracking it after a turn, planning around
+it and remembering it across conversations are separate steps.
 
 ## Where the state lives
 
