@@ -242,6 +242,8 @@ pub struct Report<'a> {
     pub last_lidar_fix: Option<Fix>,
     pub sensors: Vec<SensorStatus<'a>>,
     pub sectors: Vec<LidarSector>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<crate::terrain::Summary>,
     pub imu: Option<&'a Imu>,
     pub wheels: Option<&'a Wheels>,
 }
@@ -286,6 +288,7 @@ impl Snapshot {
             last_lidar_fix: self.last_lidar_fix(),
             sensors,
             sectors: self.sectors(),
+            terrain: None,
             imu: self.fresh::<Imu>(IMU, u64::MAX).ok().map(|r| r.value),
             wheels: self.fresh::<Wheels>(WHEELS, u64::MAX).ok().map(|r| r.value),
         }

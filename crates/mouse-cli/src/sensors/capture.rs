@@ -10,7 +10,8 @@ use std::{
 
 use mouse_brain::{
     Config, LIDAR, Mount, Pose, Run, Scan, Source, Stamp, Timing,
-    sensors::{DepthFrame, FRONT_DEPTH, MediaRef},
+    sensors::{DepthFrame, FRONT_DEPTH, IMU, Imu, MediaRef, WHEELS, Wheels},
+    terrain::{Gravity, InertialSample},
 };
 use mouse_sim::{ld19, tof};
 use moused::StreamEvent;
@@ -45,7 +46,7 @@ fn rows<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, String> {
 }
 
 enum Input {
-    Imu(i64, Option<String>),
+    Telemetry(i64, Option<String>, Wheels),
     Laser(u64, String),
     Depth(u64, tof::Grid),
     Camera(usize),
@@ -112,6 +113,8 @@ fn timeline(dir: &Path) -> Result<Vec<(u64, Input)>, String> {
                 er_ticks,
                 l_mps,
                 r_mps,
+                odl_cm,
+                odr_cm,
                 gz_raw,
                 raw_esp32,
                 ..
@@ -122,7 +125,22 @@ fn timeline(dir: &Path) -> Result<Vec<(u64, Input)>, String> {
                 if l_mps != 0. || r_mps != 0. || ticks.replace(pair).is_some_and(|p| p != pair) {
                     return Err("wheel feedback changed in parked capture".into());
                 }
-                (mono_ms, Input::Imu(gz_raw, raw_esp32))
+                (
+                    mono_ms,
+                    Input::Telemetry(
+                        gz_raw,
+                        raw_esp32,
+                        Wheels {
+                            l_mps,
+                            r_mps,
+                            odl_cm,
+                            odr_cm,
+                            el_ticks,
+                            er_ticks,
+                            device_seq: None,
+                        },
+                    ),
+                )
             }
             StreamEvent::Motion { .. } => return Err("motion during parked capture".into()),
             _ => continue,
@@ -171,8 +189,15 @@ pub(super) fn parked(
                 )
                 .map_err(|e| format!("laser {seq}: {e}"))?;
             }
-            Input::Imu(gz, raw) => {
-                imu.add(&mut run, ms, ms, Timing::Receipt, gz, raw.as_deref())?
+            Input::Telemetry(gz, raw, mut wheels) => {
+                let (seq, device_seq) =
+                    imu.add(&mut run, ms, ms, Timing::Receipt, gz, raw.as_deref())?;
+                visit(&run)?;
+                wheels.device_seq = device_seq;
+                let mut stamp = Stamp::new(WHEELS, seq, ms, "chassis", "mouse_v1");
+                stamp.timing = Timing::Receipt;
+                run.publish(stamp, wheels)
+                    .map_err(|e| format!("wheel feedback: {e}"))?;
             }
             Input::Depth(seq, raw_mm) => {
                 let mut stamp = Stamp::new(FRONT_DEPTH, seq, ms, "tof", "mouse_v1");
@@ -201,4 +226,39 @@ pub(super) fn parked(
         visit(&run)?;
     }
     Ok(run)
+}
+
+/// Calibrate from a full, validated stationary capture, independent of the
+/// live run's bounded history. Only the three summary vectors leave the CLI.
+pub(super) fn reference(dir: &Path) -> Result<Gravity, String> {
+    let mut times = Vec::new();
+    let mut samples = Vec::new();
+    parked(dir, |run| {
+        let Some(event) = run.point().last_event() else {
+            return Ok(());
+        };
+        let Some(obs) = event.observation.as_ref() else {
+            return Ok(());
+        };
+        match obs.stamp.sensor.as_str() {
+            IMU => {
+                let imu = obs.value::<Imu>().map_err(|e| e.to_string())?;
+                samples.push(InertialSample {
+                    ms: obs.stamp.captured_ms,
+                    device_ms: imu.device_ms,
+                    gyro_z: imu.gyro_z_raw,
+                    accel: imu.accel_raw,
+                });
+            }
+            FRONT_DEPTH => {
+                if event.missing_before != 0 {
+                    return Err("missing depth frame in reference".into());
+                }
+                times.push(obs.stamp.captured_ms as f64);
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Gravity::reference(&times, samples).map_err(|e| format!("{}: {e}", dir.display()))
 }

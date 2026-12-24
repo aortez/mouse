@@ -16,12 +16,14 @@ use mouse_brain::{
     Payload, Run, Snapshot, Stamp, Timing,
     processing::{AcousticWindow, AcousticWithImu, DepthWithImu, ImuWindow, ProjectDepth},
     recording::{Recorder, Registry},
-    sensors::{AcousticFeatures, DepthFrame, IMU, Imu, MediaRef},
+    sensors::{AcousticFeatures, DepthFrame, FRONT_DEPTH, IMU, Imu, MediaRef},
+    terrain::{References, Terrain},
 };
 use serde_json::{Value, json};
 
 enum Input<'a> {
     Simulation,
+    Scene(mouse_sim::terrain::Scene),
     Desktop(&'a Path),
     Parked(&'a Path),
     Acoustic(&'a Path),
@@ -37,6 +39,7 @@ impl Input<'_> {
         };
         match self {
             Self::Simulation => simulation::demo(visit),
+            Self::Scene(scene) => simulation::parked(*scene, visit),
             Self::Desktop(path) => desktop::read(open(path)?, true, visit),
             Self::Parked(path) => capture::parked(path, visit),
             Self::Acoustic(path) => acoustic::acoustic(path, visit),
@@ -96,10 +99,12 @@ impl InertialInput {
         timing: Timing,
         gyro_z_raw: i64,
         raw: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(u64, Option<u64>), String> {
         let (stamp, imu) = self.prepare(ms, available_ms, timing, gyro_z_raw, raw)?;
+        let id = stamp.seq;
+        let seq = (self.hardware_seq == Some(true)).then_some(id);
         run.publish(stamp, imu).map_err(|e| format!("IMU: {e}"))?;
-        Ok(())
+        Ok((id, seq))
     }
 }
 
@@ -190,12 +195,51 @@ fn view(point: &Snapshot) -> Result<Value, String> {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    if args.first().is_some_and(|a| a == "--calibrate-terrain") {
+        let [_, level, front, left] = args else {
+            return Err("expected --calibrate-terrain LEVEL FRONT_UP LEFT_UP".into());
+        };
+        let refs = References {
+            level: capture::reference(Path::new(level))?,
+            front_up: capture::reference(Path::new(front))?,
+            left_up: capture::reference(Path::new(left))?,
+        };
+        refs.align()?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&refs).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    let mut terrain = false;
+    let mut scene = None;
+    let mut position = None;
+    let mut calibration = None;
     let mut args = args.iter();
     let mut input = None;
     let (mut ndjson, mut record) = (false, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--record" if !ndjson && !record => record = true,
+            "--terrain" if !terrain && !record => terrain = true,
+            "--scene" if scene.is_none() => {
+                scene = Some(
+                    args.next()
+                        .ok_or("expected --scene COURSE")?
+                        .parse::<mouse_sim::terrain::Course>()?,
+                )
+            }
+            "--position" if position.is_none() => {
+                position = Some(
+                    args.next()
+                        .ok_or("expected --position N")?
+                        .parse::<usize>()
+                        .map_err(|e| e.to_string())?,
+                )
+            }
+            "--calibration" if calibration.is_none() && !record => {
+                calibration = Some(args.next().ok_or("expected --calibration FILE")?);
+            }
+            "--record" if !ndjson && !record && !terrain && calibration.is_none() => record = true,
             "--ndjson" if !ndjson && !record => ndjson = true,
             opt @ ("--session" | "--capture" | "--acoustic" | "--replay") if input.is_none() => {
                 let path = Path::new(
@@ -212,7 +256,68 @@ pub fn run(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unexpected or conflicting sensor option {other}")),
         }
     }
-    let input = input.unwrap_or(Input::Simulation);
+    if (scene.is_some() || position.is_some()) && (!terrain || input.is_some()) {
+        return Err("simulation options require --terrain without a recorded input".into());
+    }
+    let input = match input {
+        None if terrain => {
+            let course = scene.unwrap_or_default();
+            Input::Scene(mouse_sim::terrain::Scene::new(
+                course,
+                position.unwrap_or(1),
+                course.nominal_mm(),
+            )?)
+        }
+        Some(Input::Desktop(_) | Input::Acoustic(_)) if terrain => {
+            return Err("terrain needs a depth capture or shared replay".into());
+        }
+        i => i.unwrap_or(Input::Simulation),
+    };
+    if terrain {
+        let alignment = if matches!(input, Input::Scene(_)) {
+            if calibration.is_some() {
+                return Err("use --calibration with --capture or --replay".into());
+            }
+            Some(simulation::alignment()?)
+        } else {
+            calibration
+                .map(|file| {
+                    let refs: References = serde_json::from_reader(BufReader::new(
+                        File::open(file).map_err(|e| format!("{file}: {e}"))?,
+                    ))
+                    .map_err(|e| format!("{file}: {e}"))?;
+                    refs.align().map_err(String::from)
+                })
+                .transpose()?
+        };
+        let processor = Terrain { alignment };
+        let mut out = io::stdout().lock();
+        let mut cursor = None;
+        let run = input.read(|r| {
+            let p = r.point();
+            if ndjson
+                && cursor != Some(p.cursor())
+                && p.last_event()
+                    .and_then(|e| e.observation.as_ref())
+                    .is_some_and(|o| o.stamp.sensor == FRONT_DEPTH)
+            {
+                serde_json::to_writer(&mut out, &processor.inspect(p))
+                    .map_err(|e| e.to_string())?;
+                writeln!(out).map_err(|e| e.to_string())?;
+            }
+            cursor = Some(p.cursor());
+            Ok(())
+        })?;
+        if !ndjson {
+            serde_json::to_writer_pretty(&mut out, &processor.inspect(run.point()))
+                .map_err(|e| e.to_string())?;
+            writeln!(out).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    if calibration.is_some() {
+        return Err("--calibration requires --terrain".into());
+    }
     if record {
         let mut writer = None;
         let run = input.read(|run| {

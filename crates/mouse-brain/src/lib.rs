@@ -26,6 +26,7 @@ pub mod perception;
 pub mod processing;
 pub mod recording;
 pub mod sensors;
+pub mod terrain;
 
 pub use channel::{Observation, Payload, Reading, Stamp, Timing};
 pub use processing::Processor;

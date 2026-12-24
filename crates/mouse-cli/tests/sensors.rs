@@ -165,12 +165,14 @@ fn parked_capture_is_ordered_conservatively_and_fails_on_wheel_motion() {
         views[1]["imu"]["accel_mean_raw"],
         json!([123., -100., 8400.])
     );
-    assert_eq!(views[2]["media"]["file"], "camera0.jpg");
-    assert_eq!(views[3]["map_revision"], 1);
-    assert_eq!(views[4]["imu"]["last_seq"], 944);
-    assert_eq!(views[5]["valid_zones"], 64);
+    assert_eq!(views[2]["type"], "mouse.wheels.v1");
+    assert_eq!(views[2]["stamp"]["seq"], 944);
+    assert_eq!(views[3]["media"]["file"], "camera0.jpg");
+    assert_eq!(views[4]["map_revision"], 1);
+    assert_eq!(views[5]["imu"]["last_seq"], 944);
+    assert_eq!(views[6]["valid_zones"], 64);
     assert!(
-        views[5]["imu_unavailable"]
+        views[6]["imu_unavailable"]
             .as_str()
             .unwrap()
             .contains("160 ms")
@@ -1134,4 +1136,125 @@ fn acoustic_prefix_causality_discontinuity_bounds_and_nested_validation() {
         .map(|r| r["stamp"]["seq"].as_u64().unwrap())
         .collect();
     assert_eq!(imu_seqs, vec![0, 1]);
+}
+
+#[test]
+fn synthetic_terrain_distinguishes_edges_boxes_and_missing_support() {
+    for (scene, expected) in [
+        ("hardwood", "level"),
+        ("carpet", "level"),
+        ("edge", "lateral"),
+        ("crossing", "transverse"),
+        ("descent", "transverse"),
+        ("diagonal", "oblique"),
+        ("diagonal-down", "oblique"),
+        ("box", "raised"),
+        ("box-beyond", "raised"),
+        ("diagonal-box", "raised"),
+        ("slope", "cross_slope"),
+        ("step", "raised"),
+        ("drop", "missing"),
+    ] {
+        let result: Value =
+            serde_json::from_str(&output(&["sensors", "--terrain", "--scene", scene])).unwrap();
+        let s = &result["summary"];
+        assert_eq!(s["finding"], expected, "{scene}: {s}");
+        if let Some(height) = s["delta_mm"].as_f64() {
+            assert_eq!(height > 0., !matches!(scene, "descent" | "diagonal-down"));
+        }
+        if scene == "box" {
+            assert_eq!(s["low"], 6);
+            assert!(s["nearest_low_mm"].is_array());
+        }
+    }
+    let points = rows(&[
+        "sensors",
+        "--terrain",
+        "--scene",
+        "crossing",
+        "--position",
+        "35",
+        "--ndjson",
+    ]);
+    assert_eq!(points.len(), 9);
+    assert!(points[..8].iter().all(|p| p["observation"].is_null()));
+    assert!((points[8]["summary"]["tilt"]["pitch_deg"].as_f64().unwrap() - 5.886).abs() < 0.01);
+    assert_eq!(points[8]["summary"]["finding"], "level");
+}
+
+#[test]
+fn fit_parked_references_and_replay_the_same_depth_decision() {
+    let dir = Fixture::new("gravity");
+    let mut refs = Vec::new();
+    for (folder, [x, y, z]) in [
+        ("level", [0, 0, 8200]),
+        ("front", [700, 0, 8170]),
+        ("left", [0, 500, 8185]),
+    ] {
+        let path = dir.0.join(folder);
+        fs::create_dir(&path).unwrap();
+        let mut stream = String::new();
+        let mut depths = String::new();
+        for i in 0..=32 {
+            let ms = i * 50;
+            let mut t = tel();
+            t["mono_ms"] = json!(ms);
+            t["raw_esp32"] = json!(json!({"seq":i,"ms":ms,"ax":x,"ay":y,"az":z+i%2}).to_string());
+            stream += &format!("{t}\n");
+            if i == 3 {
+                stream += &format!("{}\n", laser());
+            }
+        }
+        for i in 0..=24 {
+            let d = json!({"frame":i,"estimated_moused_receipt_ms":66*i,"raw_mm":([[305;8];8])});
+            depths += &format!("{d}\n");
+        }
+        fs::write(path.join("stream.ndjson"), stream).unwrap();
+        fs::write(path.join("tof.ndjson"), depths).unwrap();
+        refs.push(path.to_string_lossy().into_owned());
+    }
+    let fit = output(&[
+        "sensors",
+        "--calibrate-terrain",
+        &refs[0],
+        &refs[1],
+        &refs[2],
+    ]);
+    let calib = dir.write("calibration.json", fit);
+    let direct = output(&[
+        "sensors",
+        "--capture",
+        &refs[1],
+        "--terrain",
+        "--calibration",
+        &calib,
+    ]);
+    let decision: Value = serde_json::from_str(&direct).unwrap();
+    assert!(decision["summary"]["tilt"]["pitch_deg"].as_f64().unwrap() > 4.);
+    let events = dir.write(
+        "sensors.ndjson",
+        output(&["sensors", "--capture", &refs[1], "--record"]),
+    );
+    assert_eq!(
+        direct,
+        output(&[
+            "sensors",
+            "--replay",
+            &events,
+            "--terrain",
+            "--calibration",
+            &calib
+        ])
+    );
+    assert!(
+        !run(&[
+            "sensors",
+            "--calibrate-terrain",
+            &refs[0],
+            &refs[2],
+            &refs[1]
+        ])
+        .status
+        .success()
+    );
 }

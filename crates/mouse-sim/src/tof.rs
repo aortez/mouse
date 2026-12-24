@@ -3,6 +3,8 @@
 
 use serde::Serialize;
 
+pub mod returns;
+
 pub type Grid = [[u16; 8]; 8];
 pub const ZONE_DEG: f64 = 7.5;
 

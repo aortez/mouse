@@ -1,0 +1,174 @@
+use mouse_brain::{
+    Config, Error, Mount, Pose, Run, Scan, Source,
+    sensors::{Imu, Wheels},
+    terrain::{Alignment, Finding, Gravity, Terrain},
+};
+use mouse_sim::{
+    ld19,
+    runtime::SimRng,
+    terrain::{Course, Scene, render},
+};
+
+fn processor() -> Terrain {
+    let refs =
+        [[0., 0., 8200.], [0., 700., 8170.], [-500., 0., 8185.]].map(|mean_counts| Gravity {
+            mean_counts,
+            samples: 75,
+            rms_fraction: 0.001,
+        });
+    Terrain {
+        alignment: Some(Alignment::fit(refs).unwrap()),
+    }
+}
+
+fn feedback(i: u64) -> (Imu, Wheels) {
+    (
+        Imu {
+            gyro_z_raw: -12,
+            gyro_xy_raw: None,
+            accel_raw: Some([0., 0., 8200. + (i % 2) as f64]),
+            device_ms: Some(500 + i as u32 * 60),
+        },
+        Wheels {
+            el_ticks: Some(4),
+            er_ticks: Some(5),
+            device_seq: Some(i),
+            ..Wheels::default()
+        },
+    )
+}
+
+fn feed(r: &mut Run, span: std::ops::Range<u64>, change: impl Fn(u64, &mut Imu, &mut Wheels)) {
+    let mut rng = SimRng::new(0);
+    let rays = Scene::new(Course::Box, 1, 0).unwrap().rays();
+    for i in span {
+        let ms = i * 60;
+        let (mut imu, mut wheels) = feedback(i);
+        change(i, &mut imu, &mut wheels);
+        r.receive_telemetry(ms, imu, wheels).unwrap();
+        if i % 2 == 0 {
+            let samples = (0..360)
+                .map(|d| ld19::Sample {
+                    angle_deg: d as f64,
+                    range_mm: 800,
+                    confidence: 220,
+                })
+                .collect();
+            r.ingest(
+                ms,
+                Scan {
+                    seq: i / 2,
+                    captured_ms: ms,
+                    pose: Pose::default(),
+                    mount: Mount::mouse(),
+                    samples,
+                    integrate_map: false,
+                },
+            )
+            .unwrap();
+        }
+        r.receive_depth(ms, Some(render(&rays, &mut rng))).unwrap();
+    }
+}
+
+fn parked() -> Run {
+    let mut r = Run::open(Source::Live, Config::default()).unwrap();
+    feed(&mut r, 0..9, |_, _, _| {});
+    r
+}
+
+#[test]
+fn low_box_survives_a_more_distant_laser_and_estimation_is_read_only() {
+    let r = parked();
+    let p = r.point();
+    let cursor = p.cursor();
+    let o = p.process(&processor()).unwrap();
+    assert_eq!(o.estimate.finding, Finding::Raised);
+    assert_eq!(o.estimate.low, 6);
+    assert_eq!(o.local_map.sweeps, 5);
+    assert!(!o.local_map.lidar.is_empty());
+    assert!(
+        o.local_map
+            .samples
+            .iter()
+            .any(|s| s.laser_index.is_none() && (s.tof_xyz_mm[1] - 300.).abs() < 5.)
+    );
+    let detail = serde_json::to_value(processor().inspect(p)).unwrap();
+    let nearest = detail["summary"]["nearest_low_mm"][1].as_f64().unwrap();
+    assert!((nearest - 300.).abs() < 5.);
+    let nominal = p.process(&Terrain::default()).unwrap();
+    assert_eq!(nominal.estimate.low, 6);
+    assert_eq!(nominal.estimate.finding, Finding::UntrustedTilt);
+    assert!(nominal.estimate.band.is_none());
+    assert_eq!(p.cursor(), cursor);
+    assert_eq!(p.map_revision(), 0);
+    assert!(
+        processor()
+            .inspect_parked(p, Some("command in progress"))
+            .observation
+            .is_none()
+    );
+}
+
+#[test]
+fn broken_depth_stale_data_or_a_reset_cannot_reuse_a_prior_estimate() {
+    let mut r = parked();
+    let original = r.snapshot();
+    let t = processor();
+    assert!(matches!(
+        original.at(631).unwrap().process(&t),
+        Err(Error::Stale { .. })
+    ));
+    r.receive_depth(540, None).unwrap();
+    assert!(matches!(r.point().process(&t), Err(Error::InvalidReading)));
+    feed(&mut r, 10..18, |_, _, _| {});
+    assert!(r.point().process(&t).is_err());
+    feed(&mut r, 18..19, |_, _, _| {});
+    assert!(r.point().process(&t).is_ok());
+    r.reset_map(1100).unwrap();
+    assert!(r.point().process(&t).is_err());
+    assert!(original.process(&t).is_ok());
+}
+
+#[test]
+fn later_feedback_vetoes_motion_without_leaking_into_tilt() {
+    let mut r = parked();
+    let t = processor();
+    let prior = r.point().process(&t).unwrap().estimate.up_body;
+    let (mut imu, w) = feedback(9);
+    imu.accel_raw = Some([8000., 0., 0.]);
+    r.receive_telemetry(540, imu, w).unwrap();
+    assert_eq!(r.point().process(&t).unwrap().estimate.up_body, prior);
+    let (imu, mut w) = feedback(10);
+    w.el_ticks = Some(5);
+    r.receive_telemetry(600, imu, w).unwrap();
+    assert!(r.point().process(&t).is_err());
+}
+
+#[test]
+fn skipped_packets_motion_and_unreliable_gravity_cannot_produce_a_transition() {
+    for fault in 0..6 {
+        let mut r = Run::open(Source::Live, Config::default()).unwrap();
+        feed(&mut r, 0..9, |i, a, w| {
+            if i == 3 {
+                match fault {
+                    0 => w.device_seq = Some(87),
+                    1 => w.r_mps = 0.1,
+                    2 => a.gyro_z_raw = 85,
+                    3 => w.er_ticks = None,
+                    4 => a.accel_raw = None,
+                    _ => a.accel_raw = Some([3000., 0., 8200.]),
+                }
+            }
+        });
+        let result = r.point().process(&processor());
+        if fault < 4 {
+            assert!(result.is_err())
+        } else {
+            let e = result.unwrap().estimate;
+            assert_eq!(e.finding, Finding::UntrustedTilt);
+            assert!(e.band.is_none());
+            assert!(e.low > 0);
+        }
+    }
+}

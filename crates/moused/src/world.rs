@@ -282,6 +282,15 @@ impl Navigation {
         self.point().last_lidar_fix()
     }
 
+    pub fn depth(
+        &mut self,
+        ms: u64,
+        frame: Option<mouse_sim::tof::Grid>,
+    ) -> Result<(), mouse_brain::Error> {
+        self.run.receive_depth(ms, frame)?;
+        Ok(())
+    }
+
     pub fn telemetry(
         &mut self,
         ms: u64,
