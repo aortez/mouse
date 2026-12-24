@@ -22,6 +22,9 @@ pub const BURST: usize = 9;
 const MAX_AGE_MS: u64 = 150;
 const MAX_DEPTH_GAP_MS: u64 = 100;
 const MAX_FEEDBACK_GAP_MS: u64 = 150;
+// About ten 20 Hz feedback packets, within the default 32-sample history
+// alongside the depth window. Optional even on a smaller history.
+const CLOCK_HISTORY_MS: u64 = 500;
 
 impl Run {
     /// One complete forward sensor frame. A damaged burst advances the
@@ -166,9 +169,45 @@ fn same_setup(a: &Stamp, b: &Stamp) -> bool {
     a.timing == b.timing && a.frame == b.frame && a.calibration == b.calibration
 }
 
+/// A delayed pair at the start of a burst can otherwise give two distinct
+/// device samples the same inferred time. Prime only the receipt offset.
+/// History is local to this snapshot and never supplies a gravity vector.
+fn prior_clock(point: &Snapshot, start: u64, first: &Reading<'_, Imu>) -> DeviceClock {
+    let mut clock = DeviceClock::default();
+    if start == 0 {
+        return clock;
+    }
+    let Ok(rows) = point.between::<Imu>(IMU, start.saturating_sub(CLOCK_HISTORY_MS), start - 1)
+    else {
+        return clock;
+    };
+    let mut next = first;
+    let mut count = 0;
+    for row in rows.iter().rev() {
+        if !row.stamp.valid
+            || !same_setup(first.stamp, row.stamp)
+            || next.missing_before != 0
+            || next.stamp.captured_ms - row.stamp.captured_ms > MAX_FEEDBACK_GAP_MS
+            || row.value.device_ms.is_none()
+        {
+            break;
+        }
+        next = row;
+        count += 1;
+    }
+    for row in &rows[rows.len() - count..] {
+        clock.observe(row.stamp.captured_ms, row.value.device_ms);
+    }
+    clock
+}
+
 /// Reject movement through the current decision, including a wheel event
 /// arriving just after the last depth frame. Fit only through the frame time.
-fn feedback(point: &Snapshot, start: u64, end: u64) -> Result<Vec<InertialSample>, Error> {
+fn feedback(
+    point: &Snapshot,
+    start: u64,
+    end: u64,
+) -> Result<(DeviceClock, Vec<InertialSample>), Error> {
     let imu = point.between::<Imu>(IMU, start, point.decision_ms())?;
     let wheels = point.between::<Wheels>(WHEELS, start, point.decision_ms())?;
     if imu.len() != wheels.len() || imu.len() < 6 {
@@ -228,7 +267,7 @@ fn feedback(point: &Snapshot, start: u64, end: u64) -> Result<Vec<InertialSample
     {
         return Err(Error::Invalid("insufficient overlapping feedback"));
     }
-    Ok(samples)
+    Ok((prior_clock(point, start, &imu[0]), samples))
 }
 
 /// Corroboration only. A stale or incompatible laser window contributes
@@ -304,9 +343,11 @@ impl Processor for Terrain {
         let rows = burst(point)?;
         let (a, b) = (rows[0].stamp, rows[BURST - 1].stamp);
         let (start, end) = (a.captured_ms, b.captured_ms);
-        let samples = feedback(point, start, end)?;
-        let times: Vec<_> = rows.iter().map(|r| r.stamp.captured_ms as f64).collect();
-        let mut imu = Inertial::from_gravity(Gravity::measure(&times, samples), self.alignment);
+        let (clock, samples) = feedback(point, start, end)?;
+        let mut imu = Inertial::from_gravity(
+            Gravity::in_window(start, end as f64, samples, clock),
+            self.alignment,
+        );
         if self.alignment.is_none() && imu.error.is_none() {
             imu.error = Some("no IMU alignment configured");
         }

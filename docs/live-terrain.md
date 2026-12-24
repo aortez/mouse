@@ -93,6 +93,13 @@ result. It cannot influence the tilt fit. A motion command in progress
 also vetoes the daemon view. Serial timestamps measure receipt time.
 Physical acquisition latency is unknown.
 
+The tilt estimator uses up to 500 ms of preceding IMU timestamps to
+align the ESP32 clock. This keeps two samples received together during
+map updates distinct when the device clock supports it. Only samples in
+the depth window contribute acceleration. Missing or evicted history
+leaves the estimator to align from the burst alone. A delayed or missing
+packet can still invalidate a result.
+
 The nearest three rows provide 24 candidate floor zones. Each requires
 at least five returns and 70% support within 30 mm of the median. A pooled
 [per-zone correction](../crates/mouse-sim/src/tof/returns.rs) near the

@@ -98,7 +98,16 @@ impl Gravity {
         }
         let start = times[0].round() as u64;
         let end = *times.last().unwrap();
-        let mut clock = DeviceClock::default();
+        Self::in_window(start, end, telemetry, DeviceClock::default())
+    }
+
+    /// Both callers have already checked the depth cadence.
+    pub(super) fn in_window(
+        start: u64,
+        end: f64,
+        telemetry: impl IntoIterator<Item = InertialSample>,
+        mut clock: DeviceClock,
+    ) -> Result<Self, &'static str> {
         let mut last = start;
         let mut vectors = vec![];
         for t in telemetry.into_iter().take_while(|t| t.ms as f64 <= end) {
