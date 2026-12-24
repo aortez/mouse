@@ -2,9 +2,9 @@
 
 Give a policy the scan, pose, calibration and map that were available at
 one decision. The [Rust library](../crates/mouse-brain/src/lib.rs) takes
-decoded measurements. The CLI supplies either a synthetic experiment or
-a desktop session. Neither mode opens a rover connection, sends commands,
-calls a model server or stores agent memories.
+decoded measurements on a shared timeline. Use [Adding a sensor](adding-a-sensor.md)
+to supply additional inputs, inspect raw windows and build a processor.
+The offline commands leave the rover, model servers and agent memory alone.
 
 ## Compare simulation with replay
 
@@ -39,8 +39,17 @@ cargo run --quiet --locked -- gym brain --session work/session.ndjson --ndjson >
 ```
 
 Use a [desktop session](desktop.md) with a `meta` header. A daemon stream
-or a motion trace has a different schema. Omit `--session` to export the
-synthetic comparison instead. Keep the export private with the recording.
+or a motion trace has a different schema. To include IMU events in the
+timeline, first convert the session to `mouse.observations.v1`.
+
+```sh
+cargo run --quiet --locked -- gym sensors --session work/session.ndjson --record > work/events.ndjson
+cargo run --quiet --locked -- gym brain --replay work/events.ndjson --ndjson > work/replayed-inputs.ndjson
+```
+
+Omit both inputs to run the synthetic comparison. JSON parsing preserves
+floating-point round trips. The last decimal of a pose in a legacy export
+may change by one representable step. Keep exports private with the recording.
 The reader streams one line at a time. Check the exit status before using
 the output. A malformed record can leave an incomplete export.
 
@@ -51,8 +60,10 @@ coordinates. No recorded intent or action label is inferred.
 
 ### One NDJSON row per scan
 
-* `schema` is `mouse.polar.v1`. The file defines one run. `cursor` counts
-  applied scans and resets. `seq` is the laser sequence. `missing_before`
+* `schema` is `mouse.polar.v1`. The file defines one run. With `--session`,
+  `cursor` counts scans and resets. With `--replay` it counts all sensor
+  events and resets, so consecutive laser rows may have nonconsecutive
+  cursors. `seq` is the laser sequence. `missing_before`
   counts gaps after the first observed sequence. `integrated` distinguishes
   a sensor update from a map update.
 * `captured_ms` uses the recorded scan timestamp. Desktop v1 lacks a separate
@@ -67,9 +78,10 @@ coordinates. No recorded intent or action label is inferred.
   two normalized outputs for forward speed and yaw rate. These predictions
   precede Reflex and have no authority to move Mouse. `candidates` gives
   geometry-ranked routes and scores. Letters only identify choices in that row.
-* Above 300 ms the CLI emits `status = stale` with null features, outputs
-  and candidates. This age check applies to the offline prediction. A timely
-  scan can still have missing sectors. Preserve their flags when training.
+* A flagged scan has `status = invalid`. A valid scan older than 300 ms has
+  `status = stale`. Both yield null features, outputs and candidates.
+  Only valid primary scans with integration enabled update the map.
+  A timely scan can still have missing sectors. Preserve their flags when training.
 
 ## Use the library
 
@@ -80,10 +92,14 @@ shows the complete call sequence.
 
 | Call | Contract |
 | --- | --- |
-| `run.ingest(available_ms, scan)` | Accept one complete sweep in increasing sequence order. A duplicate, reversed clock or future capture fails before any state changes. |
-| `run.advance_to(ms)` | Let a scan age while input is quiet. |
+| `run.publish(stamp, value)` | Accept a typed payload in delivery order. A duplicate sequence, reversed clock or future capture fails before any state changes. |
+| `run.ingest(available_ms, scan)` | Publish a primary laser sweep with a known capture time. |
+| `run.advance_to(ms)` | Age all inputs while the event cursor stays fixed. |
 | `run.events(cursor, limit)` | Read the next events. Save the final cursor or use a fresh snapshot after `Expired`. The default buffer holds 32 events. |
-| `run.reset_map(ms)` | Start a new epoch, discard the current sweep and keep the source sequence. A restarted sensor needs a new run. |
+| `run.reset_map(ms)` | Start a new epoch, clear the map and all sensor windows and keep the source sequences. A restarted sensor needs a new run. |
+| `point.latest::<T>(id)`, `point.fresh::<T>(id, max_age_ms)` | Inspect the latest reading or require a valid, recent one. |
+| `point.window::<T>(id, ms)`, `point.between::<T>(id, start, end)` | Select delivered readings by inclusive capture time. Gaps and validity are visible on each row. |
+| `point.process(&processor)` | Derive a typed result from this snapshot without publishing events. |
 | `point.scan()`, `point.grid()` | Inspect the original decoded sweep and pinned occupancy grid. A reset leaves no current scan. |
 | `point.observe(PolarV1 { goal_xy_m, max_age_ms })` | Use the capture pose and calibration. The caller chooses the age limit. `None` for the goal yields three zero goal inputs. |
 | `point.candidates(policy)` | Compute geometry or nearest viewpoints from this snapshot. Callers decide whether the map is fresh enough to use. |

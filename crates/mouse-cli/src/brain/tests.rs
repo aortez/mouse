@@ -16,7 +16,7 @@ fn each_decision_matches_the_original_session_reader_and_both_controllers() {
     let (sim, session) = demo::experiment().unwrap();
     let body = session.to_ndjson().unwrap();
     let mut points = Vec::new();
-    replay::replay(body.as_bytes(), |p| {
+    replay_scans(body.as_bytes(), |p| {
         points.push(p);
         Ok(())
     })
@@ -92,7 +92,7 @@ fn saved_order_cannot_backfill_predictions_and_trailing_clears_are_applied() {
     session.events.push(SessionEvent::ClearMap { mono_ms: 501 });
     let mut out = Vec::new();
     let net = NavNet::pretrained();
-    let final_state = replay::replay(session.to_ndjson().unwrap().as_bytes(), |point| {
+    let final_state = replay_scans(session.to_ndjson().unwrap().as_bytes(), |point| {
         emit(&mut out, &point, predict(&net, &point, VIEW)?, GOAL, true)
     })
     .unwrap();
@@ -115,7 +115,7 @@ fn missing_or_corrupt_source_data_never_becomes_empty_space() {
         events: vec![session.events[0].clone()],
     };
     let check = |s: &SessionRecord| {
-        replay::replay(s.to_ndjson().unwrap().as_bytes(), |_| {
+        replay_scans(s.to_ndjson().unwrap().as_bytes(), |_| {
             panic!("bad record emitted a snapshot")
         })
         .unwrap_err()

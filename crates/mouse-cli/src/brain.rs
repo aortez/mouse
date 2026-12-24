@@ -1,13 +1,14 @@
 //! Offline inspection only. No rover, inference service or motion dispatcher.
 mod demo;
-mod replay;
 #[cfg(test)]
 mod tests;
 
 use std::fs::File;
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 
-use mouse_brain::{CandidateView, Error, ExplorePolicy, PolarV1, Snapshot, Source};
+use mouse_brain::{
+    CandidateView, Error, ExplorePolicy, PolarV1, Snapshot, Source, Timing, recording::Registry,
+};
 use mouse_sim::learned_nav::{NAV_INPUT_DIM, NavNet};
 use serde_json::json;
 
@@ -23,7 +24,7 @@ struct Prediction {
 fn predict(net: &NavNet, point: &Snapshot, spec: PolarV1) -> Result<Option<Prediction>, String> {
     let polar = match point.observe(spec) {
         Ok(polar) => polar,
-        Err(Error::Stale { .. }) => return Ok(None),
+        Err(Error::Stale { .. } | Error::InvalidReading) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
     let features = polar.to_features();
@@ -65,11 +66,26 @@ fn check_pair(
     Ok(reference)
 }
 
+fn replay_scans(
+    input: impl BufRead,
+    mut visit: impl FnMut(Snapshot) -> Result<(), String>,
+) -> Result<Snapshot, String> {
+    // Preserve the original polar export's scan/reset cursor numbering.
+    let run = crate::sensors::desktop::read(input, false, |run| {
+        let point = run.snapshot();
+        if point.last_event().is_some_and(|e| e.scan.is_some()) {
+            visit(point)?;
+        }
+        Ok(())
+    })?;
+    Ok(run.snapshot())
+}
+
 fn checked_demo(net: &NavNet, spec: PolarV1) -> Result<Vec<(Snapshot, Prediction)>, String> {
     let (points, session) = demo::experiment()?;
     let mut expected = points.into_iter();
     let mut verified = Vec::new();
-    replay::replay(session.to_ndjson()?.as_bytes(), |actual| {
+    replay_scans(session.to_ndjson()?.as_bytes(), |actual| {
         let sim = expected.next().ok_or("extra scan in replay")?;
         let prediction = check_pair(&sim, &actual, net, spec)?;
         verified.push((sim, prediction));
@@ -91,19 +107,35 @@ fn emit(
     let event = point.last_event().ok_or("missing scan event")?;
     let scan = point.scan().ok_or("missing scan")?;
     let age = point.age_ms().ok_or("missing scan age")?;
-    let status = if prediction.is_some() { "ok" } else { "stale" };
+    let stamp = &event
+        .observation
+        .as_ref()
+        .ok_or("missing scan stamp")?
+        .stamp;
+    let status = if !stamp.valid {
+        "invalid"
+    } else if prediction.is_some() {
+        "ok"
+    } else {
+        "stale"
+    };
     if ndjson {
         let p = prediction.as_ref();
         let candidates = p.map(|v| v.candidates.iter().map(candidate_json).collect::<Vec<_>>());
         let row = json!({
             "schema": "mouse.polar.v1",
             "source": match point.source() { Source::Simulation => "simulation", Source::Replay => "replay" },
-            "availability": match point.source() { Source::Simulation => "simulated", Source::Replay => "session_high_water" },
+            "availability": match point.source() { Source::Simulation => "simulated", Source::Replay => match stamp.timing {
+                Timing::Capture => "capture",
+                Timing::SessionHighWater => "session_high_water",
+                Timing::Receipt => "receipt",
+                Timing::EstimatedReceipt => "estimated_receipt",
+            } },
             "cursor": event.cursor.index(), "seq": scan.seq, "missing_before": event.missing_before,
             "captured_ms": scan.captured_ms, "available_ms": event.available_ms,
             "decision_ms": point.decision_ms(), "age_ms": age, "max_age_ms": MAX_AGE_MS,
             "map_epoch": point.map_epoch(), "map_revision": point.map_revision(), "cell_m": point.grid().cell_m(),
-            "integrated": scan.integrate_map, "samples": scan.samples.len(),
+            "integrated": stamp.valid && scan.integrate_map, "samples": scan.samples.len(),
             "pose": moused::session::SessionPose::from(scan.pose),
             "mount": moused::session::SessionMount::from(&scan.mount),
             "goal_xy_m": goal, "status": status,
@@ -119,7 +151,7 @@ fn emit(
                 p.output[1],
                 p.candidates.iter().map(|c| c.id).collect::<String>()
             ),
-            None => "stale scan, prediction skipped".to_string(),
+            None => format!("{status} scan, prediction skipped"),
         };
         writeln!(
             out,
@@ -144,12 +176,18 @@ fn candidate_json(c: &CandidateView) -> serde_json::Value {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut session = None;
+    let mut recording = None;
     let mut goal = (0.8, 0.6);
     let mut ndjson = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--session" => session = Some(args.next().ok_or("missing --session file")?),
+            "--session" if recording.is_none() && session.is_none() => {
+                session = Some(args.next().ok_or("missing --session file")?)
+            }
+            "--replay" if session.is_none() && recording.is_none() => {
+                recording = Some(args.next().ok_or("missing --replay file")?)
+            }
             "--goal" => {
                 let coord = |s: &str| {
                     s.parse::<f64>()
@@ -182,9 +220,28 @@ pub fn run(args: &[String]) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     }
-    if let Some(path) = session {
+    if let Some(path) = recording {
+        let input = File::open(path).map_err(|e| format!("cannot open recording: {e}"))?;
+        let mut scans = 0;
+        let mut last_index = 0;
+        Registry::default().replay(BufReader::new(input), |run| {
+            let point = run.snapshot();
+            if point.cursor().index() != last_index
+                && point.last_event().is_some_and(|e| e.scan.is_some())
+            {
+                last_index = point.cursor().index();
+                let prediction = predict(&net, &point, spec)?;
+                emit(&mut out, &point, prediction, goal, ndjson)?;
+                scans += 1;
+            }
+            Ok(())
+        })?;
+        if scans == 0 {
+            return Err("recording contains no primary scans".into());
+        }
+    } else if let Some(path) = session {
         let input = File::open(path).map_err(|e| format!("cannot open session: {e}"))?;
-        replay::replay(BufReader::new(input), |point| {
+        replay_scans(BufReader::new(input), |point| {
             emit(&mut out, &point, predict(&net, &point, spec)?, goal, ndjson)
         })?;
     } else {

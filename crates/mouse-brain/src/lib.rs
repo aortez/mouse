@@ -20,6 +20,17 @@
 //! # Ok::<(), mouse_brain::Error>(())
 //! ```
 
+mod channel;
+mod history;
+pub mod processing;
+pub mod recording;
+pub mod sensors;
+
+pub use channel::{Observation, Payload, Reading, Stamp, Timing};
+pub use processing::Processor;
+
+use serde::{Deserialize, Serialize};
+use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
@@ -33,6 +44,9 @@ pub use mouse_sim::{
     polar::PolarObservation,
 };
 
+/// The primary scan stream is the only input to the occupancy grid.
+pub const LIDAR: &str = "lidar";
+
 /// Origin of this offline run. The caller owns the source adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -41,11 +55,12 @@ pub enum Source {
 }
 
 /// A square occupancy grid centered at the origin and a bounded event log.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub half_extent_m: f64,
     pub cell_m: f64,
-    /// Number of delivered events retained for incremental readers.
+    /// Number of events retained in the delivery journal and independently per sensor.
     pub history_len: usize,
 }
 
@@ -61,7 +76,7 @@ impl Default for Config {
 
 /// Decoded laser samples with the pose, calibration and fusion choice for
 /// this sweep. Time is in the run's monotonic clock domain.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scan {
     pub seq: u64,
     pub captured_ms: u64,
@@ -89,6 +104,8 @@ pub enum Error {
     ForeignCursor,
     Expired,
     Unavailable,
+    InvalidReading,
+    TypeMismatch,
     Stale { age_ms: u64, max_age_ms: u64 },
 }
 
@@ -97,17 +114,19 @@ impl fmt::Display for Error {
         match self {
             Self::Invalid(reason) => f.write_str(reason),
             Self::ClockReversed => f.write_str("run clock moved backwards"),
-            Self::FutureCapture => f.write_str("scan capture follows its delivery"),
-            Self::PreviousEpoch => f.write_str("scan predates the last map reset"),
+            Self::FutureCapture => f.write_str("sample capture follows its delivery"),
+            Self::PreviousEpoch => f.write_str("sample predates the last map reset"),
             Self::OutOfOrder { previous, received } => write!(
                 f,
-                "expected scan sequence after {previous}, received {received}"
+                "expected sensor sequence after {previous}, received {received}"
             ),
             Self::ForeignCursor => f.write_str("cursor belongs to another run"),
             Self::Expired => f.write_str("event cursor expired, take a fresh snapshot"),
-            Self::Unavailable => f.write_str("no scan in this map epoch"),
+            Self::Unavailable => f.write_str("no matching sensor data in this interval"),
+            Self::InvalidReading => f.write_str("measurement flagged invalid"),
+            Self::TypeMismatch => f.write_str("sensor payload type mismatch"),
             Self::Stale { age_ms, max_age_ms } => {
-                write!(f, "scan age {age_ms} ms exceeds {max_age_ms} ms")
+                write!(f, "sample age {age_ms} ms exceeds {max_age_ms} ms")
             }
         }
     }
@@ -131,8 +150,8 @@ impl Cursor {
     }
 }
 
-/// An absent scan marks a map reset. Sequence gaps are counted when the
-/// next sweep arrives, never by inventing empty scans.
+/// One event in delivery order. An absent observation is a map reset.
+/// Sequence gaps are counted within the reporting sensor only.
 #[derive(Debug, Clone)]
 pub struct Event {
     pub cursor: Cursor,
@@ -140,6 +159,8 @@ pub struct Event {
     pub map_epoch: u64,
     pub map_revision: u32,
     pub missing_before: u64,
+    pub observation: Option<Observation>,
+    /// Compatibility view of the primary laser event, sharing the same allocation.
     pub scan: Option<Arc<Scan>>,
 }
 
@@ -150,7 +171,8 @@ pub struct Snapshot {
     source: Source,
     cursor: Cursor,
     decision_ms: u64,
-    last: Option<Event>,
+    last: Option<Arc<Event>>,
+    channels: Arc<history::History>,
     grid: Arc<OccupancyGrid>,
 }
 
@@ -181,11 +203,11 @@ impl Snapshot {
     }
 
     pub fn last_event(&self) -> Option<&Event> {
-        self.last.as_ref()
+        self.last.as_deref()
     }
 
     pub fn scan(&self) -> Option<&Scan> {
-        self.last_event()?.scan.as_deref()
+        self.latest::<Scan>(LIDAR).ok().map(|r| r.value)
     }
 
     pub fn age_ms(&self) -> Option<u64> {
@@ -195,14 +217,7 @@ impl Snapshot {
     /// Encode the sweep in its capture frame. Missing and masked sectors
     /// have distinct feature bits, even with a completely empty field of view.
     pub fn observe(&self, spec: PolarV1) -> Result<PolarObservation, Error> {
-        let scan = self.scan().ok_or(Error::Unavailable)?;
-        let age_ms = self.decision_ms - scan.captured_ms;
-        if age_ms > spec.max_age_ms {
-            return Err(Error::Stale {
-                age_ms,
-                max_age_ms: spec.max_age_ms,
-            });
-        }
+        let scan = self.fresh::<Scan>(LIDAR, spec.max_age_ms)?.value;
         if let Some((x, y)) = spec.goal_xy_m
             && !(x.is_finite() && y.is_finite())
         {
@@ -219,7 +234,7 @@ impl Snapshot {
     /// Rank viewpoints against this point's grid. IDs apply only to this result.
     /// This geometry query has no freshness or motion authorization semantics.
     pub fn candidates(&self, policy: ExplorePolicy) -> Result<Vec<CandidateView>, Error> {
-        let scan = self.scan().ok_or(Error::Unavailable)?;
+        let scan = self.fresh::<Scan>(LIDAR, u64::MAX)?.value;
         Ok(recommend_views(&self.grid, scan.pose, &scan.mount, policy))
     }
 }
@@ -227,9 +242,8 @@ impl Snapshot {
 /// Mutable input side, owned by the adapter. No wall clock, I/O or commands.
 pub struct Run {
     current: Snapshot,
-    history: VecDeque<Event>,
-    history_len: usize,
-    last_seq: Option<u64>,
+    history: VecDeque<Arc<Event>>,
+    config: Config,
     epoch_start_ms: u64,
 }
 
@@ -262,10 +276,10 @@ impl Run {
                 decision_ms: 0,
                 grid: Arc::new(OccupancyGrid::centered(half_extent_m, cell_m)),
                 last: None,
+                channels: Arc::default(),
             },
             history: VecDeque::new(),
-            history_len,
-            last_seq: None,
+            config,
             epoch_start_ms: 0,
         })
     }
@@ -295,10 +309,11 @@ impl Run {
             .history
             .iter()
             .skip(self.history.len() - pending as usize)
-            .take(limit))
+            .take(limit)
+            .map(Arc::as_ref))
     }
 
-    /// Advance the decision clock even when no scan arrives.
+    /// Advance the decision clock without an event.
     pub fn advance_to(&mut self, at_ms: u64) -> Result<(), Error> {
         if at_ms < self.current.decision_ms {
             return Err(Error::ClockReversed);
@@ -307,75 +322,89 @@ impl Run {
         Ok(())
     }
 
-    /// A frame change clears the current map and sweep. The source sequence
-    /// continues across map resets. Open a new run after a source restart.
+    /// A frame change clears the map and all current sensor windows. Source
+    /// sequences continue across resets. Open a new run after a source restart.
     pub fn reset_map(&mut self, at_ms: u64) -> Result<Cursor, Error> {
         self.advance_to(at_ms)?;
         self.epoch_start_ms = at_ms;
         Arc::make_mut(&mut self.current.grid).reset();
-        Ok(self.record(None, 0))
+        Ok(self.record(None, None, 0))
     }
 
-    /// Apply a complete scan once. Both timestamps use the run clock. A
-    /// delayed capture can predate a decision, but not the previous sweep.
-    /// Reject invalid input before advancing any state, including the clock.
+    /// Convenience adapter for a primary LD19 sweep with a known capture time.
     pub fn ingest(&mut self, available_ms: u64, scan: Scan) -> Result<Cursor, Error> {
-        if scan.captured_ms > available_ms {
-            return Err(Error::FutureCapture);
-        }
-        if scan.captured_ms < self.epoch_start_ms {
+        let mut stamp = Stamp::new(LIDAR, scan.seq, scan.captured_ms, "ld19", "inline");
+        stamp.available_ms = available_ms;
+        self.publish(stamp, scan)
+    }
+
+    /// All sensors share delivery order. Capture time and sequence advance per ID.
+    /// An input failure leaves the clock, cursor, map and histories unchanged.
+    pub fn publish<T: Payload>(&mut self, stamp: Stamp, value: T) -> Result<Cursor, Error> {
+        stamp.validate()?;
+        if stamp.captured_ms < self.epoch_start_ms {
             return Err(Error::PreviousEpoch);
         }
-        if self
-            .current
-            .scan()
-            .is_some_and(|s| scan.captured_ms < s.captured_ms)
-        {
-            return Err(Error::ClockReversed);
+        if T::SCHEMA.trim().is_empty() || T::SCHEMA.len() > 128 {
+            return Err(Error::Invalid("invalid payload schema"));
         }
-        let missing_before = match self.last_seq {
-            Some(previous) if scan.seq <= previous => {
-                return Err(Error::OutOfOrder {
-                    previous,
-                    received: scan.seq,
-                });
-            }
-            Some(previous) => scan.seq - previous - 1,
-            None => 0,
+        value.validate()?;
+        let obs = Observation {
+            stamp,
+            data: Arc::new(value),
         };
-        scan.validate()?;
-        self.advance_to(available_ms)?;
-        if scan.integrate_map {
-            Arc::make_mut(&mut self.current.grid).integrate_scan(
-                scan.pose,
-                &scan.mount,
-                &scan.samples,
-            );
+        let missing_before = self.current.channels.check(&obs)?;
+        let scan = if obs.stamp.sensor == LIDAR {
+            let raw: Arc<dyn Any + Send + Sync> = obs.data.clone();
+            Some(raw.downcast::<Scan>().map_err(|_| Error::TypeMismatch)?)
+        } else {
+            None
+        };
+        if let Ok(s) = obs.value::<Scan>()
+            && (s.seq != obs.stamp.seq || s.captured_ms != obs.stamp.captured_ms)
+        {
+            return Err(Error::Invalid("sweep and stamp disagree"));
         }
-        self.last_seq = Some(scan.seq);
-        Ok(self.record(Some(Arc::new(scan)), missing_before))
+        self.advance_to(obs.stamp.available_ms)?;
+        if let Some(s) = &scan
+            && obs.stamp.valid
+            && s.integrate_map
+        {
+            Arc::make_mut(&mut self.current.grid).integrate_scan(s.pose, &s.mount, &s.samples);
+        }
+        Ok(self.record(Some(obs), scan, missing_before))
     }
 
-    fn record(&mut self, scan: Option<Arc<Scan>>, missing_before: u64) -> Cursor {
+    fn record(
+        &mut self,
+        observation: Option<Observation>,
+        scan: Option<Arc<Scan>>,
+        missing_before: u64,
+    ) -> Cursor {
         self.current.cursor.index += 1;
-        let event = Event {
+        let event = Arc::new(Event {
             cursor: self.current.cursor,
             available_ms: self.current.decision_ms,
-            map_epoch: self.current.map_epoch() + u64::from(scan.is_none()),
+            map_epoch: self.current.map_epoch() + u64::from(observation.is_none()),
             map_revision: self.current.map_revision(),
             missing_before,
+            observation,
             scan,
-        };
-        if self.history.len() == self.history_len {
+        });
+        let limit = self.config.history_len;
+        if self.history.len() == limit {
             self.history.pop_front();
         }
         self.history.push_back(event.clone());
+        Arc::make_mut(&mut self.current.channels).record(event.clone(), limit);
         self.current.last = Some(event);
         self.current.cursor
     }
 }
 
-impl Scan {
+impl Payload for Scan {
+    const SCHEMA: &'static str = "mouse.lidar.v1";
+
     fn validate(&self) -> Result<(), Error> {
         let p = self.pose;
         let m = &self.mount;

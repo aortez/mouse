@@ -3,17 +3,18 @@
 
 use std::io::BufRead;
 
-use mouse_brain::{Config, Run, Scan, Snapshot, Source};
+use mouse_brain::{Config, LIDAR, Run, Scan, Source, Stamp, Timing};
 use mouse_sim::ld19;
 use moused::session::{SessionEvent, SessionRecord};
 
 /// Session v1 has a single scan timestamp. The largest timestamp already
 /// encountered is a lower bound on when that observation became available.
 /// Do not sort by capture time or read ahead to the next pose.
-pub(super) fn replay(
+pub(crate) fn read(
     input: impl BufRead,
-    mut visit: impl FnMut(Snapshot) -> Result<(), String>,
-) -> Result<Snapshot, String> {
+    include_imu: bool,
+    mut visit: impl FnMut(&Run) -> Result<(), String>,
+) -> Result<Run, String> {
     let mut lines = input.lines().enumerate();
     let header = loop {
         let (_, line) = lines.next().ok_or("empty Mouse session")?;
@@ -34,6 +35,7 @@ pub(super) fn replay(
     .map_err(|e| e.to_string())?;
     let mut now = 0;
     let mut saw_scan = false;
+    let mut imu = super::InertialInput::default();
     for (index, line) in lines {
         let line = line.map_err(|e| e.to_string())?;
         if line.trim().is_empty() {
@@ -57,9 +59,23 @@ pub(super) fn replay(
             }
             SessionEvent::ClearMap { mono_ms } => {
                 run.reset_map(now.max(mono_ms)).map_err(|e| e.to_string())?;
+                visit(&run)?;
                 mono_ms
             }
-            SessionEvent::Telemetry(tel) => tel.mono_ms,
+            SessionEvent::Telemetry(tel) => {
+                if include_imu {
+                    imu.add(
+                        &mut run,
+                        tel.mono_ms,
+                        now.max(tel.mono_ms),
+                        Timing::SessionHighWater,
+                        tel.gz_raw,
+                        tel.raw_esp32.as_deref(),
+                    )?;
+                    visit(&run)?;
+                }
+                tel.mono_ms
+            }
             SessionEvent::Scan {
                 seq,
                 mono_ms,
@@ -73,8 +89,11 @@ pub(super) fn replay(
                     .into_iter()
                     .flat_map(|frame| frame.samples)
                     .collect();
-                run.ingest(
-                    now.max(mono_ms),
+                let mut stamp = Stamp::new(LIDAR, seq, mono_ms, "ld19", "inline");
+                stamp.timing = Timing::SessionHighWater;
+                stamp.available_ms = now.max(mono_ms);
+                run.publish(
+                    stamp,
                     Scan {
                         seq,
                         captured_ms: mono_ms,
@@ -85,16 +104,16 @@ pub(super) fn replay(
                     },
                 )
                 .map_err(|e| format!("scan {seq}: {e}"))?;
-                visit(run.snapshot())?;
+                visit(&run)?;
                 saw_scan = true;
                 mono_ms
             }
         };
         now = now.max(time);
     }
-    if !saw_scan {
+    if !saw_scan && !imu.has_readings() {
         return Err("session contains no scans".into());
     }
     run.advance_to(now).map_err(|e| e.to_string())?;
-    Ok(run.snapshot())
+    Ok(run)
 }

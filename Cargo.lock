@@ -1766,6 +1766,8 @@ name = "mouse-brain"
 version = "0.1.0"
 dependencies = [
  "mouse-sim",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
