@@ -522,15 +522,22 @@ struct SettledBaseline {
 struct SuspectedAttach {
     base_v: f64,
     base_ocv: f64,
-    /// Lowest qualifying synchronized 3-sample OCV ceiling across the onset scan so an older
-    /// settling sample cannot tighten the partial-recovery or sustained-sag motion retention.
-    settle_base_ocv: f64,
+    /// Lowest qualifying synchronized 3-sample baseline `(base_v, base_ocv, p2_mono_ms)` from the
+    /// onset scan when strictly lower than `(base_v, base_ocv)`, providing both an unbiased OCV
+    /// floor for motion retention and a secondary confirmation baseline with its own age.
+    settled_base: Option<(f64, f64, u64)>,
     base_has_cur: bool,
     p2_mono_ms: u64,
     from_plateau: bool,
     /// Most recently corroborated elevated `(ema_v, ocv_v)` while synchronized current was valid,
     /// preserving the veto across subsequent IR-only camera steps or brief overflow frames.
     corroborated: Option<(f64, f64)>,
+}
+
+impl SuspectedAttach {
+    fn settle_base_ocv(self) -> f64 {
+        self.settled_base.map_or(self.base_ocv, |(_, ocv, _)| ocv)
+    }
 }
 
 pub struct PowerTracker {
@@ -659,6 +666,10 @@ pub struct PowerTracker {
     /// 1 Hz rolling idle voltage/OCV history over the last 120 seconds (idle samples only).
     idle_history: VecDeque<IdleHistoryPoint>,
     last_history_ms: Option<u64>,
+    /// Most recent settled idle observation (updated at the end of each settled-idle tick), so
+    /// a rapid replug arriving before the next 1 Hz `idle_history` sample still sees a settled
+    /// trailing 3-sample baseline alongside the two latest history points.
+    last_idle_point: Option<IdleHistoryPoint>,
     /// 0.1 Hz rolling `(mono_ms, idle_ocv_v, cumulative_bus_wh)` history over the last 15 minutes.
     medium_history: VecDeque<(u64, f64, f64)>,
     last_medium_history_ms: Option<u64>,
@@ -754,6 +765,7 @@ impl PowerTracker {
             pending_transition: None,
             idle_history: VecDeque::with_capacity(128),
             last_history_ms: None,
+            last_idle_point: None,
             medium_history: VecDeque::with_capacity(96),
             last_medium_history_ms: None,
             idle_since_ms: None,
@@ -1551,7 +1563,58 @@ impl PowerTracker {
             let spans_ld = self
                 .last_load_decrease_ms
                 .is_some_and(|ts| ts >= s.p2_mono_ms);
-            let filt_full_jump = use_filt
+            let (alt_filt_full, alt_inst_full, alt_filt_plateau, alt_inst_plateau) =
+                if let Some((sv, socv, sp2)) = s.settled_base {
+                    let alt_spans_ld = self.last_load_decrease_ms.is_some_and(|ts| ts >= sp2);
+                    let f_full = use_filt
+                        && Self::matches_full_attach_jump(
+                            cur_v,
+                            cur_ocv,
+                            has_cur,
+                            sv,
+                            socv,
+                            s.base_has_cur,
+                            alt_spans_ld,
+                            true,
+                        );
+                    let i_full = Self::matches_full_attach_jump(
+                        inst_v,
+                        inst_ocv,
+                        inst_has_cur,
+                        sv,
+                        socv,
+                        s.base_has_cur,
+                        alt_spans_ld,
+                        true,
+                    );
+                    let f_ret = use_filt
+                        && self.matches_plateau_return(
+                            cur_v,
+                            cur_ocv,
+                            has_cur,
+                            sv,
+                            socv,
+                            s.base_has_cur,
+                            alt_spans_ld,
+                            s.from_plateau,
+                            now_ms,
+                        );
+                    let i_ret = self.matches_plateau_return(
+                        inst_v,
+                        inst_ocv,
+                        inst_has_cur,
+                        sv,
+                        socv,
+                        s.base_has_cur,
+                        alt_spans_ld,
+                        s.from_plateau,
+                        now_ms,
+                    );
+                    (f_full, i_full, f_ret, i_ret)
+                } else {
+                    (false, false, false, false)
+                };
+            let filt_full_jump = (use_filt
                 && Self::matches_full_attach_jump(
                     cur_v,
                     cur_ocv,
@@ -1561,7 +1624,8 @@ impl PowerTracker {
                     s.base_has_cur,
                     spans_ld,
                     true,
-                );
+                ))
+                || alt_filt_full;
             let inst_full_jump = Self::matches_full_attach_jump(
                 inst_v,
                 inst_ocv,
@@ -1571,9 +1635,9 @@ impl PowerTracker {
                 s.base_has_cur,
                 spans_ld,
                 true,
-            );
+            ) || alt_inst_full;
             let full_jump = filt_full_jump || inst_full_jump;
-            let filt_plateau_return = use_filt
+            let filt_plateau_return = (use_filt
                 && self.matches_plateau_return(
                     cur_v,
                     cur_ocv,
@@ -1584,7 +1648,8 @@ impl PowerTracker {
                     spans_ld,
                     s.from_plateau,
                     now_ms,
-                );
+                ))
+                || alt_filt_plateau;
             let inst_plateau_return = self.matches_plateau_return(
                 inst_v,
                 inst_ocv,
@@ -1595,7 +1660,7 @@ impl PowerTracker {
                 spans_ld,
                 s.from_plateau,
                 now_ms,
-            );
+            ) || alt_inst_plateau;
             let plateau_return = filt_plateau_return || inst_plateau_return;
             let live_v = cur_v.max(inst_v);
             let brief_current_loss = self
@@ -1609,14 +1674,14 @@ impl PowerTracker {
                         cur_ocv
                     };
                     let above_base = if s.base_has_cur {
-                        live_ocv > s.base_ocv + V_EPS
+                        live_ocv > s.settle_base_ocv() + V_EPS
                     } else {
                         live_v > s.base_v + V_EPS
                     };
                     above_base && live_ocv >= corr_ocv - REPLUG_PLATEAU_TOL_V - V_EPS
                 } else if inst_has_cur {
                     let above_base = if s.base_has_cur {
-                        inst_ocv > s.base_ocv + V_EPS
+                        inst_ocv > s.settle_base_ocv() + V_EPS
                     } else {
                         live_v > s.base_v + V_EPS
                     };
@@ -1674,7 +1739,7 @@ impl PowerTracker {
                 && s.base_has_cur
                 && s.from_plateau
                 && prior_recent
-                && inst_ocv - s.settle_base_ocv >= 0.04 - V_EPS
+                && inst_ocv - s.settle_base_ocv() >= 0.04 - V_EPS
             {
                 return Some(SuspectedAttach {
                     corroborated: None,
@@ -1689,7 +1754,7 @@ impl PowerTracker {
                 && s.corroborated.is_some()
                 && s.base_has_cur
                 && !s.from_plateau
-                && inst_ocv - s.settle_base_ocv >= CORROBORATE_OCV_V - V_EPS
+                && inst_ocv - s.settle_base_ocv() >= CORROBORATE_OCV_V - V_EPS
             {
                 return Some(s);
             }
@@ -1772,7 +1837,7 @@ impl PowerTracker {
                 let candidate = SuspectedAttach {
                     base_v: base.ema_v,
                     base_ocv: base.ocv_v,
-                    settle_base_ocv: base.ocv_v,
+                    settled_base: None,
                     base_has_cur: base.has_bus_current,
                     p2_mono_ms: base.p2_mono_ms,
                     from_plateau: plateau_return,
@@ -1791,20 +1856,18 @@ impl PowerTracker {
         }
         // Prefer the oldest qualifying synchronized baseline inside [0, 30 s] so its p2_ms ages
         // past 4 s promptly for confirmation without resetting on every new tick, while tracking
-        // the lowest qualifying synchronized 3-sample OCV ceiling (`settle_base_ocv`) across the
-        // scan so a post-unplug settling sample never biases partial-recovery motion retention.
+        // a paired secondary settled baseline (`settled_base`) from the lowest qualifying
+        // synchronized 3-sample window (including a trailing window ending at the most recent
+        // distinct settled idle observation before replug) so a post-unplug settling sample
+        // neither weakens motion retention nor blocks legitimate plateau-return confirmation.
         // Fall back to a mixed/unmeasured window only if no synchronized window qualifies.
-        let mut best_synced: Option<SuspectedAttach> = None;
-        for i in 0..=hist_len - SUSTAINED_BASELINE_SAMPLES {
-            let p0 = self.idle_history[i];
-            let p1 = self.idle_history[i + 1];
-            let p2 = self.idle_history[i + 2];
+        let eval_win = |win: [IdleHistoryPoint; 3]| -> Option<SuspectedAttach> {
+            let [p0, _, p2] = win;
             if now_ms.saturating_sub(p0.mono_ms) > SHORT_JUMP_MAX_AGE_MS
                 || p2.mono_ms.saturating_sub(p0.mono_ms) > SUSTAINED_BASELINE_MAX_SPAN_MS
             {
-                continue;
+                return None;
             }
-            let win = [p0, p1, p2];
             let spans_ld = self
                 .last_load_decrease_ms
                 .is_some_and(|ts| ts >= p0.mono_ms);
@@ -1872,41 +1935,92 @@ impl PowerTracker {
             });
             let full_ok = filt_full_ok || inst_full_ok;
             let return_ok = filt_return_ok || inst_return_ok;
-            if full_ok || return_ok {
-                let bv = win
-                    .iter()
-                    .map(|p| p.ema_v)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let bocv = win
-                    .iter()
-                    .map(|p| p.ocv_v)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let all_cur = win.iter().all(|p| p.has_bus_current);
-                let corroborated = if (inst_full_ok || inst_return_ok) && inst_has_cur {
-                    Some((inst_v, inst_ocv))
-                } else {
-                    has_cur.then_some((cur_v, cur_ocv))
-                };
-                let candidate = SuspectedAttach {
-                    base_v: bv,
-                    base_ocv: bocv,
-                    settle_base_ocv: bocv,
-                    base_has_cur: all_cur,
-                    p2_mono_ms: p2.mono_ms,
-                    from_plateau: return_ok,
-                    corroborated,
-                };
+            if !(full_ok || return_ok) {
+                return None;
+            }
+            let bv = win
+                .iter()
+                .map(|p| p.ema_v)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let bocv = win
+                .iter()
+                .map(|p| p.ocv_v)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let all_cur = win.iter().all(|p| p.has_bus_current);
+            let corroborated = if (inst_full_ok || inst_return_ok) && inst_has_cur {
+                Some((inst_v, inst_ocv))
+            } else {
+                has_cur.then_some((cur_v, cur_ocv))
+            };
+            Some(SuspectedAttach {
+                base_v: bv,
+                base_ocv: bocv,
+                settled_base: None,
+                base_has_cur: all_cur,
+                p2_mono_ms: p2.mono_ms,
+                from_plateau: return_ok,
+                corroborated,
+            })
+        };
+        let mut best_synced: Option<SuspectedAttach> = None;
+        for i in 0..=hist_len - SUSTAINED_BASELINE_SAMPLES {
+            let win = [
+                self.idle_history[i],
+                self.idle_history[i + 1],
+                self.idle_history[i + 2],
+            ];
+            if let Some(candidate) = eval_win(win) {
                 if candidate.base_has_cur {
                     match &mut best_synced {
                         None => best_synced = Some(candidate),
                         Some(best) => {
-                            best.settle_base_ocv = best.settle_base_ocv.min(bocv);
-                            best.from_plateau |= return_ok;
+                            if candidate.base_ocv < best.settle_base_ocv() - 0.5 * V_EPS {
+                                best.settled_base = Some((
+                                    candidate.base_v,
+                                    candidate.base_ocv,
+                                    candidate.p2_mono_ms,
+                                ));
+                            }
+                            best.from_plateau |= candidate.from_plateau;
                         }
                     }
                 } else {
                     fallback_unmeasured.get_or_insert(candidate);
                 }
+            }
+        }
+        let prev_end = if self.idle_history[hist_len - 1].mono_ms == now_ms {
+            hist_len - 1
+        } else {
+            hist_len
+        };
+        if prev_end >= 2
+            && let Some(tail) = self.last_idle_point
+            && tail.mono_ms > self.idle_history[prev_end - 1].mono_ms
+            && tail.mono_ms < now_ms
+            && let Some(candidate) = eval_win([
+                self.idle_history[prev_end - 2],
+                self.idle_history[prev_end - 1],
+                tail,
+            ])
+            && candidate.base_has_cur
+        {
+            match &mut best_synced {
+                Some(best) => {
+                    if candidate.base_ocv < best.settle_base_ocv() - 0.5 * V_EPS {
+                        best.settled_base =
+                            Some((candidate.base_v, candidate.base_ocv, candidate.p2_mono_ms));
+                    }
+                    best.from_plateau |= candidate.from_plateau;
+                }
+                None if tail
+                    .mono_ms
+                    .saturating_sub(self.idle_history[prev_end - 2].mono_ms)
+                    >= 1_500 =>
+                {
+                    best_synced = Some(candidate);
+                }
+                None => {}
             }
         }
         best_synced.or(fallback_unmeasured)
@@ -2566,6 +2680,7 @@ impl PowerTracker {
             self.float_flat = None;
             self.float_ema_window.clear();
             self.standby_wake = None;
+            self.last_idle_point = None;
             if !self.snapshot.state.is_on_charger() && !self.has_gpio_disconnected() {
                 // Keep an unresolved `post_gap_baseline` across chained outages so an intermediate
                 // elevated recovery plateau (e.g. 11.40 -> gap -> 11.60 -> gap -> 11.78) can never
@@ -2651,6 +2766,7 @@ impl PowerTracker {
             self.float_flat = None;
             self.float_ema_window.clear();
             self.standby_wake = None;
+            self.last_idle_point = None;
         } else {
             let idle_start = *self.idle_since_ms.get_or_insert(mono_ms);
             let idle_for_ms = mono_ms.saturating_sub(idle_start);
@@ -3079,6 +3195,14 @@ impl PowerTracker {
                     prev_gap_ms,
                     &mut emitted,
                 );
+                self.last_idle_point = Some(IdleHistoryPoint {
+                    mono_ms,
+                    ema_v: self.idle_ema_v,
+                    ocv_v: self.idle_ocv_v,
+                    has_bus_current: has_cur_now,
+                    in_load_transient: in_load_now,
+                    in_load_decrease_transient: mono_ms < self.load_decrease_transient_until_ms,
+                });
                 ran_idle_state_update = true;
             }
         }
@@ -3556,23 +3680,25 @@ impl PowerTracker {
                 // Also detect a corroborated return toward a recently left charging plateau (or
                 // hold an already-suspected attachment across intermittent INA219 dropouts), while
                 // still enforcing the 4 s minimum baseline age before committing ChargerAttached.
+                // When an older settling sample masks a genuine return against the primary
+                // baseline, evaluate the paired secondary settled baseline with its own age.
                 let suspected_or_replug_trigger = allow_inferred_attach
                     .then(|| {
-                        self.attach_suspected_baseline
-                            .filter(|s| {
-                                mono_ms.saturating_sub(s.p2_mono_ms) >= SHORT_JUMP_MIN_AGE_MS
-                            })
-                            .and_then(|s| {
+                        self.attach_suspected_baseline.and_then(|s| {
+                            let eval_base = |base_v: f64, base_ocv: f64, p2_mono_ms: u64| {
+                                if mono_ms.saturating_sub(p2_mono_ms) < SHORT_JUMP_MIN_AGE_MS {
+                                    return None;
+                                }
                                 let spans_ld = self
                                     .last_load_decrease_ms
-                                    .is_some_and(|ts| ts >= s.p2_mono_ms);
-                                let dv = ema - s.base_v;
+                                    .is_some_and(|ts| ts >= p2_mono_ms);
+                                let dv = ema - base_v;
                                 let full_jump = Self::matches_full_attach_jump(
                                     ema,
                                     idle_ocv,
                                     has_fresh_current,
-                                    s.base_v,
-                                    s.base_ocv,
+                                    base_v,
+                                    base_ocv,
                                     s.base_has_cur,
                                     spans_ld,
                                     false,
@@ -3581,8 +3707,8 @@ impl PowerTracker {
                                     ema,
                                     idle_ocv,
                                     has_fresh_current,
-                                    s.base_v,
-                                    s.base_ocv,
+                                    base_v,
+                                    base_ocv,
                                     s.base_has_cur,
                                     spans_ld,
                                     false,
@@ -3590,9 +3716,9 @@ impl PowerTracker {
                                 );
                                 let held_by_ocv = has_fresh_current
                                     && (if s.base_has_cur {
-                                        idle_ocv > s.base_ocv + V_EPS
+                                        idle_ocv > base_ocv + V_EPS
                                     } else {
-                                        ema > s.base_v + V_EPS
+                                        ema > base_v + V_EPS
                                     })
                                     && s.corroborated.is_some_and(|(_, corr_ocv)| {
                                         idle_ocv >= corr_ocv - REPLUG_PLATEAU_TOL_V - V_EPS
@@ -3600,25 +3726,30 @@ impl PowerTracker {
                                 if full_jump {
                                     Some((
                                         PendingStateKind::AttachFastOcv,
-                                        s.base_v,
+                                        base_v,
                                         format!("{dv:+.2} V jump"),
                                     ))
                                 } else if plateau_return && !uncorroborated_provisional {
                                     Some((
                                         PendingStateKind::AttachFastOcv,
-                                        s.base_v,
+                                        base_v,
                                         format!("{dv:+.2} V return to charger plateau"),
                                     ))
                                 } else if held_by_ocv {
                                     Some((
                                         PendingStateKind::AttachFastOcv,
-                                        s.base_v,
+                                        base_v,
                                         format!("{dv:+.2} V jump (OCV held)"),
                                     ))
                                 } else {
                                     None
                                 }
+                            };
+                            eval_base(s.base_v, s.base_ocv, s.p2_mono_ms).or_else(|| {
+                                s.settled_base
+                                    .and_then(|(sv, socv, sp2)| eval_base(sv, socv, sp2))
                             })
+                        })
                     })
                     .flatten();
                 let high_trigger = ((!in_load_decrease_transient || has_fresh_current)
@@ -3778,6 +3909,7 @@ impl PowerTracker {
                         self.reset_cycle(mono_ms, ema);
                         self.full_since_ms = None;
                         self.idle_history.clear();
+                        self.last_idle_point = None;
                         self.idle_history.push_back(IdleHistoryPoint {
                             mono_ms,
                             ema_v: ema,
@@ -10882,7 +11014,7 @@ mod tests {
             tr.attach_suspected_baseline = Some(SuspectedAttach {
                 base_v: 12.03,
                 base_ocv: 12.1175,
-                settle_base_ocv: 12.1175,
+                settled_base: None,
                 base_has_cur,
                 p2_mono_ms: 1_000,
                 from_plateau: true,
@@ -10914,7 +11046,7 @@ mod tests {
             tr.attach_suspected_baseline = Some(SuspectedAttach {
                 base_v: 12.03,
                 base_ocv: 12.1175,
-                settle_base_ocv: 12.1175,
+                settled_base: None,
                 base_has_cur: true,
                 p2_mono_ms: 1_000,
                 from_plateau: true,
@@ -11945,6 +12077,198 @@ mod tests {
                     );
                 }
             }
+        }
+
+        // 7. B1a: secondary settled baseline (`settled_base`) promotes and confirms a genuine
+        // +90/+100 mV plateau return (e.g. 12.06 V @ 590/630 mA) even when the oldest 3-sample
+        // window contains a post-unplug settling sample, preventing a later dip at phase 15 s from
+        // clearing unconfirmed suspicion:
+        for start in ["first", "missing", "all"] {
+            for delta in [90i32, 100] {
+                for shift in [150u64, 200, 400] {
+                    let mut tr = PowerTracker::new(None);
+                    let zero = 18_000 - shift;
+                    let hi_ma = 350 + 4 * (delta - 30);
+                    let mut attached_phase = None;
+                    for t in (0u64..=zero + 22_000).step_by(50) {
+                        let dt = t as i64 - zero as i64;
+                        let (v, ma) = match dt {
+                            ..=-10_001 => (12.42, 350),
+                            -10_000..=-1 => (12.15, 350),
+                            0..=4_999 => (12.03, 350),
+                            5_000..=5_499 => (
+                                12.15,
+                                if (start == "first" && dt == 5_000) || start == "all" {
+                                    350
+                                } else {
+                                    0
+                                },
+                            ),
+                            5_500..=7_999 if start != "all" => (12.06, 0),
+                            5_500..=9_499 => (12.06, 390),
+                            15_000 => (12.09 - delta as f64 / 1000.0, hi_ma),
+                            15_050..=15_999 => (12.12 - delta as f64 / 1000.0, hi_ma),
+                            _ => (12.06, hi_ma),
+                        };
+                        let a = (ma > 0).then_some(ma as f64 / 1000.0);
+                        let evs =
+                            tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
+                        if evs
+                            .iter()
+                            .any(|e| e.kind == PowerEventKind::ChargerAttached)
+                        {
+                            attached_phase.get_or_insert(dt);
+                        }
+                        if dt == 4_000 {
+                            assert!(tr.operator_disconnect_block_reason_at(t).is_none());
+                            tr.set_tether_state(
+                                TetherState::Disconnected,
+                                "operator",
+                                t,
+                                unix0 + t / 1000,
+                            );
+                        }
+                        if dt >= 5_000 {
+                            assert!(
+                                tr.motion_block_reason_at(t).is_some()
+                                    && tr.operator_disconnect_block_reason_at(t).is_some(),
+                                "B1a {start} +{delta}mV shift={shift} dt={dt}: opened motion"
+                            );
+                        }
+                    }
+                    assert!(
+                        attached_phase.is_some_and(|p| p < 15_000),
+                        "B1a {start} +{delta}mV shift={shift}: failed to confirm before dip (attached={attached_phase:?})"
+                    );
+                }
+            }
+        }
+
+        // 8. B1b: rapid replug right after early operator confirmation (3.0 s / 3.2 s) before the
+        // next 1 Hz `idle_history` sample still uses the trailing settled idle observation to
+        // preserve the +40/+60 mV partial-recovery veto while releasing pure-IR returns (+0 mV):
+        for (op_ms, onset_ms) in [(3_000i64, 3_100i64), (3_200, 3_300)] {
+            for mode in ["first", "missing", "all"] {
+                for delta in [0i32, 40, 60] {
+                    for shift in (0u64..1_000).step_by(50) {
+                        let mut tr = PowerTracker::new(None);
+                        let zero = 18_000 - shift;
+                        let mut cleared = false;
+                        let mut attached = false;
+                        for t in (0u64..=zero + onset_ms as u64 + 9_500).step_by(50) {
+                            let dt = t as i64 - zero as i64;
+                            let ph = dt - onset_ms;
+                            let (v, ma) = match dt {
+                                ..=-10_001 => (12.42, 350),
+                                -10_000..=-1 => (12.15, 350),
+                                _ if ph < 0 => (12.03, 350),
+                                _ if ph < 500 => (
+                                    12.15,
+                                    if (mode == "first" && ph == 0) || mode == "all" {
+                                        350
+                                    } else {
+                                        0
+                                    },
+                                ),
+                                _ if ph < 3_000 && mode != "all" => (12.06, 0),
+                                _ if delta == 0 => (12.03, 350),
+                                _ if ph < 4_500 => (12.06, 350 + 4 * (delta - 30)),
+                                _ => (12.06, 710),
+                            };
+                            let a = (ma > 0).then_some(ma as f64 / 1000.0);
+                            let evs = tr.observe_with_bus(
+                                t,
+                                unix0 + t / 1000,
+                                v,
+                                true,
+                                a,
+                                a.map(|x| x * v),
+                            );
+                            if evs
+                                .iter()
+                                .any(|e| e.kind == PowerEventKind::ChargerAttached)
+                            {
+                                attached = true;
+                            }
+                            if dt == op_ms {
+                                if tr.operator_disconnect_block_reason_at(t).is_some() {
+                                    break;
+                                }
+                                cleared = true;
+                                tr.set_tether_state(
+                                    TetherState::Disconnected,
+                                    "operator",
+                                    t,
+                                    unix0 + t / 1000,
+                                );
+                            }
+                            if cleared && ph >= 0 {
+                                let expect_open =
+                                    delta == 0 && ph >= if mode == "all" { 500 } else { 3_000 };
+                                assert_eq!(
+                                    tr.motion_block_reason_at(t).is_none(),
+                                    expect_open,
+                                    "B1b op={op_ms} onset={onset_ms} {mode} +{delta}mV shift={shift} ph={ph}: wrong motion"
+                                );
+                                assert_eq!(
+                                    tr.operator_disconnect_block_reason_at(t).is_none(),
+                                    expect_open,
+                                    "B1b op={op_ms} onset={onset_ms} {mode} +{delta}mV shift={shift} ph={ph}: wrong confirm"
+                                );
+                            }
+                        }
+                        if cleared {
+                            assert_eq!(
+                                attached,
+                                delta >= 40,
+                                "B1b op={op_ms} onset={onset_ms} {mode} +{delta}mV shift={shift}: attach mismatch"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 9. B1b lower-edge plateau rapid replug: even when a post-unplug settling sample prevents
+        // any 3-sample `idle_history` window from matching a modest +90 mV lower-edge plateau
+        // return (12.12 V vs 12.15 V departed plateau), the trailing settled window still vetoes
+        // motion on frame 1 and confirms attachment:
+        for shift in [150u64, 200] {
+            let mut tr = PowerTracker::new(None);
+            let zero = 18_000 - shift;
+            let mut attached = false;
+            for t in (0u64..=zero + 12_550).step_by(50) {
+                let dt = t as i64 - zero as i64;
+                let v = match dt {
+                    ..=-10_001 => 12.42,
+                    -10_000..=-1 => 12.15,
+                    0..=3_049 => 12.03,
+                    _ => 12.12,
+                };
+                let a = Some(0.35);
+                let evs = tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, Some(0.35 * v));
+                if evs
+                    .iter()
+                    .any(|e| e.kind == PowerEventKind::ChargerAttached)
+                {
+                    attached = true;
+                }
+                if dt == 3_000 {
+                    assert!(tr.operator_disconnect_block_reason_at(t).is_none());
+                    tr.set_tether_state(TetherState::Disconnected, "operator", t, unix0 + t / 1000);
+                }
+                if dt >= 3_050 {
+                    assert!(
+                        tr.motion_block_reason_at(t).is_some()
+                            && tr.operator_disconnect_block_reason_at(t).is_some(),
+                        "B1b lower-edge shift={shift} dt={dt}: opened motion"
+                    );
+                }
+            }
+            assert!(
+                attached,
+                "B1b lower-edge shift={shift}: failed to confirm attachment"
+            );
         }
     }
 }
