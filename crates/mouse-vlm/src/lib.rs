@@ -192,12 +192,25 @@ pub fn build_chat_completion_payload_with_map(
             "map and advisor must describe the same revision, pose and candidate routes".into(),
         );
     }
+    // The fixed front camera has no measured projection yet. A caller may
+    // still have supplied the old synthetic lens when freezing its map.
+    let mut uncalibrated;
+    let map = if req.vitals.as_ref().and_then(|v| v.camera_mount)
+        == Some(mouse_sim::rig::CameraMount::Fixed)
+    {
+        uncalibrated = map.clone();
+        uncalibrated.pan_deg = None;
+        uncalibrated.camera_fov_deg = None;
+        &uncalibrated
+    } else {
+        map
+    };
     let image = base64_encode(&map_render::render_png(map)?);
     let mut payload = build_chat_completion_payload(model, req);
     let parts = payload["messages"][1]["content"]
         .as_array_mut()
         .expect("user parts");
-    parts.push(json!({"type":"text","text":"Local map, rover forward up. White is LiDAR free, dark is occupied, blue-gray is unknown. The amber cone gives camera direction. Red pins mark keep-outs that LiDAR can miss. Avoid routes crossing them. Labels are observations only."}));
+    parts.push(json!({"type":"text","text":"Local map, rover forward up. White is LiDAR free, dark is occupied, blue-gray is unknown. An amber cone, when shown, estimates camera direction. Red pins mark keep-outs that LiDAR can miss. Avoid routes crossing them. Labels are observations only."}));
     parts.push(
         json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{image}")}}),
     );
@@ -592,6 +605,22 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("data:image/png;base64,iVBOR")
+        );
+        let mut fixed = req.clone();
+        fixed.vitals = Some(VlmVitals {
+            camera_mount: Some(mouse_sim::rig::CameraMount::Fixed),
+            ..Default::default()
+        });
+        let fixed_payload = build_chat_completion_payload_with_map("vision", &fixed, &map).unwrap();
+        let mut without_cone = map.clone();
+        without_cone.pan_deg = None;
+        without_cone.camera_fov_deg = None;
+        assert_eq!(
+            fixed_payload["messages"][1]["content"][2]["image_url"]["url"],
+            format!(
+                "data:image/png;base64,{}",
+                base64_encode(&map_render::render_png(&without_cone).unwrap())
+            )
         );
         map.revision += 1;
         assert!(build_chat_completion_payload_with_map("vision", &req, &map).is_err());

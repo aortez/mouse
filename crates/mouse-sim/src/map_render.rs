@@ -17,11 +17,12 @@ impl From<Pose> for MapPose {
     }
 }
 
+/// Pass `None` for unmeasured camera angles. The map remains useful without a view cone.
 pub fn snapshot(
     grid: &OccupancyGrid,
     pose: Pose,
-    pan_deg: f64,
-    camera_fov_deg: f64,
+    pan_deg: impl Into<Option<f64>>,
+    camera_fov_deg: impl Into<Option<f64>>,
     trail: &[Pose],
     candidates: &[CandidateView],
     landmarks: &[Landmark],
@@ -47,8 +48,8 @@ pub fn snapshot(
     SpatialMap {
         revision: u64::from(grid.epoch()),
         pose: pose.into(),
-        pan_deg,
-        camera_fov_deg,
+        pan_deg: pan_deg.into(),
+        camera_fov_deg: camera_fov_deg.into(),
         min_x_m: grid.min_x_m(),
         min_y_m: grid.min_y_m(),
         cell_m: grid.cell_m(),
@@ -95,6 +96,8 @@ mod tests {
         let bytes = render_png(&m).unwrap();
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         assert!(bytes.len() < 1024 * 1024);
+        let uncalibrated = snapshot(&grid, pose, None, None, &[pose], &candidates, &[]);
+        assert_ne!(render_png(&uncalibrated).unwrap(), bytes);
         let mut invalid = m;
         invalid.cells.pop();
         assert!(render_png(&invalid).is_err());

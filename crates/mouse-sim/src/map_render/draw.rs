@@ -204,20 +204,23 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
             pixels[i..i + 4].copy_from_slice(&color);
         }
     }
-    let half = map.camera_fov_deg as f32 / 2.;
-    let pan = map.pan_deg as f32;
-    let length = (ppm * 1.45).min(295.);
-    let mut fan = vec![CENTER];
-    for i in 0..=48 {
-        fan.push(offset(
-            CENTER,
-            pan - half + 2. * half * (i as f32) / 48.,
-            length,
-        ));
-    }
-    c.polygon(&fan, [248, 186, 57, 66]);
-    for a in [pan - half, pan + half] {
-        c.line(CENTER, offset(CENTER, a, length), 2., AMBER);
+    // Draw the optical fan only when the geometry is known.
+    if let Some((pan, fov)) = map.pan_deg.zip(map.camera_fov_deg) {
+        let half = fov as f32 / 2.;
+        let pan = pan as f32;
+        let length = (ppm * 1.45).min(295.);
+        let mut fan = vec![CENTER];
+        for i in 0..=48 {
+            fan.push(offset(
+                CENTER,
+                pan - half + 2. * half * (i as f32) / 48.,
+                length,
+            ));
+        }
+        c.polygon(&fan, [248, 186, 57, 66]);
+        for a in [pan - half, pan + half] {
+            c.line(CENTER, offset(CENTER, a, length), 2., AMBER);
+        }
     }
     for pair in map.trail.windows(2) {
         c.line(xy(pair[0]), xy(pair[1]), 4., TEAL);
@@ -276,7 +279,9 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
         &[(382., 403.), (394., 432.), (382., 427.), (370., 432.)],
         FLOOR,
     );
-    c.disk(offset(CENTER, pan, 22.), 6., AMBER);
+    if let Some(pan) = map.pan_deg {
+        c.disk(offset(CENTER, pan as f32, 22.), 6., AMBER);
+    }
     c.text(22., 39., 27., "MOUSE   /   LOCAL MAP", INK);
     c.text(517., 37., 17., "FORWARD IS UP", DIM);
     c.text(758., 38., 18., &format!("REV  {}", map.revision), DIM);
@@ -285,7 +290,10 @@ pub fn render_png(map: &SpatialMap) -> Result<Vec<u8>, String> {
         766.,
         112.,
         17.,
-        &format!("Pan {:+.0}°  FOV {:.0}°", pan, map.camera_fov_deg),
+        &match map.pan_deg.zip(map.camera_fov_deg) {
+            Some((pan, fov)) => format!("Pan {pan:+.0}°  FOV {fov:.0}°"),
+            None => "Uncalibrated".into(),
+        },
         DIM,
     );
     c.text(
@@ -396,8 +404,8 @@ mod projection_tests {
             cols: 2,
             rows: 2,
             cells: vec![FREE; 4],
-            pan_deg: 0.,
-            camera_fov_deg: 60.,
+            pan_deg: Some(0.),
+            camera_fov_deg: Some(60.),
             trail: vec![],
             landmarks: vec![],
             viewpoints: vec![],

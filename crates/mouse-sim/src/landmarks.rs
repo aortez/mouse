@@ -111,8 +111,8 @@ pub struct SpatialMap {
     pub rows: usize,
     /// Row major, starting at minimum X and Y. 0 unknown, 1 free, 2 occupied.
     pub cells: Vec<u8>,
-    pub pan_deg: f64,
-    pub camera_fov_deg: f64,
+    pub pan_deg: Option<f64>,
+    pub camera_fov_deg: Option<f64>,
     pub trail: Vec<Point>,
     pub viewpoints: Vec<Viewpoint>,
     pub landmarks: Vec<Landmark>,
@@ -127,8 +127,10 @@ impl SpatialMap {
             || self.cells.len() != self.rows * self.cols
             || self.cells.iter().any(|&v| v > OCCUPIED)
             || !self.pose.heading_deg.is_finite()
-            || !self.pan_deg.is_finite()
-            || !(1.0..180.0).contains(&self.camera_fov_deg)
+            || self.pan_deg.is_some_and(|pan| !pan.is_finite())
+            || self
+                .camera_fov_deg
+                .is_some_and(|fov| !(1.0..180.0).contains(&fov))
             || self.cell(self.pose.position).is_none()
         {
             return Err("invalid map geometry or rover pose");
