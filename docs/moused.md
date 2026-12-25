@@ -142,6 +142,7 @@ and resuming a stock background service on every connection.
   - `POST /step` — start one bounded step (`{"move":"forward:0.15"}`, `{"move":"forward:0.40@0.12"}` or `{"move":"forward:0.40","speed_mps":0.12}` in `0.08..=0.20 m/s` up to `0.60 m`, or `{"move":"pivot:45"}`) → `202 Accepted`
   - `POST /path` or `POST /path/queue` — follow blended waypoints with an [optional final approach heading](#final-approach-heading)
   - `POST /drive` — start/renew a leased smooth arc drive (`{"v_mps":0.12,"omega_rps":0.3,"lease_ms":200,"soft_wall":false}`)
+  - `POST /roam` — start a bounded onboard autonomous cruise or frontier exploration (`{"mode":"cruise"|"explore","duration_s":30,"max_distance_m":6.0,"speed_mps":0.16,"home_radius_m":2.5}`) routed through the 20 Hz soft-wall Reflex, tether, battery, stall, and motion-effectiveness gates; canceled immediately by `POST /stop`, manual `/drive`, UDP teleop, or `/map/reset`
   - `UDP --teleop 0.0.0.0:7422` — low-latency 50 Hz teleop channel (`drive` with soft-wall Reflex, `gimbal`, `stop`, `ping`; exposes `teleop_port` in `/health` and `/status`)
   - `POST /stop` — global immediate unsmoothed zero-stop (wakes the UART writer immediately and returns `stop_request_us`)
   - `POST /gimbal` — safe pan/tilt orientation (`{"pan_deg":0,"tilt_deg":0}` or `{"center":true}`)

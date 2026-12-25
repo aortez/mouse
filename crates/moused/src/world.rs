@@ -434,6 +434,18 @@ impl Navigation {
 
     /// Build a planning grid with all `low_obstacle == true` landmarks stamped as occupied
     /// rings so frontier path planning routes around below-LiDAR objects.
+    pub fn has_low_obstacles(&self) -> bool {
+        self.landmarks.iter().any(|lm| lm.low_obstacle)
+    }
+
+    pub fn planning_grid(&self) -> std::borrow::Cow<'_, OccupancyGrid> {
+        if self.has_low_obstacles() {
+            std::borrow::Cow::Owned(self.grid_with_low_obstacles())
+        } else {
+            std::borrow::Cow::Borrowed(self.point().grid())
+        }
+    }
+
     fn grid_with_low_obstacles(&self) -> OccupancyGrid {
         let mut g = self.point().grid().clone();
         let has_low = self.landmarks.iter().any(|lm| lm.low_obstacle);
