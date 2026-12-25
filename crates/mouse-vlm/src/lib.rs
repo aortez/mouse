@@ -63,6 +63,8 @@ impl VlmCandidateSummary {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct VlmVitals {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_mount: Option<mouse_sim::rig::CameraMount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battery_v: Option<f64>,
     /// Heuristic charging state estimated from voltage trend (`charging`, `discharging`, `full`,
     /// `unknown`). Not a direct charger-current or plug-detect sensor.
@@ -205,7 +207,7 @@ pub fn build_chat_completion_payload_with_map(
 /// Build an OpenAI-compatible `/v1/chat/completions` multimodal JSON request body.
 pub fn build_chat_completion_payload(model: &str, req: &VlmAdvisorRequest) -> Value {
     let system_prompt = concat!(
-        "You are Mouse, a small wheeled indoor rover equipped with a pan-tilt camera, 2D LiDAR, ",
+        "You are Mouse, a small wheeled indoor rover equipped with a camera, 2D LiDAR, ",
         "and onboard battery/load telemetry. Camera pan angles are clockwise from rover forward ",
         "(negative = left, 0 = straight ahead, positive = right). Distinguish direct sensor ",
         "measurements (battery voltage, electrical load watts on the DC-DC branch, LiDAR range) ",
@@ -225,6 +227,11 @@ pub fn build_chat_completion_payload(model: &str, req: &VlmAdvisorRequest) -> Va
     );
 
     let mut prompt = String::with_capacity(640);
+    let fixed = req.vitals.as_ref().and_then(|v| v.camera_mount)
+        == Some(mouse_sim::rig::CameraMount::Fixed);
+    if fixed {
+        prompt.push_str("The camera is fixed facing forward. It cannot pan or tilt. Its exact view angles are uncalibrated. Only describe visible coverage.\n");
+    }
     let mission = if req.mission.trim().is_empty() {
         "Explore the room efficiently, prioritizing doorways, open floor, and unseen areas."
     } else {
@@ -278,7 +285,7 @@ pub fn build_chat_completion_payload(model: &str, req: &VlmAdvisorRequest) -> Va
         if let Some(s) = v.cycle_duration_s {
             parts.push(format!("cycle={}m{}s", s / 60, s % 60));
         }
-        if let (Some(p), Some(t)) = (v.gimbal_pan_deg, v.gimbal_tilt_deg) {
+        if !fixed && let (Some(p), Some(t)) = (v.gimbal_pan_deg, v.gimbal_tilt_deg) {
             parts.push(format!("gimbal=pan {p:+.0}deg/tilt {t:+.0}deg"));
         }
         if let Some(temp) = v.cpu_temp_c {
@@ -319,10 +326,12 @@ pub fn build_chat_completion_payload(model: &str, req: &VlmAdvisorRequest) -> Va
     for frame in &req.frames {
         content_parts.push(json!({
             "type": "text",
-            "text": format!(
-                "Camera view '{}' (pan {:+.0} deg, tilt {:+.0} deg):",
-                frame.label, frame.pan_deg, frame.tilt_deg
-            ),
+            "text": if fixed {
+                "Fixed forward view".to_owned()
+            } else {
+                format!("Camera view '{}' (pan {:+.0} deg, tilt {:+.0} deg):",
+                    frame.label, frame.pan_deg, frame.tilt_deg)
+            },
         }));
         let b64 = base64_encode(&frame.jpeg_bytes);
         content_parts.push(json!({
@@ -644,6 +653,17 @@ mod tests {
                 .unwrap()
                 .starts_with("data:image/jpeg;base64,/9j/")
         );
+
+        let mut fixed = req.clone();
+        let vitals = fixed.vitals.as_mut().unwrap();
+        vitals.camera_mount = Some(mouse_sim::rig::CameraMount::Fixed);
+        vitals.gimbal_pan_deg = Some(-45.);
+        vitals.gimbal_tilt_deg = Some(20.);
+        let payload = build_chat_completion_payload("vision-model", &fixed);
+        let content = &payload["messages"][1]["content"];
+        assert!(content[0]["text"].as_str().unwrap().contains("cannot pan"));
+        assert!(!content[0]["text"].as_str().unwrap().contains("gimbal="));
+        assert_eq!(content[1]["text"], "Fixed forward view");
 
         let reply = "<think>Doorway on left matches A</think>\n```json\n{\"answer\":\"Yes, I am charging at 12.15 V.\",\"scene_summary\":\"A doorway is open on the left.\",\"landmarks\":[\"doorway\",\"chair\"],\"chosen_candidate\":\"a\",\"suggested_bearing_deg\":-40,\"confidence\":0.88,\"reason\":\"Open hallway visible left\"}\n```";
         let dec = parse_vlm_decision(reply, 42, "vision-model".into(), 310, &cands);

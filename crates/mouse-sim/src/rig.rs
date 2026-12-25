@@ -11,7 +11,23 @@ pub enum SensorRig {
     Centered,
 }
 
+/// Physical camera freedom, independent of the video capture backend.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraMount {
+    Fixed,
+    PanTilt,
+}
+
 impl SensorRig {
+    /// Defaults for the two known assemblies. A custom rig can override this.
+    pub fn camera_mount(self) -> CameraMount {
+        match self {
+            Self::Centered => CameraMount::Fixed,
+            Self::Original => CameraMount::PanTilt,
+        }
+    }
+
     pub fn named(name: &str) -> Option<Self> {
         match name {
             "original" => Some(Self::Original),

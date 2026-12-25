@@ -401,13 +401,24 @@ pub fn format_status_report(rover: &str, v: &Value) -> String {
     let mot = &v["motion"];
     let mode = mot["mode"].as_str().unwrap_or("?");
     let enabled = mot["motion_enabled"].as_bool().unwrap_or(false);
-    let pan = mot["gimbal"]["pan_deg"].as_f64().unwrap_or(0.0);
-    let tilt = mot["gimbal"]["tilt_deg"].as_f64().unwrap_or(0.0);
+    let camera = match mouse_vlm::client::camera_mount_from_status(v) {
+        Some(mouse_sim::rig::CameraMount::Fixed) => "camera=fixed front".to_owned(),
+        Some(mouse_sim::rig::CameraMount::PanTilt) => {
+            match (
+                mot["gimbal"]["pan_deg"].as_f64(),
+                mot["gimbal"]["tilt_deg"].as_f64(),
+            ) {
+                (Some(pan), Some(tilt)) => format!("gimbal=(pan={pan:+.1}°, tilt={tilt:+.1}°)"),
+                _ => "gimbal=unknown".to_owned(),
+            }
+        }
+        None => "camera=unknown".to_owned(),
+    };
     let clr = mot["lidar"]["forward_clearance_m"]
         .as_f64()
         .map_or("n/a".to_owned(), |c| format!("{c:.2}m"));
     out.push_str(&format!(
-        "  Motion:  mode={mode}  enabled={enabled}  gimbal=(pan={pan:+.1}°, tilt={tilt:+.1}°)  fwd_clr={clr}\n"
+        "  Motion:  mode={mode}  enabled={enabled}  {camera}  fwd_clr={clr}\n"
     ));
     if let Some(rem_wps) = mot["path_waypoints_remaining"].as_u64() {
         let tot_wps = mot["path_waypoints_total"].as_u64().unwrap_or(rem_wps);
@@ -1267,6 +1278,12 @@ pub fn run_attach(args: &[String]) -> Result<(), String> {
             if let Err(e) = fetch_and_print_logs(&rover_http, LogKind::Chat, n, None, false) {
                 eprintln!("error: {e}");
             }
+            continue;
+        }
+        if (line == "/center" || line.starts_with("/look"))
+            && let Err(error) = mouse_vlm::client::require_gimbal(&rover_http)
+        {
+            eprintln!("{error}");
             continue;
         }
         if line == "/center" {

@@ -26,7 +26,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mouse_sim::{comparison, frontier::ExplorePolicy, ld19};
+use mouse_sim::{comparison, frontier::ExplorePolicy, ld19, rig::CameraMount};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -79,6 +79,7 @@ pub struct DaemonConfig {
     pub teleop_addr: Option<String>,
     pub lidar_dev: String,
     pub rig: mouse_sim::rig::SensorRig,
+    pub camera_mount: Option<CameraMount>,
     pub uart_dev: Option<String>,
     pub camera_dev: Option<String>,
     pub tof_dev: Option<String>,
@@ -109,6 +110,7 @@ impl Default for DaemonConfig {
             teleop_addr: None,
             lidar_dev: "/dev/ttyUSB0".to_owned(),
             rig: Default::default(),
+            camera_mount: None,
             uart_dev: Some("/dev/ttyAMA0".to_owned()),
             camera_dev: Some("/dev/video0".to_owned()),
             tof_dev: None,
@@ -296,7 +298,45 @@ struct PendingReplan {
     remaining_attempts: u8,
 }
 
+/// The configured hardware is constant during a run. Device health, sample
+/// freshness and whether gravity is trusted belong to the live observations.
+impl DaemonConfig {
+    fn hardware(&self) -> Value {
+        let camera = match self.camera_dev.as_deref() {
+            None => None,
+            Some(camera_source::RPICAM) => Some("rpicam"),
+            Some(_) => Some("v4l2"),
+        };
+        let mic = self.acoustic.as_ref().map(|a| a.sensor_id_and_frame().0);
+        json!({
+            "schema": "mouse.hardware.v1",
+            "sensor_rig": self.rig,
+            "lidar": {
+                "mount": self.rig.lidar(),
+                "height_mm": self.rig.laser_height_mm(),
+                "offset_inferred": !self.rig.is_original(),
+            },
+            "front_depth": {
+                "enabled": self.tof_dev.is_some(),
+                "mount": self.rig.depth(),
+                "calibration": self.rig.depth_calibration(),
+                "imu_alignment_loaded": self.terrain_alignment.is_some(),
+            },
+            "camera": {
+                "mount": self.camera_mount.unwrap_or_else(|| self.rig.camera_mount()),
+                "source": camera,
+                "pose": null,
+                "horizontal_fov_deg": null,
+                "projection_calibrated": false,
+            },
+            "microphone": mic,
+            "encoder_wheels": ["front_left", "front_right"],
+        })
+    }
+}
+
 struct HubState {
+    hardware: Arc<Value>,
     source: String,
     started_at: Instant,
     started_unix_s: u64,
@@ -424,6 +464,7 @@ impl HubState {
             false,
         ));
         Self {
+            hardware: Arc::new(Value::Null),
             source,
             started_at,
             started_unix_s: now_unix_s(),
@@ -1416,9 +1457,9 @@ impl HubState {
             ina219_overflow: diag.and_then(|d| d.ina219_overflow),
             camera: camera_health,
             acoustic: self.acoustic.as_ref().map(|ac| ac.snapshot(now_ms)),
-            motion_enabled: motion.motion_enabled,
-            pan_deg: motion.gimbal.pan_deg,
-            tilt_deg: motion.gimbal.tilt_deg,
+            gimbal_enabled: motion.motion_enabled && motion.gimbal.is_some(),
+            pan_deg: motion.gimbal.map(|g| g.pan_deg),
+            tilt_deg: motion.gimbal.map(|g| g.tilt_deg),
             servo_errors_total: self.servo_errors_total,
             power: &p,
             host: host.as_ref(),
@@ -1452,6 +1493,7 @@ impl HubState {
             "recent_power_events": recent_events,
             "last_telemetry": self.last_telemetry,
             "sensor_rig": self.world.rig,
+            "hardware": self.hardware.as_ref(),
         });
         if let Some(ref ac) = self.acoustic {
             out["acoustic"] = json!(ac.snapshot(now_ms));
@@ -2429,6 +2471,7 @@ pub fn run_daemon_with_listeners(
     } else {
         (None, None)
     };
+    let hardware = Arc::new(config.hardware());
     let mut hub_init = HubState::new(
         source.clone(),
         started_at,
@@ -2456,6 +2499,10 @@ pub fn run_daemon_with_listeners(
     hub_init.standby = Arc::clone(&standby);
     hub_init.teleop_port = teleop_port;
     hub_init.world.rig = config.rig;
+    hub_init.motion.camera_mount = config
+        .camera_mount
+        .unwrap_or_else(|| config.rig.camera_mount());
+    hub_init.hardware = hardware;
     hub_init.terrain = config.tof_dev.as_ref().map(|_| Terrain {
         alignment: config.terrain_alignment,
     });
@@ -3436,8 +3483,10 @@ fn handle_teleop_packet(
             tilt_deg,
             center,
         } => {
-            let motion_enabled = hub.lock().is_ok_and(|g| g.motion.is_enabled());
-            if motion_enabled && wake_from_standby_if_needed(standby, hub, "teleop_gimbal") {
+            let gimbal_enabled = hub.lock().is_ok_and(|g| {
+                g.motion.is_enabled() && g.motion.camera_mount == CameraMount::PanTilt
+            });
+            if gimbal_enabled && wake_from_standby_if_needed(standby, hub, "teleop_gimbal") {
                 return TeleopReply {
                     seq: pkt.seq,
                     ok: false,
@@ -4085,7 +4134,10 @@ fn handle_http_conn(
                 | "/drive"
                 | "/gimbal"
         ) {
-            let motion_enabled = hub.lock().is_ok_and(|g| g.motion.is_enabled());
+            let motion_enabled = hub.lock().is_ok_and(|g| {
+                g.motion.is_enabled()
+                    && (path != "/gimbal" || g.motion.camera_mount == CameraMount::PanTilt)
+            });
             if motion_enabled && wake_from_standby_if_needed(standby, hub, "motion_request") {
                 write_waking_503(&mut stream, standby, false);
                 return;
@@ -5100,9 +5152,14 @@ fn handle_http_conn(
             let point = hub.lock().ok().and_then(|g| {
                 let current = g.world.point();
                 let snapshot = current.at(g.mono_ms().max(current.decision_ms())).ok()?;
-                Some((snapshot, g.terrain, g.motion.is_idle()))
+                Some((
+                    snapshot,
+                    g.terrain,
+                    g.motion.is_idle(),
+                    Arc::clone(&g.hardware),
+                ))
             });
-            match point.and_then(|(p, terrain, idle)| {
+            match point.and_then(|(p, terrain, idle, hardware)| {
                 let gate = match terrain {
                     None => Some("depth sensor disabled"),
                     Some(_) if !idle => Some("waiting for idle motion controller"),
@@ -5112,7 +5169,17 @@ fn handle_http_conn(
                     let detail = terrain.unwrap_or_default().inspect_parked(&p, gate);
                     serde_json::to_vec(&detail).ok()
                 } else {
-                    serde_json::to_vec(&p.report_with_terrain(terrain, gate)).ok()
+                    #[derive(Serialize)]
+                    struct WithHardware<'a, T> {
+                        #[serde(flatten)]
+                        report: T,
+                        hardware: &'a Value,
+                    }
+                    serde_json::to_vec(&WithHardware {
+                        report: p.report_with_terrain(terrain, gate),
+                        hardware: hardware.as_ref(),
+                    })
+                    .ok()
                 }
             }) {
                 Some(body) => {
@@ -8846,6 +8913,92 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(std::fs::read_to_string(&p1).unwrap(), "0\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fixed_camera_declines_http_and_udp_aim_without_waking_or_changing_state() {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = http.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = stop.clone();
+        let cfg = DaemonConfig {
+            rig: mouse_sim::rig::SensorRig::Centered,
+            camera_dev: Some("rpicam".to_owned()),
+            uart_dev: None,
+            replay_bytes: Some(synthetic_ld19()),
+            teleop_addr: Some("127.0.0.1:0".into()),
+            enable_motion: true,
+            usb_power_control: false,
+            ..DaemonConfig::default()
+        };
+        let handle =
+            thread::spawn(move || run_daemon_with_listeners(cfg, tcp, Some(http), done).unwrap());
+        let get = |route| -> Value {
+            let reply = http_get(addr, route);
+            assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+            serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        let status = get("/status");
+        let hw = &status["hardware"];
+        assert_eq!(hw, &get("/perception")["hardware"]);
+        assert_eq!(hw["camera"]["mount"], "fixed");
+        assert_eq!(hw["camera"]["source"], "rpicam");
+        assert_eq!(hw["camera"]["projection_calibrated"], false);
+        assert_eq!(hw["lidar"]["mount"]["forward_deg"], 90.);
+        assert_eq!(hw["front_depth"]["mount"]["forward_mm"], 95.);
+        assert_eq!(hw["encoder_wheels"], json!(["front_left", "front_right"]));
+        let devices = get("/devices");
+        assert_eq!(devices["gimbal"]["enabled"], false);
+        assert!(devices["gimbal"]["pan_deg"].is_null());
+        assert!(devices["gimbal"]["tilt_deg"].is_null());
+        assert_eq!(get("/motion")["camera_mount"], "fixed");
+        assert!(http_post(addr, "/standby", r#"{"enabled":true}"#).starts_with("HTTP/1.1 200"));
+        for body in [r#"{"pan_deg":20,"tilt_deg":0}"#, r#"{"center":true}"#] {
+            let reply = http_post(addr, "/gimbal", body);
+            assert!(reply.starts_with("HTTP/1.1 409"), "{reply}");
+        }
+        let port = status["teleop_port"].as_u64().unwrap() as u16;
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let packet = TeleopPacket {
+            session_id: 17,
+            seq: 1,
+            op: TeleopOp::Gimbal {
+                pan_deg: -50.,
+                tilt_deg: 0.,
+                center: false,
+            },
+        };
+        socket
+            .send_to(&serde_json::to_vec(&packet).unwrap(), ("127.0.0.1", port))
+            .unwrap();
+        let mut buf = [0; 1024];
+        let n = socket.recv(&mut buf).unwrap();
+        let reply: TeleopReply = serde_json::from_slice(&buf[..n]).unwrap();
+        assert_eq!(reply.code, 409);
+        assert!(!reply.ok && !reply.waking);
+        assert_eq!(get("/status")["standby"]["mode"], "standby");
+        assert!(get("/motion")["gimbal"].is_null());
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn custom_camera_mount_is_independent_of_scanner_and_video_transport() {
+        let hw = DaemonConfig {
+            camera_mount: Some(CameraMount::Fixed),
+            camera_dev: Some("/dev/video0".into()),
+            acoustic: Some(AcousticConfig::new("hw:CARD=Device,DEV=0")),
+            ..DaemonConfig::default()
+        }
+        .hardware();
+        assert_eq!(hw["sensor_rig"], "original");
+        assert_eq!(hw["camera"]["source"], "v4l2");
+        assert_eq!(hw["camera"]["mount"], "fixed");
+        assert_eq!(hw["microphone"], "chassis_mic");
     }
 
     #[test]
