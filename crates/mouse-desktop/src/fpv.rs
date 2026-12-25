@@ -23,6 +23,7 @@ use mouse_sim::{
     occupancy::{CellState, Mount, OccupancyGrid, Pose, RayKind},
     patrol::DynamicRoom,
     rig::SensorRig,
+    terrain::RASPROVER_PT,
     tof,
 };
 
@@ -173,6 +174,67 @@ impl FpvCameraGeometry {
             SensorRig::Original => Self::ORIGINAL,
             SensorRig::Centered => Self::CENTERED_CSI,
         }
+    }
+
+    /// Adjust horizontal FOV when a 4:3 camera frame is rotated 90° or 270° into portrait.
+    pub fn rotated_deg(self, deg: u16) -> Self {
+        if matches!(deg % 360, 90 | 270) {
+            let vfov_deg = 2.0
+                * ((self.hfov_deg.to_radians() * 0.5).tan() * (3.0 / 4.0))
+                    .atan()
+                    .to_degrees();
+            Self {
+                hfov_deg: vfov_deg,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+}
+
+/// Rotate an RGBA8 image buffer clockwise by `0`, `90`, `180`, or `270` degrees.
+/// Returns `([new_width, new_height], rotated_rgba)`.
+pub fn rotate_rgba_cw(rgba: &[u8], w: usize, h: usize, deg: u16) -> ([usize; 2], Vec<u8>) {
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return ([w, h], rgba.to_vec());
+    }
+    match deg % 360 {
+        90 => {
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                let nx = h - 1 - y;
+                for x in 0..w {
+                    let src = (y * w + x) * 4;
+                    let dst = (x * h + nx) * 4;
+                    out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+                }
+            }
+            ([h, w], out)
+        }
+        180 => {
+            let mut out = vec![0u8; w * h * 4];
+            let total = w * h;
+            for i in 0..total {
+                let src = i * 4;
+                let dst = (total - 1 - i) * 4;
+                out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+            }
+            ([w, h], out)
+        }
+        270 => {
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let ny = w - 1 - x;
+                    let src = (y * w + x) * 4;
+                    let dst = (ny * h + y) * 4;
+                    out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+                }
+            }
+            ([h, w], out)
+        }
+        _ => ([w, h], rgba.to_vec()),
     }
 }
 
@@ -1120,7 +1182,8 @@ fn draw_landmarks_3d(
     }
 }
 
-/// Draw a compact 3D wireframe of Mouse's chassis & LiDAR turret in 3rd-person Chase Cam.
+/// Draw a true-scale 3D wireframe of Mouse's physical chassis, floor footprint,
+/// and LiDAR turret in 3rd-person Chase Cam (using `RASPROVER_PT` STEP dimensions).
 fn draw_chase_rover_chassis(
     p: &Painter,
     cam: &FpvCamera,
@@ -1140,39 +1203,52 @@ fn draw_chase_rover_chassis(
         cam.draw_segment(p, a, b, stroke);
     };
 
-    let hw = CHASSIS_HALF_WIDTH_M;
-    let hl = 0.115;
-    let z0 = 0.03;
-    let z1 = 0.115;
-    let body_stroke = Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(128, 214, 232, 210));
+    // True physical RaspRover outer wheel-to-wheel dimensions (~18.3 cm × 17.2 cm).
+    let hl = RASPROVER_PT.length_mm * 0.0005;
+    let hw = RASPROVER_PT.width_mm * 0.0005;
+    let z_floor = 0.004;
+    let z0 = RASPROVER_PT.chassis_height_mm * 0.001;
+    let z1 = 0.105;
+    let footprint_stroke = Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(71, 210, 186, 115));
     let lower_stroke = Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(84, 152, 174, 155));
+    let body_stroke = Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(128, 214, 232, 210));
 
-    // Bottom & top deck rectangles + 4 vertical corner posts.
+    // Floor footprint + chassis deck rectangles + 4 vertical corner posts.
     let corners = [(-hl, -hw), (hl, -hw), (hl, hw), (-hl, hw)];
     for i in 0..4 {
         let (f0, r0) = corners[i];
         let (f1, r1) = corners[(i + 1) % 4];
+        draw_edge(
+            body(f0, r0, z_floor),
+            body(f1, r1, z_floor),
+            footprint_stroke,
+        );
         draw_edge(body(f0, r0, z0), body(f1, r1, z0), lower_stroke);
         draw_edge(body(f0, r0, z1), body(f1, r1, z1), body_stroke);
-        draw_edge(body(f0, r0, z0), body(f0, r0, z1), lower_stroke);
+        draw_edge(body(f0, r0, z_floor), body(f0, r0, z1), lower_stroke);
     }
 
     // Forward nose chevron on top deck.
     let nose_stroke = Stroke::new(2.0_f32, Color32::from_rgb(71, 240, 166));
     draw_edge(
-        body(0.02, -0.055, z1 + 0.005),
-        body(hl, 0.0, z1 + 0.005),
+        body(0.015, -0.048, z1 + 0.004),
+        body(hl, 0.0, z1 + 0.004),
         nose_stroke,
     );
     draw_edge(
-        body(0.02, 0.055, z1 + 0.005),
-        body(hl, 0.0, z1 + 0.005),
+        body(0.015, 0.048, z1 + 0.004),
+        body(hl, 0.0, z1 + 0.004),
         nose_stroke,
     );
 
-    // LiDAR turret ring at actual scanner offset and height.
+    // LiDAR turret ring + pedestal stem from top deck so elevation parallax stays readable.
     let turret_r = 0.026;
     let turret_stroke = Stroke::new(1.4_f32, Color32::from_rgb(122, 248, 232));
+    draw_edge(
+        body(mount.forward_offset_m, 0.0, z1),
+        body(mount.forward_offset_m, 0.0, laser_height_m),
+        lower_stroke,
+    );
     let segs = 12usize;
     for i in 0..segs {
         let a0 = (i as f64 / segs as f64) * std::f64::consts::TAU;
@@ -1751,7 +1827,7 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
         };
 
         let samples_n = 18usize;
-        let s_start = 0.14;
+        let s_start = 0.105;
         if max_dist > s_start + 0.04 {
             for &side in &[-CHASSIS_HALF_WIDTH_M, CHASSIS_HALF_WIDTH_M] {
                 let mut prev = eval_arc(s_start, side);
@@ -2162,5 +2238,37 @@ mod tests {
             assert!((wy - 0.3957).abs() < 0.002, "rig={rig:?} wy={wy}");
             assert!((wz - 0.0381).abs() < 0.001, "rig={rig:?} wz={wz}");
         }
+    }
+
+    #[test]
+    fn rotate_rgba_cw_maps_corners_accurately_and_adjusts_portrait_hfov() {
+        // 2×3 image with distinct pixel tags in red channel:
+        // row 0: [1, 2], row 1: [3, 4], row 2: [5, 6]
+        let src: Vec<u8> = [1u8, 2, 3, 4, 5, 6]
+            .into_iter()
+            .flat_map(|v| [v, 0, 0, 255])
+            .collect();
+        let ([w90, h90], r90) = rotate_rgba_cw(&src, 2, 3, 90);
+        assert_eq!((w90, h90), (3, 2));
+        // 90° CW: row 0 = [5, 3, 1], row 1 = [6, 4, 2]
+        let tags90: Vec<u8> = r90.chunks_exact(4).map(|px| px[0]).collect();
+        assert_eq!(tags90, vec![5, 3, 1, 6, 4, 2]);
+
+        let ([w180, h180], r180) = rotate_rgba_cw(&src, 2, 3, 180);
+        assert_eq!((w180, h180), (2, 3));
+        let tags180: Vec<u8> = r180.chunks_exact(4).map(|px| px[0]).collect();
+        assert_eq!(tags180, vec![6, 5, 4, 3, 2, 1]);
+
+        let ([w270, h270], r270) = rotate_rgba_cw(&src, 2, 3, 270);
+        assert_eq!((w270, h270), (3, 2));
+        let tags270: Vec<u8> = r270.chunks_exact(4).map(|px| px[0]).collect();
+        assert_eq!(tags270, vec![2, 4, 6, 1, 3, 5]);
+
+        let csi_90 = FpvCameraGeometry::CENTERED_CSI.rotated_deg(90);
+        assert!(
+            (csi_90.hfov_deg - 41.0).abs() < 0.6,
+            "hfov={}",
+            csi_90.hfov_deg
+        );
     }
 }
