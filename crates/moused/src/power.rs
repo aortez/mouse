@@ -1535,6 +1535,12 @@ impl PowerTracker {
                 .unwrap_or_else(|| self.current_for_ocv())
                 * PACK_R_INT_OHM;
 
+        // During current recovery (`!has_cur && inst_has_cur`), rely on same-frame synchronized
+        // instantaneous V+I rather than filtered OCV/raw fallback (which still uses stale slow
+        // `ema_current_a` until the 3-frame streak resyncs) so partial recovery downgrades
+        // immediately and pure-IR recovery releases on frame 1.
+        let use_filt = has_cur || !inst_has_cur;
+
         // Keep an already-detected suspected attachment alive across intermittent INA219 loss or
         // camera load steps while filtered or same-frame instantaneous voltage/OCV still satisfies
         // the jump, departed plateau, or previously corroborated elevated OCV/loaded plateau.
@@ -1542,16 +1548,17 @@ impl PowerTracker {
             let spans_ld = self
                 .last_load_decrease_ms
                 .is_some_and(|ts| ts >= s.p2_mono_ms);
-            let filt_full_jump = Self::matches_full_attach_jump(
-                cur_v,
-                cur_ocv,
-                has_cur,
-                s.base_v,
-                s.base_ocv,
-                s.base_has_cur,
-                spans_ld,
-                true,
-            );
+            let filt_full_jump = use_filt
+                && Self::matches_full_attach_jump(
+                    cur_v,
+                    cur_ocv,
+                    has_cur,
+                    s.base_v,
+                    s.base_ocv,
+                    s.base_has_cur,
+                    spans_ld,
+                    true,
+                );
             let inst_full_jump = Self::matches_full_attach_jump(
                 inst_v,
                 inst_ocv,
@@ -1563,17 +1570,18 @@ impl PowerTracker {
                 true,
             );
             let full_jump = filt_full_jump || inst_full_jump;
-            let filt_plateau_return = self.matches_plateau_return(
-                cur_v,
-                cur_ocv,
-                has_cur,
-                s.base_v,
-                s.base_ocv,
-                s.base_has_cur,
-                spans_ld,
-                s.from_plateau,
-                now_ms,
-            );
+            let filt_plateau_return = use_filt
+                && self.matches_plateau_return(
+                    cur_v,
+                    cur_ocv,
+                    has_cur,
+                    s.base_v,
+                    s.base_ocv,
+                    s.base_has_cur,
+                    spans_ld,
+                    s.from_plateau,
+                    now_ms,
+                );
             let inst_plateau_return = self.matches_plateau_return(
                 inst_v,
                 inst_ocv,
@@ -1609,8 +1617,7 @@ impl PowerTracker {
                     } else {
                         live_v > s.base_v + V_EPS
                     };
-                    (above_base && inst_ocv >= corr_ocv - REPLUG_PLATEAU_TOL_V - V_EPS)
-                        || live_v >= corr_v - REPLUG_PLATEAU_TOL_V - V_EPS
+                    above_base && inst_ocv >= corr_ocv - REPLUG_PLATEAU_TOL_V - V_EPS
                 } else {
                     // During brief current loss (<= 300 ms, e.g. overflow coinciding with a load
                     // step), retain established corroborated suspicion until fresh current
@@ -1676,11 +1683,6 @@ impl PowerTracker {
         // Prefer qualifying fully-synchronized baselines over older mixed/unmeasured windows so
         // an isolated earlier overflow does not hide a subsequent synchronized battery baseline.
         let mut fallback_unmeasured: Option<SuspectedAttach> = None;
-
-        // During current recovery (`!has_cur && inst_has_cur`), rely on same-frame synchronized
-        // instantaneous V+I rather than filtered OCV/raw fallback (which still uses stale slow
-        // `ema_current_a` until the 3-frame streak resyncs) so pure-IR recovery releases on frame 1.
-        let use_filt = has_cur || !inst_has_cur;
 
         // Check retained pre-outage and pre-motion settled baselines so charger attachment across
         // chained outages or right after sustained driving/settling still vetoes on frame 1.
@@ -3043,16 +3045,13 @@ impl PowerTracker {
                         self.medium_history.pop_front();
                     }
                 }
-                if self.ever_saw_bus_current
-                    && !has_cur_now
-                    && let Some((PendingStateKind::AttachMedium, since, _)) =
-                        &mut self.pending_transition
-                {
-                    *since = since
-                        .saturating_add(prev_gap_ms.unwrap_or_default())
-                        .min(mono_ms);
-                }
-                self.update_slope_and_charger_state(mono_ms, unix_s, idle_for_ms, &mut emitted);
+                self.update_slope_and_charger_state(
+                    mono_ms,
+                    unix_s,
+                    idle_for_ms,
+                    prev_gap_ms,
+                    &mut emitted,
+                );
                 ran_idle_state_update = true;
             }
         }
@@ -3151,7 +3150,14 @@ impl PowerTracker {
             && a.is_finite()
             && a >= 0.0
         {
-            self.ever_saw_bus_current = true;
+            if !self.ever_saw_bus_current {
+                self.ever_saw_bus_current = true;
+                // Discard any estimated-load medium history recorded before the first measured
+                // current so switching to measured OCV never fabricates a slow-CV rise against
+                // the boot estimate.
+                self.medium_history.clear();
+                self.last_medium_history_ms = None;
+            }
             self.ema_current_a = Some(match self.ema_current_a {
                 Some(prev) if !initial => 0.95 * prev + 0.05 * a,
                 _ => a,
@@ -3270,6 +3276,7 @@ impl PowerTracker {
         mono_ms: u64,
         unix_s: u64,
         idle_for_ms: u64,
+        prev_gap_ms: Option<u64>,
         emitted: &mut Vec<PowerEvent>,
     ) {
         let ema = self.idle_ema_v;
@@ -3648,7 +3655,52 @@ impl PowerTracker {
                     })
                     .flatten();
 
-                if let Some((kind, prev_v, reason)) = jump_ocv_trigger
+                let paused_medium_attach = allow_inferred_attach
+                    && self.ever_saw_bus_current
+                    && !has_fresh_current
+                    && matches!(
+                        self.pending_transition,
+                        Some((PendingStateKind::AttachMedium, _, _))
+                    );
+                let inst_medium_holds = allow_inferred_attach
+                    && has_fresh_current
+                    && matches!(
+                        self.pending_transition,
+                        Some((PendingStateKind::AttachMedium, _, _))
+                    )
+                    && self.last_frame_current_a.is_some_and(|inst_cur| {
+                        let inst_v = self.snapshot.v_volts;
+                        let inst_ocv = inst_v + inst_cur * PACK_R_INT_OHM;
+                        let slow_ok = idle_for_ms >= SLOW_CHARGE_MIN_SPAN_MS
+                            && slow_charge_ref.is_some_and(|(_, ocv_ref, wh_ref, _)| {
+                                cur_wh - wh_ref >= SLOW_CHARGE_MIN_WH
+                                    && inst_ocv - ocv_ref >= SLOW_CHARGE_RISE_OCV_V
+                            });
+                        let float_ok = idle_for_ms >= FLOAT_CHARGE_MIN_SPAN_MS
+                            && inst_v >= FLOAT_CHARGE_MIN_V - V_EPS
+                            && float_charge_ref.is_some_and(|(_, ocv_ref, wh_ref, _)| {
+                                let hist_min_ocv = self
+                                    .medium_history
+                                    .iter()
+                                    .map(|&(_, ocv, _)| ocv)
+                                    .fold(inst_ocv, f64::min);
+                                cur_wh - wh_ref >= FLOAT_CHARGE_MIN_WH
+                                    && inst_ocv - ocv_ref >= -FLOAT_CHARGE_MAX_DROP_OCV_V
+                                    && ocv_ref - hist_min_ocv <= FLOAT_CHARGE_MAX_DIP_OCV_V
+                            });
+                        slow_ok || float_ok
+                    });
+
+                if paused_medium_attach {
+                    // Preserve an already-pending medium-term attachment veto across temporary
+                    // current loss ahead of competing unsynchronized triggers (such as raw slope),
+                    // pausing its confirmation timer until fresh synchronized current returns.
+                    if let Some((_, since, _)) = &mut self.pending_transition {
+                        *since = since
+                            .saturating_add(prev_gap_ms.unwrap_or_default())
+                            .min(mono_ms);
+                    }
+                } else if let Some((kind, prev_v, reason)) = jump_ocv_trigger
                     .or(jump_trigger)
                     .or(suspected_or_replug_trigger)
                     .or(high_trigger)
@@ -3703,16 +3755,15 @@ impl PowerTracker {
                             },
                         );
                     }
-                } else if allow_inferred_attach
-                    && self.ever_saw_bus_current
-                    && !has_fresh_current
-                    && matches!(
-                        self.pending_transition,
-                        Some((PendingStateKind::AttachMedium, _, _))
-                    )
-                {
-                    // Preserve an already-pending medium-term attachment veto across temporary
-                    // current loss without advancing or committing until fresh current returns.
+                } else if inst_medium_holds {
+                    // Retain and pause an already-pending medium-term attachment veto during
+                    // post-loss filter resynchronization while same-frame OCV still supports the
+                    // medium predicate, resuming confirmation once filtered EMAs catch up.
+                    if let Some((_, since, _)) = &mut self.pending_transition {
+                        *since = since
+                            .saturating_add(prev_gap_ms.unwrap_or_default())
+                            .min(mono_ms);
+                    }
                 } else if self.attach_suspected_baseline.is_some()
                     && !has_fresh_current
                     && self.pending_transition.is_some_and(|(k, _, _)| {
@@ -11333,6 +11384,177 @@ mod tests {
             assert!(!tr.has_fresh_bus_current());
             tr.reset_cycle(980_050, 11.95);
             assert!(tr.medium_history.is_empty());
+        }
+
+        // 4. B4 pulse & resync: raw voltage pulses or load steps during missing current must not
+        // replace a paused `AttachMedium` with `AttachSlope` (nor open motion on 1-2 frame EMA
+        // resync when same-frame OCV still supports the medium predicate):
+        for name in [
+            "cv_pulse",
+            "cv_step",
+            "cv_step_short",
+            "cv_step_one",
+            "cv_step_hold",
+            "cv_bump",
+            "float_pulse",
+            "float_step",
+            "float_step_one",
+            "float_step_hold",
+        ] {
+            let mut tr = PowerTracker::new(None);
+            let is_float = name.starts_with("float");
+            let (start_veto, zero) = if is_float {
+                (605_000u64, 608_000u64)
+            } else {
+                (300_000u64, 308_000u64)
+            };
+            let span = if name.ends_with("one") {
+                50u64
+            } else if name.ends_with("short") {
+                100
+            } else if name.ends_with("bump") {
+                500
+            } else if name.ends_with("hold") {
+                12_000
+            } else {
+                1_500
+            };
+            for t in (0u64..=zero + 20_000).step_by(50) {
+                let base_v = if is_float {
+                    12.20
+                } else {
+                    11.95 + (t / 50_000).min(5) as f64 * 0.01
+                };
+                let rise = if t >= zero
+                    && (name.contains("step")
+                        || (name.contains("pulse") && t < zero + 400)
+                        || (name.ends_with("bump") && t < zero + 500))
+                {
+                    0.06
+                } else {
+                    0.0
+                };
+                let v = base_v + rise;
+                let i = 0.51 - 4.0 * rise;
+                let miss = t >= zero && t < zero + span;
+                let a = (!miss).then_some(i);
+                let evs = tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
+                if evs
+                    .iter()
+                    .any(|e| e.kind == PowerEventKind::ChargerAttached)
+                {
+                    assert!(
+                        tr.has_fresh_bus_current(),
+                        "{name}: committed while current missing at t={t}ms"
+                    );
+                }
+                if t == 5_000 {
+                    assert!(tr.operator_disconnect_block_reason_at(t).is_none());
+                    tr.set_tether_state(TetherState::Disconnected, "operator", t, unix0 + 5);
+                }
+                if t >= start_veto {
+                    assert!(
+                        tr.motion_block_reason_at(t).is_some()
+                            && tr.operator_disconnect_block_reason_at(t).is_some(),
+                        "{name}: AttachMedium veto dropped at t={t}ms"
+                    );
+                }
+            }
+            assert_eq!(tr.snapshot().tether_state, TetherState::Connected, "{name}");
+        }
+
+        // 5. N1: same-frame recovery preference applies to previously corroborated suspicion so
+        // partial recovery at 12.12 V / 0.27 A (+70 mV) downgrades immediately without committing
+        // on raw fallback, and pure-IR recovery (11.95@0.71 -> 12.04@0.35) releases on frame 1:
+        for ret in [78_000u64, 79_950, 80_000] {
+            let mut tr = PowerTracker::new(None);
+            for t in (0u64..=81_000).step_by(50) {
+                let (v, i) = match t {
+                    0..60_000 => (12.42, 0.35),
+                    60_000..70_000 => (12.15, 0.35),
+                    70_000..75_000 => (12.03, 0.35),
+                    75_000..75_500 => (12.15, if t == 75_450 { 0.35 } else { 0.0 }),
+                    _ if t < ret => (12.12, 0.0),
+                    _ => (12.12, 0.27),
+                };
+                let a = (i > 0.0).then_some(i);
+                let evs = tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
+                if t == 74_000 {
+                    assert!(tr.operator_disconnect_block_reason_at(t).is_none());
+                    tr.set_tether_state(TetherState::Disconnected, "operator", t, unix0 + 74);
+                }
+                if t >= 75_000 {
+                    assert!(
+                        !evs.iter()
+                            .any(|e| e.kind == PowerEventKind::ChargerAttached),
+                        "partial recovery ret={ret}: prematurely committed at t={t}ms"
+                    );
+                    assert!(
+                        tr.motion_block_reason_at(t).is_some(),
+                        "partial recovery ret={ret}: lost settling veto at t={t}ms"
+                    );
+                }
+                if t == ret {
+                    assert!(
+                        tr.attach_suspected_baseline
+                            .is_some_and(|s| s.corroborated.is_none()),
+                        "partial recovery ret={ret}: did not downgrade corroborated on frame 1"
+                    );
+                }
+            }
+        }
+        {
+            let mut tr = PowerTracker::new(None);
+            for t in (0u64..=80_000).step_by(50) {
+                let (v, i) = match t {
+                    0..60_000 => (12.42, 0.35),
+                    60_000..65_000 => (12.15, 0.35),
+                    65_000..70_000 => (12.06, 0.71),
+                    70_000..75_000 => (11.95, 0.71),
+                    75_000..75_500 => (12.15, if t == 75_450 { 0.35 } else { 0.0 }),
+                    75_500..78_000 => (12.04, 0.0),
+                    _ => (12.04, 0.35),
+                };
+                let a = (i > 0.0).then_some(i);
+                tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
+                if t == 74_000 {
+                    assert!(tr.operator_disconnect_block_reason_at(t).is_none());
+                    tr.set_tether_state(TetherState::Disconnected, "operator", t, unix0 + 74);
+                }
+                if t >= 78_000 {
+                    assert!(
+                        tr.motion_block_reason_at(t).is_none()
+                            && tr.operator_disconnect_block_reason_at(t).is_none(),
+                        "oneIR_high: delayed pure-IR release at t={t}ms"
+                    );
+                }
+            }
+        }
+
+        // 6. N2: a missing-current boot frame must not leave estimated-load OCV in
+        // `medium_history` once measured current arrives:
+        {
+            let mut tr = PowerTracker::new(None);
+            for t in (0u64..=324_000).step_by(50) {
+                let a = (t > 0).then_some(0.71);
+                let evs =
+                    tr.observe_with_bus(t, unix0 + t / 1000, 11.95, true, a, a.map(|x| x * 11.95));
+                assert!(
+                    !evs.iter()
+                        .any(|e| e.kind == PowerEventKind::ChargerAttached),
+                    "boot_loss: false ChargerAttached at t={t}ms"
+                );
+                if t == 5_000 {
+                    assert!(tr.operator_disconnect_block_reason_at(t).is_none());
+                    tr.set_tether_state(TetherState::Disconnected, "operator", t, unix0 + 5);
+                }
+                if t >= 5_000 {
+                    assert!(
+                        tr.motion_block_reason_at(t).is_none(),
+                        "boot_loss: unexpected motion block at t={t}ms"
+                    );
+                }
+            }
         }
     }
 }
