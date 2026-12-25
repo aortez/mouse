@@ -189,6 +189,8 @@ const CURVED_EMERGENCY_FRONT_M: f64 = 0.165;
 const MIN_FORWARD_CLEARANCE_M: f64 = 0.26;
 const STOP_CLEARANCE_M: f64 = 0.21;
 const BRAKING_MARGIN_M: f64 = 0.035;
+/// Teleop soft-wall straight-ahead hard-stop floor (metres from LiDAR; ~14 cm clear of front bumper).
+const SOFT_WALL_HARD_STOP_M: f64 = 0.200;
 /// Soft-wall proportional Reflex starts tapering straight-ahead speed below this corridor clearance.
 const SOFT_WALL_START_M: f64 = 0.36;
 /// Soft-wall front bumper taper start while actively steering/curving (`|omega| >= 0.25 rad/s`).
@@ -1497,6 +1499,17 @@ struct ActiveDrive {
     yaw_ctrl: YawRateController,
     lease_expires_ms: u64,
     last_cmd_ms: Option<u64>,
+    soft_wall: bool,
+}
+
+impl ActiveDrive {
+    fn min_fwd_m(&self) -> f64 {
+        if self.soft_wall {
+            SOFT_WALL_HARD_STOP_M
+        } else {
+            STOP_CLEARANCE_M + BRAKING_MARGIN_M
+        }
+    }
 }
 
 enum Mode {
@@ -1833,6 +1846,8 @@ impl MotionSupervisor {
                 drv.cur_omega_rps,
                 drv.target_v_mps,
                 drv.target_omega_rps,
+                drv.min_fwd_m(),
+                !drv.soft_wall,
             )),
             _ => None,
         };
@@ -1872,25 +1887,27 @@ impl MotionSupervisor {
         {
             veto_step_detail = Some(msg);
         }
-        if let Some((cv, cw, tv, tw)) = drive_arc_check {
-            let cur_err = self
-                .check_arc_clearance(
-                    &scan_snapshot,
-                    0.0,
-                    cv,
-                    cw,
-                    STOP_CLEARANCE_M + BRAKING_MARGIN_M,
-                )
-                .is_err();
-            let target_err = self
-                .check_arc_clearance(
-                    &scan_snapshot,
-                    0.0,
-                    tv,
-                    tw,
-                    STOP_CLEARANCE_M + BRAKING_MARGIN_M,
-                )
-                .is_err();
+        if let Some((cv, cw, tv, tw, min_fwd, enforce_default_veto)) = drive_arc_check {
+            let cur_err = check_arc_clearance_with_floor(
+                &scan_snapshot,
+                &self.virtual_obstacles,
+                0.0,
+                cv,
+                cw,
+                min_fwd,
+                enforce_default_veto,
+            )
+            .is_err();
+            let target_err = check_arc_clearance_with_floor(
+                &scan_snapshot,
+                &self.virtual_obstacles,
+                0.0,
+                tv,
+                tw,
+                min_fwd,
+                enforce_default_veto,
+            )
+            .is_err();
             if cur_err || target_err {
                 veto_drive = true;
             }
@@ -3154,15 +3171,16 @@ impl MotionSupervisor {
                 );
                 let mut v_scaled = v_clamped * reflex_scale;
                 if v_scaled < 0.015
-                    || self
-                        .check_arc_clearance(
-                            scan,
-                            age_s,
-                            v_scaled,
-                            omega_clamped,
-                            STOP_CLEARANCE_M + BRAKING_MARGIN_M,
-                        )
-                        .is_err()
+                    || check_arc_clearance_with_floor(
+                        scan,
+                        &self.virtual_obstacles,
+                        age_s,
+                        v_scaled,
+                        omega_clamped,
+                        SOFT_WALL_HARD_STOP_M,
+                        false,
+                    )
+                    .is_err()
                 {
                     v_scaled = 0.0;
                     reflex_scale = 0.0;
@@ -3191,7 +3209,12 @@ impl MotionSupervisor {
             Mode::Drive(drv) => {
                 drv.target_v_mps = v_clamped;
                 drv.target_omega_rps = omega_clamped;
+                if soft_wall && v_clamped >= 0.0 && drv.cur_v_mps > v_clamped {
+                    // Never lag above the soft-wall speed cap while decelerating toward an obstacle.
+                    drv.cur_v_mps = v_clamped;
+                }
                 drv.lease_expires_ms = expires;
+                drv.soft_wall = soft_wall;
             }
             _ => {
                 // Launch forward arcs above static friction on both wheels together so the inner
@@ -3209,6 +3232,7 @@ impl MotionSupervisor {
                     yaw_ctrl: YawRateController::default(),
                     lease_expires_ms: expires,
                     last_cmd_ms: None,
+                    soft_wall,
                 });
                 self.effectiveness.begin_maneuver(None, "drive");
             }
@@ -3585,12 +3609,20 @@ impl MotionSupervisor {
                     TickPreAction::HaltDrive(StopReason::LeaseExpired)
                 } else if drv.target_v_mps > 0.0
                     && let Some((reason, _)) = self
-                        .check_lidar_for_arc_detail(now_ms, drv.cur_v_mps, drv.cur_omega_rps)
+                        .check_lidar_for_arc_detail_with_floor(
+                            now_ms,
+                            drv.cur_v_mps,
+                            drv.cur_omega_rps,
+                            drv.min_fwd_m(),
+                            !drv.soft_wall,
+                        )
                         .or_else(|| {
-                            self.check_lidar_for_arc_detail(
+                            self.check_lidar_for_arc_detail_with_floor(
                                 now_ms,
                                 drv.target_v_mps,
                                 drv.target_omega_rps,
+                                drv.min_fwd_m(),
+                                !drv.soft_wall,
                             )
                         })
                 {
@@ -3800,8 +3832,10 @@ impl MotionSupervisor {
                 let right = round_5mmps(right);
                 let cur_v = drv.cur_v_mps;
                 let cur_w = drv.cur_omega_rps;
+                let min_fwd = drv.min_fwd_m();
+                let enforce_default_veto = !drv.soft_wall;
                 let check_res = if cur_v > 0.0 || 0.5 * (left + right) > 1e-4 {
-                    check_final_wheel_cmd_clearance(
+                    check_final_wheel_cmd_clearance_with_floor(
                         self.last_lidar.as_ref(),
                         &self.virtual_obstacles,
                         now_ms,
@@ -3809,6 +3843,8 @@ impl MotionSupervisor {
                         cur_w,
                         left,
                         right,
+                        min_fwd,
+                        enforce_default_veto,
                     )
                 } else {
                     Ok(())
@@ -4136,6 +4172,23 @@ impl MotionSupervisor {
         speed_mps: f64,
         omega_rps: f64,
     ) -> Option<(StopReason, String)> {
+        self.check_lidar_for_arc_detail_with_floor(
+            now_ms,
+            speed_mps,
+            omega_rps,
+            STOP_CLEARANCE_M + BRAKING_MARGIN_M,
+            true,
+        )
+    }
+
+    fn check_lidar_for_arc_detail_with_floor(
+        &self,
+        now_ms: u64,
+        speed_mps: f64,
+        omega_rps: f64,
+        min_fwd_m: f64,
+        enforce_default_veto: bool,
+    ) -> Option<(StopReason, String)> {
         let Some(scan) = &self.last_lidar else {
             return Some((StopReason::StaleLidar, "no LiDAR scan yet".to_owned()));
         };
@@ -4147,12 +4200,14 @@ impl MotionSupervisor {
             ));
         }
         let age_s = age_ms as f64 / 1000.0;
-        self.check_arc_clearance(
+        check_arc_clearance_with_floor(
             scan,
+            &self.virtual_obstacles,
             age_s,
             speed_mps,
             omega_rps,
-            STOP_CLEARANCE_M + BRAKING_MARGIN_M,
+            min_fwd_m,
+            enforce_default_veto,
         )
         .err()
     }
@@ -4314,7 +4369,7 @@ fn soft_wall_scale_for(
     let traveled = speed_mps.max(0.0) * age_s;
     let turning = omega_rps.abs() >= CURVED_ARC_OMEGA_THRESHOLD_RPS;
     let hard_floor = if !turning {
-        STOP_CLEARANCE_M + BRAKING_MARGIN_M
+        SOFT_WALL_HARD_STOP_M
     } else {
         CURVED_EMERGENCY_FRONT_M
     };
@@ -4323,7 +4378,7 @@ fn soft_wall_scale_for(
     } else {
         SOFT_WALL_CURVED_FRONT_START_M
     };
-    let front_scale = if scan.clearance.reflex_veto && !turning {
+    let front_scale = if !scan.clearance.forward_coverage_ok {
         0.0
     } else if let Some(clr) = scan.clearance.forward_clearance_m {
         let eff = clr - traveled;
@@ -4339,10 +4394,13 @@ fn soft_wall_scale_for(
     } else {
         0.0
     };
-    let arc_scale = if let Some((margin, _, _, _)) = combined_arc_margin_detail_for(
+    let v_arc = speed_mps * front_scale;
+    let arc_scale = if v_arc <= 1e-4 {
+        0.0
+    } else if let Some((margin, _, _, _)) = combined_arc_margin_detail_for(
         &scan.near_points,
         virtual_obstacles,
-        speed_mps,
+        v_arc,
         omega_rps,
         age_s,
     ) {
@@ -4369,6 +4427,26 @@ fn check_arc_clearance_for(
     omega_rps: f64,
     min_fwd_m: f64,
 ) -> Result<(), (StopReason, String)> {
+    check_arc_clearance_with_floor(
+        scan,
+        virtual_obstacles,
+        age_s,
+        speed_mps,
+        omega_rps,
+        min_fwd_m,
+        true,
+    )
+}
+
+fn check_arc_clearance_with_floor(
+    scan: &LastLidarScan,
+    virtual_obstacles: &[(f32, f32)],
+    age_s: f64,
+    speed_mps: f64,
+    omega_rps: f64,
+    min_fwd_m: f64,
+    enforce_default_veto: bool,
+) -> Result<(), (StopReason, String)> {
     if !scan.clearance.forward_coverage_ok {
         return Err((
             StopReason::ObstacleVeto,
@@ -4377,7 +4455,7 @@ fn check_arc_clearance_for(
     }
     let traveled = speed_mps.max(0.0) * age_s;
     if omega_rps.abs() < CURVED_ARC_OMEGA_THRESHOLD_RPS {
-        if scan.clearance.reflex_veto
+        if (enforce_default_veto && scan.clearance.reflex_veto)
             || scan
                 .clearance
                 .forward_clearance_m
@@ -4433,6 +4511,31 @@ fn check_final_wheel_cmd_clearance(
     left: f64,
     right: f64,
 ) -> Result<(), (StopReason, String)> {
+    check_final_wheel_cmd_clearance_with_floor(
+        last_lidar,
+        virtual_obstacles,
+        now_ms,
+        v_cmd,
+        omega_cmd,
+        left,
+        right,
+        STOP_CLEARANCE_M + BRAKING_MARGIN_M,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_final_wheel_cmd_clearance_with_floor(
+    last_lidar: Option<&LastLidarScan>,
+    virtual_obstacles: &[(f32, f32)],
+    now_ms: u64,
+    v_cmd: f64,
+    omega_cmd: f64,
+    left: f64,
+    right: f64,
+    min_fwd: f64,
+    enforce_default_veto: bool,
+) -> Result<(), (StopReason, String)> {
     let Some(scan) = last_lidar else {
         return Err((StopReason::StaleLidar, "no LiDAR scan yet".to_owned()));
     };
@@ -4444,14 +4547,29 @@ fn check_final_wheel_cmd_clearance(
         ));
     }
     let age_s = age_ms as f64 / 1000.0;
-    let min_fwd = STOP_CLEARANCE_M + BRAKING_MARGIN_M;
     if v_cmd > 0.0 {
-        check_arc_clearance_for(scan, virtual_obstacles, age_s, v_cmd, omega_cmd, min_fwd)?;
+        check_arc_clearance_with_floor(
+            scan,
+            virtual_obstacles,
+            age_s,
+            v_cmd,
+            omega_cmd,
+            min_fwd,
+            enforce_default_veto,
+        )?;
     }
     let v_kin = 0.5 * (left + right);
     let omega_kin = (left - right) / EFFECTIVE_ARC_TRACK_WIDTH_M;
     if v_kin > 1e-4 {
-        check_arc_clearance_for(scan, virtual_obstacles, age_s, v_kin, omega_kin, min_fwd)?;
+        check_arc_clearance_with_floor(
+            scan,
+            virtual_obstacles,
+            age_s,
+            v_kin,
+            omega_kin,
+            min_fwd,
+            enforce_default_veto,
+        )?;
     }
     Ok(())
 }
@@ -7978,8 +8096,8 @@ mod tests {
         assert!((scale_open - 1.0).abs() < 1e-6);
         assert!((v_open - 0.20).abs() < 1e-6);
 
-        // 2. Close soft-wall zone (0.30 m front wall) -> gentle sqrt taper between 0 and 0.20.
-        sup.observe_lidar(150, &synth_ld19_rev(300));
+        // 2. Close soft-wall zone (0.28 m front wall) -> gentle sqrt taper (~0.71).
+        sup.observe_lidar(150, &synth_ld19_rev(280));
         let _ = sup
             .set_drive_with_soft_wall(
                 150,
@@ -7994,13 +8112,34 @@ mod tests {
             .unwrap();
         let (v_mid, _, scale_mid) = sup.drive_feedback();
         assert!(
-            scale_mid > 0.45 && scale_mid < 0.85,
-            "expected gentle sqrt taper at 0.30m, got scale={scale_mid}"
+            scale_mid > 0.55 && scale_mid < 0.85,
+            "expected gentle sqrt taper at 0.28m, got scale={scale_mid}"
         );
-        assert!(v_mid > 0.09 && v_mid < 0.17, "v_mid={v_mid}");
+        assert!(v_mid > 0.11 && v_mid < 0.17, "v_mid={v_mid}");
 
-        // 3. Hard stop floor (0.20 m wall): pushing straight forward halts cleanly (v == 0).
-        sup.observe_lidar(200, &synth_ld19_rev(200));
+        // 2b. Just above the 0.200 m hard stop (0.22 m) -> still allows slow creeping toward obstacle.
+        sup.observe_lidar(175, &synth_ld19_rev(220));
+        let _ = sup
+            .set_drive_with_soft_wall(
+                175,
+                DriveRequest {
+                    v_mps: 0.20,
+                    omega_rps: 0.0,
+                    lease_ms: 200,
+                    allow_reverse: false,
+                },
+                true,
+            )
+            .unwrap();
+        let (v_near, _, scale_near) = sup.drive_feedback();
+        assert!(
+            scale_near > 0.25 && scale_near < 0.50,
+            "expected gentle creep at 0.22m above 0.200m floor, got scale={scale_near}"
+        );
+        assert!(v_near > 0.05 && v_near < 0.10, "v_near={v_near}");
+
+        // 3. Hard stop floor (0.19 m wall): pushing straight forward halts cleanly (v == 0).
+        sup.observe_lidar(200, &synth_ld19_rev(190));
         let _ = sup
             .set_drive_with_soft_wall(
                 200,
@@ -8018,7 +8157,7 @@ mod tests {
         assert_eq!(w_stop, 0.0);
         assert_eq!(scale_stop, 0.0);
 
-        // 4. Still at 0.20 m wall, steering left/right unlocks pure in-place escape pivot (v == 0, omega != 0).
+        // 4. Still at 0.19 m wall, steering left/right unlocks pure in-place escape pivot (v == 0, omega != 0).
         let _ = sup
             .set_drive_with_soft_wall(
                 220,

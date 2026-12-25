@@ -581,6 +581,7 @@ type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 /// Background hot-plugging gamepad monitor (`evdev` on Linux, no-op stub elsewhere).
 pub struct GamepadMonitor {
     stop: Arc<AtomicBool>,
+    wake_enabled: Arc<AtomicBool>,
     state: Arc<Mutex<GamepadSnapshot>>,
     on_event: Arc<Mutex<Option<WakeCallback>>>,
     _handle: Option<std::thread::JoinHandle<()>>,
@@ -589,25 +590,34 @@ pub struct GamepadMonitor {
 impl GamepadMonitor {
     pub fn spawn() -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let wake_enabled = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(GamepadSnapshot::default()));
         let on_event: Arc<Mutex<Option<WakeCallback>>> = Arc::new(Mutex::new(None));
         #[cfg(target_os = "linux")]
         let handle = {
             let stop_bg = Arc::clone(&stop);
+            let wake_bg = Arc::clone(&wake_enabled);
             let state_bg = Arc::clone(&state);
             let on_event_bg = Arc::clone(&on_event);
             Some(std::thread::spawn(move || {
-                linux_evdev::run_gamepad_loop(stop_bg, state_bg, on_event_bg)
+                linux_evdev::run_gamepad_loop(stop_bg, wake_bg, state_bg, on_event_bg)
             }))
         };
         #[cfg(not(target_os = "linux"))]
         let handle = None;
         Self {
             stop,
+            wake_enabled,
             state,
             on_event,
             _handle: handle,
         }
+    }
+
+    /// Enable or suppress the UI wake callback (disabled in non-driving modes so a live
+    /// gamepad does not wake timeline/inspector views unnecessarily).
+    pub fn set_wake_enabled(&self, enabled: bool) {
+        self.wake_enabled.store(enabled, Ordering::Relaxed);
     }
 
     /// Register a callback invoked whenever new gamepad input or hot-plug state arrives
@@ -830,7 +840,10 @@ mod linux_evdev {
         }
     }
 
-    fn notify_wake(on_event: &Arc<Mutex<Option<WakeCallback>>>) {
+    fn notify_wake(wake_enabled: &AtomicBool, on_event: &Arc<Mutex<Option<WakeCallback>>>) {
+        if !wake_enabled.load(Ordering::Relaxed) {
+            return;
+        }
         if let Ok(slot) = on_event.lock()
             && let Some(cb) = slot.as_ref()
         {
@@ -840,6 +853,7 @@ mod linux_evdev {
 
     pub(super) fn run_gamepad_loop(
         stop: Arc<AtomicBool>,
+        wake_enabled: Arc<AtomicBool>,
         state: Arc<Mutex<GamepadSnapshot>>,
         on_event: Arc<Mutex<Option<WakeCallback>>>,
     ) {
@@ -889,7 +903,7 @@ mod linux_evdev {
                             };
                         }
                         active = Some(pad);
-                        notify_wake(&on_event);
+                        notify_wake(&wake_enabled, &on_event);
                     }
                 }
                 if active.is_none() {
@@ -1127,7 +1141,7 @@ mod linux_evdev {
                     g.rb_down = false;
                     g.estop_edges += 1;
                 }
-                notify_wake(&on_event);
+                notify_wake(&wake_enabled, &on_event);
             } else if let Ok(mut g) = state.lock() {
                 let target_rt = raw_rt.max(if tr2_down { 1.0 } else { 0.0 });
                 let target_lt = raw_lt.max(if tl2_down { 1.0 } else { 0.0 });
@@ -1166,7 +1180,7 @@ mod linux_evdev {
                 });
                 drop(g);
                 if state_changed {
-                    notify_wake(&on_event);
+                    notify_wake(&wake_enabled, &on_event);
                 }
             }
         }

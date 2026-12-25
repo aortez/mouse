@@ -30,6 +30,9 @@ Try `carpet`, `hardwood`, `edge`, `crossing`, `descent`, `diagonal`,
 or `drop`. Crossing positions are one-based, 10 mm apart. Wheel support
 is a geometric estimate. The experiment does not model traction.
 
+For recordings with two observed gravity magnitudes, the [parked IMU study](imu-study.md)
+compares alignments and replays a bounded telemetry flight recorder offline.
+
 ## Fit a local IMU alignment
 
 Use three stationary capture directories from the same mounting and

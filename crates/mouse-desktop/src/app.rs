@@ -685,6 +685,10 @@ impl MouseApp {
             }
             self.live_camera_texture_gen = self.live.camera_frame_gen;
         }
+        let drive_mode_active =
+            matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live);
+        self.gamepad
+            .set_wake_enabled(self.gamepad_enabled && drive_mode_active);
         if self.mode == WorkbenchMode::MotionLab {
             return;
         }
@@ -1050,12 +1054,12 @@ impl MouseApp {
                 .fold(f64::INFINITY, f64::min);
             self.playground_fwd_clearance_m = fwd_clr.is_finite().then_some(fwd_clr);
             if lin > 0.0 && fwd_clr.is_finite() {
-                let scale = if fwd_clr <= 0.245 {
+                let scale = if fwd_clr <= 0.200 {
                     0.0
                 } else if fwd_clr >= 0.36 {
                     1.0
                 } else {
-                    ((fwd_clr - 0.245) / (0.36 - 0.245)).clamp(0.0, 1.0).sqrt()
+                    ((fwd_clr - 0.200) / (0.36 - 0.200)).clamp(0.0, 1.0).sqrt()
                 };
                 self.playground_reflex_scale = scale;
                 lin *= scale;
