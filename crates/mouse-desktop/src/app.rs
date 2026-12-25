@@ -480,6 +480,11 @@ impl MouseApp {
     }
 
     pub fn active_mount(&self) -> &Mount {
+        if self.mode == WorkbenchMode::Live
+            && let Some(scan) = self.live.point().scan()
+        {
+            return &scan.mount;
+        }
         if self.mode == WorkbenchMode::Recorded
             && let Some(rec) = &self.recorded
         {
@@ -1976,7 +1981,7 @@ impl MouseApp {
                 )
                 .clicked()
             {
-                let mount = self.mount.clone();
+                let mount = self.active_mount().clone();
                 if let Some(res) = self.live.align_pose(&mount, SearchWindow::local_step()) {
                     self.candidates_key = None;
                     self.refresh_candidates();
@@ -2003,7 +2008,7 @@ impl MouseApp {
                 )
                 .clicked()
             {
-                let mount = self.mount.clone();
+                let mount = self.active_mount().clone();
                 if let Some(res) = self.live.align_pose(&mount, SearchWindow::wide_turn()) {
                     self.candidates_key = None;
                     self.refresh_candidates();
@@ -2202,7 +2207,7 @@ impl MouseApp {
                             )
                             .clicked()
                     {
-                        let mount = self.mount.clone();
+                        let mount = self.active_mount().clone();
                         match self.live.start_smooth_explore(budget, self.policy, &mount) {
                             Ok(label) => {
                                 self.logger.record(
@@ -2226,7 +2231,7 @@ impl MouseApp {
                         )
                         .clicked()
                     {
-                        let mount = self.mount.clone();
+                        let mount = self.active_mount().clone();
                         match self.live.start_auto_steps(budget, self.policy, &mount) {
                             Ok(first_spec) => {
                                 self.logger.record(
@@ -3885,6 +3890,13 @@ impl MouseApp {
     }
 
     fn render_card_calibration(&mut self, ui: &mut Ui) {
+        if self.mode == WorkbenchMode::Live
+            && *self.active_mount() == mouse_sim::rig::SensorRig::Centered.lidar()
+        {
+            ui.label("Pi calibration · centered LD19");
+            ui.label("Forward 90° · no gimbal mask");
+            return;
+        }
         let mut cal_changed = false;
         if ui
             .checkbox(&mut self.mask_enabled, "Mask rear gimbal [66°, 148°)")

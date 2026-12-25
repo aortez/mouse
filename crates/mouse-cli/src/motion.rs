@@ -307,6 +307,7 @@ mod tests {
 
     fn scan(seq: u64, t: u64) -> String {
         serde_json::to_string(&StreamEvent::Scan {
+            rig: Default::default(),
             seq,
             mono_ms: t,
             crc_errors: seq + 1,

@@ -78,6 +78,7 @@ pub struct DaemonConfig {
     pub http_addr: Option<String>,
     pub teleop_addr: Option<String>,
     pub lidar_dev: String,
+    pub rig: mouse_sim::rig::SensorRig,
     pub uart_dev: Option<String>,
     pub camera_dev: Option<String>,
     pub tof_dev: Option<String>,
@@ -107,6 +108,7 @@ impl Default for DaemonConfig {
             http_addr: None,
             teleop_addr: None,
             lidar_dev: "/dev/ttyUSB0".to_owned(),
+            rig: Default::default(),
             uart_dev: Some("/dev/ttyAMA0".to_owned()),
             camera_dev: Some("/dev/video0".to_owned()),
             tof_dev: None,
@@ -895,7 +897,7 @@ impl HubState {
         };
         self.sync_world_to_motion();
         // Reflex still evaluates the original bytes on every delivery.
-        let out = self.motion.observe_lidar(mono_ms, raw);
+        let out = self.motion.observe_lidar_on(mono_ms, raw, self.world.rig);
         self.apply_motion_outputs(mono_ms, out);
         self.scans_total += 1;
         self.crc_errors_total = crc_errors;
@@ -907,6 +909,7 @@ impl HubState {
             );
         }
         let ev = StreamEvent::Scan {
+            rig: self.world.rig,
             seq,
             mono_ms,
             crc_errors,
@@ -1446,6 +1449,7 @@ impl HubState {
             "esp32": self.esp32_diag,
             "recent_power_events": recent_events,
             "last_telemetry": self.last_telemetry,
+            "sensor_rig": self.world.rig,
         });
         if let Some(ref ac) = self.acoustic {
             out["acoustic"] = json!(ac.snapshot(now_ms));
@@ -2449,6 +2453,7 @@ pub fn run_daemon_with_listeners(
     );
     hub_init.standby = Arc::clone(&standby);
     hub_init.teleop_port = teleop_port;
+    hub_init.world.rig = config.rig;
     hub_init.terrain = config.tof_dev.as_ref().map(|_| Terrain {
         alignment: config.terrain_alignment,
     });

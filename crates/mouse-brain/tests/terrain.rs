@@ -1,10 +1,11 @@
 use mouse_brain::{
-    Config, Error, Mount, Pose, Run, Scan, Source,
+    Config, Error, Pose, Run, Scan, Source,
     sensors::{Imu, Wheels},
     terrain::{Alignment, Finding, Gravity, Terrain, tracks::Tracker},
 };
 use mouse_sim::{
     ld19,
+    rig::SensorRig,
     runtime::SimRng,
     spatial_memory::{Evidence as TrackEvidence, State},
     terrain::{Course, Scene, render},
@@ -40,6 +41,15 @@ fn feedback(i: u64) -> (Imu, Wheels) {
 }
 
 fn feed(r: &mut Run, span: std::ops::Range<u64>, change: impl Fn(u64, &mut Imu, &mut Wheels)) {
+    feed_on(r, span, change, SensorRig::Original, SensorRig::Original);
+}
+fn feed_on(
+    r: &mut Run,
+    span: std::ops::Range<u64>,
+    change: impl Fn(u64, &mut Imu, &mut Wheels),
+    laser: SensorRig,
+    depth: SensorRig,
+) {
     let mut rng = SimRng::new(0);
     let rays = Scene::new(Course::Box, 1, 0).unwrap().rays();
     for i in span {
@@ -61,14 +71,32 @@ fn feed(r: &mut Run, span: std::ops::Range<u64>, change: impl Fn(u64, &mut Imu, 
                     seq: i / 2,
                     captured_ms: ms,
                     pose: Pose::default(),
-                    mount: Mount::mouse(),
+                    mount: laser.lidar(),
                     samples,
                     integrate_map: false,
                 },
             )
             .unwrap();
         }
-        r.receive_depth(ms, Some(render(&rays, &mut rng))).unwrap();
+        r.receive_depth_on(ms, Some(render(&rays, &mut rng)), depth)
+            .unwrap();
+    }
+}
+
+#[test]
+fn centered_depth_only_uses_matching_scans() {
+    for (laser, sweeps) in [(SensorRig::Centered, 5), (SensorRig::Original, 0)] {
+        let mut run = Run::open(Source::Live, Config::default()).unwrap();
+        feed_on(&mut run, 0..9, |_, _, _| {}, laser, SensorRig::Centered);
+        let o = run.point().process(&processor()).unwrap();
+        assert_eq!(o.local_map.sweeps, sweeps);
+        assert_eq!(o.local_map.lidar_origin_mm, [0., -95., 150.]);
+        assert_eq!(o.local_map.depth_frames, 9);
+        let mut tracker = Tracker::new(run.point(), processor().alignment.unwrap());
+        assert!(tracker.advance(run.point()).unwrap());
+        assert_eq!(tracker.report(run.point()).unwrap().tracks.len(), 1);
+        run.receive_depth(540, Some([[300; 8]; 8])).unwrap();
+        assert!(run.point().process(&processor()).is_err());
     }
 }
 

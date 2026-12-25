@@ -37,6 +37,7 @@ Options:
   --listen ADDR:PORT           Listen for NDJSON TCP clients (default: 127.0.0.1:7420)
   --http ADDR:PORT             Enable HTTP status/metrics/snapshot server (implies --daemon)
   --teleop ADDR:PORT           Enable low-latency UDP teleop socket (e.g. 0.0.0.0:7422, implies --daemon)
+  --sensor-rig NAME            Paired LD19/ToF mounting: original (default) or centered
   --lidar DEV                  LD19 serial device (default: /dev/ttyUSB0)
   --uart DEV                   ESP32 UART device or 'none' (default: /dev/ttyAMA0)
   --tof auto|BY-ID|none        Fixed Pico 8x8 depth reader (daemon only, default none)
@@ -110,6 +111,7 @@ fn main() -> ExitCode {
     let mut teleop: Option<String> = None;
     let mut lidar = String::from("/dev/ttyUSB0");
     let mut uart = String::from("/dev/ttyAMA0");
+    let mut rig = None;
     let mut tof = None;
     let mut calibration = None;
     let mut imu_flight = None;
@@ -173,6 +175,12 @@ fn main() -> ExitCode {
                     }
                 }
                 "--lidar" => lidar = val()?.to_owned(),
+                "--sensor-rig" => {
+                    rig = Some(
+                        mouse_sim::rig::SensorRig::named(val()?)
+                            .ok_or("--sensor-rig requires original or centered")?,
+                    );
+                }
                 "--uart" => uart = val()?.to_owned(),
                 "--tof" => {
                     let arg = val()?;
@@ -304,6 +312,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    if rig.is_some() && (!daemon_mode || stdio || max_clients.is_some()) {
+        eprintln!("--sensor-rig requires daemon mode");
+        return ExitCode::from(2);
+    }
     if imu_flight.is_some()
         && (!daemon_mode || stdio || replay.is_some() || max_clients.is_some() || uart == "none")
     {
@@ -386,6 +398,7 @@ fn main() -> ExitCode {
             http_addr: http,
             teleop_addr: teleop,
             lidar_dev: lidar,
+            rig: rig.unwrap_or_default(),
             uart_dev: (uart != "none").then_some(uart),
             tof_dev: tof,
             terrain_alignment,

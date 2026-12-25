@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
-use mouse_sim::{effectiveness::Fix, ld19};
+use mouse_sim::{effectiveness::Fix, ld19, rig::SensorRig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -154,6 +154,7 @@ const PIVOT_ENCODER_LIMIT_FACTOR: f64 = 1.35;
 /// (`0.23 m` long + `1 cm` tolerance) for oriented curved-arc Reflex checks.
 const ROVER_HALF_WIDTH_M: f64 = 0.105;
 const ROVER_HALF_LENGTH_M: f64 = 0.125;
+// Straight-ahead speed and braking limits were calibrated at this reference plane.
 const SCANNER_FORWARD_OFFSET_M: f64 = 0.058;
 /// Straight swept-shoulder corridor (`3.5 cm` past actual `9.5 cm` outer wheels, `5.5 cm` past `11.5 cm` nose).
 const SWEPT_SHOULDER_HALF_WIDTH_M: f64 = ROVER_HALF_WIDTH_M + 0.025;
@@ -199,8 +200,7 @@ const SOFT_WALL_CURVED_FRONT_START_M: f64 = 0.24;
 const SOFT_WALL_ARC_START_M: f64 = 0.085;
 /// Minimum LD19 return confidence accepted for obstacle Reflex (rejects weak glass/multipath glints).
 const MIN_LIDAR_CONFIDENCE: u8 = 15;
-const MASK_START_DEG: f64 = 66.0;
-const MASK_END_DEG: f64 = 148.0;
+#[cfg(test)]
 const FORWARD_DEG: f64 = 270.0;
 
 /// Verified rest settle parameters after zero-stop.
@@ -678,6 +678,17 @@ pub struct LidarClearance {
 /// Evaluate raw LD19 revolution bytes with the swept-shoulder clearance corridor AND extract
 /// nearby chassis-frame `(x_right, y_fwd)` hit points for curved-arc swept collision checking.
 pub fn evaluate_ld19_scan(rev_bytes: &[u8]) -> (LidarClearance, Vec<(f32, f32)>) {
+    evaluate_ld19_scan_on(rev_bytes, SensorRig::Original)
+}
+
+/// Use the same angle, occlusion mask and origin as mapping. Only the straight-line
+/// braking budget is translated back to the plane at which its thresholds were set.
+pub fn evaluate_ld19_scan_on(
+    rev_bytes: &[u8],
+    rig: SensorRig,
+) -> (LidarClearance, Vec<(f32, f32)>) {
+    let mount = rig.lidar();
+    let setback_m = (SCANNER_FORWARD_OFFSET_M - mount.forward_offset_m).max(0.0);
     let decoded = ld19::decode(rev_bytes);
     let mut bin_min: [Option<f64>; 36] = [None; 36];
     let mut bin_masked = [false; 36];
@@ -687,10 +698,10 @@ pub fn evaluate_ld19_scan(rev_bytes: &[u8]) -> (LidarClearance, Vec<(f32, f32)>)
     for frame in &decoded.frames {
         for sample in &frame.samples {
             let ang = sample.angle_deg.rem_euclid(360.0);
-            let bearing = (ang - FORWARD_DEG + 180.0).rem_euclid(360.0) - 180.0;
+            let bearing = (ang - mount.forward_deg + 180.0).rem_euclid(360.0) - 180.0;
             let idx = (bearing / 10.0).round().rem_euclid(36.0) as usize % 36;
             bin_seen[idx] = true;
-            if (MASK_START_DEG..MASK_END_DEG).contains(&ang) {
+            if mount.is_masked(ang) {
                 bin_masked[idx] = true;
                 continue;
             }
@@ -708,7 +719,7 @@ pub fn evaluate_ld19_scan(rev_bytes: &[u8]) -> (LidarClearance, Vec<(f32, f32)>)
             if r_m <= 1.25 {
                 let rad = bearing.to_radians();
                 let ox = r_m * rad.sin();
-                let oy = r_m * rad.cos() + SCANNER_FORWARD_OFFSET_M;
+                let oy = r_m * rad.cos() + mount.forward_offset_m;
                 near_points.push((ox as f32, oy as f32));
             }
         }
@@ -730,6 +741,7 @@ pub fn evaluate_ld19_scan(rev_bytes: &[u8]) -> (LidarClearance, Vec<(f32, f32)>)
         }
         let Some(r_m) = r else { continue };
         if (-35.0..=35.0).contains(&b_deg) {
+            let r_m = (r_m - setback_m).max(0.0);
             forward_clearance_m = Some(match forward_clearance_m {
                 Some(cur) => cur.min(r_m),
                 None => r_m,
@@ -741,7 +753,7 @@ pub fn evaluate_ld19_scan(rev_bytes: &[u8]) -> (LidarClearance, Vec<(f32, f32)>)
         if b_deg.abs() <= 95.0 {
             let rad = b_deg.to_radians();
             let ox = r_m * rad.sin();
-            let oy = r_m * rad.cos() + SCANNER_FORWARD_OFFSET_M;
+            let oy = r_m * rad.cos() + mount.forward_offset_m;
             if oy > -0.02 && ox.abs() < SWEPT_SHOULDER_HALF_WIDTH_M && oy < SWEPT_SHOULDER_FRONT_M {
                 reflex_veto = true;
             }
@@ -1129,6 +1141,8 @@ pub struct PathQueueUpdate {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompletedStep {
+    #[serde(default, skip_serializing_if = "SensorRig::is_original")]
+    pub sensor_rig: SensorRig,
     pub step_id: u64,
     pub move_spec: String,
     pub stop_reason: StopReason,
@@ -1467,6 +1481,7 @@ struct ActiveStep {
 }
 
 struct LastLidarScan {
+    rig: SensorRig,
     mono_ms: u64,
     clearance: LidarClearance,
     raw: Vec<u8>,
@@ -1808,7 +1823,16 @@ impl MotionSupervisor {
     }
 
     pub fn observe_lidar(&mut self, now_ms: u64, rev_bytes: &[u8]) -> SupervisorOutputs {
-        let (clearance, near_points) = evaluate_ld19_scan(rev_bytes);
+        self.observe_lidar_on(now_ms, rev_bytes, SensorRig::Original)
+    }
+
+    pub(crate) fn observe_lidar_on(
+        &mut self,
+        now_ms: u64,
+        rev_bytes: &[u8],
+        rig: SensorRig,
+    ) -> SupervisorOutputs {
+        let (clearance, near_points) = evaluate_ld19_scan_on(rev_bytes, rig);
         let mut veto_step_detail: Option<String> = None;
         let mut veto_drive = false;
         let step_arc_check = match &self.mode {
@@ -1852,6 +1876,7 @@ impl MotionSupervisor {
             _ => None,
         };
         let scan_snapshot = LastLidarScan {
+            rig,
             mono_ms: now_ms,
             clearance,
             raw: rev_bytes.to_vec(),
@@ -4278,6 +4303,11 @@ impl MotionSupervisor {
         let post_scan_hex = self.last_lidar.as_ref().map(|scan| hex_encode(&scan.raw));
         let effectiveness_events = self.effectiveness.finish_maneuver();
         let completed = CompletedStep {
+            sensor_rig: self
+                .last_lidar
+                .as_ref()
+                .map(|scan| scan.rig)
+                .unwrap_or_default(),
             step_id: st.step_id,
             move_spec: st.mv.spec_string(),
             stop_reason: reason,
@@ -4315,6 +4345,7 @@ impl MotionSupervisor {
         };
         self.last_trace = Some(json!({
             "move": completed.move_spec,
+            "sensor_rig": completed.sensor_rig,
             "moused_version": env!("CARGO_PKG_VERSION"),
             "esp32_fw": st.esp32_fw,
             "requested_distance_m": requested_distance_m,
@@ -5125,6 +5156,33 @@ mod tests {
             out.extend_from_slice(&pkt);
         }
         out
+    }
+
+    #[test]
+    fn centered_scanner_distinguishes_forward_from_rear_and_preserves_braking_margin() {
+        let rig = SensorRig::Centered;
+        let mut raw = synth_ld19_rev(1500);
+        let close = synth_ld19_rev(240);
+        // Replace the two packets straddling raw 90 degrees. Old geometry masked both.
+        let front = 8 * 47..10 * 47;
+        raw[front.clone()].copy_from_slice(&close[front.clone()]);
+        assert!(!evaluate_ld19_clearance(&raw).reflex_veto);
+        let (stop, hits) = evaluate_ld19_scan_on(&raw, rig);
+        assert!(stop.forward_coverage_ok && stop.reflex_veto);
+        assert!((stop.forward_clearance_m.unwrap() - 0.185).abs() < 1e-6);
+        assert!(
+            hits.iter()
+                .any(|&(x, y)| x.abs() < 0.001 && (y - 0.243).abs() < 0.001)
+        );
+        assert!(hits.iter().any(|&(x, y)| x > 0.025 && y > 0.23));
+        raw[front.clone()].copy_from_slice(&synth_ld19_rev(0)[front]);
+        let (blind, _) = evaluate_ld19_scan_on(&raw, rig);
+        assert!(!blind.forward_coverage_ok && blind.reflex_veto);
+        let mut rear = synth_ld19_rev(1500);
+        rear[26 * 47..28 * 47].copy_from_slice(&close[26 * 47..28 * 47]);
+        let (clear, hits) = evaluate_ld19_scan_on(&rear, rig);
+        assert!(clear.forward_coverage_ok && !clear.reflex_veto);
+        assert!(hits.iter().any(|&(_, y)| y < -0.23));
     }
 
     fn tel(ms: u64, v: f64, l: f64, r: f64, el: i64, er: i64, gz: i64) -> TelemetryInput {

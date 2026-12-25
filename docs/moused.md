@@ -200,6 +200,44 @@ holding a stream connection open. Inspect `GET /status` → `imu_flight`
 for packet loss, pending capture, saved clips and storage errors. The
 diagnostic profiles never select a live calibration.
 
+## Scanner and fixed depth geometry
+
+Set `--sensor-rig centered` on the **daemon** for the centre-mounted LD19.
+Select the camera and microphones separately. Check the effective systemd
+command after any install. A drop-in that overrides `ExecStart` needs the
+flag too. An omitted flag selects the original rig for existing installations.
+
+| Rig | Raw angle forward | LD19 ahead of turn centre | Rear mask in raw angles | ToF ahead of LD19 | Approx. scan height |
+| --- | --- | --- | --- | --- | --- |
+| `original` | 270° | 58 mm | [66°, 148°) | 40 mm | 165 mm |
+| `centered` | 90° | 3 mm inferred | none | 95 mm | 150 mm |
+
+The fixed depth window remains on the centreline about 98 mm forward
+and 130 mm above the floor. The 3 mm offset follows from the measured
+95 mm separation and the earlier window position. It is provisional.
+The scan heights are approximate. The old gimbal mask would remove
+straight-ahead returns on the centred scanner.
+
+- Check `GET /status` → `sensor_rig` and the mount in `GET /terrain`.
+  With the robot parked, place a tall flat target ahead, then shift it
+  to the right. In `GET /lidar/sectors`, the occupied sector should move
+  from 0° to positive bearings. Check the front sector is unmasked.
+- Sector ranges are distances from the scanner. The separate
+  `forward_clearance_m` is used for braking. The centred rig deducts
+  55 mm from forward ranges to retain the original stop margin. For
+  example, 240 mm ahead reads as 185 mm for the 210 mm stop threshold.
+  Shoulder and curved-path checks use the actual chassis coordinates.
+  Missing forward coverage still vetoes forward travel.
+- New stream scans carry `rig` for the centred layout. Desktop follows it
+  and saves the mount with recordings. Step traces carry `sensor_rig`.
+  Untagged recordings use the original geometry. For raw LD19 binary
+  replay, pass the correct rig explicitly to `moused --daemon --replay`.
+  Use an updated Desktop with this daemon. Older clients and standalone
+  serial tools such as `step_guard.py` assume the original mounting.
+- Changing the rig requires restarting the service and starting a fresh
+  map. The depth reader and IMU flight recorder remain optional. A recorder
+  profile cannot authorize motion or override the terrain tilt check.
+
 ## Camera & low-latency FPV stream (`GET /snapshot.jpg`, `GET /stream.mjpg`)
 
 Choose the installed camera in the active daemon command. A systemd drop-in

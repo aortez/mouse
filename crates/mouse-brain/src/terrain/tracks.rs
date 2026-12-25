@@ -8,7 +8,6 @@ use crate::{
 use mouse_sim::{
     landmarks::{MapPose, Point},
     spatial_memory::{self, Evidence, Memory, REVISIT_MS, State, Window},
-    tof::Mount,
 };
 use serde::Serialize;
 
@@ -189,7 +188,7 @@ impl Tracker {
                         Source::Simulation => spatial_memory::Source::Simulated,
                         Source::Replay | Source::Live => spatial_memory::Source::Recorded,
                     },
-                    mount: Mount::MOUSE,
+                    mount: rows[0].value.mount,
                     depths: &frames,
                     // Low patches are entirely below the laser plane. A ray over
                     // their tops cannot locate them or contradict their presence.

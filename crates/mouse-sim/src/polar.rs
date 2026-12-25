@@ -30,6 +30,8 @@ pub struct PolarBin {
 #[derive(Clone, Debug)]
 pub struct PolarObservation {
     pub bins: [PolarBin; POLAR_SECTORS],
+    /// Longitudinal position for chassis clearance checks. Ranges remain sensor-relative.
+    pub scanner_forward_m: f32,
     /// Seam-free body-relative direction `(sin, cos)` toward the active target, if any.
     pub goal_sin: f32,
     pub goal_cos: f32,
@@ -106,6 +108,7 @@ impl PolarObservation {
 
         Self {
             bins,
+            scanner_forward_m: mount.forward_offset_m as f32,
             goal_sin,
             goal_cos,
             goal_dist_m,
