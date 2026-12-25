@@ -105,12 +105,15 @@ gap to prevent extrapolating wheel travel across a lost connection.
   hardware returns.
 - **Real-time gamepad & cockpit HUD (#44):** In both **Live Playground**
   (desk simulation) and **Live Rover** (50 Hz UDP `:7422` with HTTP `/drive`
-  fallback), `mouse-desktop` auto-detects Linux `evdev` gamepads (analog-trigger
-  pads and digital-trigger pads like 8BitDo SN30 Pro) through a unified
-  `CockpitInput` model (`throttle`, `brake`, `steer`, `clutch` feather/tank-pivot
-  or gimbal decouple, `P`/`R`/`1`/`2`/`3` gears, gimbal pan/tilt, and E-Stop).
-  A bottom cockpit HUD bar renders live throttle/brake/clutch/steering gauges,
-  gear badge, UDP RTT, and Soft-Wall Reflex tapering (`SOFT WALL %` / `REFLEX STOP`).
+  fallback), `mouse-desktop` auto-detects Linux `evdev` gamepads through a
+  unified `CockpitInput` model (`throttle`, `brake`, `steer`, `clutch`
+  feather/tank-pivot or gimbal decouple, `P`/`R`/`1`/`2`/`3` gears, gimbal
+  pan/tilt, and E-Stop). Defaults to **Twin-Stick** (Left Stick X steer, Right
+  Stick Y variable throttle/brake—ideal for digital-trigger pads like 8BitDo
+  SN30 Pro) with a one-click **Triggers** layout toggle for analog-trigger
+  pads. A full-width bottom cockpit HUD bar renders live throttle/brake/clutch/
+  steering gauges, gear badge, UDP RTT, and Soft-Wall Reflex tapering
+  (`SOFT WALL %` / `REFLEX STOP`).
 - **Live Acoustic & Front Terrain inspector cards:** When connected to `moused`,
   the **Live Acoustic** card renders the live `StreamEvent::Acoustic` 5-band
   spectrum (`SUB`/`LOW`/`MID`/`HI`/`ULTRA`), stationary-idle baseline deltas,

@@ -241,11 +241,12 @@ impl CockpitMapper {
         let g_tilt = apply_deadzone_signed(input.gimbal_tilt_axis, self.config.steer_deadzone);
 
         let mut gimbal_delta_pan_deg = g_pan * self.config.gimbal_pan_dps * dt;
-        let gimbal_delta_tilt_deg = g_tilt * self.config.gimbal_tilt_dps * dt;
+        let mut gimbal_delta_tilt_deg = g_tilt * self.config.gimbal_tilt_dps * dt;
 
-        // Clutch in GimbalDecouple mode stops wheels and redirects steering to gimbal pan.
+        // Clutch in GimbalDecouple mode stops wheels and redirects steering & throttle/brake to gimbal pan/tilt.
         if input.clutch_mode == ClutchMode::GimbalDecouple && clutch >= 0.45 {
             gimbal_delta_pan_deg += steer * self.config.gimbal_pan_dps * dt;
+            gimbal_delta_tilt_deg += (throttle - brake) * self.config.gimbal_tilt_dps * dt;
             return CockpitCommand {
                 v_mps: 0.0,
                 omega_rps: 0.0,
@@ -440,6 +441,39 @@ pub struct TeleopReply {
 // Gamepad state snapshot + hot-plugging Linux `evdev` monitor
 // ---------------------------------------------------------------------------
 
+/// Gamepad axis-to-cockpit control scheme.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GamepadDriveLayout {
+    /// Default (ideal for digital-trigger pads like 8BitDo SN30 Pro):
+    /// Left Stick X = steer, Right Stick Y = variable throttle (up) / brake (down),
+    /// LB = clutch (or L-Stick ↓ when analog stick clutch is enabled),
+    /// D-Pad ←/→ (or Clutch Gimbal Decouple) = gimbal pan/tilt.
+    #[default]
+    TwinStick,
+    /// Analog-trigger racing layout (Xbox / DualSense / SN30 Pro+):
+    /// Left Stick X = steer, RT/LT = variable throttle/brake,
+    /// LB = clutch (or R-Stick ↓ when analog stick clutch is enabled),
+    /// Right Stick = gimbal pan/tilt.
+    Triggers,
+}
+
+impl GamepadDriveLayout {
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::TwinStick => Self::Triggers,
+            Self::Triggers => Self::TwinStick,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TwinStick => "Twin-Stick",
+            Self::Triggers => "Triggers",
+        }
+    }
+}
+
 /// Normalized live snapshot from a connected gamepad, including monotonic edge
 /// counters so UI frames never miss quick button taps.
 #[derive(Clone, Debug, Default)]
@@ -452,6 +486,8 @@ pub struct GamepadSnapshot {
     pub ly: f32,
     pub rx: f32,
     pub ry: f32,
+    /// D-pad horizontal axis (`-1.0` left, `0.0` center, `+1.0` right).
+    pub hat_x: f32,
     /// Normalized triggers (`0.0..=1.0`, smoothly ramped on digital-trigger pads).
     pub lt: f32,
     pub rt: f32,
@@ -478,37 +514,64 @@ pub struct GamepadSnapshot {
 impl GamepadSnapshot {
     /// Convert current gamepad axes into a unified [`CockpitInput`].
     ///
-    /// Supports both analog-trigger pads (Xbox/DualSense: `RT`/`LT`) and digital-trigger
-    /// pads (e.g., 8BitDo SN30 Pro: `RT`/`LT` smoothly ramped OR Left Stick Y for direct
-    /// analog throttle/brake; `LB` ramped clutch OR Right Stick Y when `analog_clutch_on_rstick`
-    /// is enabled so full 0..100% analog clutch feathering can be practiced without pedals).
+    /// - [`GamepadDriveLayout::TwinStick`] (default): Left Stick X steers, Right Stick Y
+    ///   provides full analog throttle (up) and brake (down) so digital-trigger controllers
+    ///   like the 8BitDo SN30 Pro get crisp variable throttle/brake without button mash.
+    /// - [`GamepadDriveLayout::Triggers`]: RT/LT drive throttle/brake and Right Stick aims
+    ///   the gimbal (best for Xbox / DualSense analog triggers).
     pub fn to_cockpit_input(
         &self,
         gear: Gear,
         clutch_mode: ClutchMode,
-        analog_clutch_on_rstick: bool,
+        layout: GamepadDriveLayout,
+        analog_clutch_on_stick: bool,
     ) -> CockpitInput {
-        let throttle = self.rt.max(self.ly.max(0.0)).clamp(0.0, 1.0);
-        let brake = self.lt.max((-self.ly).max(0.0)).clamp(0.0, 1.0);
-        let clutch = if analog_clutch_on_rstick {
-            self.lb_clutch.max((-self.ry).max(0.0)).clamp(0.0, 1.0)
-        } else {
-            self.lb_clutch.clamp(0.0, 1.0)
-        };
-        let gimbal_tilt_axis = if analog_clutch_on_rstick {
-            self.ry.max(0.0)
-        } else {
-            self.ry
-        };
-        CockpitInput {
-            throttle,
-            brake,
-            steer: self.lx.clamp(-1.0, 1.0),
-            clutch,
-            gear,
-            clutch_mode,
-            gimbal_pan_axis: self.rx.clamp(-1.0, 1.0),
-            gimbal_tilt_axis: gimbal_tilt_axis.clamp(-1.0, 1.0),
+        match layout {
+            GamepadDriveLayout::TwinStick => {
+                let throttle = self.ry.max(0.0).clamp(0.0, 1.0);
+                let brake = (-self.ry).max(0.0).clamp(0.0, 1.0);
+                // Generous 22% deadzone on L-Stick ↓ so horizontal steering never accidentally trips clutch.
+                let stick_clutch = if analog_clutch_on_stick {
+                    apply_deadzone_01((-self.ly).max(0.0), 0.22)
+                } else {
+                    0.0
+                };
+                let clutch = self.lb_clutch.max(stick_clutch).clamp(0.0, 1.0);
+                CockpitInput {
+                    throttle,
+                    brake,
+                    steer: self.lx.clamp(-1.0, 1.0),
+                    clutch,
+                    gear,
+                    clutch_mode,
+                    gimbal_pan_axis: self.hat_x.clamp(-1.0, 1.0),
+                    gimbal_tilt_axis: 0.0,
+                }
+            }
+            GamepadDriveLayout::Triggers => {
+                let throttle = self.rt.clamp(0.0, 1.0);
+                let brake = self.lt.clamp(0.0, 1.0);
+                let clutch = if analog_clutch_on_stick {
+                    self.lb_clutch.max((-self.ry).max(0.0)).clamp(0.0, 1.0)
+                } else {
+                    self.lb_clutch.clamp(0.0, 1.0)
+                };
+                let gimbal_tilt_axis = if analog_clutch_on_stick {
+                    self.ry.max(0.0)
+                } else {
+                    self.ry
+                };
+                CockpitInput {
+                    throttle,
+                    brake,
+                    steer: self.lx.clamp(-1.0, 1.0),
+                    clutch,
+                    gear,
+                    clutch_mode,
+                    gimbal_pan_axis: self.rx.clamp(-1.0, 1.0),
+                    gimbal_tilt_axis: gimbal_tilt_axis.clamp(-1.0, 1.0),
+                }
+            }
         }
     }
 }
@@ -947,7 +1010,9 @@ mod linux_evdev {
                                             }
                                             hat_y_prev = ev.value;
                                         }
-                                        ABS_HAT0X => {}
+                                        ABS_HAT0X => {
+                                            g.hat_x = (ev.value as f32).clamp(-1.0, 1.0);
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -1037,6 +1102,7 @@ mod linux_evdev {
                     g.ly = 0.0;
                     g.rx = 0.0;
                     g.ry = 0.0;
+                    g.hat_x = 0.0;
                     g.lt = 0.0;
                     g.rt = 0.0;
                     g.lb_clutch = 0.0;
@@ -1226,16 +1292,57 @@ mod tests {
         assert!((normalize_signed_axis(-32768, -32768, 32767, 128) + 1.0).abs() < 1e-3);
         assert!((normalize_trigger_axis(128, 0, 255) - 0.502).abs() < 0.01);
 
-        let snap = GamepadSnapshot {
+        // TwinStick (default): Right Stick Y = variable throttle/brake, Left Stick X = steer.
+        let snap_twin = GamepadSnapshot {
             connected: true,
             lx: 0.5,
-            ly: 0.6,
+            ly: -0.61,
+            ry: 0.70,
+            hat_x: -1.0,
+            ..GamepadSnapshot::default()
+        };
+        let c_twin = snap_twin.to_cockpit_input(
+            Gear::Gear2,
+            ClutchMode::PivotAndFeather,
+            GamepadDriveLayout::TwinStick,
+            true,
+        );
+        assert!((c_twin.steer - 0.5).abs() < 1e-5);
+        assert!((c_twin.throttle - 0.70).abs() < 1e-5);
+        assert_eq!(c_twin.brake, 0.0);
+        assert!((c_twin.clutch - 0.5).abs() < 0.01);
+        assert_eq!(c_twin.gimbal_pan_axis, -1.0);
+
+        let snap_brake = GamepadSnapshot {
+            connected: true,
+            ry: -0.65,
+            ..GamepadSnapshot::default()
+        };
+        let c_brk = snap_brake.to_cockpit_input(
+            Gear::Gear2,
+            ClutchMode::PivotAndFeather,
+            GamepadDriveLayout::TwinStick,
+            false,
+        );
+        assert_eq!(c_brk.throttle, 0.0);
+        assert!((c_brk.brake - 0.65).abs() < 1e-5);
+
+        // Triggers layout: RT/LT drive throttle/brake and Right Stick ↓ can serve as analog clutch.
+        let snap_trig = GamepadSnapshot {
+            connected: true,
+            lx: 0.5,
+            rt: 0.6,
             ry: -0.75,
             ..GamepadSnapshot::default()
         };
-        let c = snap.to_cockpit_input(Gear::Gear2, ClutchMode::PivotAndFeather, true);
-        assert!((c.throttle - 0.6).abs() < 1e-5);
-        assert!((c.clutch - 0.75).abs() < 1e-5);
-        assert_eq!(c.gimbal_tilt_axis, 0.0);
+        let c_trig = snap_trig.to_cockpit_input(
+            Gear::Gear2,
+            ClutchMode::PivotAndFeather,
+            GamepadDriveLayout::Triggers,
+            true,
+        );
+        assert!((c_trig.throttle - 0.6).abs() < 1e-5);
+        assert!((c_trig.clutch - 0.75).abs() < 1e-5);
+        assert_eq!(c_trig.gimbal_tilt_axis, 0.0);
     }
 }

@@ -27,7 +27,7 @@ use mouse_sim::{
 use moused::session::SessionRecord;
 use moused::teleop::{
     ClutchMode, ClutchRole, CockpitCommand, CockpitConfig, CockpitInput, CockpitMapper,
-    GamepadMonitor, GamepadSnapshot, Gear, apply_gimbal_deltas,
+    GamepadDriveLayout, GamepadMonitor, GamepadSnapshot, Gear, apply_gimbal_deltas,
 };
 use serde_json::json;
 
@@ -189,6 +189,7 @@ pub struct MouseApp {
 
     gamepad: GamepadMonitor,
     gamepad_enabled: bool,
+    gamepad_layout: GamepadDriveLayout,
     analog_clutch_on_rstick: bool,
     cockpit_gear: Gear,
     cockpit_clutch_mode: ClutchMode,
@@ -336,6 +337,7 @@ impl MouseApp {
             logger: config.logger,
             gamepad: GamepadMonitor::spawn(),
             gamepad_enabled: true,
+            gamepad_layout: GamepadDriveLayout::TwinStick,
             analog_clutch_on_rstick: false,
             cockpit_gear: Gear::Gear2,
             cockpit_clutch_mode: ClutchMode::PivotAndFeather,
@@ -626,6 +628,7 @@ impl MouseApp {
                 || self.gamepad_snapshot.ly.abs() > 0.08
                 || self.gamepad_snapshot.rx.abs() > 0.08
                 || self.gamepad_snapshot.ry.abs() > 0.08
+                || self.gamepad_snapshot.hat_x.abs() > 0.1
                 || self.gamepad_snapshot.rt > 0.04
                 || self.gamepad_snapshot.lt > 0.04
                 || self.gamepad_snapshot.lb_clutch > 0.04);
@@ -721,6 +724,7 @@ impl MouseApp {
                     self.gamepad_snapshot.to_cockpit_input(
                         self.cockpit_gear,
                         self.cockpit_clutch_mode,
+                        self.gamepad_layout,
                         self.analog_clutch_on_rstick,
                     )
                 } else {
@@ -850,6 +854,7 @@ impl MouseApp {
                 self.gamepad_snapshot.to_cockpit_input(
                     self.cockpit_gear,
                     self.cockpit_clutch_mode,
+                    self.gamepad_layout,
                     self.analog_clutch_on_rstick,
                 )
             } else {
@@ -1255,11 +1260,12 @@ impl MouseApp {
             };
             ui.checkbox(&mut self.gamepad_enabled, "")
                 .on_hover_text(
-                    "Gamepad controls:\n\
-                     • Left Stick / RT+LT: steer, variable throttle & brake\n\
-                     • LB (or R-Stick ↓ when enabled): variable clutch (feather / tank pivot)\n\
+                    "Gamepad controls (Twin-Stick default for SN30 Pro):\n\
+                     • Twin-Stick: Left Stick X = steer, Right Stick ↑/↓ = variable throttle & brake\n\
+                     • Triggers: Left Stick X = steer, RT/LT = throttle & brake, Right Stick = gimbal\n\
+                     • LB (or Stick Clutch ↓): variable clutch (feather / tank pivot / gimbal decouple)\n\
                      • D-Pad ↑/↓ or RB/Select: shift gear (P / R / 1 / 2 / 3)\n\
-                     • Right Stick + R3: gimbal pan/tilt & center\n\
+                     • D-Pad ←/→ + R3 (or Right Stick): gimbal pan/tilt & center\n\
                      • B: E-STOP + Park  |  A: Arm  |  X: Clutch mode  |  Y/Start: Wake/Standby",
                 );
             ui.label(
@@ -1378,16 +1384,31 @@ impl MouseApp {
             ui.separator();
 
             if ui
+                .small_button(self.gamepad_layout.label())
+                .on_hover_text(
+                    "Switch gamepad layout: Twin-Stick (default: L-Stick X steer, R-Stick ↑/↓ throttle & brake) vs Triggers (RT/LT throttle/brake)",
+                )
+                .clicked()
+            {
+                self.gamepad_layout = self.gamepad_layout.toggle();
+            }
+            if ui
                 .small_button(self.cockpit_clutch_mode.label())
                 .on_hover_text("Toggle clutch behavior: Pivot/Feather vs Gimbal Decouple (Gamepad X)")
                 .clicked()
             {
                 self.cockpit_clutch_mode = self.cockpit_clutch_mode.toggle();
             }
-            ui.checkbox(&mut self.analog_clutch_on_rstick, "R-Stick Clutch")
-                .on_hover_text(
-                    "Use Right Stick ↓ as continuous 0–100% analog clutch (handy on digital-trigger pads like SN30 Pro)",
-                );
+            let stick_clutch_tip = match self.gamepad_layout {
+                GamepadDriveLayout::TwinStick => {
+                    "Use Left Stick ↓ as continuous 0–100% analog clutch (with 22% deadzone)"
+                }
+                GamepadDriveLayout::Triggers => {
+                    "Use Right Stick ↓ as continuous 0–100% analog clutch"
+                }
+            };
+            ui.checkbox(&mut self.analog_clutch_on_rstick, "Stick Clutch")
+                .on_hover_text(stick_clutch_tip);
         });
     }
 
