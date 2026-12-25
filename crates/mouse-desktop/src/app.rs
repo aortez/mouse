@@ -1896,6 +1896,17 @@ impl MouseApp {
                         json!({"enabled": auto_explore, "policy": format!("{:?}", self.policy)}),
                     );
                 }
+                let mut cruise = snap.cruise;
+                if ui
+                    .checkbox(&mut cruise, "Drive Around (Cruise)")
+                    .on_hover_text(
+                        "Continuous clearance-centered roaming with visit-recency memory (keeps gliding even after the room is mapped; manual input overrides)",
+                    )
+                    .changed()
+                {
+                    self.runtime.execute(RuntimeCommand::SetCruise(cruise));
+                    self.logger.record("sim_cruise", json!({"enabled": cruise}));
+                }
                 if ui.button("Single scan").clicked() {
                     self.runtime.execute(RuntimeCommand::TriggerSingleScan {
                         advance_time_s: SCAN_DT_S,
@@ -4480,10 +4491,26 @@ impl MouseApp {
             }
         } else {
             let snap = self.runtime.snapshot();
+            let autonomous = snap.cruise || snap.auto_explore || snap.has_active_goal;
+            let manual_active =
+                self.cockpit_cmd.v_mps.abs() > 1e-4 || self.cockpit_cmd.omega_rps.abs() > 1e-4;
+            let (v_mps, omega_rps) = if autonomous && !manual_active {
+                let (wl, wr) = snap.last_commanded_wheels;
+                (0.5 * (wl + wr), (wl - wr) / TRACK_WIDTH_M)
+            } else {
+                (self.cockpit_cmd.v_mps, self.cockpit_cmd.omega_rps)
+            };
+            let clutch_label = if snap.cruise && !manual_active {
+                "CRUISE"
+            } else if (snap.auto_explore || snap.has_active_goal) && !manual_active {
+                "AUTO"
+            } else {
+                self.cockpit_cmd.clutch_role.label()
+            };
             FpvOverlayState {
                 pose: self.runtime.pose(),
-                v_mps: self.cockpit_cmd.v_mps,
-                omega_rps: self.cockpit_cmd.omega_rps,
+                v_mps,
+                omega_rps,
                 forward_clearance_m: self.playground_fwd_clearance_m,
                 reflex_scale: self.playground_reflex_scale,
                 reflex_veto: self.playground_reflex_scale <= 0.01 || snap.last_veto.is_some(),
@@ -4492,14 +4519,14 @@ impl MouseApp {
                 camera_geom: FpvCameraGeometry::ORIGINAL,
                 camera_view: self.sensor_camera_view,
                 gear_label: self.cockpit_gear.label(),
-                clutch_label: self.cockpit_cmd.clutch_role.label(),
+                clutch_label,
                 mode_badge: format!(
                     "SIM 3D {} · {}",
                     self.sensor_camera_view.label().to_uppercase(),
                     snap.layout.label()
                 ),
                 fps: None,
-                drive_lockout: (self.cockpit_gear == Gear::Park)
+                drive_lockout: (!autonomous && self.cockpit_gear == Gear::Park)
                     .then_some("IN PARK — shift to G1–G3"),
             }
         }
@@ -5096,6 +5123,23 @@ impl MouseApp {
                 pts,
                 Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(105, 227, 206, 110)),
             ));
+        }
+
+        if self.mode == WorkbenchMode::Playground
+            && let Some((tx, ty)) = self.runtime.snapshot().cruise_target_xy
+        {
+            let tgt_pt = to_screen(tx, ty);
+            let rover_pt = to_screen(pose.x_m, pose.y_m);
+            painter.line_segment(
+                [rover_pt, tgt_pt],
+                Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(71, 240, 166, 145)),
+            );
+            painter.circle_stroke(
+                tgt_pt,
+                6.0_f32,
+                Stroke::new(1.6_f32, Color32::from_rgb(71, 240, 166)),
+            );
+            painter.circle_filled(tgt_pt, 2.5_f32, Color32::from_rgb(71, 240, 166));
         }
 
         let active_mount = self.active_mount().clone();

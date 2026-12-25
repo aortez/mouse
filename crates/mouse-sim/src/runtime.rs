@@ -16,6 +16,7 @@ use crate::occupancy::{
 use crate::patrol::{DynamicRoom, RoomLayout, SCAN_DT_S};
 use crate::polar::{PolarObservation, drive_toward_view_raw};
 use crate::reflex::{MAX_SCAN_AGE_S, ReflexVeto, supervise_with_motion};
+use crate::roam::{RoamConfig, RoamController};
 
 /// Fixed 50 Hz physics & control quantum (`5 * 0.02 s = 0.10 s = SCAN_DT_S`).
 pub const FIXED_STEP_S: f64 = 0.02;
@@ -217,6 +218,8 @@ pub enum RuntimeCommand {
     SetLiveScanning(bool),
     /// Enable or disable continuous autonomous frontier exploration.
     SetAutoExplore(bool),
+    /// Enable or disable continuous fluid cruising ("drive around") across open space.
+    SetCruise(bool),
     /// Switch the frontier ranking policy (`Geometry` vs `Nearest`).
     SetPolicy(ExplorePolicy),
     /// Switch the local navigation controller (`Scripted` vs `Learned`).
@@ -251,6 +254,8 @@ pub struct RuntimeSnapshot {
     pub pose: Pose,
     pub live_scanning: bool,
     pub auto_explore: bool,
+    pub cruise: bool,
+    pub cruise_target_xy: Option<(f64, f64)>,
     pub policy: ExplorePolicy,
     pub controller: NavControllerKind,
     pub has_active_goal: bool,
@@ -335,6 +340,9 @@ struct RuntimeState {
     series: Vec<StepMetrics>,
     live_scanning: bool,
     auto_explore: bool,
+    cruise: bool,
+    cruise_target_xy: Option<(f64, f64)>,
+    roam: RoamController,
     policy: ExplorePolicy,
     controller: NavControllerKind,
     manual_wheels: (f64, f64),
@@ -399,6 +407,9 @@ impl ExperimentRuntime {
                 series: Vec::new(),
                 live_scanning: config.live_scanning,
                 auto_explore: false,
+                cruise: false,
+                cruise_target_xy: None,
+                roam: RoamController::new(RoamConfig::default()),
                 policy: config.policy,
                 controller: config.controller,
                 manual_wheels: (0.0, 0.0),
@@ -473,6 +484,8 @@ impl ExperimentRuntime {
             pose: self.state.pose,
             live_scanning: self.state.live_scanning,
             auto_explore: self.state.auto_explore,
+            cruise: self.state.cruise,
+            cruise_target_xy: self.state.cruise_target_xy,
             policy: self.state.policy,
             controller: self.state.controller,
             has_active_goal: self.state.active_goal.is_some(),
@@ -597,6 +610,8 @@ impl ExperimentRuntime {
                 self.state.manual_wheels = (left_mps, right_mps);
                 if moving {
                     self.state.auto_explore = false;
+                    self.state.cruise = false;
+                    self.state.cruise_target_xy = None;
                     if self.state.active_goal.is_some() {
                         self.finish_goal(GoalOutcome::Cancelled, false);
                     }
@@ -614,9 +629,23 @@ impl ExperimentRuntime {
             RuntimeCommand::SetAutoExplore(enabled) => {
                 self.state.auto_explore = enabled;
                 if enabled {
+                    self.state.cruise = false;
+                    self.state.cruise_target_xy = None;
                     self.state.failed_goals.clear();
                 } else if self.state.active_goal.is_some() {
                     self.finish_goal(GoalOutcome::Cancelled, false);
+                }
+            }
+            RuntimeCommand::SetCruise(enabled) => {
+                self.state.cruise = enabled;
+                if enabled {
+                    self.state.auto_explore = false;
+                    if self.state.active_goal.is_some() {
+                        self.finish_goal(GoalOutcome::Cancelled, false);
+                    }
+                    self.state.roam.reset();
+                } else {
+                    self.state.cruise_target_xy = None;
                 }
             }
             RuntimeCommand::SetPolicy(policy) => {
@@ -626,6 +655,8 @@ impl ExperimentRuntime {
                 self.state.controller = controller;
             }
             RuntimeCommand::DispatchGoal(goal) => {
+                self.state.cruise = false;
+                self.state.cruise_target_xy = None;
                 self.start_goal(goal);
             }
             RuntimeCommand::CancelGoal => {
@@ -685,6 +716,9 @@ impl ExperimentRuntime {
         self.state.series.clear();
         self.state.live_scanning = live_scanning;
         self.state.auto_explore = false;
+        self.state.cruise = false;
+        self.state.cruise_target_xy = None;
+        self.state.roam.reset();
         self.state.policy = policy;
         self.state.manual_wheels = (0.0, 0.0);
         self.state.active_goal = None;
@@ -742,6 +776,7 @@ impl ExperimentRuntime {
         let (ml, mr) = self.state.manual_wheels;
         self.state.live_scanning
             || self.state.auto_explore
+            || self.state.cruise
             || self.state.active_goal.is_some()
             || ml.abs() > 1e-4
             || mr.abs() > 1e-4
@@ -793,7 +828,23 @@ impl ExperimentRuntime {
         }
 
         let mut auto_cmd = None;
-        if !manual_moving && let Some(goal) = self.state.active_goal.clone() {
+        if !manual_moving && self.state.cruise {
+            let polar = self.polar_observation(None);
+            let out = self.state.roam.step(
+                self.state.pose,
+                &polar,
+                &self.state.grid,
+                self.state.sim_time_s,
+                FIXED_STEP_S,
+            );
+            self.state.cruise_target_xy = out.target_xy;
+            if out.done {
+                self.state.cruise = false;
+                self.state.cruise_target_xy = None;
+            } else {
+                auto_cmd = Some((out.left_mps, out.right_mps));
+            }
+        } else if !manual_moving && let Some(goal) = self.state.active_goal.clone() {
             while self.state.waypoint_idx + 1 < goal.path.len() {
                 let wp = goal.path[self.state.waypoint_idx];
                 if (wp.0 - self.state.pose.x_m).hypot(wp.1 - self.state.pose.y_m) <= 0.075 {
@@ -1589,5 +1640,41 @@ mod tests {
         rt.step_ticks(80);
         assert_eq!(rt.pose(), pose_a);
         assert_eq!(rt.snapshot().actual_travel_m.to_bits(), travel_a.to_bits());
+    }
+
+    #[test]
+    fn runtime_cruise_roams_deterministically_through_two_rooms_and_yields_to_manual_input() {
+        let mut rt = ExperimentRuntime::new(RuntimeConfig::for_layout(RoomLayout::TwoRooms));
+        rt.execute(RuntimeCommand::SetCruise(true));
+        rt.step_ticks(150);
+
+        // Checkpoint determinism preserves roam visit memory & target seamlessly.
+        let ckpt = rt.checkpoint();
+        rt.step_ticks(450);
+        let snap_a = rt.snapshot();
+        assert!(snap_a.cruise);
+        assert_eq!(snap_a.wall_contacts, 0);
+        assert!(
+            snap_a.actual_travel_m >= 1.2,
+            "expected smooth cruising travel >= 1.2 m, got {:.2} m",
+            snap_a.actual_travel_m
+        );
+        assert!(snap_a.cruise_target_xy.is_some());
+
+        rt.restore(ckpt);
+        rt.step_ticks(450);
+        assert_eq!(rt.pose(), snap_a.pose);
+        assert_eq!(
+            rt.snapshot().actual_travel_m.to_bits(),
+            snap_a.actual_travel_m.to_bits()
+        );
+
+        // Non-zero manual input overrides and disengages Cruise cleanly.
+        rt.execute(RuntimeCommand::SetManualWheels {
+            left_mps: 0.10,
+            right_mps: 0.10,
+        });
+        assert!(!rt.snapshot().cruise);
+        assert!(rt.snapshot().cruise_target_xy.is_none());
     }
 }
