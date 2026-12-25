@@ -58,6 +58,12 @@ pub enum StreamEvent {
         source: String,
     },
     Scan {
+        /// Geometry for the raw angles. Untagged v1 recordings used the front scanner.
+        #[serde(
+            default,
+            skip_serializing_if = "mouse_sim::rig::SensorRig::is_original"
+        )]
+        rig: mouse_sim::rig::SensorRig,
         seq: u64,
         mono_ms: u64,
         crc_errors: u64,
@@ -465,6 +471,7 @@ pub fn stream_replay_session(
         write_event(
             writer,
             &StreamEvent::Scan {
+                rig: Default::default(),
                 seq,
                 mono_ms,
                 crc_errors: 0,
@@ -948,6 +955,7 @@ pub fn stream_live_session(
                     write_event(
                         writer,
                         &StreamEvent::Scan {
+                            rig: Default::default(),
                             seq,
                             mono_ms,
                             crc_errors: framer.crc_errors,

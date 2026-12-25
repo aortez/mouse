@@ -228,7 +228,7 @@ fn measure_lidar_forward_cm(trace: &StepTrace) -> Option<(f64, f64, f64)> {
     if pre_samples.len() < 100 || post_samples.len() < 100 {
         return None;
     }
-    let mount = Mount::mouse();
+    let mount = mouse_sim::rig::SensorRig::named(&trace.sensor_rig)?.lidar();
     // Use 2 cm cells and an unbiased ±0.72 m window from origin so LiDAR displacement is
     // strictly independent of encoder odometry across small (10 cm) and large (60 cm) steps.
     let mut grid = OccupancyGrid::centered(4.0, 0.02);

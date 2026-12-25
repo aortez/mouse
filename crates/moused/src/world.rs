@@ -215,6 +215,7 @@ pub fn recommended_move_for_viewpoint(path_local: &[LocalWaypointDto], turn_deg:
 }
 
 pub struct Navigation {
+    pub(crate) rig: mouse_sim::rig::SensorRig,
     run: Run,
     trail: VecDeque<PoseDto>,
     landmarks_path: Option<PathBuf>,
@@ -242,6 +243,7 @@ impl Navigation {
         let mut trail = VecDeque::with_capacity(MAX_TRAIL_POINTS);
         trail.push_back(PoseDto::from(Pose::default()));
         Self {
+            rig: Default::default(),
             run: Run::open(
                 source,
                 Config {
@@ -290,7 +292,7 @@ impl Navigation {
         frame: Option<mouse_sim::tof::Grid>,
     ) -> Result<(), mouse_brain::Error> {
         self.run.advance_to(available_ms)?;
-        self.run.receive_depth(receipt_ms, frame)?;
+        self.run.receive_depth_on(receipt_ms, frame, self.rig)?;
         Ok(())
     }
 
@@ -340,8 +342,12 @@ impl Navigation {
         let mut stamp = Stamp::new(LIDAR, seq, ms, "ld19", "inline");
         stamp.timing = Timing::Receipt;
         stamp.available_ms = ms.max(self.point().decision_ms());
-        self.run
-            .track_scan(stamp, Mount::mouse(), samples, Tracking::Rover { driving })?;
+        self.run.track_scan(
+            stamp,
+            self.rig.lidar(),
+            samples,
+            Tracking::Rover { driving },
+        )?;
         self.maybe_record_trail();
         Ok(())
     }
@@ -709,7 +715,7 @@ impl Navigation {
     pub fn viewpoints(&self, policy: ExplorePolicy) -> Vec<ViewpointDto> {
         let pose = self.pose();
         let grid = self.grid_with_low_obstacles();
-        let cands = recommend_views(&grid, pose, &Mount::mouse(), policy);
+        let cands = recommend_views(&grid, pose, &self.rig.lidar(), policy);
         let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
 
         cands

@@ -22,6 +22,7 @@ use mouse_sim::{
     frontier::{CandidateView, ExplorePolicy, recommend_views},
     ld19::{self, Sample},
     occupancy::{DEFAULT_CELL_M, IntegrateStats, Mount, OccupancyGrid, Pose},
+    rig::SensorRig,
     scan_match::{ScanMatchResult, SearchWindow, match_scan_to_grid},
     tracking::{ArcCommand, ArcFollower},
 };
@@ -38,7 +39,7 @@ use moused::{
     hex_decode,
     motion::{
         CompletedStep as Stage2CompletedStep, GIMBAL_PAN_MAX_DEG, GIMBAL_PAN_MIN_DEG,
-        GIMBAL_TILT_MAX_DEG, GIMBAL_TILT_MIN_DEG, LidarClearance, evaluate_ld19_clearance,
+        GIMBAL_TILT_MAX_DEG, GIMBAL_TILT_MIN_DEG, LidarClearance, evaluate_ld19_scan_on,
     },
     power::{BatteryLevel, PowerState, TetherState},
     session::{SESSION_VERSION, SessionEvent, SessionRecord, SessionTelemetry},
@@ -328,6 +329,7 @@ pub enum LiveStatus {
 enum WorkerMsg {
     Status(LiveStatus),
     Scan {
+        rig: SensorRig,
         seq: u64,
         mono_ms: u64,
         crc_errors: u64,
@@ -2202,6 +2204,7 @@ pub struct LiveRoverState {
     pub target: String,
     pub status: LiveStatus,
     perception: Run,
+    sensor_rig: SensorRig,
     pi_frame: Option<(u64, u64)>,
     stream_clock: StreamClock,
     pub integrate_map: bool,
@@ -2291,6 +2294,7 @@ impl LiveRoverState {
         Self {
             target: initial_target.unwrap_or_else(|| "127.0.0.1:7420".to_owned()),
             status: LiveStatus::Disconnected,
+            sensor_rig: SensorRig::Original,
             pi_frame: None,
             stream_clock: StreamClock::default(),
             perception: Run::open(
@@ -3503,7 +3507,13 @@ impl LiveRoverState {
     /// Drain any newly arrived scans/telemetry from the background stream thread
     /// and handle completion of any in-flight supervised single-step move.
     /// Returns `true` if at least one event updated UI state.
-    pub fn poll(&mut self, mount: &Mount) -> bool {
+    pub fn poll(&mut self, fallback: &Mount) -> bool {
+        let centered = SensorRig::Centered.lidar();
+        let mut mount = if self.sensor_rig.is_original() {
+            fallback
+        } else {
+            &centered
+        };
         self.sync_session_controls(mount);
         let mut updated = false;
 
@@ -3910,6 +3920,7 @@ impl LiveRoverState {
                         }));
                 }
                 WorkerMsg::Scan {
+                    rig,
                     seq,
                     mono_ms,
                     crc_errors,
@@ -3929,6 +3940,18 @@ impl LiveRoverState {
                         self.saved_notice = Some("Repeated or late scan dropped".into());
                         continue;
                     }
+                    if self.sensor_rig != rig {
+                        if self.point().scan().is_some() {
+                            self.clear_map();
+                        }
+                        self.sensor_rig = rig;
+                        self.pi_frame = None;
+                    }
+                    mount = if rig.is_original() {
+                        fallback
+                    } else {
+                        &centered
+                    };
                     self.ensure_session_meta(mount);
                     self.last_stream_mono_ms = self.last_stream_mono_ms.max(mono_ms);
                     self.scans_received = seq;
@@ -3939,14 +3962,14 @@ impl LiveRoverState {
                     if first_on_connection
                         && perception.is_some()
                         && self.point().scan().is_none()
-                        && *mount == Mount::mouse()
+                        && *mount == rig.lidar()
                     {
                         self.live_slam_enabled = true;
                     }
                     if first_on_connection && perception.is_none() {
                         self.pi_frame = None;
                     }
-                    let follow = self.live_slam_enabled && *mount == Mount::mouse();
+                    let follow = self.live_slam_enabled && *mount == rig.lidar();
                     let estimate = perception.filter(|_| follow);
                     if follow && self.pi_frame.is_some() && estimate.is_none() {
                         // A rejected scan is still sent to Reflex, but must not seed a
@@ -3989,7 +4012,7 @@ impl LiveRoverState {
                         }
                     };
                     self.last_scan_received_at = Some(Instant::now());
-                    self.last_lidar_clearance = Some(evaluate_ld19_clearance(&raw));
+                    self.last_lidar_clearance = Some(evaluate_ld19_scan_on(&raw, rig).0);
                     if count_idle {
                         self.last_stationary_fuse_at = Some(Instant::now());
                         if fused_update.is_some() {
@@ -4452,6 +4475,7 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
         // A failed servo read supplies no fresh pose or wheel data.
         StreamEvent::ServoError { .. } => {}
         StreamEvent::Scan {
+            rig,
             seq,
             mono_ms,
             crc_errors,
@@ -4463,6 +4487,7 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
                 let samples: Vec<Sample> = rec.frames.into_iter().flat_map(|f| f.samples).collect();
                 if !samples.is_empty() {
                     let _ = tx.send(WorkerMsg::Scan {
+                        rig,
                         seq,
                         mono_ms,
                         crc_errors,
@@ -4998,6 +5023,48 @@ mod tests {
     }
 
     #[test]
+    fn centered_scans_drive_display_clearance_and_saved_calibration() {
+        let mut live = LiveRoverState::default();
+        let tx = attach_mock_worker(&mut live);
+        let rig = SensorRig::Centered;
+        let event = StreamEvent::Scan {
+            rig,
+            seq: 1,
+            mono_ms: 100,
+            crc_errors: 0,
+            raw_hex: moused::hex_encode(&ring_bytes()),
+            perception: Some(ScanEstimate {
+                started_unix_s: 1,
+                cursor: 1,
+                map_epoch: 0,
+                map_revision: 1,
+                pose: Pose {
+                    x_m: 0.25,
+                    ..Pose::default()
+                },
+                integrated: true,
+            }),
+        };
+        process_ndjson_line(&serde_json::to_string(&event).unwrap(), &tx);
+        live.poll(&Mount::mouse());
+        assert_eq!(live.point().scan().unwrap().mount, rig.lidar());
+        assert_eq!(live.pose().x_m, 0.25);
+        assert!(
+            (live
+                .last_lidar_clearance
+                .as_ref()
+                .unwrap()
+                .forward_clearance_m
+                .unwrap()
+                - 1.345)
+                .abs()
+                < 1e-6
+        );
+        live.poll(&Mount::mouse());
+        assert_eq!(live.last_recorded_mount, Some(rig.lidar()));
+    }
+
+    #[test]
     fn pi_sweeps_survive_backlog_pause_epoch_change_and_restart() {
         let mut live = LiveRoverState::default();
         let tx = attach_mock_worker(&mut live);
@@ -5017,6 +5084,7 @@ mod tests {
                 integrated,
             };
             let event = StreamEvent::Scan {
+                rig: SensorRig::Original,
                 seq,
                 mono_ms: 100 * seq,
                 crc_errors: 0,
@@ -5298,6 +5366,7 @@ mod tests {
             })
             .unwrap();
             tx.send(WorkerMsg::Scan {
+                rig: SensorRig::Original,
                 seq: i,
                 mono_ms: i * 100,
                 crc_errors: 0,
@@ -5342,6 +5411,7 @@ mod tests {
 
         for i in 1..=10_u64 {
             tx.send(WorkerMsg::Scan {
+                rig: SensorRig::Original,
                 seq: i,
                 mono_ms: i * 100,
                 crc_errors: 0,
@@ -5467,6 +5537,7 @@ mod tests {
 
         // Step #1 vetoes and hands off directly to replanned step #2.
         tx.send(WorkerMsg::Motion(moused::motion::CompletedStep {
+            sensor_rig: SensorRig::Original,
             step_id: 1,
             move_spec: "path:+0.30,+0.00;+0.60,+0.00".to_owned(),
             stop_reason: moused::motion::StopReason::ObstacleVeto,
@@ -5505,6 +5576,7 @@ mod tests {
 
         // Once replacement step #2 finishes with no successor, desktop clears active state.
         tx.send(WorkerMsg::Motion(moused::motion::CompletedStep {
+            sensor_rig: SensorRig::Original,
             step_id: 2,
             move_spec: "path:+0.12,+0.28;+0.55,+0.00".to_owned(),
             stop_reason: moused::motion::StopReason::TargetReached,

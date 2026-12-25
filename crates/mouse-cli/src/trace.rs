@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use mouse_motion::trace::{StepTrace, TraceMetrics};
 use mouse_sim::{
     ld19,
-    occupancy::{DEFAULT_CELL_M, Mount, OccupancyGrid, Pose},
+    occupancy::{DEFAULT_CELL_M, OccupancyGrid, Pose},
     scan_match::{SearchWindow, match_scan_to_grid},
 };
 use serde::Serialize;
@@ -60,7 +60,7 @@ fn measure_scan_truth(trace: &StepTrace) -> Option<ScanTruth> {
     if pre_samples.len() < 100 || post_samples.len() < 100 {
         return None;
     }
-    let mount = Mount::mouse();
+    let mount = mouse_sim::rig::SensorRig::named(&trace.sensor_rig)?.lidar();
     let mut grid = OccupancyGrid::centered(4.0, DEFAULT_CELL_M);
     grid.integrate_scan(Pose::default(), &mount, &pre_samples);
     let window = if trace.metrics.move_spec.starts_with("pivot:")

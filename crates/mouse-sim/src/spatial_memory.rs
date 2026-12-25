@@ -5,7 +5,6 @@ pub mod recheck;
 use crate::{
     landmarks::{MapPose, Point},
     local_map::{FLOOR_BAND_MM, Kind, LOW_LIMIT_MM, LocalMap, NEAR_MM, Surface},
-    occupancy,
     tof::{Grid, Mount, ZONE_DEG},
 };
 pub use footprint::{Footprint, PAD_MM};
@@ -111,7 +110,9 @@ pub struct Memory {
 }
 
 pub fn sensor_origin(pose: MapPose, mount: Mount) -> Point {
-    let lidar = occupancy::Mount::mouse();
+    let lidar = crate::rig::SensorRig::from_depth(mount)
+        .unwrap_or_default()
+        .lidar();
     pose.world(
         lidar.forward_offset_m + mount.forward_mm * 0.001,
         lidar.right_offset_m,
@@ -398,7 +399,10 @@ impl Memory {
     /// direction can veto raw evidence but cannot create additional hits.
     pub fn update_low(&mut self, w: Window<'_>, up: [f64; 3]) -> Result<Snapshot, &'static str> {
         let length = up[0].hypot(up[1]).hypot(up[2]);
-        if w.mount != Mount::MOUSE || !(0.999..=1.001).contains(&length) || up[2] <= 0. {
+        if crate::rig::SensorRig::from_depth(w.mount).is_none()
+            || !(0.999..=1.001).contains(&length)
+            || up[2] <= 0.
+        {
             return Err("expected fixed mount and calibrated up direction");
         }
         self.apply(w, Some(up))

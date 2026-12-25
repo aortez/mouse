@@ -15,7 +15,8 @@ pub use gravity::{Alignment, DeviceClock, Gravity, Inertial, InertialSample, Ref
 use mouse_sim::{
     local_map::{Kind, LocalMap, NEAR_MM},
     occupancy::RayKind,
-    tof::{Grid, Mount},
+    rig::SensorRig,
+    tof::Grid,
     tracking::GYRO_Z_LSB_PER_CW_DPS,
 };
 use serde::Serialize;
@@ -32,12 +33,21 @@ impl Run {
     /// One complete forward sensor frame. A damaged burst advances the
     /// channel with an explicit invalid event, never a synthetic clear grid.
     pub fn receive_depth(&mut self, ms: u64, frame: Option<Grid>) -> Result<crate::Cursor, Error> {
+        self.receive_depth_on(ms, frame, SensorRig::Original)
+    }
+
+    pub fn receive_depth_on(
+        &mut self,
+        ms: u64,
+        frame: Option<Grid>,
+        rig: SensorRig,
+    ) -> Result<crate::Cursor, Error> {
         let mut stamp = Stamp::new(
             FRONT_DEPTH,
             self.next_sequence(FRONT_DEPTH)?,
             ms,
             "tof",
-            "mouse_v1",
+            rig.depth_calibration(),
         );
         stamp.timing = Timing::Receipt;
         stamp.available_ms = ms.max(self.point().decision_ms());
@@ -46,7 +56,7 @@ impl Run {
             stamp,
             DepthFrame {
                 raw_mm: frame.unwrap_or_default(),
-                mount: Mount::MOUSE,
+                mount: rig.depth(),
             },
         )
     }
@@ -274,17 +284,18 @@ fn feedback(
 
 /// Corroboration only. A stale or incompatible laser window contributes
 /// no anchors. It cannot erase a stable low surface in the depth grid.
-fn laser_hits(point: &Snapshot, start: u64, end: u64) -> Vec<Vec<[f64; 2]>> {
+fn laser_hits(point: &Snapshot, start: u64, end: u64, rig: SensorRig) -> Vec<Vec<[f64; 2]>> {
     let Ok(rows) = point.between::<Scan>(LIDAR, start, end) else {
         return vec![];
     };
+    let expected = rig.lidar();
     if rows.len() < 3
         || end - rows.last().unwrap().stamp.captured_ms > MAX_FEEDBACK_GAP_MS
         || rows.iter().enumerate().any(|(i, r)| {
             !r.stamp.valid
                 || r.value.samples.len() < 40
                 || !same_setup(rows[0].stamp, r.stamp)
-                || r.value.mount != crate::Mount::mouse()
+                || r.value.mount != expected
                 || (i > 0
                     && (r.missing_before != 0
                         || r.stamp.captured_ms - rows[i - 1].stamp.captured_ms
@@ -328,12 +339,17 @@ fn burst(point: &Snapshot) -> Result<Vec<Reading<'_, DepthFrame>>, Error> {
         return Err(Error::Invalid("need nine consecutive depth frames"));
     }
     rows.drain(..rows.len() - BURST);
-    if rows.iter().any(|r| {
-        !r.stamp.valid || r.value.mount != Mount::MOUSE || !same_setup(rows[0].stamp, r.stamp)
-    }) || rows.windows(2).any(|w| {
-        w[1].missing_before != 0
-            || !(1..=MAX_DEPTH_GAP_MS).contains(&(w[1].stamp.captured_ms - w[0].stamp.captured_ms))
-    }) {
+    let mount = rows[0].value.mount;
+    if SensorRig::from_depth(mount).is_none()
+        || rows.iter().any(|r| {
+            !r.stamp.valid || r.value.mount != mount || !same_setup(rows[0].stamp, r.stamp)
+        })
+        || rows.windows(2).any(|w| {
+            w[1].missing_before != 0
+                || !(1..=MAX_DEPTH_GAP_MS)
+                    .contains(&(w[1].stamp.captured_ms - w[0].stamp.captured_ms))
+        })
+    {
         return Err(Error::Invalid("interrupted or incompatible depth burst"));
     }
     Ok(rows)
@@ -361,7 +377,10 @@ impl Processor for Terrain {
         let (start, end) = (a.captured_ms, b.captured_ms);
         let imu = self.parked_imu(point, start, end)?;
         let frames: Vec<_> = rows.iter().map(|r| r.value.raw_mm).collect();
-        let map = LocalMap::build(Mount::MOUSE, &frames, &laser_hits(point, start, end));
+        let mount = rows[0].value.mount;
+        let rig =
+            SensorRig::from_depth(mount).ok_or(Error::Invalid("unknown depth calibration"))?;
+        let map = LocalMap::build(mount, &frames, &laser_hits(point, start, end, rig));
         let estimate = Estimate::with_map(&frames, &map, imu, true);
         Ok(Observation {
             first_seq: a.seq,

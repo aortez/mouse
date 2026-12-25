@@ -101,20 +101,23 @@ pub fn supervise_with_motion(
             return pivot_only(ReflexVeto::InsufficientForwardCoverage);
         }
 
+        // Preserve the original braking envelope when the laser moves aft.
+        let setback_m = (SCANNER_FORWARD_OFFSET_M - obs.scanner_forward_m).max(0.0);
         let forward_blocked = obs.bins.iter().any(|b| {
             let Some(r) = b.range_m else {
                 return false;
             };
-            let eff_r = (r - clearance_loss_m).max(0.0);
+            let front_range = (r - setback_m).max(0.0);
+            let eff_r = (front_range - clearance_loss_m).max(0.0);
             if (-35.0..=35.0).contains(&b.bearing_deg)
-                && (r < STOP_CLEARANCE_M || eff_r < MIN_EFFECTIVE_RANGE_M)
+                && (front_range < STOP_CLEARANCE_M || eff_r < MIN_EFFECTIVE_RANGE_M)
             {
                 return true;
             }
             if b.bearing_deg.abs() <= 95.0 {
                 let (sin, cos) = b.bearing_deg.to_radians().sin_cos();
                 let ox = r * sin;
-                let oy_eff = r * cos + SCANNER_FORWARD_OFFSET_M - clearance_loss_m;
+                let oy_eff = r * cos + obs.scanner_forward_m - clearance_loss_m;
                 if oy_eff > -0.02 && ox.abs() < SWEPT_SHOULDER_RADIUS_M {
                     let chord = (SWEPT_SHOULDER_RADIUS_M * SWEPT_SHOULDER_RADIUS_M - ox * ox)
                         .max(0.0)
@@ -175,6 +178,27 @@ mod tests {
                 confidence: 220,
             })
             .collect()
+    }
+
+    #[test]
+    fn centered_scanner_preserves_forward_stop_distance_and_sees_the_rear() {
+        let mount = crate::rig::SensorRig::Centered.lidar();
+        let mut scan = uniform_scan(1800);
+        scan[90].range_mm = 240;
+        let obs = PolarObservation::from_scan(Pose::default(), &mount, &scan, None);
+        assert_eq!(obs.bins[0].range_m, Some(0.24));
+        assert_eq!(
+            supervise(0.1, 0.1, Some(&obs), 0.05).veto,
+            Some(ReflexVeto::ForwardObstacle)
+        );
+        scan[90].range_mm = 1800;
+        scan[270].range_mm = 150;
+        let obs = PolarObservation::from_scan(Pose::default(), &mount, &scan, None);
+        assert_eq!(supervise(0.1, 0.1, Some(&obs), 0.05).veto, None);
+        assert_eq!(
+            supervise(-0.1, -0.1, Some(&obs), 0.05).veto,
+            Some(ReflexVeto::ReverseObstacle)
+        );
     }
 
     #[test]

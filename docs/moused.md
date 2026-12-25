@@ -154,7 +154,7 @@ and resuming a stock background service on every connection.
     `mouse_host_fan_*`, `mouse_host_pmic_*`, `mouse_host_ext5v_volts`,
     `mouse_host_memory_*`, `mouse_host_net_*`, `mouse_host_wifi_*`, `mouse_esp32_*`,
     `mouse_motion_*` (including `mouse_motion_fault_latched` and `mouse_motion_effectiveness_events_total`), `mouse_forward_clearance_meters`, `mouse_lidar_scans_total`, etc.)
-  - `GET /snapshot.jpg` — on-demand 640×480 hardware-MJPEG stream cache (`X-Frame-Seq` header, ~2 ms cached response, releases `--camera /dev/video0` automatically after 10 s idle)
+  - `GET /snapshot.jpg` — on-demand 640×480 MJPEG stream cache (`X-Frame-Seq` header, ~2 ms cached response, releases the camera automatically after 10 s idle)
 
 ## Inspect perception
 
@@ -200,11 +200,65 @@ holding a stream connection open. Inspect `GET /status` → `imu_flight`
 for packet loss, pending capture, saved clips and storage errors. The
 diagnostic profiles never select a live calibration.
 
+## Scanner and fixed depth geometry
+
+Set `--sensor-rig centered` on the **daemon** for the centre-mounted LD19.
+Select the camera and microphones separately. Check the effective systemd
+command after any install. A drop-in that overrides `ExecStart` needs the
+flag too. An omitted flag selects the original rig for existing installations.
+
+| Rig | Raw angle forward | LD19 ahead of turn centre | Rear mask in raw angles | ToF ahead of LD19 | Approx. scan height |
+| --- | --- | --- | --- | --- | --- |
+| `original` | 270° | 58 mm | [66°, 148°) | 40 mm | 165 mm |
+| `centered` | 90° | 3 mm inferred | none | 95 mm | 150 mm |
+
+The fixed depth window remains on the centreline about 98 mm forward
+and 130 mm above the floor. The 3 mm offset follows from the measured
+95 mm separation and the earlier window position. It is provisional.
+The scan heights are approximate. The old gimbal mask would remove
+straight-ahead returns on the centred scanner.
+
+- Check `GET /status` → `sensor_rig` and the mount in `GET /terrain`.
+  With the robot parked, place a tall flat target ahead, then shift it
+  to the right. In `GET /lidar/sectors`, the occupied sector should move
+  from 0° to positive bearings. Check the front sector is unmasked.
+- Sector ranges are distances from the scanner. The separate
+  `forward_clearance_m` is used for braking. The centred rig deducts
+  55 mm from forward ranges to retain the original stop margin. For
+  example, 240 mm ahead reads as 185 mm for the 210 mm stop threshold.
+  Shoulder and curved-path checks use the actual chassis coordinates.
+  Missing forward coverage still vetoes forward travel.
+- New stream scans carry `rig` for the centred layout. Desktop follows it
+  and saves the mount with recordings. Step traces carry `sensor_rig`.
+  Untagged recordings use the original geometry. For raw LD19 binary
+  replay, pass the correct rig explicitly to `moused --daemon --replay`.
+  Use an updated Desktop with this daemon. Older clients and standalone
+  serial tools such as `step_guard.py` assume the original mounting.
+- Changing the rig requires restarting the service and starting a fresh
+  map. The depth reader and IMU flight recorder remain optional. A recorder
+  profile cannot authorize motion or override the terrain tilt check.
+
 ## Camera & low-latency FPV stream (`GET /snapshot.jpg`, `GET /stream.mjpg`)
 
-`moused` captures `640×480` native hardware MJPEG from the USB camera on demand
-(`ffmpeg -vcodec copy` passthrough at up to 30 fps — zero CPU re-encoding,
-auto-stops after 10 s idle or immediately on low-power standby):
+Choose the installed camera in the active daemon command. A systemd drop-in
+that replaces `ExecStart` takes precedence over the packaged unit.
+
+| Hardware | Options | Camera process |
+| --- | --- | --- |
+| Front IMX708 on CSI and onboard microphones | `--camera rpicam --acoustic-device hw:CARD=Device,DEV=0` | `rpicam-vid` on camera 0, MJPEG quality 80 |
+| USB UVC camera with its own microphone | `--camera /dev/mouse-camera --acoustic-device hw:CARD=Camera,DEV=0` | `ffmpeg` copying MJPEG from V4L2 |
+| Camera disabled | `--camera none` | No camera process |
+
+For CSI, check `rpicam-hello --list-cameras` and `arecord -l` on the awake Pi.
+The CSI capture device needs libcamera. The V4L2 path remains for USB MJPEG
+cameras. The chassis audio source reports `chassis_mic` and follows USB
+standby independently of the camera. Use `GET /devices` for device errors
+and `GET /status` for audio frame counts and clipping.
+
+Both camera sources share a single on-demand 640×480 producer at up to 30 fps.
+It stops after 10 seconds without a viewer, on standby or on shutdown.
+On the Pi a stalled producer is released if no complete JPEG arrives for
+four seconds. New requests can then start a fresh process.
 
 - `GET /snapshot.jpg` returns the freshest single JPEG frame with `X-Frame-Seq`.
 - `GET /stream.mjpg` (optional `?fps=N`, `1..=30`, default `30`) pushes
@@ -212,7 +266,8 @@ auto-stops after 10 s idle or immediately on low-power standby):
   camera condvar as each frame arrives, exiting cleanly on client disconnect,
   standby, or daemon shutdown.
 
-Keep the camera centered by default while the mount and cable harness are fragile.
+The fixed CSI camera has no pan or tilt. For the original USB gimbal,
+keep the camera centered by default while the mount and cable harness are fragile.
 Use the LiDAR and a stationary `GET /snapshot.jpg` first. If a specific blind spot
 matters, take one targeted view while parked, staying in the front 180° arc
 (−90° left to +90° right). Avoid routine sweeps, repeated centering commands

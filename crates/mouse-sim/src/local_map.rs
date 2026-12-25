@@ -84,7 +84,7 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 /// One vote per revolution per degree. Preserve depth discontinuities by using
 /// an actual return near the median, never interpolating across a gap.
-fn laser_map(scans: &[Vec<[f64; 2]>], offset: f64) -> Vec<LaserHit> {
+fn laser_map(scans: &[Vec<[f64; 2]>], offset: f64, height: f64) -> Vec<LaserHit> {
     let mut bins: [Vec<_>; 181] = std::array::from_fn(|_| Vec::new());
     for scan in scans {
         let mut closest = [None; 181];
@@ -96,7 +96,7 @@ fn laser_map(scans: &[Vec<[f64; 2]>], offset: f64) -> Vec<LaserHit> {
             let range = x.hypot(y);
             let slot = &mut closest[bin];
             if slot.is_none_or(|(previous, _)| range < previous) {
-                *slot = Some((range, [x, y - offset, LASER_HEIGHT_MM]));
+                *slot = Some((range, [x, y - offset, height]));
             }
         }
         for (bin, vote) in bins.iter_mut().zip(closest) {
@@ -210,14 +210,14 @@ pub fn neighbors(a: &Sample, b: &Sample) -> bool {
 
 /// Do not attach a short object to a wall or overhang based on XY alone.
 /// In each column require two connected returns straddling the laser plane.
-fn fuse(group: &[usize], samples: &mut [Sample], lidar: &[LaserHit]) {
+fn fuse(group: &[usize], samples: &mut [Sample], lidar: &[LaserHit], height: f64) {
     let mut crosses = [false; 8];
     for &i in group {
         let a = &samples[i];
-        if a.tof_xyz_mm[2] >= LASER_HEIGHT_MM
+        if a.tof_xyz_mm[2] >= height
             && group.iter().any(|&j| {
                 let b = &samples[j];
-                a.col == b.col && b.tof_xyz_mm[2] <= LASER_HEIGHT_MM && neighbors(a, b)
+                a.col == b.col && b.tof_xyz_mm[2] <= height && neighbors(a, b)
             })
         {
             crosses[a.col] = true;
@@ -235,7 +235,7 @@ fn fuse(group: &[usize], samples: &mut [Sample], lidar: &[LaserHit]) {
     }
 }
 
-fn surfaces(samples: &mut [Sample], lidar: &[LaserHit]) -> Vec<Surface> {
+fn surfaces(samples: &mut [Sample], lidar: &[LaserHit], height: f64) -> Vec<Surface> {
     let mut visited = [false; 64];
     let mut result = vec![];
     for i in 0..samples.len() {
@@ -257,7 +257,7 @@ fn surfaces(samples: &mut [Sample], lidar: &[LaserHit]) -> Vec<Surface> {
         if group.len() < 2 {
             continue;
         }
-        fuse(&group, samples, lidar);
+        fuse(&group, samples, lidar, height);
         let surface = Surface::from_samples(group, samples);
         for &k in &surface.samples {
             samples[k].kind = surface.kind;
@@ -304,7 +304,10 @@ impl LocalMap {
     /// Depth and complete scanner-centred [right, forward] mm sweeps must come
     /// from the same stationary interval. This function has no pose integrator.
     pub fn build(mount: Mount, depths: &[Grid], scans: &[Vec<[f64; 2]>]) -> Self {
-        let lidar = laser_map(scans, mount.forward_mm);
+        let height = crate::rig::SensorRig::from_depth(mount)
+            .unwrap_or_default()
+            .laser_height_mm();
+        let lidar = laser_map(scans, mount.forward_mm, height);
         let mut samples = Vec::new();
         for row in 0..8 {
             for col in 0..8 {
@@ -313,10 +316,10 @@ impl LocalMap {
                 }
             }
         }
-        let surfaces = surfaces(&mut samples, &lidar);
+        let surfaces = surfaces(&mut samples, &lidar, height);
         Self {
             mount,
-            lidar_origin_mm: [0., -mount.forward_mm, LASER_HEIGHT_MM],
+            lidar_origin_mm: [0., -mount.forward_mm, height],
             depth_frames: depths.len(),
             sweeps: scans.len(),
             lidar,

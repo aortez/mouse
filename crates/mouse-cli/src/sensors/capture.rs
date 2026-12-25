@@ -9,11 +9,11 @@ use std::{
 };
 
 use mouse_brain::{
-    Config, LIDAR, Mount, Pose, Run, Scan, Source, Stamp, Timing,
+    Config, LIDAR, Pose, Run, Scan, Source, Stamp, Timing,
     sensors::{DepthFrame, FRONT_DEPTH, IMU, Imu, MediaRef, WHEELS, Wheels},
     terrain::{Gravity, InertialSample},
 };
-use mouse_sim::{ld19, tof};
+use mouse_sim::{ld19, rig::SensorRig, tof};
 use moused::StreamEvent;
 use serde::{Deserialize, de::DeserializeOwned};
 
@@ -59,7 +59,11 @@ fn estimated(ms: f64) -> Result<u64, String> {
     Ok(ms.ceil() as u64)
 }
 
-fn timeline(dir: &Path) -> Result<Vec<(u64, Input)>, String> {
+struct Timeline {
+    rig: SensorRig,
+    entries: Vec<(u64, Input)>,
+}
+fn timeline(dir: &Path) -> Result<Timeline, String> {
     let depth: Vec<Depth> = rows(&dir.join("tof.ndjson"))?;
     let first = depth.first().ok_or("no depth frames")?;
     let offset = first
@@ -95,16 +99,22 @@ fn timeline(dir: &Path) -> Result<Vec<(u64, Input)>, String> {
     // No tracking data here. A single pose is only justified by a parked capture.
     let mut ticks = None;
     let mut previous = 0;
-    let mut saw_laser = false;
+    let mut rig = None;
     for e in rows(&dir.join("stream.ndjson"))? {
         let (ms, input) = match e {
             StreamEvent::Scan {
+                rig: scan_rig,
                 seq,
                 mono_ms,
                 raw_hex,
                 ..
             } => {
-                saw_laser = true;
+                if rig
+                    .replace(scan_rig)
+                    .is_some_and(|previous| previous != scan_rig)
+                {
+                    return Err("sensor rig changed during parked capture".into());
+                }
                 (mono_ms, Input::Laser(seq, raw_hex))
             }
             StreamEvent::Telemetry {
@@ -151,13 +161,13 @@ fn timeline(dir: &Path) -> Result<Vec<(u64, Input)>, String> {
         previous = ms;
         entries.push((ms, input));
     }
-    if !saw_laser || ticks.is_none() {
+    let (Some(rig), Some(_)) = (rig, ticks) else {
         return Err("expected LiDAR and parked wheel feedback".into());
-    }
+    };
     // Stable tie break: depth first, then photo, then daemon events.
     // An IMU packet in the same rounded millisecond cannot leak into depth.
     entries.sort_by_key(|(ms, _)| *ms);
-    Ok(entries)
+    Ok(Timeline { rig, entries })
 }
 
 pub(super) fn parked(
@@ -175,7 +185,8 @@ pub(super) fn with_packets(
 ) -> Result<Run, String> {
     let mut run = Run::open(Source::Replay, Config::default()).map_err(|e| e.to_string())?;
     let mut imu = InertialInput::default();
-    for (ms, input) in timeline(dir)? {
+    let Timeline { rig, entries } = timeline(dir)?;
+    for (ms, input) in entries {
         match input {
             Input::Laser(seq, hex) => {
                 let raw = moused::hex_decode(&hex).ok_or("invalid laser hex")?;
@@ -191,7 +202,7 @@ pub(super) fn with_packets(
                         seq,
                         captured_ms: ms,
                         pose: Pose::default(),
-                        mount: Mount::mouse(),
+                        mount: rig.lidar(),
                         samples: decoded.frames.into_iter().flat_map(|f| f.samples).collect(),
                         integrate_map: true,
                     },
@@ -211,19 +222,29 @@ pub(super) fn with_packets(
                 continue;
             }
             Input::Depth(seq, raw_mm) => {
-                let mut stamp = Stamp::new(FRONT_DEPTH, seq, ms, "tof", "mouse_v1");
+                let mut stamp = Stamp::new(FRONT_DEPTH, seq, ms, "tof", rig.depth_calibration());
                 stamp.timing = Timing::EstimatedReceipt;
                 run.publish(
                     stamp,
                     DepthFrame {
                         raw_mm,
-                        mount: tof::Mount::MOUSE,
+                        mount: rig.depth(),
                     },
                 )
                 .map_err(|e| format!("depth {seq}: {e}"))?;
             }
             Input::Camera(index) => {
-                let mut stamp = Stamp::new("camera", index as u64, ms, "gimbal", "unknown");
+                let mut stamp = Stamp::new(
+                    "camera",
+                    index as u64,
+                    ms,
+                    if rig.is_original() {
+                        "gimbal"
+                    } else {
+                        "front_camera"
+                    },
+                    "unknown",
+                );
                 stamp.timing = Timing::EstimatedReceipt;
                 run.publish(
                     stamp,

@@ -113,6 +113,8 @@ pub struct TraceEffectivenessEvent {
 /// Parsed, synchronized motion trace from a `step_guard.py` recording.
 #[derive(Debug, Clone, Serialize)]
 pub struct StepTrace {
+    /// Mount identifier for raw scan pairs. Old files predate the scanner relocation.
+    pub sensor_rig: String,
     pub label: String,
     pub commands: Vec<CommandSample>,
     pub telemetry: Vec<TelemetrySample>,
@@ -174,6 +176,11 @@ impl StepTrace {
             .get("enabled")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let sensor_rig = match root.get("sensor_rig") {
+            None => "original",
+            Some(v) => v.as_str().ok_or("invalid sensor_rig")?,
+        }
+        .to_owned();
         let pre_scan_hex = root
             .get("pre_scan_hex")
             .and_then(Value::as_str)
@@ -584,6 +591,7 @@ impl StepTrace {
 
         Ok(Self {
             label: label.into(),
+            sensor_rig,
             commands,
             telemetry,
             lidar,
@@ -682,6 +690,15 @@ mod tests {
         .to_string();
 
         let trace = StepTrace::parse_json("synth-fwd", &payload).unwrap();
+        assert_eq!(trace.sensor_rig, "original");
+        let mut centered: Value = serde_json::from_str(&payload).unwrap();
+        centered["sensor_rig"] = json!("centered");
+        assert_eq!(
+            StepTrace::parse_json("centered", &centered.to_string())
+                .unwrap()
+                .sensor_rig,
+            "centered"
+        );
         let m = &trace.metrics;
         assert_eq!(m.drive_writes, 2);
         assert_eq!(m.breakaway_odo_l_ms, Some(50.0));

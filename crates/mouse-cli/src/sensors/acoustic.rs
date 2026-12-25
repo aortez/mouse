@@ -13,7 +13,7 @@ use std::{
 };
 
 use mouse_brain::{
-    Config, LIDAR, Mount, Payload, Pose, Run, Scan, Source, Stamp, Timing,
+    Config, LIDAR, Payload, Pose, Run, Scan, Source, Stamp, Timing,
     sensors::{AcousticFeatures, Imu, MediaRef},
 };
 use mouse_sim::ld19;
@@ -227,6 +227,7 @@ pub(super) fn acoustic(
                 order += 1;
             }
             StreamEvent::Scan {
+                rig,
                 seq,
                 mono_ms,
                 raw_hex,
@@ -275,7 +276,7 @@ pub(super) fn acoustic(
                     seq,
                     captured_ms: mono_ms,
                     pose: Pose::default(),
-                    mount: Mount::mouse(),
+                    mount: rig.lidar(),
                     samples,
                     integrate_map: false,
                 };
