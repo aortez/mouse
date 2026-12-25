@@ -185,6 +185,8 @@ pub struct MouseApp {
     viewport_mode: ViewportMode,
     live_fpv_source: LiveFpvSource,
     sensor_camera_view: SensorCameraView,
+    zen_cockpit: bool,
+    os_fullscreen: bool,
     mount: Mount,
     mask_enabled: bool,
     saved_mask: Vec<(f64, f64)>,
@@ -346,6 +348,8 @@ impl MouseApp {
             viewport_mode: config.viewport_mode,
             live_fpv_source: LiveFpvSource::Camera,
             sensor_camera_view: SensorCameraView::FirstPerson,
+            zen_cockpit: false,
+            os_fullscreen: false,
             mount: config.mount,
             mask_enabled,
             saved_mask,
@@ -433,6 +437,22 @@ impl MouseApp {
 
     pub fn set_sensor_camera_view(&mut self, view: SensorCameraView) {
         self.sensor_camera_view = view;
+    }
+
+    pub fn zen_cockpit(&self) -> bool {
+        self.zen_cockpit
+    }
+
+    pub fn set_zen_cockpit(&mut self, zen: bool) {
+        self.zen_cockpit = zen;
+    }
+
+    fn zen_active(&self) -> bool {
+        self.zen_cockpit
+            && matches!(
+                self.mode,
+                WorkbenchMode::Playground | WorkbenchMode::Live | WorkbenchMode::Recorded
+            )
     }
 
     fn showing_3d_world(&self) -> bool {
@@ -801,6 +821,14 @@ impl MouseApp {
             }
         }
 
+        if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::F11)) {
+            let next = !ctx.input(|i| i.viewport().fullscreen.unwrap_or(self.os_fullscreen));
+            self.os_fullscreen = next;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(next));
+            self.logger
+                .record("os_fullscreen_toggle", json!({"fullscreen": next}));
+        }
+
         if !ctx.egui_wants_keyboard_input()
             && matches!(
                 self.mode,
@@ -830,6 +858,11 @@ impl MouseApp {
                     "sensor_camera_view_change",
                     json!({"camera_view": format!("{:?}", self.sensor_camera_view)}),
                 );
+            }
+            if ctx.input(|i| i.key_pressed(Key::Z)) {
+                self.zen_cockpit = !self.zen_cockpit;
+                self.logger
+                    .record("zen_cockpit_toggle", json!({"zen": self.zen_cockpit}));
             }
         }
 
@@ -1292,30 +1325,37 @@ impl MouseApp {
         }
         self.tick(&ctx);
 
-        egui::Panel::top("top_bar")
-            .frame(
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(14, 24, 35))
-                    .inner_margin(Margin::symmetric(16, 10))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
-            )
-            .show_inside(ui, |ui| {
-                self.render_top_bar(ui);
-            });
+        let zen = self.zen_active();
 
-        if matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live) {
-            egui::Panel::bottom("cockpit_hud")
-                .resizable(false)
+        if !zen {
+            egui::Panel::top("top_bar")
                 .frame(
                     egui::Frame::NONE
-                        .fill(Color32::from_rgb(13, 22, 32))
-                        .inner_margin(Margin::symmetric(16, 6))
+                        .fill(Color32::from_rgb(14, 24, 35))
+                        .inner_margin(Margin::symmetric(16, 10))
                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
                 )
-                .show_inside(ui, |ui| self.render_cockpit_hud(ui));
+                .show_inside(ui, |ui| {
+                    self.render_top_bar(ui);
+                });
+
+            if matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live) {
+                egui::Panel::bottom("cockpit_hud")
+                    .resizable(false)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(13, 22, 32))
+                            .inner_margin(Margin::symmetric(16, 6))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
+                    )
+                    .show_inside(ui, |ui| self.render_cockpit_hud(ui));
+            }
         }
 
-        if self.mode == WorkbenchMode::MotionLab {
+        if zen {
+            // Inspector panels stay hidden in Full Cockpit / Zen mode so the viewport
+            // spans edge-to-edge across the entire window / monitor.
+        } else if self.mode == WorkbenchMode::MotionLab {
             egui::Panel::right("inspector")
                 .resizable(false)
                 .exact_size(380.0)
@@ -1467,7 +1507,7 @@ impl MouseApp {
             .frame(
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(10, 17, 24))
-                    .inner_margin(Margin::same(12)),
+                    .inner_margin(Margin::same(if zen { 0 } else { 12 })),
             )
             .show_inside(ui, |ui| {
                 if self.mode == WorkbenchMode::MotionLab {
@@ -4473,7 +4513,13 @@ impl MouseApp {
                 .live
                 .terrain
                 .as_ref()
-                .filter(|t| t.available)
+                .filter(|t| {
+                    t.available
+                        || t.raw_mm
+                            .iter()
+                            .flatten()
+                            .any(|&mm| (20..=3200).contains(&mm))
+                })
                 .map(|t| SensorTofView {
                     mount: rig.depth(),
                     raw_mm: t.raw_mm,
@@ -4534,7 +4580,8 @@ impl MouseApp {
         } else {
             ViewportMode::Map
         };
-        if effective_view != ViewportMode::Map {
+        let zen = self.zen_active();
+        if effective_view != ViewportMode::Map && !zen {
             ui.horizontal_wrapped(|ui| {
                 if self.mode == WorkbenchMode::Live {
                     ui.label(
@@ -4557,9 +4604,7 @@ impl MouseApp {
                             );
                         }
                     }
-                    if self.showing_3d_world() {
-                        ui.separator();
-                    }
+                    ui.separator();
                 }
                 if self.showing_3d_world() {
                     ui.label(
@@ -4583,10 +4628,24 @@ impl MouseApp {
                         }
                     }
                     ui.separator();
+                }
+                if ui
+                    .small_button("Full Cockpit")
+                    .on_hover_text(
+                        "Hide toolbars and sidebars so the viewport fills the entire window (shortcut: Z; press F11 for OS fullscreen)",
+                    )
+                    .clicked()
+                {
+                    self.zen_cockpit = true;
+                    self.logger
+                        .record("zen_cockpit_toggle", json!({"zen": true}));
+                }
+                if self.showing_3d_world() {
+                    ui.separator();
                     let hint = if self.mode == WorkbenchMode::Live {
-                        "Drag / Q·E glance · C center · F source · T view"
+                        "Drag / Q·E glance · C center · F source · T view · Z full · F11 screen"
                     } else {
-                        "Drag / Q·E glance · C center · T view"
+                        "Drag / Q·E glance · C center · T view · Z full · F11 screen"
                     };
                     ui.label(
                         RichText::new(hint)
@@ -4603,15 +4662,91 @@ impl MouseApp {
             ViewportMode::Fpv => self.render_fpv_in_rect(ui, avail),
             ViewportMode::Split => {
                 let gap = 8.0_f32;
-                let fpv_h = ((avail.height() - gap) * 0.56)
-                    .clamp(140.0, (avail.height() - 140.0).max(140.0));
-                let fpv_rect =
-                    Rect::from_min_max(avail.min, pos2(avail.right(), avail.top() + fpv_h));
-                let map_rect =
-                    Rect::from_min_max(pos2(avail.left(), fpv_rect.bottom() + gap), avail.max);
-                self.render_fpv_in_rect(ui, fpv_rect);
-                self.render_map_in_rect(ctx, ui, map_rect);
+                if avail.width() > avail.height() * 1.85 && avail.width() >= 1050.0 {
+                    // Ultrawide layout: side-by-side 3D windshield (62%) + full-height 2D Map (38%).
+                    let fpv_w = ((avail.width() - gap) * 0.62)
+                        .clamp(320.0, (avail.width() - 300.0).max(320.0));
+                    let fpv_rect =
+                        Rect::from_min_max(avail.min, pos2(avail.left() + fpv_w, avail.bottom()));
+                    let map_rect =
+                        Rect::from_min_max(pos2(fpv_rect.right() + gap, avail.top()), avail.max);
+                    self.render_fpv_in_rect(ui, fpv_rect);
+                    self.render_map_in_rect(ctx, ui, map_rect);
+                } else {
+                    let fpv_h = ((avail.height() - gap) * 0.56)
+                        .clamp(140.0, (avail.height() - 140.0).max(140.0));
+                    let fpv_rect =
+                        Rect::from_min_max(avail.min, pos2(avail.right(), avail.top() + fpv_h));
+                    let map_rect =
+                        Rect::from_min_max(pos2(avail.left(), fpv_rect.bottom() + gap), avail.max);
+                    self.render_fpv_in_rect(ui, fpv_rect);
+                    self.render_map_in_rect(ctx, ui, map_rect);
+                }
             }
+        }
+        if zen {
+            let bar_w = 230.0_f32;
+            egui::Area::new(egui::Id::new("zen_cockpit_controls"))
+                .fixed_pos(pos2(
+                    (avail.right() - bar_w - 10.0).max(avail.left() + 10.0),
+                    avail.top() + 10.0,
+                ))
+                .default_size(egui::vec2(bar_w, 28.0))
+                .movable(false)
+                .sense(Sense::hover())
+                .fade_in(false)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    ui.set_width(bar_w);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(10, 18, 28, 195))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(64, 96, 118, 175),
+                            ))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button("Exit Full (Z)")
+                                        .on_hover_text(
+                                            "Restore workbench toolbars and inspector panels",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.zen_cockpit = false;
+                                        self.logger
+                                            .record("zen_cockpit_toggle", json!({"zen": false}));
+                                    }
+                                    let is_fs = ctx.input(|i| {
+                                        i.viewport().fullscreen.unwrap_or(self.os_fullscreen)
+                                    });
+                                    let fs_label = if is_fs {
+                                        "Window (F11)"
+                                    } else {
+                                        "Screen (F11)"
+                                    };
+                                    if ui
+                                        .small_button(fs_label)
+                                        .on_hover_text("Toggle OS fullscreen (F11)")
+                                        .clicked()
+                                    {
+                                        let next = !is_fs;
+                                        self.os_fullscreen = next;
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                            next,
+                                        ));
+                                        self.logger.record(
+                                            "os_fullscreen_toggle",
+                                            json!({"fullscreen": next}),
+                                        );
+                                    }
+                                });
+                            });
+                    });
+                });
         }
     }
 
