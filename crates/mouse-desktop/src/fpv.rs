@@ -13,15 +13,17 @@
 //!   coloring, clearance callout, and FPS/mode pill) rendered on top of both the
 //!   simulated 3D world and the live 30 fps rover MJPEG feed.
 
+use crate::live::TerrainCellKind;
 use eframe::egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, TextureId, pos2,
 };
 use mouse_sim::{
     frontier::CandidateView,
     ld19::Sample,
-    occupancy::{Mount, Pose, RayKind},
+    occupancy::{CellState, Mount, OccupancyGrid, Pose, RayKind},
     patrol::DynamicRoom,
     rig::SensorRig,
+    tof,
 };
 
 /// Real LD19 LiDAR plane height above floor (metres).
@@ -30,6 +32,95 @@ const LIDAR_HEIGHT_M: f64 = 0.15;
 const CHASSIS_HALF_WIDTH_M: f64 = 0.105;
 /// Near clipping plane depth in camera space (metres).
 const NEAR_PLANE_M: f64 = 0.07;
+/// Nominal distance (metres) the 3rd-person Chase Cam trails behind Mouse's turning center.
+const CHASE_CAM_BACK_M: f64 = 0.44;
+/// Nominal Chase Cam height above floor (metres).
+const CHASE_CAM_HEIGHT_M: f64 = 0.34;
+/// Nominal Chase Cam downward pitch (degrees).
+const CHASE_CAM_PITCH_DEG: f64 = -24.0;
+/// Chase Cam horizontal FOV (degrees) for wide side/front clearance awareness.
+const CHASE_CAM_HFOV_DEG: f64 = 78.0;
+
+/// What fills the FPV viewport in Live mode (rover camera pixels vs 3D sensor world).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LiveFpvSource {
+    #[default]
+    Camera,
+    Sensors3d,
+}
+
+impl LiveFpvSource {
+    pub const ALL: [Self; 2] = [Self::Camera, Self::Sensors3d];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Camera => "Camera",
+            Self::Sensors3d => "Sensors 3D",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Camera => Self::Sensors3d,
+            Self::Sensors3d => Self::Camera,
+        }
+    }
+}
+
+/// Perspective camera placement for 3D Sensor World and 3D Playground views.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SensorCameraView {
+    #[default]
+    FirstPerson,
+    Chase,
+}
+
+impl SensorCameraView {
+    pub const ALL: [Self; 2] = [Self::FirstPerson, Self::Chase];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FirstPerson => "1st-Person",
+            Self::Chase => "Chase",
+        }
+    }
+
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::FirstPerson => Self::Chase,
+            Self::Chase => Self::FirstPerson,
+        }
+    }
+}
+
+/// Optional live 8×8 VL53L7CX front depth frame projected into the 3D Sensor World.
+#[derive(Clone, Copy, Debug)]
+pub struct SensorTofView {
+    pub mount: tof::Mount,
+    pub raw_mm: [[u16; 8]; 8],
+    pub cell_kinds: [[TerrainCellKind; 8]; 8],
+}
+
+/// Lightweight world-space landmark beacon rendered inside the 3D Sensor World.
+#[derive(Clone, Debug)]
+pub struct SensorLandmark {
+    pub name: String,
+    pub x_m: f64,
+    pub y_m: f64,
+    pub radius_m: f64,
+    pub low_obstacle: bool,
+}
+
+/// Sensor belief snapshot rendered by `render_sensor_fpv_3d` (Live or Recorded).
+pub struct SensorWorldScene<'a> {
+    pub grid: &'a OccupancyGrid,
+    pub mount: &'a Mount,
+    pub samples: &'a [Sample],
+    pub laser_height_m: f64,
+    pub tof: Option<SensorTofView>,
+    pub landmarks: &'a [SensorLandmark],
+    pub candidates: &'a [CandidateView],
+}
 
 /// Physical camera lens placement and field-of-view used for FPV AR projection.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,6 +178,7 @@ pub struct FpvOverlayState {
     pub gimbal_pan_deg: f32,
     pub gimbal_tilt_deg: f32,
     pub camera_geom: FpvCameraGeometry,
+    pub camera_view: SensorCameraView,
     pub gear_label: &'static str,
     pub clutch_label: &'static str,
     pub mode_badge: String,
@@ -129,6 +221,47 @@ impl FpvCamera {
             hfov_rad,
             rect,
             focal_px,
+        }
+    }
+
+    /// Construct either a first-person driver's-eye camera or a spring-arm 3rd-person Chase Cam
+    /// pulled back behind Mouse (clamped cleanly in front of any rear wall at `rear_clearance_m`).
+    fn for_view(
+        pose: Pose,
+        gimbal_pan_deg: f32,
+        gimbal_tilt_deg: f32,
+        geom: FpvCameraGeometry,
+        view: SensorCameraView,
+        rear_clearance_m: Option<f64>,
+        rect: Rect,
+    ) -> Self {
+        match view {
+            SensorCameraView::FirstPerson => {
+                Self::from_pose(pose, gimbal_pan_deg, gimbal_tilt_deg, geom, rect)
+            }
+            SensorCameraView::Chase => {
+                let yaw_rad = (pose.heading_deg + f64::from(gimbal_pan_deg)).to_radians();
+                let (sin_y, cos_y) = yaw_rad.sin_cos();
+                let back_m = rear_clearance_m.map_or(CHASE_CAM_BACK_M, |clr| {
+                    (clr - 0.08).clamp(0.06, CHASE_CAM_BACK_M)
+                });
+                let height_m = 0.24 + (CHASE_CAM_HEIGHT_M - 0.24) * (back_m / CHASE_CAM_BACK_M);
+                let pitch_rad = (f64::from(gimbal_tilt_deg) + CHASE_CAM_PITCH_DEG)
+                    .clamp(-65.0, 20.0)
+                    .to_radians();
+                let hfov_rad = CHASE_CAM_HFOV_DEG.to_radians();
+                let focal_px = (f64::from(rect.width()).max(1.0) * 0.5) / (hfov_rad * 0.5).tan();
+                Self {
+                    pos_x: pose.x_m - sin_y * back_m,
+                    pos_y: pose.y_m - cos_y * back_m,
+                    pos_z: height_m,
+                    yaw_rad,
+                    pitch_rad,
+                    hfov_rad,
+                    rect,
+                    focal_px,
+                }
+            }
         }
     }
 
@@ -400,6 +533,744 @@ fn shade_wall_color(kind: WallKind, face_shade: f32, depth_m: f64) -> Color32 {
     )
 }
 
+#[derive(Clone, Copy, Debug)]
+struct GridRayHit {
+    t: f64,
+    hit_x_face: bool,
+    confidence: f32,
+    is_fresh: bool,
+}
+
+/// 2D Amanatides & Woo DDA raycast over `OccupancyGrid`.
+/// Returns `t` in the caller's ray-parameter units (exact perpendicular camera depth when
+/// `(dx, dy) = (sin_y + u * cos_y, cos_y - u * sin_y)`).
+fn cast_grid_ray(
+    grid: &OccupancyGrid,
+    ox: f64,
+    oy: f64,
+    dx: f64,
+    dy: f64,
+    min_t: f64,
+    max_t: f64,
+) -> Option<GridRayHit> {
+    let cell = grid.cell_m();
+    let gcols = grid.cols() as isize;
+    let grows = grid.rows() as isize;
+    if cell <= 0.0 || gcols == 0 || grows == 0 {
+        return None;
+    }
+    let min_x = grid.min_x_m();
+    let min_y = grid.min_y_m();
+    let max_x = min_x + gcols as f64 * cell;
+    let max_y = min_y + grows as f64 * cell;
+
+    // Intersect ray with grid AABB so cameras starting outside the map still enter cleanly.
+    let mut t_enter = 0.0_f64;
+    let mut t_exit = max_t;
+    for (o, d, lo, hi) in [(ox, dx, min_x, max_x), (oy, dy, min_y, max_y)] {
+        if d.abs() < 1e-9 {
+            if o < lo || o >= hi {
+                return None;
+            }
+        } else {
+            let t0 = (lo - o) / d;
+            let t1 = (hi - o) / d;
+            t_enter = t_enter.max(t0.min(t1));
+            t_exit = t_exit.min(t0.max(t1));
+            if t_enter > t_exit {
+                return None;
+            }
+        }
+    }
+    if t_exit < min_t {
+        return None;
+    }
+
+    let start_t = if t_enter > 0.0 { t_enter + 1e-6 } else { 0.0 };
+    let sx = ox + start_t * dx;
+    let sy = oy + start_t * dy;
+    let gx = (sx - min_x) / cell;
+    let gy = (sy - min_y) / cell;
+    let mut cx = (gx.floor() as isize).clamp(0, gcols - 1);
+    let mut cy = (gy.floor() as isize).clamp(0, grows - 1);
+
+    let (step_x, t_delta_x, mut t_max_x) = if dx > 1e-9 {
+        let dt = cell / dx;
+        (1isize, dt, start_t + ((cx as f64 + 1.0) - gx) * dt)
+    } else if dx < -1e-9 {
+        let dt = -cell / dx;
+        (-1isize, dt, start_t + (gx - cx as f64) * dt)
+    } else {
+        (0, f64::INFINITY, f64::INFINITY)
+    };
+    let (step_y, t_delta_y, mut t_max_y) = if dy > 1e-9 {
+        let dt = cell / dy;
+        (1isize, dt, start_t + ((cy as f64 + 1.0) - gy) * dt)
+    } else if dy < -1e-9 {
+        let dt = -cell / dy;
+        (-1isize, dt, start_t + (gy - cy as f64) * dt)
+    } else {
+        (0, f64::INFINITY, f64::INFINITY)
+    };
+
+    if start_t >= min_t && grid.state(cx as usize, cy as usize) == CellState::Occupied {
+        let col = cx as usize;
+        let row = cy as usize;
+        return Some(GridRayHit {
+            t: start_t,
+            hit_x_face: (sx - min_x).abs() < 1e-3 || (sx - max_x).abs() < 1e-3,
+            confidence: grid.confidence(col, row).max(0.0),
+            is_fresh: grid.change_age(col, row).is_some_and(|a| a <= 2),
+        });
+    }
+
+    for _ in 0..512 {
+        let (t, hit_x_face) = if t_max_x < t_max_y {
+            let t = t_max_x;
+            t_max_x += t_delta_x;
+            cx += step_x;
+            (t, true)
+        } else {
+            let t = t_max_y;
+            t_max_y += t_delta_y;
+            cy += step_y;
+            (t, false)
+        };
+        if t > t_exit {
+            break;
+        }
+        if cx < 0 || cx >= gcols || cy < 0 || cy >= grows {
+            break;
+        }
+        let col = cx as usize;
+        let row = cy as usize;
+        if t >= min_t && grid.state(col, row) == CellState::Occupied {
+            return Some(GridRayHit {
+                t,
+                hit_x_face,
+                confidence: grid.confidence(col, row).max(0.0),
+                is_fresh: grid.change_age(col, row).is_some_and(|a| a <= 2),
+            });
+        }
+    }
+    None
+}
+
+fn project_tof_cell_world(
+    scanner: Pose,
+    tof_mount: tof::Mount,
+    col: usize,
+    row: usize,
+    depth_mm: u16,
+) -> Option<(f64, f64, f64)> {
+    let [x_mm, y_mm, z_mm] = tof_mount.point(col, row, depth_mm)?;
+    let (sin_b, cos_b) = scanner.heading_deg.to_radians().sin_cos();
+    let wx = scanner.x_m + (y_mm / 1000.0) * sin_b + (x_mm / 1000.0) * cos_b;
+    let wy = scanner.y_m + (y_mm / 1000.0) * cos_b - (x_mm / 1000.0) * sin_b;
+    let wz = (z_mm / 1000.0).max(0.0);
+    Some((wx, wy, wz))
+}
+
+struct LidarHits3d<'a> {
+    mount: &'a Mount,
+    pose: Pose,
+    samples: &'a [Sample],
+    laser_height_m: f64,
+    draw_drop_stems: bool,
+}
+
+fn draw_lidar_hits_3d(p: &Painter, cam: &FpvCamera, hits: LidarHits3d<'_>, depth_buf: &[f64]) {
+    let cols = depth_buf.len();
+    if cols == 0 {
+        return;
+    }
+    let rect = cam.rect;
+    let col_w = rect.width() / cols as f32;
+    let scanner = hits.mount.scanner_pose(hits.pose);
+    for &sample in hits.samples {
+        let RayKind::Hit {
+            bearing_deg,
+            range_m,
+        } = hits.mount.classify(sample)
+        else {
+            continue;
+        };
+        if range_m <= 0.05 {
+            continue;
+        }
+        let world_deg = scanner.heading_deg + bearing_deg;
+        let (sr, cr) = world_deg.to_radians().sin_cos();
+        let hx = scanner.x_m + range_m * sr;
+        let hy = scanner.y_m + range_m * cr;
+        if let Some((pt, depth)) = cam.project_world(hx, hy, hits.laser_height_m)
+            && rect.contains(pt)
+        {
+            let col = (((pt.x - rect.left()) / col_w) as usize).min(cols.saturating_sub(1));
+            if depth <= depth_buf[col] + 0.09 {
+                let rad = (3.4 / depth.clamp(0.45, 3.0)) as f32;
+                let col_dot = if range_m < 0.35 {
+                    Color32::from_rgb(255, 118, 118)
+                } else if range_m < 0.65 {
+                    Color32::from_rgb(255, 210, 112)
+                } else {
+                    Color32::from_rgb(122, 248, 232)
+                };
+                if hits.draw_drop_stems
+                    && range_m < 1.25
+                    && let Some((floor_pt, _)) = cam.project_world(hx, hy, 0.0)
+                {
+                    p.line_segment(
+                        [pt, floor_pt],
+                        Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(
+                                col_dot.r(),
+                                col_dot.g(),
+                                col_dot.b(),
+                                58,
+                            ),
+                        ),
+                    );
+                }
+                p.circle_filled(pt, rad.clamp(1.3, 4.2), col_dot);
+            }
+        }
+    }
+}
+
+fn draw_frontier_beacons_3d(
+    p: &Painter,
+    rect: Rect,
+    cam: &FpvCamera,
+    pose: Pose,
+    candidates: &[CandidateView],
+    depth_buf: &[f64],
+    col_w: f32,
+) {
+    let cols = depth_buf.len();
+    if cols == 0 {
+        return;
+    }
+    for cand in candidates.iter().take(3) {
+        let wx = cand.pose.x_m;
+        let wy = cand.pose.y_m;
+        if let Some((top_pt, depth)) = cam.project_world(wx, wy, 0.25)
+            && rect.contains(top_pt)
+        {
+            let col = (((top_pt.x - rect.left()) / col_w) as usize).min(cols.saturating_sub(1));
+            if depth <= depth_buf[col] + 0.06 {
+                if let Some((base_pt, _)) = cam.project_world(wx, wy, 0.0) {
+                    p.line_segment(
+                        [base_pt, top_pt],
+                        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(245, 198, 92, 180)),
+                    );
+                }
+                p.circle_filled(
+                    top_pt,
+                    10.0_f32,
+                    Color32::from_rgba_unmultiplied(245, 184, 72, 220),
+                );
+                p.circle_stroke(
+                    top_pt,
+                    10.0_f32,
+                    Stroke::new(1.2_f32, Color32::from_rgb(20, 28, 36)),
+                );
+                p.text(
+                    top_pt,
+                    Align2::CENTER_CENTER,
+                    cand.id.to_string(),
+                    FontId::monospace(10.5),
+                    Color32::from_rgb(16, 24, 32),
+                );
+                let dist_m = (wx - pose.x_m).hypot(wy - pose.y_m);
+                p.text(
+                    pos2(top_pt.x, top_pt.y - 14.0),
+                    Align2::CENTER_BOTTOM,
+                    format!("{dist_m:.1}m"),
+                    FontId::monospace(9.5),
+                    Color32::from_rgb(255, 224, 152),
+                );
+            }
+        }
+    }
+}
+
+fn draw_tof_cloud_3d(
+    p: &Painter,
+    rect: Rect,
+    cam: &FpvCamera,
+    scanner: Pose,
+    tof: SensorTofView,
+    depth_buf: &[f64],
+    col_w: f32,
+) {
+    let cols = depth_buf.len();
+    if cols == 0 {
+        return;
+    }
+    let mut pts: Vec<(f64, Pos2, Option<Pos2>, TerrainCellKind)> = Vec::with_capacity(64);
+    for row in 0..8 {
+        for col in 0..8 {
+            let kind = tof.cell_kinds[row][col];
+            let Some((wx, wy, wz)) =
+                project_tof_cell_world(scanner, tof.mount, col, row, tof.raw_mm[row][col])
+            else {
+                continue;
+            };
+            if let Some((pt, depth)) = cam.project_world(wx, wy, wz)
+                && rect.contains(pt)
+            {
+                let sc = (((pt.x - rect.left()) / col_w) as usize).min(cols.saturating_sub(1));
+                if depth <= depth_buf[sc] + 0.14 {
+                    let floor_pt = cam.project_world(wx, wy, 0.0).map(|(fp, _)| fp);
+                    pts.push((depth, pt, floor_pt, kind));
+                }
+            }
+        }
+    }
+    // Paint far -> near so nearer low/drop obstacles stay crisp over floor points.
+    pts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (depth, pt, floor_pt, kind) in pts {
+        let r = (3.8 / depth.clamp(0.28, 2.2)) as f32;
+        match kind {
+            TerrainCellKind::Floor => {
+                p.circle_filled(
+                    pt,
+                    r.clamp(2.0, 5.5),
+                    Color32::from_rgba_unmultiplied(64, 212, 192, 145),
+                );
+            }
+            TerrainCellKind::Low => {
+                let col = Color32::from_rgb(255, 190, 76);
+                if let Some(fp) = floor_pt {
+                    p.line_segment(
+                        [pt, fp],
+                        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(255, 190, 76, 175)),
+                    );
+                }
+                let d = r.clamp(3.0, 6.8);
+                p.add(eframe::egui::Shape::convex_polygon(
+                    vec![
+                        pos2(pt.x, pt.y - d),
+                        pos2(pt.x + d, pt.y),
+                        pos2(pt.x, pt.y + d),
+                        pos2(pt.x - d, pt.y),
+                    ],
+                    col,
+                    Stroke::new(1.0_f32, Color32::from_rgb(24, 20, 12)),
+                ));
+            }
+            TerrainCellKind::Raised => {
+                let col = Color32::from_rgb(138, 214, 255);
+                if let Some(fp) = floor_pt {
+                    p.line_segment(
+                        [pt, fp],
+                        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(138, 214, 255, 130)),
+                    );
+                }
+                p.circle_filled(pt, r.clamp(2.4, 5.5), col);
+            }
+            TerrainCellKind::Drop => {
+                let col = Color32::from_rgb(255, 86, 86);
+                let d = r.clamp(3.5, 7.2);
+                p.line_segment(
+                    [pos2(pt.x - d, pt.y - d), pos2(pt.x + d, pt.y + d)],
+                    Stroke::new(2.0_f32, col),
+                );
+                p.line_segment(
+                    [pos2(pt.x - d, pt.y + d), pos2(pt.x + d, pt.y - d)],
+                    Stroke::new(2.0_f32, col),
+                );
+                p.circle_stroke(pt, d * 1.15, Stroke::new(1.2_f32, col));
+            }
+            TerrainCellKind::None => {
+                p.circle_filled(
+                    pt,
+                    r.clamp(1.6, 3.6),
+                    Color32::from_rgba_unmultiplied(142, 168, 186, 105),
+                );
+            }
+        }
+    }
+}
+
+fn draw_landmarks_3d(
+    p: &Painter,
+    rect: Rect,
+    cam: &FpvCamera,
+    landmarks: &[SensorLandmark],
+    depth_buf: &[f64],
+    col_w: f32,
+) {
+    let cols = depth_buf.len();
+    if cols == 0 {
+        return;
+    }
+    for lm in landmarks {
+        let base_col = if lm.low_obstacle {
+            Color32::from_rgb(255, 180, 78)
+        } else {
+            Color32::from_rgb(206, 152, 245)
+        };
+        if let Some((top_pt, depth)) = cam.project_world(lm.x_m, lm.y_m, 0.22)
+            && rect.contains(top_pt)
+        {
+            let col = (((top_pt.x - rect.left()) / col_w) as usize).min(cols.saturating_sub(1));
+            if depth <= depth_buf[col] + 0.14 {
+                // Draw ground footprint ring around the landmark radius.
+                let r = lm.radius_m.clamp(0.05, 0.45);
+                let segs = 12usize;
+                for i in 0..segs {
+                    let a0 = (i as f64 / segs as f64) * std::f64::consts::TAU;
+                    let a1 = ((i + 1) as f64 / segs as f64) * std::f64::consts::TAU;
+                    let p0 = (lm.x_m + r * a0.cos(), lm.y_m + r * a0.sin(), 0.01);
+                    let p1 = (lm.x_m + r * a1.cos(), lm.y_m + r * a1.sin(), 0.01);
+                    if let Some((sa, sb)) = cam.project_segment(p0, p1) {
+                        p.line_segment(
+                            [sa, sb],
+                            Stroke::new(
+                                1.4_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    base_col.r(),
+                                    base_col.g(),
+                                    base_col.b(),
+                                    185,
+                                ),
+                            ),
+                        );
+                    }
+                }
+                if let Some((floor_pt, _)) = cam.project_world(lm.x_m, lm.y_m, 0.01) {
+                    p.line_segment(
+                        [floor_pt, top_pt],
+                        Stroke::new(
+                            1.4_f32,
+                            Color32::from_rgba_unmultiplied(
+                                base_col.r(),
+                                base_col.g(),
+                                base_col.b(),
+                                170,
+                            ),
+                        ),
+                    );
+                }
+                p.circle_filled(top_pt, 4.0_f32, base_col);
+                p.text(
+                    pos2(top_pt.x, top_pt.y - 7.0),
+                    Align2::CENTER_BOTTOM,
+                    &lm.name,
+                    FontId::monospace(9.5),
+                    base_col,
+                );
+            }
+        }
+    }
+}
+
+/// Draw a compact 3D wireframe of Mouse's chassis & LiDAR turret in 3rd-person Chase Cam.
+fn draw_chase_rover_chassis(
+    p: &Painter,
+    cam: &FpvCamera,
+    pose: Pose,
+    mount: &Mount,
+    laser_height_m: f64,
+) {
+    let (sin_b, cos_b) = pose.heading_deg.to_radians().sin_cos();
+    let body = |fwd: f64, right: f64, z: f64| -> (f64, f64, f64) {
+        (
+            pose.x_m + fwd * sin_b + right * cos_b,
+            pose.y_m + fwd * cos_b - right * sin_b,
+            z,
+        )
+    };
+    let draw_edge = |a: (f64, f64, f64), b: (f64, f64, f64), stroke: Stroke| {
+        if let Some((sa, sb)) = cam.project_segment(a, b) {
+            p.line_segment([sa, sb], stroke);
+        }
+    };
+
+    let hw = CHASSIS_HALF_WIDTH_M;
+    let hl = 0.115;
+    let z0 = 0.03;
+    let z1 = 0.115;
+    let body_stroke = Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(128, 214, 232, 210));
+    let lower_stroke = Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(84, 152, 174, 155));
+
+    // Bottom & top deck rectangles + 4 vertical corner posts.
+    let corners = [(-hl, -hw), (hl, -hw), (hl, hw), (-hl, hw)];
+    for i in 0..4 {
+        let (f0, r0) = corners[i];
+        let (f1, r1) = corners[(i + 1) % 4];
+        draw_edge(body(f0, r0, z0), body(f1, r1, z0), lower_stroke);
+        draw_edge(body(f0, r0, z1), body(f1, r1, z1), body_stroke);
+        draw_edge(body(f0, r0, z0), body(f0, r0, z1), lower_stroke);
+    }
+
+    // Forward nose chevron on top deck.
+    let nose_stroke = Stroke::new(2.0_f32, Color32::from_rgb(71, 240, 166));
+    draw_edge(
+        body(0.02, -0.055, z1 + 0.005),
+        body(hl, 0.0, z1 + 0.005),
+        nose_stroke,
+    );
+    draw_edge(
+        body(0.02, 0.055, z1 + 0.005),
+        body(hl, 0.0, z1 + 0.005),
+        nose_stroke,
+    );
+
+    // LiDAR turret ring at actual scanner offset and height.
+    let turret_r = 0.026;
+    let turret_stroke = Stroke::new(1.4_f32, Color32::from_rgb(122, 248, 232));
+    let segs = 12usize;
+    for i in 0..segs {
+        let a0 = (i as f64 / segs as f64) * std::f64::consts::TAU;
+        let a1 = ((i + 1) as f64 / segs as f64) * std::f64::consts::TAU;
+        let p0 = body(
+            mount.forward_offset_m + turret_r * a0.cos(),
+            turret_r * a0.sin(),
+            laser_height_m,
+        );
+        let p1 = body(
+            mount.forward_offset_m + turret_r * a1.cos(),
+            turret_r * a1.sin(),
+            laser_height_m,
+        );
+        draw_edge(p0, p1, turret_stroke);
+    }
+}
+
+/// Render a 60 FPS perspective 3D view of Mouse's live or recorded sensor belief world:
+/// extruded SLAM occupancy walls, explored vs unknown floor grid, live LiDAR laser hits,
+/// 3D 8×8 front ToF depth cloud, landmarks, frontier beacons, optional 3rd-person chassis,
+/// and the shared AR driving windshield overlay.
+pub fn render_sensor_fpv_3d(
+    painter: &Painter,
+    rect: Rect,
+    scene: &SensorWorldScene<'_>,
+    overlay: &FpvOverlayState,
+) {
+    let p = painter.with_clip_rect(rect);
+    let rear_clearance = if overlay.camera_view == SensorCameraView::Chase {
+        let yaw_rad = (overlay.pose.heading_deg + f64::from(overlay.gimbal_pan_deg)).to_radians();
+        let (sin_y, cos_y) = yaw_rad.sin_cos();
+        cast_grid_ray(
+            scene.grid,
+            overlay.pose.x_m,
+            overlay.pose.y_m,
+            -sin_y,
+            -cos_y,
+            0.05,
+            CHASE_CAM_BACK_M + 0.12,
+        )
+        .map(|h| h.t)
+    } else {
+        None
+    };
+    let cam = FpvCamera::for_view(
+        overlay.pose,
+        overlay.gimbal_pan_deg,
+        overlay.gimbal_tilt_deg,
+        overlay.camera_geom,
+        overlay.camera_view,
+        rear_clearance,
+        rect,
+    );
+
+    // 1. Background sky + dark floor split at the perspective horizon.
+    let horizon_y = cam.horizon_y().clamp(rect.top(), rect.bottom());
+    p.rect_filled(
+        Rect::from_min_max(rect.min, pos2(rect.right(), horizon_y)),
+        0.0_f32,
+        Color32::from_rgb(7, 13, 21),
+    );
+    p.rect_filled(
+        Rect::from_min_max(pos2(rect.left(), horizon_y), rect.max),
+        0.0_f32,
+        Color32::from_rgb(13, 22, 32),
+    );
+    p.rect_filled(
+        Rect::from_min_max(
+            pos2(rect.left(), (horizon_y - 16.0).max(rect.top())),
+            pos2(rect.right(), (horizon_y + 20.0).min(rect.bottom())),
+        ),
+        0.0_f32,
+        Color32::from_rgba_unmultiplied(28, 62, 82, 38),
+    );
+
+    // 2. Perspective 0.25 m floor grid highlighting explored Free space vs Unknown darkness.
+    let step_m = 0.25_f64;
+    let span_cells = 14i32; // ±3.5 m around rover
+    let base_gx = (overlay.pose.x_m / step_m).round() as i32;
+    let base_gy = (overlay.pose.y_m / step_m).round() as i32;
+    let free_minor = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(56, 156, 160, 88));
+    let free_major = Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(84, 206, 198, 128));
+    let unk_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(44, 66, 84, 34));
+
+    for gx in (base_gx - span_cells)..=(base_gx + span_cells) {
+        let wx = f64::from(gx) * step_m;
+        let is_major = gx % 4 == 0;
+        for gy in (base_gy - span_cells)..(base_gy + span_cells) {
+            let y0 = f64::from(gy) * step_m;
+            let y1 = y0 + step_m;
+            let st = match scene.grid.state_at(wx, 0.5 * (y0 + y1)) {
+                Some(CellState::Free) => {
+                    if is_major {
+                        free_major
+                    } else {
+                        free_minor
+                    }
+                }
+                _ => unk_stroke,
+            };
+            if let Some((a, b)) = cam.project_segment((wx, y0, 0.0), (wx, y1, 0.0)) {
+                p.line_segment([a, b], st);
+            }
+        }
+    }
+    for gy in (base_gy - span_cells)..=(base_gy + span_cells) {
+        let wy = f64::from(gy) * step_m;
+        let is_major = gy % 4 == 0;
+        for gx in (base_gx - span_cells)..(base_gx + span_cells) {
+            let x0 = f64::from(gx) * step_m;
+            let x1 = x0 + step_m;
+            let st = match scene.grid.state_at(0.5 * (x0 + x1), wy) {
+                Some(CellState::Free) => {
+                    if is_major {
+                        free_major
+                    } else {
+                        free_minor
+                    }
+                }
+                _ => unk_stroke,
+            };
+            if let Some((a, b)) = cam.project_segment((x0, wy, 0.0), (x1, wy, 0.0)) {
+                p.line_segment([a, b], st);
+            }
+        }
+    }
+
+    // 3. 2D DDA column raycast through live/recorded `OccupancyGrid` Occupied cells.
+    let cols = ((rect.width() / 2.0).round() as usize).clamp(180, 440);
+    let col_w = rect.width() / cols as f32;
+    let half_tan = (cam.hfov_rad * 0.5).tan();
+    let (sin_y, cos_y) = cam.yaw_rad.sin_cos();
+    let mut depth_buf = vec![f64::INFINITY; cols];
+
+    for (col, depth_slot) in depth_buf.iter_mut().enumerate() {
+        let u = (((col as f64 + 0.5) / cols as f64) - 0.5) * 2.0 * half_tan;
+        let ray_dx = sin_y + u * cos_y;
+        let ray_dy = cos_y - u * sin_y;
+        let Some(hit) = cast_grid_ray(scene.grid, cam.pos_x, cam.pos_y, ray_dx, ray_dy, 0.04, 5.5)
+        else {
+            continue;
+        };
+        *depth_slot = hit.t;
+
+        let wall_h = 0.34 + 0.12 * f64::from(hit.confidence);
+        let Some(y_bot) = cam.project_column_y(hit.t, 0.0) else {
+            continue;
+        };
+        let Some(y_top) = cam.project_column_y(hit.t, wall_h) else {
+            continue;
+        };
+        let top = y_top.min(y_bot).max(rect.top());
+        let bot = y_bot.max(y_top).min(rect.bottom());
+        if bot <= top {
+            continue;
+        }
+
+        let face_shade = if hit.hit_x_face { 0.96_f32 } else { 0.78_f32 };
+        let fog = (-0.28 * hit.t).exp().clamp(0.22, 1.0) as f32;
+        let factor = face_shade * (0.32 + 0.68 * fog) * (0.78 + 0.22 * hit.confidence);
+        let (br, bg, bb) = if hit.is_fresh {
+            (72.0_f32, 178.0_f32, 192.0_f32)
+        } else {
+            (66.0_f32, 128.0_f32, 158.0_f32)
+        };
+        let fill = Color32::from_rgb(
+            (12.0 + (br * factor - 12.0).max(0.0)).clamp(0.0, 255.0) as u8,
+            (22.0 + (bg * factor - 22.0).max(0.0)).clamp(0.0, 255.0) as u8,
+            (32.0 + (bb * factor - 32.0).max(0.0)).clamp(0.0, 255.0) as u8,
+        );
+        let x0 = rect.left() + col as f32 * col_w;
+        let x1 = (x0 + col_w + 0.4).min(rect.right());
+        p.rect_filled(
+            Rect::from_min_max(pos2(x0, top), pos2(x1, bot)),
+            0.0_f32,
+            fill,
+        );
+
+        if y_top >= rect.top() && y_top <= rect.bottom() {
+            let trim = if hit.is_fresh {
+                Color32::from_rgb(132, 248, 238)
+            } else {
+                Color32::from_rgb(112, 196, 218)
+            };
+            p.rect_filled(
+                Rect::from_min_max(
+                    pos2(x0, (y_top - 0.8).max(rect.top())),
+                    pos2(x1, (y_top + 0.9).min(rect.bottom())),
+                ),
+                0.0_f32,
+                trim,
+            );
+        }
+        if y_bot >= rect.top() && y_bot <= rect.bottom() {
+            p.rect_filled(
+                Rect::from_min_max(
+                    pos2(x0, (y_bot - 0.8).max(rect.top())),
+                    pos2(x1, (y_bot + 0.4).min(rect.bottom())),
+                ),
+                0.0_f32,
+                Color32::from_rgba_unmultiplied(8, 14, 22, 195),
+            );
+        }
+    }
+
+    // 4. 3D 8×8 front ToF depth cloud (floor / low obstacle / raised / drop).
+    if let Some(tof_view) = scene.tof {
+        let scanner = scene.mount.scanner_pose(overlay.pose);
+        draw_tof_cloud_3d(&p, rect, &cam, scanner, tof_view, &depth_buf, col_w);
+    }
+
+    // 5. Depth-buffered live 360° LiDAR scan hits at true laser mount height.
+    draw_lidar_hits_3d(
+        &p,
+        &cam,
+        LidarHits3d {
+            mount: scene.mount,
+            pose: overlay.pose,
+            samples: scene.samples,
+            laser_height_m: scene.laser_height_m,
+            draw_drop_stems: true,
+        },
+        &depth_buf,
+    );
+
+    // 6. Named landmarks & visual low obstacles.
+    draw_landmarks_3d(&p, rect, &cam, scene.landmarks, &depth_buf, col_w);
+
+    // 7. Frontier viewpoint beacons (`A`, `B`, `C`).
+    draw_frontier_beacons_3d(
+        &p,
+        rect,
+        &cam,
+        overlay.pose,
+        scene.candidates,
+        &depth_buf,
+        col_w,
+    );
+
+    // 8. 3rd-person Chase Cam chassis wireframe (drawn underneath the steering ribbon).
+    if overlay.camera_view == SensorCameraView::Chase {
+        draw_chase_rover_chassis(&p, &cam, overlay.pose, scene.mount, scene.laser_height_m);
+    }
+
+    // 9. Shared AR driving trajectory ribbon + compass + clearance HUD.
+    draw_fpv_ar_overlay(&p, rect, &cam, overlay);
+}
+
 /// Render a 60 FPS perspective 3D forward-facing driver's-eye view of the simulated
 /// `DynamicRoom`, live LiDAR hit ring, frontier viewpoint beacons, and AR steering HUD.
 pub fn render_sim_fpv_3d(
@@ -412,11 +1283,27 @@ pub fn render_sim_fpv_3d(
     overlay: &FpvOverlayState,
 ) {
     let p = painter.with_clip_rect(rect);
-    let cam = FpvCamera::from_pose(
+    let segs = collect_room_segments(room);
+    let rear_clearance = if overlay.camera_view == SensorCameraView::Chase {
+        let yaw_rad = (overlay.pose.heading_deg + f64::from(overlay.gimbal_pan_deg)).to_radians();
+        let (sin_y, cos_y) = yaw_rad.sin_cos();
+        segs.iter()
+            .filter_map(|seg| {
+                intersect_ray_segment(overlay.pose.x_m, overlay.pose.y_m, -sin_y, -cos_y, seg)
+            })
+            .fold(None, |acc: Option<f64>, t| {
+                Some(acc.map_or(t, |cur| cur.min(t)))
+            })
+    } else {
+        None
+    };
+    let cam = FpvCamera::for_view(
         overlay.pose,
         overlay.gimbal_pan_deg,
         overlay.gimbal_tilt_deg,
         overlay.camera_geom,
+        overlay.camera_view,
+        rear_clearance,
         rect,
     );
 
@@ -481,7 +1368,6 @@ pub fn render_sim_fpv_3d(
     // 3. Analytic 2.5D column raycaster with near-to-far occlusion culling and
     //    far-to-near Painter's draw so short boxes occlude cleanly in front of taller
     //    room walls with zero back-face bleed.
-    let segs = collect_room_segments(room);
     let cols = ((rect.width() / 2.0).round() as usize).clamp(180, 480);
     let col_w = rect.width() / cols as f32;
     let half_tan = (cam.hfov_rad * 0.5).tan();
@@ -577,85 +1463,36 @@ pub fn render_sim_fpv_3d(
     }
 
     // 4. Depth-buffered 3D LiDAR laser scan ring hits at 0.15 m mount height.
-    let scanner = mount.scanner_pose(overlay.pose);
-    for &sample in samples {
-        let RayKind::Hit {
-            bearing_deg,
-            range_m,
-        } = mount.classify(sample)
-        else {
-            continue;
-        };
-        if range_m <= 0.05 {
-            continue;
-        }
-        let world_deg = scanner.heading_deg + bearing_deg;
-        let (sr, cr) = world_deg.to_radians().sin_cos();
-        let hx = scanner.x_m + range_m * sr;
-        let hy = scanner.y_m + range_m * cr;
-        if let Some((pt, depth)) = cam.project_world(hx, hy, LIDAR_HEIGHT_M)
-            && rect.contains(pt)
-        {
-            let col = (((pt.x - rect.left()) / col_w) as usize).min(cols.saturating_sub(1));
-            if depth <= any_depth_buf[col] + 0.08 {
-                let rad = (3.4 / depth.clamp(0.45, 3.0)) as f32;
-                let col_dot = if depth < 0.35 {
-                    Color32::from_rgb(255, 118, 118)
-                } else if depth < 0.65 {
-                    Color32::from_rgb(255, 210, 112)
-                } else {
-                    Color32::from_rgb(122, 248, 232)
-                };
-                p.circle_filled(pt, rad.clamp(1.3, 4.0), col_dot);
-            }
-        }
-    }
+    draw_lidar_hits_3d(
+        &p,
+        &cam,
+        LidarHits3d {
+            mount,
+            pose: overlay.pose,
+            samples,
+            laser_height_m: LIDAR_HEIGHT_M,
+            draw_drop_stems: false,
+        },
+        &any_depth_buf,
+    );
 
     // 5. Floating frontier viewpoint beacons (`A`, `B`, `C`) clipped behind walls.
-    for cand in candidates.iter().take(3) {
-        let wx = cand.pose.x_m;
-        let wy = cand.pose.y_m;
-        if let Some((top_pt, depth)) = cam.project_world(wx, wy, 0.25)
-            && rect.contains(top_pt)
-        {
-            let col = (((top_pt.x - rect.left()) / col_w) as usize).min(cols.saturating_sub(1));
-            if depth <= tall_depth_buf[col] + 0.06 {
-                if let Some((base_pt, _)) = cam.project_world(wx, wy, 0.0) {
-                    p.line_segment(
-                        [base_pt, top_pt],
-                        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(245, 198, 92, 180)),
-                    );
-                }
-                p.circle_filled(
-                    top_pt,
-                    10.0_f32,
-                    Color32::from_rgba_unmultiplied(245, 184, 72, 220),
-                );
-                p.circle_stroke(
-                    top_pt,
-                    10.0_f32,
-                    Stroke::new(1.2_f32, Color32::from_rgb(20, 28, 36)),
-                );
-                p.text(
-                    top_pt,
-                    Align2::CENTER_CENTER,
-                    cand.id.to_string(),
-                    FontId::monospace(10.5),
-                    Color32::from_rgb(16, 24, 32),
-                );
-                let dist_m = (wx - overlay.pose.x_m).hypot(wy - overlay.pose.y_m);
-                p.text(
-                    pos2(top_pt.x, top_pt.y - 14.0),
-                    Align2::CENTER_BOTTOM,
-                    format!("{dist_m:.1}m"),
-                    FontId::monospace(9.5),
-                    Color32::from_rgb(255, 224, 152),
-                );
-            }
-        }
+    draw_frontier_beacons_3d(
+        &p,
+        rect,
+        &cam,
+        overlay.pose,
+        candidates,
+        &tall_depth_buf,
+        col_w,
+    );
+
+    // 6. 3rd-person Chase Cam chassis wireframe when Chase view is active.
+    if overlay.camera_view == SensorCameraView::Chase {
+        draw_chase_rover_chassis(&p, &cam, overlay.pose, mount, LIDAR_HEIGHT_M);
     }
 
-    // 6. Shared AR driving trajectory ribbon + compass + clearance HUD.
+    // 7. Shared AR driving trajectory ribbon + compass + clearance HUD.
     draw_fpv_ar_overlay(&p, rect, &cam, overlay);
 }
 
@@ -1056,5 +1893,69 @@ mod tests {
         assert!(matches!(hits[0].1, WallKind::MovableBox));
         assert!(matches!(hits.last().unwrap().1, WallKind::OuterWall));
         assert!(hits[0].0 < hits.last().unwrap().0);
+    }
+
+    #[test]
+    fn occupancy_dda_hits_occupied_wall_and_chase_spring_arm_clamps_in_front_of_rear_wall() {
+        let mut grid = OccupancyGrid::centered(2.0, 0.05);
+        let mount = SensorRig::Centered.lidar();
+        // Integrate several straight-ahead LiDAR hits at 1.00 m (+Y) to mark occupied cells.
+        let samples = vec![Sample {
+            angle_deg: 90.0,
+            range_mm: 1000,
+            confidence: 200,
+        }];
+        for _ in 0..4 {
+            grid.integrate_scan(Pose::default(), &mount, &samples);
+        }
+
+        let hit = cast_grid_ray(&grid, 0.0, 0.0, 0.0, 1.0, 0.04, 3.0)
+            .expect("expected DDA ray to hit occupied wall at ~1.0 m");
+        assert!(
+            (hit.t - 1.0).abs() <= 0.06,
+            "unexpected wall hit depth: {}",
+            hit.t
+        );
+        assert!(!hit.hit_x_face, "north-facing wall should report Y face");
+        assert!(cast_grid_ray(&grid, 0.0, 0.0, 0.0, -1.0, 0.04, 3.0).is_none());
+
+        // Chase camera pulls back behind rover and clamps when rear clearance is tight.
+        let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(640.0, 480.0));
+        let open_cam = FpvCamera::for_view(
+            Pose::default(),
+            0.0,
+            0.0,
+            FpvCameraGeometry::CENTERED_CSI,
+            SensorCameraView::Chase,
+            None,
+            rect,
+        );
+        assert!((open_cam.pos_y - (-CHASE_CAM_BACK_M)).abs() < 1e-6);
+
+        let tight_cam = FpvCamera::for_view(
+            Pose::default(),
+            0.0,
+            0.0,
+            FpvCameraGeometry::CENTERED_CSI,
+            SensorCameraView::Chase,
+            Some(0.22),
+            rect,
+        );
+        assert!(
+            tight_cam.pos_y > open_cam.pos_y && (tight_cam.pos_y - (-0.14)).abs() < 1e-6,
+            "spring-arm should keep camera in front of rear wall, got pos_y={}",
+            tight_cam.pos_y
+        );
+    }
+
+    #[test]
+    fn tof_world_projection_preserves_centered_and_original_nose_geometry() {
+        for rig in [SensorRig::Original, SensorRig::Centered] {
+            let scanner = rig.lidar().scanner_pose(Pose::default());
+            let (wx, wy, wz) = project_tof_cell_world(scanner, rig.depth(), 3, 5, 305).unwrap();
+            assert!((wx - 0.0076).abs() < 0.001, "rig={rig:?} wx={wx}");
+            assert!((wy - 0.3957).abs() < 0.002, "rig={rig:?} wy={wy}");
+            assert!((wz - 0.0381).abs() < 0.001, "rig={rig:?} wz={wz}");
+        }
     }
 }
