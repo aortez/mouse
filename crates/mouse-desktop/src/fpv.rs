@@ -2251,17 +2251,17 @@ mod tests {
         let ([w90, h90], r90) = rotate_rgba_cw(&src, 2, 3, 90);
         assert_eq!((w90, h90), (3, 2));
         // 90° CW: row 0 = [5, 3, 1], row 1 = [6, 4, 2]
-        let tags90: Vec<u8> = r90.chunks_exact(4).map(|px| px[0]).collect();
+        let tags90: Vec<u8> = r90.as_chunks::<4>().0.iter().map(|px| px[0]).collect();
         assert_eq!(tags90, vec![5, 3, 1, 6, 4, 2]);
 
         let ([w180, h180], r180) = rotate_rgba_cw(&src, 2, 3, 180);
         assert_eq!((w180, h180), (2, 3));
-        let tags180: Vec<u8> = r180.chunks_exact(4).map(|px| px[0]).collect();
+        let tags180: Vec<u8> = r180.as_chunks::<4>().0.iter().map(|px| px[0]).collect();
         assert_eq!(tags180, vec![6, 5, 4, 3, 2, 1]);
 
         let ([w270, h270], r270) = rotate_rgba_cw(&src, 2, 3, 270);
         assert_eq!((w270, h270), (3, 2));
-        let tags270: Vec<u8> = r270.chunks_exact(4).map(|px| px[0]).collect();
+        let tags270: Vec<u8> = r270.as_chunks::<4>().0.iter().map(|px| px[0]).collect();
         assert_eq!(tags270, vec![2, 4, 6, 1, 3, 5]);
 
         let csi_90 = FpvCameraGeometry::CENTERED_CSI.rotated_deg(90);
