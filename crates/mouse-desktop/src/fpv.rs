@@ -38,16 +38,18 @@ const CHASE_CAM_BACK_M: f64 = 0.56;
 const CHASE_CAM_HEIGHT_M: f64 = 0.38;
 /// Nominal Chase Cam downward pitch (degrees).
 const CHASE_CAM_PITCH_DEG: f64 = -18.0;
-/// Hor+ target vertical FOV (degrees) for synthetic 1st-Person 3D views (~98° HFOV at 16:9).
-const SYNTH_1P_VFOV_DEG: f64 = 66.0;
+/// Cylindrical Hor+ target vertical FOV (degrees) for synthetic 1st-Person 3D views.
+const SYNTH_1P_VFOV_DEG: f64 = 64.0;
 /// Minimum horizontal FOV (degrees) for synthetic 1st-Person 3D views on narrower panes.
-const SYNTH_1P_MIN_HFOV_DEG: f64 = 92.0;
-/// Hor+ target vertical FOV (degrees) for 3rd-Person Chase Cam views.
-const SYNTH_CHASE_VFOV_DEG: f64 = 68.0;
+const SYNTH_1P_MIN_HFOV_DEG: f64 = 96.0;
+/// Cylindrical Hor+ target vertical FOV (degrees) for 3rd-Person Chase Cam views.
+const SYNTH_CHASE_VFOV_DEG: f64 = 66.0;
 /// Minimum horizontal FOV (degrees) for 3rd-Person Chase Cam views.
-const SYNTH_CHASE_MIN_HFOV_DEG: f64 = 94.0;
-/// Maximum horizontal FOV (degrees) on ultra-wide Split panes to prevent edge fisheye.
-const SYNTH_MAX_HFOV_DEG: f64 = 116.0;
+const SYNTH_CHASE_MIN_HFOV_DEG: f64 = 100.0;
+/// Maximum cylindrical wrap-around horizontal FOV (degrees) on 32:9 ultrawide screens.
+const SYNTH_MAX_HFOV_DEG: f64 = 210.0;
+/// Uniform wall extrusion height (metres) for live/recorded SLAM occupancy cells.
+const SENSOR_WALL_HEIGHT_M: f64 = 0.40;
 
 /// What fills the FPV viewport in Live mode (rover camera pixels vs 3D sensor world).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -204,30 +206,30 @@ struct FpvCamera {
     hfov_rad: f64,
     rect: Rect,
     focal_px: f64,
-    /// Synthetic 2.5D views use 2-point y-sheared pitch so vertical wall columns,
-    /// floor grid, LiDAR dots, ToF points, and Chase chassis share one exact projection.
-    /// Real camera FPV uses true 3D lens pitch (`false`) to match physical camera pixels.
-    y_shear_pitch: bool,
+    /// Synthetic 3D views use cylindrical curved-windshield projection (`true`) so
+    /// 16:9 through 32:9 ultrawides span up to 210° HFOV with zero edge magnification
+    /// and exact wall/overlay alignment; real camera video AR stays planar (`false`).
+    cylindrical: bool,
 }
 
-/// Compute Hor+ focal length and effective horizontal FOV for synthetic 3D viewports.
+/// Compute cylindrical Hor+ focal length (px/rad) and horizontal FOV for synthetic 3D views.
 ///
-/// Pins vertical FOV on landscape/Split panes (avoiding "Vert-" vertical zoom-in),
-/// maintains a wide minimum horizontal FOV on narrower panes, and caps horizontal FOV
-/// on ultra-wide banners to avoid edge fisheye.
-fn synthetic_focal_and_hfov(
+/// Pins vertical FOV across landscape & ultrawide viewports while scaling horizontal yaw
+/// linearly across the width (no planar edge magnification), clamping cleanly between
+/// `min_hfov_deg` on narrow panes and `max_hfov_deg` on 32:9 fullscreen monitors.
+fn synthetic_cylindrical_focal_and_hfov(
     rect: Rect,
     target_vfov_deg: f64,
     min_hfov_deg: f64,
     max_hfov_deg: f64,
 ) -> (f64, f64) {
-    let half_w = (f64::from(rect.width()) * 0.5).max(1.0);
+    let w = f64::from(rect.width()).max(1.0);
     let half_h = (f64::from(rect.height()) * 0.5).max(1.0);
     let focal_v = half_h / (target_vfov_deg.to_radians() * 0.5).tan();
-    let focal_min = half_w / (max_hfov_deg.to_radians() * 0.5).tan();
-    let focal_max = half_w / (min_hfov_deg.to_radians() * 0.5).tan();
+    let focal_min = w / max_hfov_deg.to_radians();
+    let focal_max = w / min_hfov_deg.to_radians();
     let focal_px = focal_v.clamp(focal_min, focal_max);
-    let hfov_rad = 2.0 * (half_w / focal_px).atan();
+    let hfov_rad = w / focal_px;
     (focal_px, hfov_rad)
 }
 
@@ -254,12 +256,12 @@ impl FpvCamera {
             hfov_rad,
             rect,
             focal_px,
-            y_shear_pitch: false,
+            cylindrical: false,
         }
     }
 
-    /// Construct a Hor+ synthetic 3D camera (either centered 1st-Person driver's-eye or a
-    /// spring-arm 3rd-person Chase Cam clamped cleanly in front of any rear wall).
+    /// Construct a cylindrical Hor+ synthetic 3D camera (either centered 1st-Person
+    /// driver's-eye or a spring-arm 3rd-person Chase Cam clamped in front of rear walls).
     fn for_view(
         pose: Pose,
         gimbal_pan_deg: f32,
@@ -277,7 +279,7 @@ impl FpvCamera {
                 let pitch_rad = (f64::from(gimbal_tilt_deg) - 6.0)
                     .clamp(-55.0, 45.0)
                     .to_radians();
-                let (focal_px, hfov_rad) = synthetic_focal_and_hfov(
+                let (focal_px, hfov_rad) = synthetic_cylindrical_focal_and_hfov(
                     rect,
                     SYNTH_1P_VFOV_DEG,
                     SYNTH_1P_MIN_HFOV_DEG,
@@ -292,7 +294,7 @@ impl FpvCamera {
                     hfov_rad,
                     rect,
                     focal_px,
-                    y_shear_pitch: true,
+                    cylindrical: true,
                 }
             }
             SensorCameraView::Chase => {
@@ -303,7 +305,7 @@ impl FpvCamera {
                 let pitch_rad = (f64::from(gimbal_tilt_deg) + CHASE_CAM_PITCH_DEG)
                     .clamp(-55.0, 20.0)
                     .to_radians();
-                let (focal_px, hfov_rad) = synthetic_focal_and_hfov(
+                let (focal_px, hfov_rad) = synthetic_cylindrical_focal_and_hfov(
                     rect,
                     SYNTH_CHASE_VFOV_DEG,
                     SYNTH_CHASE_MIN_HFOV_DEG,
@@ -318,13 +320,13 @@ impl FpvCamera {
                     hfov_rad,
                     rect,
                     focal_px,
-                    y_shear_pitch: true,
+                    cylindrical: true,
                 }
             }
         }
     }
 
-    /// Transform a world point `(wx, wy, wz)` into camera space `(right, up, depth)`.
+    /// Transform a world point `(wx, wy, wz)` into planar camera space `(right, up, depth)`.
     fn world_to_cam(&self, wx: f64, wy: f64, wz: f64) -> (f64, f64, f64) {
         let dx = wx - self.pos_x;
         let dy = wy - self.pos_y;
@@ -332,18 +334,13 @@ impl FpvCamera {
         let (sin_y, cos_y) = self.yaw_rad.sin_cos();
         let depth_h = dx * sin_y + dy * cos_y;
         let right = dx * cos_y - dy * sin_y;
-        if self.y_shear_pitch {
-            let tan_p = self.pitch_rad.tan();
-            (right, dz - depth_h * tan_p, depth_h)
-        } else {
-            let (sin_p, cos_p) = self.pitch_rad.sin_cos();
-            let depth = depth_h * cos_p + dz * sin_p;
-            let up = -depth_h * sin_p + dz * cos_p;
-            (right, up, depth)
-        }
+        let (sin_p, cos_p) = self.pitch_rad.sin_cos();
+        let depth = depth_h * cos_p + dz * sin_p;
+        let up = -depth_h * sin_p + dz * cos_p;
+        (right, up, depth)
     }
 
-    /// Project a camera-space point `(right, up, depth)` onto screen coordinates.
+    /// Project a planar camera-space point `(right, up, depth)` onto screen coordinates.
     fn project_cam(&self, right: f64, up: f64, depth: f64) -> Option<Pos2> {
         if depth <= NEAR_PLANE_M {
             return None;
@@ -353,42 +350,76 @@ impl FpvCamera {
         Some(pos2(sx as f32, sy as f32))
     }
 
-    /// Project a world point `(wx, wy, wz)` onto screen coordinates, returning `(pos, depth_m)`.
-    fn project_world(&self, wx: f64, wy: f64, wz: f64) -> Option<(Pos2, f64)> {
-        let (r, u, d) = self.world_to_cam(wx, wy, wz);
-        let p = self.project_cam(r, u, d)?;
-        Some((p, d))
+    /// Project a world point in cylindrical mode, returning `(screen_pos, radial_m, theta_rad)`.
+    fn project_world_cylindrical(
+        &self,
+        wx: f64,
+        wy: f64,
+        wz: f64,
+        max_theta: f64,
+    ) -> Option<(Pos2, f64, f64)> {
+        let dx = wx - self.pos_x;
+        let dy = wy - self.pos_y;
+        let dz = wz - self.pos_z;
+        let (sin_y, cos_y) = self.yaw_rad.sin_cos();
+        let depth_h = dx * sin_y + dy * cos_y;
+        let right = dx * cos_y - dy * sin_y;
+        let radial = depth_h.hypot(right);
+        if radial <= NEAR_PLANE_M {
+            return None;
+        }
+        let theta = right.atan2(depth_h);
+        if theta.abs() > max_theta {
+            return None;
+        }
+        let sx = f64::from(self.rect.center().x) + theta * self.focal_px;
+        let sy = f64::from(self.rect.center().y) + self.pitch_rad.tan() * self.focal_px
+            - (dz / radial) * self.focal_px;
+        Some((pos2(sx as f32, sy as f32), radial, theta))
     }
 
-    /// Project a vertical point at horizontal ray depth `depth_h` and world height `wz` to screen Y.
-    fn project_column_y(&self, depth_h: f64, wz: f64) -> Option<f32> {
+    /// Project a world point `(wx, wy, wz)` onto screen coordinates, returning `(pos, depth_m)`.
+    fn project_world(&self, wx: f64, wy: f64, wz: f64) -> Option<(Pos2, f64)> {
+        if self.cylindrical {
+            let max_theta = (self.hfov_rad * 0.5 + 0.15).min(std::f64::consts::PI - 0.05);
+            let (pt, radial, _) = self.project_world_cylindrical(wx, wy, wz, max_theta)?;
+            Some((pt, radial))
+        } else {
+            let (r, u, d) = self.world_to_cam(wx, wy, wz);
+            let p = self.project_cam(r, u, d)?;
+            Some((p, d))
+        }
+    }
+
+    /// Project a vertical point at column ray distance `depth_m` and world height `wz` to screen Y.
+    fn project_column_y(&self, depth_m: f64, wz: f64) -> Option<f32> {
         let dz = wz - self.pos_z;
-        if self.y_shear_pitch {
-            if depth_h <= NEAR_PLANE_M {
+        if self.cylindrical {
+            if depth_m <= NEAR_PLANE_M {
                 return None;
             }
-            let tan_p = self.pitch_rad.tan();
-            let up = dz - depth_h * tan_p;
-            Some((f64::from(self.rect.center().y) - (up / depth_h) * self.focal_px) as f32)
+            let sy = f64::from(self.rect.center().y) + self.pitch_rad.tan() * self.focal_px
+                - (dz / depth_m) * self.focal_px;
+            Some(sy as f32)
         } else {
             let (sin_p, cos_p) = self.pitch_rad.sin_cos();
-            let depth = depth_h * cos_p + dz * sin_p;
+            let depth = depth_m * cos_p + dz * sin_p;
             if depth <= NEAR_PLANE_M {
                 return None;
             }
-            let up = -depth_h * sin_p + dz * cos_p;
+            let up = -depth_m * sin_p + dz * cos_p;
             Some((f64::from(self.rect.center().y) - (up / depth) * self.focal_px) as f32)
         }
     }
 
-    /// Horizon screen Y coordinate where horizontal rays (`dz = 0`, `depth_h -> inf`) converge.
+    /// Horizon screen Y coordinate where horizontal rays (`dz = 0`, `depth -> inf`) converge.
     fn horizon_y(&self) -> f32 {
         let (sin_p, cos_p) = self.pitch_rad.sin_cos();
         let tan_p = sin_p / cos_p.max(1e-4);
         (f64::from(self.rect.center().y) + tan_p * self.focal_px) as f32
     }
 
-    /// Clip a 3D world line segment against the camera near plane and project both endpoints.
+    /// Clip a 3D world line segment against the planar near plane and project both endpoints.
     fn project_segment(&self, a: (f64, f64, f64), b: (f64, f64, f64)) -> Option<(Pos2, Pos2)> {
         let (mut r0, mut u0, mut d0) = self.world_to_cam(a.0, a.1, a.2);
         let (mut r1, mut u1, mut d1) = self.world_to_cam(b.0, b.1, b.2);
@@ -409,6 +440,39 @@ impl FpvCamera {
         let p0 = self.project_cam(r0, u0, d0)?;
         let p1 = self.project_cam(r1, u1, d1)?;
         Some((p0, p1))
+    }
+
+    /// Draw a 3D world line segment, subdividing into smooth curved chords in cylindrical mode
+    /// while preventing wrap-around streaks across the rear `±π` seam.
+    fn draw_segment(&self, p: &Painter, a: (f64, f64, f64), b: (f64, f64, f64), stroke: Stroke) {
+        if !self.cylindrical {
+            if let Some((sa, sb)) = self.project_segment(a, b) {
+                p.line_segment([sa, sb], stroke);
+            }
+            return;
+        }
+        let seg_len = (b.0 - a.0).hypot(b.1 - a.1).hypot(b.2 - a.2);
+        let mid_d = (0.5 * (a.0 + b.0) - self.pos_x)
+            .hypot(0.5 * (a.1 + b.1) - self.pos_y)
+            .max(0.15);
+        let steps = (((seg_len / mid_d) / 0.08).ceil() as usize).clamp(1, 24);
+        let max_theta = (self.hfov_rad * 0.5 + 0.25).min(std::f64::consts::PI - 0.05);
+        let mut prev: Option<(Pos2, f64)> = None;
+        for i in 0..=steps {
+            let t = i as f64 / steps as f64;
+            let wx = a.0 + (b.0 - a.0) * t;
+            let wy = a.1 + (b.1 - a.1) * t;
+            let wz = a.2 + (b.2 - a.2) * t;
+            let cur = self
+                .project_world_cylindrical(wx, wy, wz, max_theta)
+                .map(|(pt, _, th)| (pt, th));
+            if let (Some((p0, th0)), Some((p1, th1))) = (prev, cur)
+                && (th1 - th0).abs() < 1.2
+            {
+                p.line_segment([p0, p1], stroke);
+            }
+            prev = cur;
+        }
     }
 }
 
@@ -881,7 +945,7 @@ fn draw_tof_cloud_3d(
     if cols == 0 {
         return;
     }
-    let mut pts: Vec<(f64, Pos2, Option<Pos2>, TerrainCellKind)> = Vec::with_capacity(64);
+    let mut pts: Vec<(f64, f64, Pos2, Option<Pos2>, TerrainCellKind)> = Vec::with_capacity(64);
     for row in 0..8 {
         for col in 0..8 {
             let kind = tof.cell_kinds[row][col];
@@ -896,14 +960,14 @@ fn draw_tof_cloud_3d(
                 let sc = (((pt.x - rect.left()) / col_w) as usize).min(cols.saturating_sub(1));
                 if depth <= depth_buf[sc] + 0.14 {
                     let floor_pt = cam.project_world(wx, wy, 0.0).map(|(fp, _)| fp);
-                    pts.push((depth, pt, floor_pt, kind));
+                    pts.push((depth, wz, pt, floor_pt, kind));
                 }
             }
         }
     }
     // Paint far -> near so nearer low/drop obstacles stay crisp over floor points.
     pts.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (depth, pt, floor_pt, kind) in pts {
+    for (depth, wz, pt, floor_pt, kind) in pts {
         let r = (3.8 / depth.clamp(0.28, 2.2)) as f32;
         match kind {
             TerrainCellKind::Floor => {
@@ -957,11 +1021,27 @@ fn draw_tof_cloud_3d(
                 p.circle_stroke(pt, d * 1.15, Stroke::new(1.2_f32, col));
             }
             TerrainCellKind::None => {
-                p.circle_filled(
-                    pt,
-                    r.clamp(1.6, 3.6),
-                    Color32::from_rgba_unmultiplied(142, 168, 186, 105),
-                );
+                // Raw depth fallback when tilt-based terrain classification is unavailable:
+                // still highlight elevated points above the nominal floor plane.
+                if wz > 0.035 {
+                    let col = Color32::from_rgba_unmultiplied(166, 224, 246, 185);
+                    if let Some(fp) = floor_pt {
+                        p.line_segment(
+                            [pt, fp],
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(166, 224, 246, 95),
+                            ),
+                        );
+                    }
+                    p.circle_filled(pt, r.clamp(2.3, 5.0), col);
+                } else {
+                    p.circle_filled(
+                        pt,
+                        r.clamp(2.0, 4.4),
+                        Color32::from_rgba_unmultiplied(84, 198, 202, 145),
+                    );
+                }
             }
         }
     }
@@ -998,20 +1078,20 @@ fn draw_landmarks_3d(
                     let a1 = ((i + 1) as f64 / segs as f64) * std::f64::consts::TAU;
                     let p0 = (lm.x_m + r * a0.cos(), lm.y_m + r * a0.sin(), 0.01);
                     let p1 = (lm.x_m + r * a1.cos(), lm.y_m + r * a1.sin(), 0.01);
-                    if let Some((sa, sb)) = cam.project_segment(p0, p1) {
-                        p.line_segment(
-                            [sa, sb],
-                            Stroke::new(
-                                1.4_f32,
-                                Color32::from_rgba_unmultiplied(
-                                    base_col.r(),
-                                    base_col.g(),
-                                    base_col.b(),
-                                    185,
-                                ),
+                    cam.draw_segment(
+                        p,
+                        p0,
+                        p1,
+                        Stroke::new(
+                            1.4_f32,
+                            Color32::from_rgba_unmultiplied(
+                                base_col.r(),
+                                base_col.g(),
+                                base_col.b(),
+                                185,
                             ),
-                        );
-                    }
+                        ),
+                    );
                 }
                 if let Some((floor_pt, _)) = cam.project_world(lm.x_m, lm.y_m, 0.01) {
                     p.line_segment(
@@ -1057,9 +1137,7 @@ fn draw_chase_rover_chassis(
         )
     };
     let draw_edge = |a: (f64, f64, f64), b: (f64, f64, f64), stroke: Stroke| {
-        if let Some((sa, sb)) = cam.project_segment(a, b) {
-            p.line_segment([sa, sb], stroke);
-        }
+        cam.draw_segment(p, a, b, stroke);
     };
 
     let hw = CHASSIS_HALF_WIDTH_M;
@@ -1195,9 +1273,7 @@ pub fn render_sensor_fpv_3d(
                 }
                 _ => unk_stroke,
             };
-            if let Some((a, b)) = cam.project_segment((wx, y0, 0.0), (wx, y1, 0.0)) {
-                p.line_segment([a, b], st);
-            }
+            cam.draw_segment(&p, (wx, y0, 0.0), (wx, y1, 0.0), st);
         }
     }
     for gy in (base_gy - span_cells)..=(base_gy + span_cells) {
@@ -1216,34 +1292,28 @@ pub fn render_sensor_fpv_3d(
                 }
                 _ => unk_stroke,
             };
-            if let Some((a, b)) = cam.project_segment((x0, wy, 0.0), (x1, wy, 0.0)) {
-                p.line_segment([a, b], st);
-            }
+            cam.draw_segment(&p, (x0, wy, 0.0), (x1, wy, 0.0), st);
         }
     }
 
-    // 3. 2D DDA column raycast through live/recorded `OccupancyGrid` Occupied cells.
-    let cols = ((rect.width() / 2.0).round() as usize).clamp(180, 440);
+    // 3. Cylindrical 2D DDA column raycast through live/recorded `OccupancyGrid` Occupied cells.
+    let cols = ((rect.width() / 3.0).round() as usize).clamp(240, 1400);
     let col_w = rect.width() / cols as f32;
-    let half_tan = (cam.hfov_rad * 0.5).tan();
-    let (sin_y, cos_y) = cam.yaw_rad.sin_cos();
     let mut depth_buf = vec![f64::INFINITY; cols];
 
     for (col, depth_slot) in depth_buf.iter_mut().enumerate() {
-        let u = (((col as f64 + 0.5) / cols as f64) - 0.5) * 2.0 * half_tan;
-        let ray_dx = sin_y + u * cos_y;
-        let ray_dy = cos_y - u * sin_y;
+        let theta = (((col as f64 + 0.5) / cols as f64) - 0.5) * cam.hfov_rad;
+        let (ray_dx, ray_dy) = (cam.yaw_rad + theta).sin_cos();
         let Some(hit) = cast_grid_ray(scene.grid, cam.pos_x, cam.pos_y, ray_dx, ray_dy, 0.04, 5.5)
         else {
             continue;
         };
         *depth_slot = hit.t;
 
-        let wall_h = 0.34 + 0.12 * f64::from(hit.confidence);
         let Some(y_bot) = cam.project_column_y(hit.t, 0.0) else {
             continue;
         };
-        let Some(y_top) = cam.project_column_y(hit.t, wall_h) else {
+        let Some(y_top) = cam.project_column_y(hit.t, SENSOR_WALL_HEIGHT_M) else {
             continue;
         };
         let top = y_top.min(y_bot).max(rect.top());
@@ -1254,7 +1324,7 @@ pub fn render_sensor_fpv_3d(
 
         let face_shade = if hit.hit_x_face { 0.96_f32 } else { 0.78_f32 };
         let fog = (-0.28 * hit.t).exp().clamp(0.22, 1.0) as f32;
-        let factor = face_shade * (0.32 + 0.68 * fog) * (0.78 + 0.22 * hit.confidence);
+        let factor = face_shade * (0.32 + 0.68 * fog) * (0.68 + 0.32 * hit.confidence);
         let (br, bg, bb) = if hit.is_fresh {
             (72.0_f32, 178.0_f32, 192.0_f32)
         } else {
@@ -1414,12 +1484,12 @@ pub fn render_sim_fpv_3d(
         } else {
             grid_stroke
         };
-        if let Some((a, b)) = cam.project_segment(
+        cam.draw_segment(
+            &p,
             (wx, f64::from(room.outer_min[1]), 0.0),
             (wx, f64::from(room.outer_max[1]), 0.0),
-        ) {
-            p.line_segment([a, b], st);
-        }
+            st,
+        );
     }
     for gy in min_y..=max_y {
         let wy = f64::from(gy) * 0.25;
@@ -1428,21 +1498,19 @@ pub fn render_sim_fpv_3d(
         } else {
             grid_stroke
         };
-        if let Some((a, b)) = cam.project_segment(
+        cam.draw_segment(
+            &p,
             (f64::from(room.outer_min[0]), wy, 0.0),
             (f64::from(room.outer_max[0]), wy, 0.0),
-        ) {
-            p.line_segment([a, b], st);
-        }
+            st,
+        );
     }
 
-    // 3. Analytic 2.5D column raycaster with near-to-far occlusion culling and
+    // 3. Cylindrical analytic 2.5D column raycaster with near-to-far occlusion culling and
     //    far-to-near Painter's draw so short boxes occlude cleanly in front of taller
     //    room walls with zero back-face bleed.
-    let cols = ((rect.width() / 2.0).round() as usize).clamp(180, 480);
+    let cols = ((rect.width() / 3.0).round() as usize).clamp(240, 1400);
     let col_w = rect.width() / cols as f32;
-    let half_tan = (cam.hfov_rad * 0.5).tan();
-    let (sin_y, cos_y) = cam.yaw_rad.sin_cos();
 
     let mut any_depth_buf = vec![f64::INFINITY; cols];
     let mut tall_depth_buf = vec![f64::INFINITY; cols];
@@ -1450,9 +1518,8 @@ pub fn render_sim_fpv_3d(
     let mut visible: Vec<(f64, WallSeg, f32, f32, f32, f32)> = Vec::with_capacity(6);
 
     for col in 0..cols {
-        let u = (((col as f64 + 0.5) / cols as f64) - 0.5) * 2.0 * half_tan;
-        let ray_dx = sin_y + u * cos_y;
-        let ray_dy = cos_y - u * sin_y;
+        let theta = (((col as f64 + 0.5) / cols as f64) - 0.5) * cam.hfov_rad;
+        let (ray_dx, ray_dy) = (cam.yaw_rad + theta).sin_cos();
         hits.clear();
         for seg in &segs {
             if let Some(t) = intersect_ray_segment(cam.pos_x, cam.pos_y, ray_dx, ray_dy, seg) {
@@ -1653,11 +1720,11 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
             let frac = i as f64 / steps as f64;
             let ang = (-40.0 + 80.0 * frac).to_radians() * dir;
             let pt = body_to_world(r * ang.cos(), r * ang.sin());
-            if let Some(a) = prev
-                && let Some((sa, sb)) = cam.project_segment(a, pt)
-            {
-                p.line_segment(
-                    [sa, sb],
+            if let Some(a) = prev {
+                cam.draw_segment(
+                    p,
+                    a,
+                    pt,
                     Stroke::new(2.5_f32, Color32::from_rgb(255, 198, 92)),
                 );
             }
@@ -1691,9 +1758,7 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
                 for i in 1..=samples_n {
                     let s = s_start + (max_dist - s_start) * (i as f64 / samples_n as f64);
                     let cur = eval_arc(s, side);
-                    if let Some((sa, sb)) = cam.project_segment(prev, cur) {
-                        p.line_segment([sa, sb], Stroke::new(2.4_f32, ribbon_col));
-                    }
+                    cam.draw_segment(p, prev, cur, Stroke::new(2.4_f32, ribbon_col));
                     prev = cur;
                 }
             }
@@ -1702,21 +1767,19 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
                 if rung_s > s_start && rung_s <= max_dist + 1e-4 {
                     let l_pt = eval_arc(rung_s, -CHASSIS_HALF_WIDTH_M);
                     let r_pt = eval_arc(rung_s, CHASSIS_HALF_WIDTH_M);
-                    if let Some((sa, sb)) = cam.project_segment(l_pt, r_pt) {
-                        let w = if (rung_s - max_dist).abs() < 1e-3 {
-                            2.2_f32
-                        } else {
-                            1.2_f32
-                        };
-                        p.line_segment([sa, sb], Stroke::new(w, ribbon_col));
-                    }
+                    let w = if (rung_s - max_dist).abs() < 1e-3 {
+                        2.2_f32
+                    } else {
+                        1.2_f32
+                    };
+                    cam.draw_segment(p, l_pt, r_pt, Stroke::new(w, ribbon_col));
                 }
             }
         }
     }
 
     // 2. Top compass heading tape + gimbal offset tick.
-    let tape_w = (rect.width() * 0.46).clamp(180.0, 380.0);
+    let tape_w = (rect.width() * 0.46).clamp(180.0, 440.0);
     let tape_rect = Rect::from_center_size(
         pos2(rect.center().x, rect.top() + 20.0),
         eframe::egui::vec2(tape_w, 22.0),
@@ -2032,9 +2095,32 @@ mod tests {
             tight_cam.pos_y
         );
 
-        // Hor+ scaling on a wide Split pane keeps full vertical FOV (never Vert- zoomed in)
-        // and y-sheared 2-point projection keeps walls & 3D overlays locked to the same pixel Y.
-        let split_rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(880.0, 380.0));
+        // Cylindrical Hor+ projection scales smoothly to 32:9 ultrawide (5120x1440) without
+        // crushing vertical FOV, and matches wall columns & 3D overlays even past ±90° yaw.
+        let uw_rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(5120.0, 1440.0));
+        let uw_cam = FpvCamera::for_view(
+            Pose::default(),
+            0.0,
+            0.0,
+            SensorCameraView::FirstPerson,
+            None,
+            uw_rect,
+        );
+        let uw_vfov_deg = 2.0
+            * ((uw_rect.height() as f64 * 0.5) / uw_cam.focal_px)
+                .atan()
+                .to_degrees();
+        let uw_hfov_deg = uw_cam.hfov_rad.to_degrees();
+        assert!(
+            (52.0..=SYNTH_1P_VFOV_DEG + 1.0).contains(&uw_vfov_deg),
+            "32:9 ultrawide must keep comfortable vertical FOV, got {uw_vfov_deg:.1}°"
+        );
+        assert!(
+            (uw_hfov_deg - SYNTH_MAX_HFOV_DEG).abs() < 0.5,
+            "32:9 ultrawide should wrap to ~{SYNTH_MAX_HFOV_DEG}° HFOV, got {uw_hfov_deg:.1}°"
+        );
+        // Side-by-side Split on 32:9 (~2750x1260) keeps exact target VFOV with wide wrap-around.
+        let split_rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(2750.0, 1260.0));
         let split_cam = FpvCamera::for_view(
             Pose::default(),
             0.0,
@@ -2047,24 +2133,24 @@ mod tests {
             * ((split_rect.height() as f64 * 0.5) / split_cam.focal_px)
                 .atan()
                 .to_degrees();
-        let split_hfov_deg = split_cam.hfov_rad.to_degrees();
         assert!(
             (split_vfov_deg - SYNTH_1P_VFOV_DEG).abs() < 1.0,
-            "Split view must preserve Hor+ vertical FOV, got {split_vfov_deg:.1}°"
+            "side-by-side Split must preserve target vertical FOV, got {split_vfov_deg:.1}°"
         );
-        assert!(
-            (100.0..=SYNTH_MAX_HFOV_DEG + 0.1).contains(&split_hfov_deg),
-            "Split view should expand HFOV naturally, got {split_hfov_deg:.1}°"
-        );
-        let (pt, depth) = open_cam
-            .project_world(0.35, 1.0 - CHASE_CAM_BACK_M, 0.15)
-            .unwrap();
-        let col_y = open_cam.project_column_y(depth, 0.15).unwrap();
+        // A point at +95° right of forward (slightly behind right wheel) projects inside the
+        // 210° ultrawide viewport and agrees with column projection Y to sub-pixel accuracy.
+        let (pt, radial) = uw_cam
+            .project_world(1.0, 0.03 - 0.09, 0.15)
+            .expect("+95° point should be visible inside 210° cylindrical ultrawide FOV");
+        assert!(uw_rect.contains(pt), "expected {pt:?} inside {uw_rect:?}");
+        let col_y = uw_cam.project_column_y(radial, 0.15).unwrap();
         assert!(
             (pt.y - col_y).abs() < 1e-3,
-            "2-point y-sheared wall column Y ({col_y}) must match project_world Y ({})",
+            "cylindrical wall column Y ({col_y}) must match project_world Y ({})",
             pt.y
         );
+        // A point straight behind (180°) must be rejected cleanly.
+        assert!(uw_cam.project_world(0.0, -1.0, 0.15).is_none());
     }
 
     #[test]

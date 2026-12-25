@@ -1286,4 +1286,31 @@ fn gui_switches_playground_between_map_split_and_3d_fpv() {
     harness.get_by_label("2D Map").click();
     harness.step();
     assert_eq!(harness.state().viewport_mode(), ViewportMode::Map);
+
+    // Exercise Full Cockpit (Zen) mode and ultrawide 32:9 side-by-side Split + cylindrical 3D.
+    let mut uw_app = MouseApp::new(DesktopConfig {
+        mode: WorkbenchMode::Playground,
+        viewport_mode: ViewportMode::Split,
+        layout: RoomLayout::TwoRooms,
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+    uw_app.set_sensor_camera_view(mouse_desktop::fpv::SensorCameraView::Chase);
+    let mut uw_harness = Harness::builder()
+        .with_size([5120.0, 1440.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), uw_app);
+    uw_harness.step();
+    assert!(!uw_harness.state().zen_cockpit());
+
+    uw_harness.get_by_label("Full Cockpit").click();
+    uw_harness.step();
+    assert!(uw_harness.state().zen_cockpit());
+
+    uw_harness.state_mut().set_viewport_mode(ViewportMode::Fpv);
+    uw_harness.step();
+    assert_eq!(uw_harness.state().viewport_mode(), ViewportMode::Fpv);
+
+    uw_harness.get_by_label("Exit Full (Z)").click();
+    uw_harness.step();
+    assert!(!uw_harness.state().zen_cockpit());
 }
