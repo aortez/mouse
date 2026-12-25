@@ -1,4 +1,5 @@
 pub mod app;
+pub mod fpv;
 pub mod inspector;
 pub mod live;
 pub mod log;

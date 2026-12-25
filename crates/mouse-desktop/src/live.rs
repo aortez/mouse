@@ -6,9 +6,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1025,33 +1025,352 @@ fn stage2_http_request_with_timeout(
     Ok((status_code, resp_body))
 }
 
-enum CameraMsg {
-    Frame(LiveCameraFrame),
-    Error(String),
+#[derive(Default)]
+struct CameraSlot {
+    frame: Option<LiveCameraFrame>,
+    error: Option<String>,
+}
+
+enum MjpegStreamExit {
+    Restart,
+    NotSupported,
+    HttpError(u16),
+    IoError(String),
+}
+
+fn read_line_interruptible<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    stop: &AtomicBool,
+    enabled: &AtomicBool,
+    target_fps: &AtomicU32,
+    active_fps: u32,
+    timeout: Duration,
+) -> Result<usize, MjpegStreamExit> {
+    buf.clear();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if stop.load(Ordering::Relaxed)
+            || !enabled.load(Ordering::Relaxed)
+            || target_fps.load(Ordering::Relaxed) != active_fps
+        {
+            return Err(MjpegStreamExit::Restart);
+        }
+        match reader.read_line(buf) {
+            Ok(n) => return Ok(n),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(MjpegStreamExit::IoError(
+                        "camera stream timed out".to_owned(),
+                    ));
+                }
+            }
+            Err(err) => return Err(MjpegStreamExit::IoError(err.to_string())),
+        }
+    }
+}
+
+fn read_exact_interruptible<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+    enabled: &AtomicBool,
+    target_fps: &AtomicU32,
+    active_fps: u32,
+    timeout: Duration,
+) -> Result<(), MjpegStreamExit> {
+    let mut offset = 0;
+    let deadline = Instant::now() + timeout;
+    while offset < buf.len() {
+        if stop.load(Ordering::Relaxed)
+            || !enabled.load(Ordering::Relaxed)
+            || target_fps.load(Ordering::Relaxed) != active_fps
+        {
+            return Err(MjpegStreamExit::Restart);
+        }
+        match reader.read(&mut buf[offset..]) {
+            Ok(0) => {
+                return Err(MjpegStreamExit::IoError(
+                    "camera stream closed mid-frame".to_owned(),
+                ));
+            }
+            Ok(n) => offset += n,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(MjpegStreamExit::IoError(
+                        "camera frame timed out".to_owned(),
+                    ));
+                }
+            }
+            Err(err) => return Err(MjpegStreamExit::IoError(err.to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn stream_mjpeg_once(
+    http_addr: &str,
+    active_fps: u32,
+    stop: &AtomicBool,
+    enabled: &AtomicBool,
+    target_fps: &AtomicU32,
+    slot: &Mutex<CameraSlot>,
+    last_seq: &mut Option<u64>,
+) -> MjpegStreamExit {
+    let sock = match http_addr
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next())
+    {
+        Some(s) => s,
+        None => return MjpegStreamExit::IoError(format!("cannot resolve {http_addr}")),
+    };
+    let mut stream = match TcpStream::connect_timeout(&sock, Duration::from_millis(500)) {
+        Ok(s) => s,
+        Err(err) => return MjpegStreamExit::IoError(err.to_string()),
+    };
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let req = format!(
+        "GET /stream.mjpg?fps={active_fps} HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\n\r\n"
+    );
+    if let Err(err) = stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+    {
+        return MjpegStreamExit::IoError(err.to_string());
+    }
+
+    let mut reader = BufReader::with_capacity(64 * 1024, stream);
+    let mut line = String::new();
+    match read_line_interruptible(
+        &mut reader,
+        &mut line,
+        stop,
+        enabled,
+        target_fps,
+        active_fps,
+        Duration::from_secs(4),
+    ) {
+        Ok(0) => return MjpegStreamExit::IoError("empty HTTP response".to_owned()),
+        Ok(_) => {}
+        Err(exit) => return exit,
+    }
+    let Some(status_code) = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+    else {
+        return MjpegStreamExit::IoError("malformed HTTP status line".to_owned());
+    };
+    if status_code == 404 {
+        return MjpegStreamExit::NotSupported;
+    }
+    if status_code != 200 {
+        return MjpegStreamExit::HttpError(status_code);
+    }
+
+    // Drain HTTP response headers until blank line and confirm multipart response.
+    let mut is_multipart = false;
+    loop {
+        match read_line_interruptible(
+            &mut reader,
+            &mut line,
+            stop,
+            enabled,
+            target_fps,
+            active_fps,
+            Duration::from_secs(3),
+        ) {
+            Ok(0) => return MjpegStreamExit::IoError("EOF in HTTP headers".to_owned()),
+            Ok(_) if line.trim().is_empty() => break,
+            Ok(_) => {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-type")
+                    && v.to_ascii_lowercase().contains("multipart/")
+                {
+                    is_multipart = true;
+                }
+            }
+            Err(exit) => return exit,
+        }
+    }
+    if !is_multipart {
+        return MjpegStreamExit::NotSupported;
+    }
+
+    // Read multipart JPEG frames continuously until stop, pause, FPS change, or disconnect.
+    let mut jpeg_buf = Vec::with_capacity(64 * 1024);
+    loop {
+        // Find next `--boundary` line.
+        loop {
+            match read_line_interruptible(
+                &mut reader,
+                &mut line,
+                stop,
+                enabled,
+                target_fps,
+                active_fps,
+                Duration::from_secs(4),
+            ) {
+                Ok(0) => return MjpegStreamExit::IoError("camera stream ended".to_owned()),
+                Ok(_) if line.trim().starts_with("--") => break,
+                Ok(_) => {}
+                Err(exit) => return exit,
+            }
+        }
+
+        // Parse part headers (`Content-Length` and optional `X-Frame-Seq`).
+        let mut content_len: Option<usize> = None;
+        let mut seq_opt: Option<u64> = None;
+        loop {
+            match read_line_interruptible(
+                &mut reader,
+                &mut line,
+                stop,
+                enabled,
+                target_fps,
+                active_fps,
+                Duration::from_secs(3),
+            ) {
+                Ok(0) => return MjpegStreamExit::IoError("EOF in part headers".to_owned()),
+                Ok(_) if line.trim().is_empty() => break,
+                Ok(_) => {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let key = k.trim();
+                        let val = v.trim();
+                        if key.eq_ignore_ascii_case("content-length") {
+                            content_len = val.parse::<usize>().ok();
+                        } else if key.eq_ignore_ascii_case("x-frame-seq") {
+                            seq_opt = val.parse::<u64>().ok();
+                        }
+                    }
+                }
+                Err(exit) => return exit,
+            }
+        }
+
+        let Some(len) = content_len.filter(|&n| (16..=4 * 1024 * 1024).contains(&n)) else {
+            return MjpegStreamExit::IoError("invalid multipart Content-Length".to_owned());
+        };
+        jpeg_buf.resize(len, 0);
+        if let Err(exit) = read_exact_interruptible(
+            &mut reader,
+            &mut jpeg_buf,
+            stop,
+            enabled,
+            target_fps,
+            active_fps,
+            Duration::from_secs(3),
+        ) {
+            return exit;
+        }
+        if let Ok(img) = image::load_from_memory_with_format(&jpeg_buf, image::ImageFormat::Jpeg) {
+            let rgba_img = img.to_rgba8();
+            let width = rgba_img.width() as usize;
+            let height = rgba_img.height() as usize;
+            let seq = seq_opt.unwrap_or_else(|| last_seq.unwrap_or(0) + 1);
+            *last_seq = Some(seq);
+            if let Ok(mut guard) = slot.lock() {
+                guard.frame = Some(LiveCameraFrame {
+                    seq,
+                    width,
+                    height,
+                    rgba: rgba_img.into_raw(),
+                    received_at: Instant::now(),
+                });
+                guard.error = None;
+            }
+        }
+    }
 }
 
 struct CameraWorker {
     stop: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
-    rx: Receiver<CameraMsg>,
+    target_fps: Arc<AtomicU32>,
+    slot: Arc<Mutex<CameraSlot>>,
     _handle: JoinHandle<()>,
 }
 
 impl CameraWorker {
-    fn spawn(http_addr: String, initial_enabled: bool) -> Self {
+    fn spawn(http_addr: String, initial_enabled: bool, initial_fps: u32) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
         let enabled_bg = Arc::clone(&enabled);
-        let (tx, rx) = mpsc::sync_channel::<CameraMsg>(2);
+        let target_fps = Arc::new(AtomicU32::new(initial_fps.clamp(1, 30)));
+        let target_fps_bg = Arc::clone(&target_fps);
+        let slot = Arc::new(Mutex::new(CameraSlot::default()));
+        let slot_bg = Arc::clone(&slot);
         let handle = thread::spawn(move || {
             let mut last_seq: Option<u64> = None;
             let mut had_error = false;
+            let mut stream_supported = true;
+            let set_err = |msg: String| {
+                if let Ok(mut guard) = slot_bg.lock() {
+                    guard.error = Some(msg);
+                }
+            };
             while !stop_bg.load(Ordering::Relaxed) {
                 if !enabled_bg.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(120));
+                    thread::sleep(Duration::from_millis(80));
                     continue;
                 }
+                if stream_supported {
+                    let fps = target_fps_bg.load(Ordering::Relaxed).clamp(1, 30);
+                    match stream_mjpeg_once(
+                        &http_addr,
+                        fps,
+                        &stop_bg,
+                        &enabled_bg,
+                        &target_fps_bg,
+                        &slot_bg,
+                        &mut last_seq,
+                    ) {
+                        MjpegStreamExit::Restart => {
+                            had_error = false;
+                            continue;
+                        }
+                        MjpegStreamExit::NotSupported => {
+                            stream_supported = false;
+                            continue;
+                        }
+                        MjpegStreamExit::HttpError(code) => {
+                            if !had_error {
+                                had_error = true;
+                                let msg = if code == 503 {
+                                    "camera waking / unavailable (HTTP 503)".to_owned()
+                                } else {
+                                    format!("camera unavailable (HTTP {code})")
+                                };
+                                set_err(msg);
+                            }
+                            thread::sleep(Duration::from_millis(900));
+                            continue;
+                        }
+                        MjpegStreamExit::IoError(err) => {
+                            if !had_error {
+                                had_error = true;
+                                set_err(format!("camera stream: {err}"));
+                            }
+                            thread::sleep(Duration::from_millis(800));
+                            continue;
+                        }
+                    }
+                }
+                // Automatic fallback to 2 Hz `/snapshot.jpg` polling for older `moused` daemons.
                 let t0 = Instant::now();
                 match stage2_http_get_bytes(&http_addr, "/snapshot.jpg") {
                     Ok((200, seq_opt, bytes)) => {
@@ -1068,21 +1387,22 @@ impl CameraWorker {
                             let height = rgba_img.height() as usize;
                             let seq = seq_opt.unwrap_or_else(|| last_seq.unwrap_or(0) + 1);
                             last_seq = Some(seq);
-                            let _ = tx.try_send(CameraMsg::Frame(LiveCameraFrame {
-                                seq,
-                                width,
-                                height,
-                                rgba: rgba_img.into_raw(),
-                                received_at: Instant::now(),
-                            }));
+                            if let Ok(mut guard) = slot_bg.lock() {
+                                guard.frame = Some(LiveCameraFrame {
+                                    seq,
+                                    width,
+                                    height,
+                                    rgba: rgba_img.into_raw(),
+                                    received_at: Instant::now(),
+                                });
+                                guard.error = None;
+                            }
                         }
                     }
                     Ok((code, _, _)) => {
                         if !had_error {
                             had_error = true;
-                            let _ = tx.try_send(CameraMsg::Error(format!(
-                                "camera unavailable (HTTP {code})"
-                            )));
+                            set_err(format!("camera unavailable (HTTP {code})"));
                         }
                         thread::sleep(Duration::from_millis(1200));
                         continue;
@@ -1090,7 +1410,7 @@ impl CameraWorker {
                     Err(err) => {
                         if !had_error {
                             had_error = true;
-                            let _ = tx.try_send(CameraMsg::Error(format!("camera fetch: {err}")));
+                            set_err(format!("camera fetch: {err}"));
                         }
                         thread::sleep(Duration::from_millis(1200));
                         continue;
@@ -1105,7 +1425,8 @@ impl CameraWorker {
         Self {
             stop,
             enabled,
-            rx,
+            target_fps,
+            slot,
             _handle: handle,
         }
     }
@@ -1898,6 +2219,7 @@ pub struct LiveRoverState {
     pub click_to_go_enabled: bool,
     pub click_waypoint_world: Option<(f64, f64)>,
     pub camera_enabled: bool,
+    pub camera_target_fps: u32,
     pub camera_latest: Option<LiveCameraFrame>,
     pub camera_frame_gen: u64,
     pub camera_fps: f32,
@@ -1995,6 +2317,7 @@ impl LiveRoverState {
             click_to_go_enabled: false,
             click_waypoint_world: None,
             camera_enabled: true,
+            camera_target_fps: 5,
             camera_latest: None,
             camera_frame_gen: 0,
             camera_fps: 0.0,
@@ -2492,7 +2815,7 @@ impl LiveRoverState {
     }
 
     /// Enter or exit low-power standby over `POST /standby`.
-    /// When entering standby, pauses local `/snapshot.jpg` polling immediately so the
+    /// When entering standby, pauses local camera streaming immediately so the
     /// camera preview loop does not immediately wake the rover back up.
     pub fn set_standby(&mut self, enabled: bool) {
         if enabled {
@@ -2500,11 +2823,22 @@ impl LiveRoverState {
             if let Some(cam) = &self.camera_worker {
                 cam.enabled.store(false, Ordering::Relaxed);
             }
+        } else {
+            self.camera_enabled = true;
         }
         if let Some(client) = &self.stage2_client {
             let _ = client.tx.send(Stage2Cmd::SetStandby(enabled));
         }
         self.request_diagnostics_refresh();
+    }
+
+    /// Set the target live camera stream rate (`1..=30` fps): `30` in FPV/Split, `5` in Map.
+    pub fn set_camera_target_fps(&mut self, fps: u32) {
+        let clamped = fps.clamp(1, 30);
+        self.camera_target_fps = clamped;
+        if let Some(cam) = &self.camera_worker {
+            cam.target_fps.store(clamped, Ordering::Relaxed);
+        }
     }
 
     /// Control whether the background diagnostics worker polls `GET /terrain` (~2 Hz).
@@ -3041,7 +3375,11 @@ impl LiveRoverState {
             if let Some(udp_addr) = derive_teleop_udp_addr(&http_addr, None) {
                 self.teleop_udp = Some(TeleopUdpClient::spawn(udp_addr));
             }
-            self.camera_worker = Some(CameraWorker::spawn(http_addr.clone(), self.camera_enabled));
+            self.camera_worker = Some(CameraWorker::spawn(
+                http_addr.clone(),
+                self.camera_enabled,
+                self.camera_target_fps,
+            ));
             self.diagnostics_worker = Some(DiagnosticsWorker::spawn(
                 http_addr.clone(),
                 self.terrain_poll_enabled,
@@ -3169,39 +3507,48 @@ impl LiveRoverState {
         self.sync_session_controls(mount);
         let mut updated = false;
 
-        // Sync live camera toggle and drain latest decoded JPEG frame from background thread.
+        // Sync live camera toggle (pausing automatically while rover is in standby) and
+        // take the freshest decoded JPEG frame from the background stream worker.
+        let rover_in_standby = self
+            .standby
+            .as_ref()
+            .is_some_and(LiveStandbyStatus::is_standby);
+        let cam_should_run = self.camera_enabled && !rover_in_standby;
         if let Some(cam) = &self.camera_worker {
-            cam.enabled.store(self.camera_enabled, Ordering::Relaxed);
-            while let Ok(msg) = cam.rx.try_recv() {
+            cam.enabled.store(cam_should_run, Ordering::Relaxed);
+            cam.target_fps
+                .store(self.camera_target_fps.clamp(1, 30), Ordering::Relaxed);
+            let (frame_opt, err_opt) = if let Ok(mut guard) = cam.slot.lock() {
+                (guard.frame.take(), guard.error.take())
+            } else {
+                (None, None)
+            };
+            if let Some(frame) = frame_opt {
                 updated = true;
-                match msg {
-                    CameraMsg::Frame(frame) => {
-                        if let Some(prev) = self.last_cam_frame_at {
-                            let dt = frame
-                                .received_at
-                                .saturating_duration_since(prev)
-                                .as_secs_f32();
-                            if dt > 0.005 {
-                                let inst = 1.0 / dt;
-                                self.camera_fps = if self.camera_fps <= 0.1 {
-                                    inst
-                                } else {
-                                    0.8 * self.camera_fps + 0.2 * inst
-                                };
-                            }
-                        }
-                        self.last_cam_frame_at = Some(frame.received_at);
-                        self.camera_latest = Some(frame);
-                        self.camera_frame_gen += 1;
-                        self.camera_error = None;
-                    }
-                    CameraMsg::Error(err) => {
-                        self.camera_error = Some(err);
+                if let Some(prev) = self.last_cam_frame_at {
+                    let dt = frame
+                        .received_at
+                        .saturating_duration_since(prev)
+                        .as_secs_f32();
+                    if dt > 0.005 {
+                        let inst = 1.0 / dt;
+                        self.camera_fps = if self.camera_fps <= 0.1 {
+                            inst
+                        } else {
+                            0.8 * self.camera_fps + 0.2 * inst
+                        };
                     }
                 }
+                self.last_cam_frame_at = Some(frame.received_at);
+                self.camera_latest = Some(frame);
+                self.camera_frame_gen += 1;
+                self.camera_error = None;
+            } else if let Some(err) = err_opt {
+                updated = true;
+                self.camera_error = Some(err);
             }
         }
-        if !self.camera_enabled {
+        if !cam_should_run {
             self.camera_fps = 0.0;
         }
 
@@ -4843,20 +5190,26 @@ mod tests {
             }
         });
 
-        let worker = CameraWorker::spawn(addr.to_string(), true);
-        let msg = worker.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let worker = CameraWorker::spawn(addr.to_string(), true, 30);
+        let mut frame = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(mut g) = worker.slot.lock()
+                && let Some(f) = g.frame.take()
+            {
+                frame = Some(f);
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
         stop.store(true, Ordering::Relaxed);
         drop(worker);
         let _ = server.join();
 
-        match msg {
-            CameraMsg::Frame(f) => {
-                assert_eq!(f.seq, 42);
-                assert_eq!((f.width, f.height), (16, 12));
-                assert_eq!(f.rgba.len(), 16 * 12 * 4);
-            }
-            CameraMsg::Error(e) => panic!("expected camera frame, got error: {e}"),
-        }
+        let f = frame.expect("expected camera frame from snapshot fallback");
+        assert_eq!(f.seq, 42);
+        assert_eq!((f.width, f.height), (16, 12));
+        assert_eq!(f.rgba.len(), 16 * 12 * 4);
     }
 
     #[test]
@@ -5569,5 +5922,114 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
+    }
+
+    fn tiny_test_jpeg(rgb: [u8; 3]) -> Vec<u8> {
+        let mut img = image::RgbImage::new(2, 2);
+        for p in img.pixels_mut() {
+            *p = image::Rgb(rgb);
+        }
+        let mut out = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+        enc.encode_image(&img).unwrap();
+        out
+    }
+
+    #[test]
+    fn camera_worker_streams_multipart_mjpeg_frames_from_stream_endpoint() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let f1 = tiny_test_jpeg([30, 200, 140]);
+        let f2 = tiny_test_jpeg([220, 140, 40]);
+
+        let srv = thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else {
+                return;
+            };
+            let mut req_buf = [0u8; 512];
+            let _ = s.read(&mut req_buf);
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=mouseframe\r\nConnection: close\r\n\r\n";
+            let _ = s.write_all(hdr.as_bytes());
+            for (seq, jpg) in [(1u64, &f1), (2u64, &f2)] {
+                let part = format!(
+                    "--mouseframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Frame-Seq: {seq}\r\n\r\n",
+                    jpg.len()
+                );
+                let _ = s.write_all(part.as_bytes());
+                let _ = s.write_all(jpg);
+                let _ = s.write_all(b"\r\n");
+                let _ = s.flush();
+                thread::sleep(Duration::from_millis(60));
+            }
+            thread::sleep(Duration::from_millis(120));
+        });
+
+        let worker = CameraWorker::spawn(addr.to_string(), true, 30);
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && seen.len() < 2 {
+            if let Ok(mut g) = worker.slot.lock()
+                && let Some(f) = g.frame.take()
+            {
+                assert_eq!((f.width, f.height), (2, 2));
+                seen.push(f.seq);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(worker);
+        let _ = srv.join();
+        assert_eq!(seen, vec![1, 2]);
+    }
+
+    #[test]
+    fn camera_worker_falls_back_to_snapshot_when_stream_returns_404() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let jpg = tiny_test_jpeg([80, 160, 220]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let _ = listener.set_nonblocking(true);
+
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut req_buf = [0u8; 512];
+                let n = s.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                if req.starts_with("GET /stream.mjpg") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Frame-Seq: 7\r\nConnection: close\r\n\r\n",
+                        jpg.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&jpg);
+                }
+            }
+        });
+
+        let worker = CameraWorker::spawn(addr.to_string(), true, 30);
+        let mut got_seq = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(mut g) = worker.slot.lock()
+                && let Some(f) = g.frame.take()
+            {
+                got_seq = Some(f.seq);
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        drop(worker);
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        assert_eq!(got_seq, Some(7));
     }
 }

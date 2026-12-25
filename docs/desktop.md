@@ -10,6 +10,10 @@ Rapier 2D room simulations and across multi-recording LD19 timelines.
 # 16-second (160-scan at 10 Hz) simulated patrol with mid-run box removal
 cargo run --locked -p mouse-desktop
 
+# Start directly in the interactive playground with 3D forward-facing FPV (or Split FPV + 2D Map)
+cargo run --locked -p mouse-desktop -- --mode playground --layout two-rooms --view fpv
+cargo run --locked -p mouse-desktop -- --mode playground --layout two-rooms --view split
+
 # Start directly in the interactive playground with a multi-room layout and learned MLP controller
 cargo run --locked -p mouse-desktop -- --mode playground --layout two-rooms --controller learned
 
@@ -114,6 +118,23 @@ gap to prevent extrapolating wheel travel across a lost connection.
   pads. A full-width bottom cockpit HUD bar renders live throttle/brake/clutch/
   steering gauges, gear badge, UDP RTT, and Soft-Wall Reflex tapering
   (`SOFT WALL %` / `REFLEX STOP`).
+- **FPV cockpit (`2D Map | Split | FPV`, shortcut `V`, `--view map|fpv|split`, #46):**
+  Switch between the top-down **2D Map**, **Split** (FPV windshield over the
+  interactive 2D map), or full **FPV** windshield in both **Live Playground**
+  and **Live Rover**:
+  - **3D simulation FPV (Live Playground):** Pure-Rust perspective 3D
+    driver's-eye view rendering room walls, doorways, fixed crates, the amber
+    movable box, 0.25 m floor grid, depth-buffered live 3D LiDAR hit ring, and
+    floating frontier viewpoint pins (`A`/`B`/`C`), with virtual gimbal
+    look-around via gamepad, drag-on-windshield, or `Q`/`E`/`C`.
+  - **Low-latency live FPV (Live Rover):** Persistent `GET /stream.mjpg`
+    hardware-MJPEG stream (`30 fps` in `FPV`/`Split`, `5 fps` in `2D Map`
+    sidebar preview, automatic `404` fallback to `/snapshot.jpg`, pauses
+    automatically while Mouse is in low-power standby).
+  - **Shared AR windshield overlay:** Dynamic curved chassis-width steering
+    trajectory ribbon (color-coded green/amber/red by Soft-Wall Reflex),
+    in-place pivot indicator, top compass heading tape with gimbal pan/tilt
+    readout, clearance callout, and gear/speed/clutch badge.
 - **Live Acoustic & Front Terrain inspector cards:** When connected to `moused`,
   the **Live Acoustic** card renders the live `StreamEvent::Acoustic` 5-band
   spectrum (`SUB`/`LOW`/`MID`/`HI`/`ULTRA`), stationary-idle baseline deltas,

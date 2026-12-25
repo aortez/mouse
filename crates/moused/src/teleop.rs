@@ -581,6 +581,7 @@ type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 /// Background hot-plugging gamepad monitor (`evdev` on Linux, no-op stub elsewhere).
 pub struct GamepadMonitor {
     stop: Arc<AtomicBool>,
+    wake_enabled: Arc<AtomicBool>,
     state: Arc<Mutex<GamepadSnapshot>>,
     on_event: Arc<Mutex<Option<WakeCallback>>>,
     _handle: Option<std::thread::JoinHandle<()>>,
@@ -589,25 +590,34 @@ pub struct GamepadMonitor {
 impl GamepadMonitor {
     pub fn spawn() -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let wake_enabled = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(GamepadSnapshot::default()));
         let on_event: Arc<Mutex<Option<WakeCallback>>> = Arc::new(Mutex::new(None));
         #[cfg(target_os = "linux")]
         let handle = {
             let stop_bg = Arc::clone(&stop);
+            let wake_bg = Arc::clone(&wake_enabled);
             let state_bg = Arc::clone(&state);
             let on_event_bg = Arc::clone(&on_event);
             Some(std::thread::spawn(move || {
-                linux_evdev::run_gamepad_loop(stop_bg, state_bg, on_event_bg)
+                linux_evdev::run_gamepad_loop(stop_bg, wake_bg, state_bg, on_event_bg)
             }))
         };
         #[cfg(not(target_os = "linux"))]
         let handle = None;
         Self {
             stop,
+            wake_enabled,
             state,
             on_event,
             _handle: handle,
         }
+    }
+
+    /// Enable or suppress the UI wake callback (disabled in non-driving modes so a live
+    /// gamepad does not wake timeline/inspector views unnecessarily).
+    pub fn set_wake_enabled(&self, enabled: bool) {
+        self.wake_enabled.store(enabled, Ordering::Relaxed);
     }
 
     /// Register a callback invoked whenever new gamepad input or hot-plug state arrives
@@ -830,7 +840,10 @@ mod linux_evdev {
         }
     }
 
-    fn notify_wake(on_event: &Arc<Mutex<Option<WakeCallback>>>) {
+    fn notify_wake(wake_enabled: &AtomicBool, on_event: &Arc<Mutex<Option<WakeCallback>>>) {
+        if !wake_enabled.load(Ordering::Relaxed) {
+            return;
+        }
         if let Ok(slot) = on_event.lock()
             && let Some(cb) = slot.as_ref()
         {
@@ -840,6 +853,7 @@ mod linux_evdev {
 
     pub(super) fn run_gamepad_loop(
         stop: Arc<AtomicBool>,
+        wake_enabled: Arc<AtomicBool>,
         state: Arc<Mutex<GamepadSnapshot>>,
         on_event: Arc<Mutex<Option<WakeCallback>>>,
     ) {
@@ -889,7 +903,7 @@ mod linux_evdev {
                             };
                         }
                         active = Some(pad);
-                        notify_wake(&on_event);
+                        notify_wake(&wake_enabled, &on_event);
                     }
                 }
                 if active.is_none() {
@@ -915,7 +929,31 @@ mod linux_evdev {
             }
 
             let mut ev_buf = [unsafe { std::mem::zeroed::<libc::input_event>() }; 32];
-            let mut got_events = false;
+            let prev_state = state.lock().ok().map(|g| {
+                (
+                    g.lx,
+                    g.ly,
+                    g.rx,
+                    g.ry,
+                    g.hat_x,
+                    g.rt,
+                    g.lt,
+                    g.lb_clutch,
+                    g.lb_down,
+                    g.rb_down,
+                    g.a_down,
+                    g.b_down,
+                    g.x_down,
+                    g.y_down,
+                    g.shift_up_edges,
+                    g.shift_down_edges,
+                    g.estop_edges,
+                    g.clutch_mode_edges,
+                    g.gimbal_center_edges,
+                    g.wake_edges,
+                    g.arm_edges,
+                )
+            });
             if !disconnected && rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 loop {
                     let byte_cap = std::mem::size_of_val(&ev_buf);
@@ -937,7 +975,6 @@ mod linux_evdev {
                     if count == 0 {
                         break;
                     }
-                    got_events = true;
                     let now_ms = started.elapsed().as_millis() as u64;
                     if let Ok(mut g) = state.lock() {
                         g.last_event_ms = now_ms;
@@ -1104,11 +1141,8 @@ mod linux_evdev {
                     g.rb_down = false;
                     g.estop_edges += 1;
                 }
-                notify_wake(&on_event);
+                notify_wake(&wake_enabled, &on_event);
             } else if let Ok(mut g) = state.lock() {
-                let prev_rt = g.rt;
-                let prev_lt = g.lt;
-                let prev_clt = g.lb_clutch;
                 let target_rt = raw_rt.max(if tr2_down { 1.0 } else { 0.0 });
                 let target_lt = raw_lt.max(if tl2_down { 1.0 } else { 0.0 });
                 if g.has_analog_triggers {
@@ -1121,12 +1155,32 @@ mod linux_evdev {
                 }
                 let target_clutch = if g.lb_down { 1.0 } else { 0.0 };
                 g.lb_clutch = ramp_smooth(g.lb_clutch, target_clutch, 4.0, dt_s);
-                let ramp_moved = (g.rt - prev_rt).abs() > 1e-4
-                    || (g.lt - prev_lt).abs() > 1e-4
-                    || (g.lb_clutch - prev_clt).abs() > 1e-4;
+                let state_changed = prev_state.is_none_or(|p| {
+                    (g.lx - p.0).abs() > 1e-4
+                        || (g.ly - p.1).abs() > 1e-4
+                        || (g.rx - p.2).abs() > 1e-4
+                        || (g.ry - p.3).abs() > 1e-4
+                        || (g.hat_x - p.4).abs() > 1e-4
+                        || (g.rt - p.5).abs() > 1e-4
+                        || (g.lt - p.6).abs() > 1e-4
+                        || (g.lb_clutch - p.7).abs() > 1e-4
+                        || g.lb_down != p.8
+                        || g.rb_down != p.9
+                        || g.a_down != p.10
+                        || g.b_down != p.11
+                        || g.x_down != p.12
+                        || g.y_down != p.13
+                        || g.shift_up_edges != p.14
+                        || g.shift_down_edges != p.15
+                        || g.estop_edges != p.16
+                        || g.clutch_mode_edges != p.17
+                        || g.gimbal_center_edges != p.18
+                        || g.wake_edges != p.19
+                        || g.arm_edges != p.20
+                });
                 drop(g);
-                if got_events || ramp_moved {
-                    notify_wake(&on_event);
+                if state_changed {
+                    notify_wake(&wake_enabled, &on_event);
                 }
             }
         }

@@ -79,10 +79,10 @@ and resuming a stock background service on every connection.
   - **Auto-wake:** New TCP `:7420` stream clients, `POST /wake`,
     `POST /standby {"enabled": false}`, active motion `POST` routes (`/step`,
     `/waypoint`, `/path`, `/path/queue`, `/goto`, `/orbit`, `/drive`, `/gimbal`),
-    and `GET /snapshot.jpg` immediately restore USB VBUS and resume workers
-    (motion and snapshot routes return `503 Service Unavailable` with
-    `{"waking": true}` so the rover never moves or captures before USB
-    re-enumerates in ~2–3 s).
+    and on-demand camera routes (`GET /snapshot.jpg`, `GET /stream.mjpg`)
+    immediately restore USB VBUS and resume workers (motion and camera routes
+    return `503 Service Unavailable` with `{"waking": true}` so the rover never
+    moves or captures before USB re-enumerates in ~2–3 s).
   - **Passive routes never wake standby:** `GET /health`, `/status`, `/metrics`,
     `/devices`, `/events`, `/logs`, `/chat`, `/perception`, `/terrain`,
     `/motion`, `/lidar/sectors`, `/map`, `/viewpoints`, `/landmarks`, and
@@ -200,7 +200,17 @@ holding a stream connection open. Inspect `GET /status` → `imu_flight`
 for packet loss, pending capture, saved clips and storage errors. The
 diagnostic profiles never select a live calibration.
 
-## Camera use during floor trials
+## Camera & low-latency FPV stream (`GET /snapshot.jpg`, `GET /stream.mjpg`)
+
+`moused` captures `640×480` native hardware MJPEG from the USB camera on demand
+(`ffmpeg -vcodec copy` passthrough at up to 30 fps — zero CPU re-encoding,
+auto-stops after 10 s idle or immediately on low-power standby):
+
+- `GET /snapshot.jpg` returns the freshest single JPEG frame with `X-Frame-Seq`.
+- `GET /stream.mjpg` (optional `?fps=N`, `1..=30`, default `30`) pushes
+  `multipart/x-mixed-replace; boundary=mouseframe` frames straight off the
+  camera condvar as each frame arrives, exiting cleanly on client disconnect,
+  standby, or daemon shutdown.
 
 Keep the camera centered by default while the mount and cable harness are fragile.
 Use the LiDAR and a stationary `GET /snapshot.jpg` first. If a specific blind spot

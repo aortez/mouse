@@ -2,7 +2,7 @@ use std::process::Command;
 
 use egui_kittest::{Harness, kittest::Queryable};
 use mouse_desktop::{
-    app::{DesktopConfig, MouseApp, WorkbenchMode},
+    app::{DesktopConfig, MouseApp, ViewportMode, WorkbenchMode},
     log::Logger,
 };
 use mouse_sim::{
@@ -1141,4 +1141,34 @@ fn live_rover_renders_acoustic_front_terrain_fault_banner_and_motion_lab_effecti
     let _ = http_srv.join();
     let _ = tcp_srv.join();
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn gui_switches_playground_between_map_split_and_3d_fpv() {
+    let app = MouseApp::new(DesktopConfig {
+        mode: WorkbenchMode::Playground,
+        layout: RoomLayout::TwoRooms,
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+
+    let mut harness = Harness::builder()
+        .with_size([1280.0, 820.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+
+    harness.step();
+    assert_eq!(harness.state().mode(), WorkbenchMode::Playground);
+    assert_eq!(harness.state().viewport_mode(), ViewportMode::Map);
+
+    harness.get_by_label("Split").click();
+    harness.step();
+    assert_eq!(harness.state().viewport_mode(), ViewportMode::Split);
+
+    harness.get_by_label("FPV").click();
+    harness.step();
+    assert_eq!(harness.state().viewport_mode(), ViewportMode::Fpv);
+
+    harness.get_by_label("2D Map").click();
+    harness.step();
+    assert_eq!(harness.state().viewport_mode(), ViewportMode::Map);
 }

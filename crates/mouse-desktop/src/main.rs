@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use eframe::egui;
 use mouse_desktop::{
-    app::{DesktopConfig, MouseApp, WorkbenchMode},
+    app::{DesktopConfig, MouseApp, ViewportMode, WorkbenchMode},
     log::Logger,
     timeline::RecordingInput,
 };
@@ -20,6 +20,7 @@ Native desktop workbench for inspecting Mouse's evolving 2D occupancy belief.
 Options:
   --mode patrol|playground|live|motion-lab
                                  Initial workbench mode (default: patrol)
+  --view map|fpv|split           Initial Playground/Live viewport layout (default: map)
   --layout two-boxes|two-rooms|l-corridor|slalom|crossroads
                                  Playground room layout (default: two-boxes)
   --controller scripted|learned  Playground nav controller (default: scripted)
@@ -146,6 +147,12 @@ fn main() -> ExitCode {
                         "motion-lab" => WorkbenchMode::MotionLab,
                         other => return Err(format!("unknown --mode {other}")),
                     };
+                }
+                "--view" => {
+                    let spec = val()?;
+                    config.viewport_mode = ViewportMode::parse(spec).ok_or_else(|| {
+                        format!("unknown --view {spec} (expected map, fpv, or split)")
+                    })?;
                 }
                 "--layout" => {
                     let spec = val()?;

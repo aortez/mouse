@@ -31,6 +31,7 @@ use moused::teleop::{
 };
 use serde_json::json;
 
+use crate::fpv::{self, FpvOverlayState};
 pub use crate::inspector::{InspectorCard, InspectorColumn, InspectorLayout};
 use crate::live::{LiveRoverState, LiveStatus, TerrainCellKind, next_step_spec_for_candidate};
 use crate::log::Logger;
@@ -47,8 +48,45 @@ pub enum WorkbenchMode {
     MotionLab,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewportMode {
+    Map,
+    Fpv,
+    Split,
+}
+
+impl ViewportMode {
+    pub const ALL: [Self; 3] = [Self::Map, Self::Split, Self::Fpv];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Map => "2D Map",
+            Self::Split => "Split",
+            Self::Fpv => "FPV",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Map => Self::Split,
+            Self::Split => Self::Fpv,
+            Self::Fpv => Self::Map,
+        }
+    }
+
+    pub fn parse(spec: &str) -> Option<Self> {
+        match spec {
+            "map" => Some(Self::Map),
+            "fpv" => Some(Self::Fpv),
+            "split" => Some(Self::Split),
+            _ => None,
+        }
+    }
+}
+
 pub struct DesktopConfig {
     pub mode: WorkbenchMode,
+    pub viewport_mode: ViewportMode,
     pub layout: RoomLayout,
     pub controller: NavControllerKind,
     pub session_path: Option<PathBuf>,
@@ -76,6 +114,7 @@ impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
             mode: WorkbenchMode::Patrol,
+            viewport_mode: ViewportMode::Map,
             layout: RoomLayout::TwoBoxes,
             controller: NavControllerKind::Scripted,
             session_path: None,
@@ -140,6 +179,7 @@ struct GridTextureKey {
 
 pub struct MouseApp {
     mode: WorkbenchMode,
+    viewport_mode: ViewportMode,
     mount: Mount,
     mask_enabled: bool,
     saved_mask: Vec<(f64, f64)>,
@@ -200,6 +240,9 @@ pub struct MouseApp {
     gamepad_was_driving: bool,
     last_gimbal_stick_tx: Option<Instant>,
     playground_reflex_scale: f64,
+    playground_fwd_clearance_m: Option<f64>,
+    sim_gimbal_pan_deg: f32,
+    sim_gimbal_tilt_deg: f32,
 }
 
 impl MouseApp {
@@ -295,6 +338,7 @@ impl MouseApp {
 
         let mut app = Self {
             mode,
+            viewport_mode: config.viewport_mode,
             mount: config.mount,
             mask_enabled,
             saved_mask,
@@ -348,6 +392,9 @@ impl MouseApp {
             gamepad_was_driving: false,
             last_gimbal_stick_tx: None,
             playground_reflex_scale: 1.0,
+            playground_fwd_clearance_m: None,
+            sim_gimbal_pan_deg: 0.0,
+            sim_gimbal_tilt_deg: 0.0,
         };
         app.refresh_candidates();
         Ok(app)
@@ -355,6 +402,14 @@ impl MouseApp {
 
     pub fn mode(&self) -> WorkbenchMode {
         self.mode
+    }
+
+    pub fn viewport_mode(&self) -> ViewportMode {
+        self.viewport_mode
+    }
+
+    pub fn set_viewport_mode(&mut self, mode: ViewportMode) {
+        self.viewport_mode = mode;
     }
 
     pub fn secondary_column_open(&self) -> bool {
@@ -595,10 +650,23 @@ impl MouseApp {
                 == Some(InspectorColumn::Primary)
                 || self.inspector_layout.secondary_column_open);
         self.live.set_terrain_poll_enabled(terrain_card_open);
+        let want_fast_cam =
+            self.mode == WorkbenchMode::Live && self.viewport_mode != ViewportMode::Map;
+        self.live
+            .set_camera_target_fps(if want_fast_cam { 30 } else { 5 });
+        let live_fpv_streaming = want_fast_cam
+            && self.live.is_connected()
+            && self.live.camera_enabled
+            && !self
+                .live
+                .standby
+                .as_ref()
+                .is_some_and(crate::live::LiveStandbyStatus::is_standby);
         if self.live.is_stepping()
             || self.live.is_auto_stepping()
             || self.live.is_live_driving()
             || self.live.is_gliding()
+            || live_fpv_streaming
         {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else if self.live.is_connected() || self.live.vlm_busy {
@@ -617,6 +685,10 @@ impl MouseApp {
             }
             self.live_camera_texture_gen = self.live.camera_frame_gen;
         }
+        let drive_mode_active =
+            matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live);
+        self.gamepad
+            .set_wake_enabled(self.gamepad_enabled && drive_mode_active);
         if self.mode == WorkbenchMode::MotionLab {
             return;
         }
@@ -678,6 +750,17 @@ impl MouseApp {
                     });
                 }
             }
+        }
+
+        if !ctx.egui_wants_keyboard_input()
+            && matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live)
+            && ctx.input(|i| i.key_pressed(Key::V))
+        {
+            self.viewport_mode = self.viewport_mode.next();
+            self.logger.record(
+                "viewport_mode_change",
+                json!({"view": format!("{:?}", self.viewport_mode)}),
+            );
         }
 
         if self.mode == WorkbenchMode::Live {
@@ -835,14 +918,22 @@ impl MouseApp {
         let dt = dt_f32 as f64;
 
         if self.mode == WorkbenchMode::Playground {
-            let (fwd, back, left, right) = ctx.input(|i| {
-                (
-                    i.key_down(Key::W) || i.key_down(Key::ArrowUp),
-                    i.key_down(Key::S) || i.key_down(Key::ArrowDown),
-                    i.key_down(Key::A) || i.key_down(Key::ArrowLeft),
-                    i.key_down(Key::D) || i.key_down(Key::ArrowRight),
-                )
-            });
+            let wants_kb = ctx.egui_wants_keyboard_input();
+            let (fwd, back, left, right, glance_l, glance_r, glance_center) = if wants_kb {
+                (false, false, false, false, false, false, false)
+            } else {
+                ctx.input(|i| {
+                    (
+                        i.key_down(Key::W) || i.key_down(Key::ArrowUp),
+                        i.key_down(Key::S) || i.key_down(Key::ArrowDown),
+                        i.key_down(Key::A) || i.key_down(Key::ArrowLeft),
+                        i.key_down(Key::D) || i.key_down(Key::ArrowRight),
+                        i.key_down(Key::Q),
+                        i.key_down(Key::E),
+                        i.key_pressed(Key::C),
+                    )
+                })
+            };
             let kb_active = fwd || back || left || right;
 
             let sim_mapper = CockpitMapper::new(CockpitConfig {
@@ -865,6 +956,40 @@ impl MouseApp {
                 }
             };
             let pad_cmd = sim_mapper.map(pad_input, dt_f32);
+
+            // Virtual FPV gimbal look-around in Playground (gamepad D-Pad/Stick/R3 or Q/E/C).
+            if (pad_active && d_gcenter > 0) || glance_center {
+                self.sim_gimbal_pan_deg = 0.0;
+                self.sim_gimbal_tilt_deg = 0.0;
+            }
+            let mut d_pan = if pad_active {
+                pad_cmd.gimbal_delta_pan_deg
+            } else {
+                0.0
+            };
+            let d_tilt = if pad_active {
+                pad_cmd.gimbal_delta_tilt_deg
+            } else {
+                0.0
+            };
+            if glance_l {
+                d_pan -= 95.0 * dt_f32;
+            }
+            if glance_r {
+                d_pan += 95.0 * dt_f32;
+            }
+            if d_pan.abs() > 0.05 || d_tilt.abs() > 0.05 {
+                let (new_pan, new_tilt) = apply_gimbal_deltas(
+                    self.sim_gimbal_pan_deg,
+                    self.sim_gimbal_tilt_deg,
+                    d_pan,
+                    d_tilt,
+                );
+                self.sim_gimbal_pan_deg = new_pan;
+                self.sim_gimbal_tilt_deg = new_tilt;
+                ctx.request_repaint();
+            }
+
             let pad_wheel_intent =
                 pad_active && (pad_cmd.v_mps.abs() > 1e-4 || pad_cmd.omega_rps.abs() > 1e-4);
 
@@ -927,13 +1052,14 @@ impl MouseApp {
                 .filter(|b| b.bearing_deg.abs() <= 20.0 && !b.masked && !b.missing)
                 .filter_map(|b| b.range_m.map(f64::from))
                 .fold(f64::INFINITY, f64::min);
+            self.playground_fwd_clearance_m = fwd_clr.is_finite().then_some(fwd_clr);
             if lin > 0.0 && fwd_clr.is_finite() {
-                let scale = if fwd_clr <= 0.24 {
+                let scale = if fwd_clr <= 0.200 {
                     0.0
-                } else if fwd_clr >= 0.55 {
+                } else if fwd_clr >= 0.36 {
                     1.0
                 } else {
-                    ((fwd_clr - 0.24) / (0.55 - 0.24)).clamp(0.0, 1.0)
+                    ((fwd_clr - 0.200) / (0.36 - 0.200)).clamp(0.0, 1.0).sqrt()
                 };
                 self.playground_reflex_scale = scale;
                 lin *= scale;
@@ -1327,6 +1453,22 @@ impl MouseApp {
                 let ts = &self.live.teleop_status;
                 if ts.waking {
                     ("WAKING ~3s".to_owned(), Color32::from_rgb(138, 198, 255))
+                } else if !self.live.stage2_motion_enabled {
+                    ("READ-ONLY".to_owned(), Color32::from_rgb(142, 162, 180))
+                } else if self
+                    .live
+                    .power
+                    .as_ref()
+                    .is_some_and(|p| p.tether_state != moused::power::TetherState::Disconnected)
+                {
+                    (
+                        "TETHER LOCKED".to_owned(),
+                        Color32::from_rgb(255, 187, 105),
+                    )
+                } else if !self.live.step_armed {
+                    ("DISARMED".to_owned(), Color32::from_rgb(255, 187, 105))
+                } else if self.cockpit_gear == Gear::Park {
+                    ("IN PARK".to_owned(), Color32::from_rgb(255, 187, 105))
                 } else if ts.udp_active {
                     let rtt = ts
                         .rtt_ms
@@ -1347,10 +1489,8 @@ impl MouseApp {
                             Color32::from_rgb(71, 240, 166),
                         )
                     }
-                } else if self.live.stage2_motion_enabled {
-                    ("HTTP /drive".to_owned(), Color32::from_rgb(142, 162, 180))
                 } else {
-                    ("READ-ONLY".to_owned(), Color32::from_rgb(142, 162, 180))
+                    ("HTTP /drive".to_owned(), Color32::from_rgb(142, 162, 180))
                 }
             } else {
                 let s = self.playground_reflex_scale;
@@ -1475,6 +1615,8 @@ impl MouseApp {
                     if ui.button("Fit view").clicked() {
                         self.zoom = 1.0;
                         self.pan_px = Vec2::ZERO;
+                        self.sim_gimbal_pan_deg = 0.0;
+                        self.sim_gimbal_tilt_deg = 0.0;
                     }
                     if ui
                         .selectable_label(self.inspector_layout.secondary_column_open, "2nd Column")
@@ -1484,6 +1626,24 @@ impl MouseApp {
                         self.inspector_layout.secondary_column_open =
                             !self.inspector_layout.secondary_column_open;
                         self.persist_inspector_layout("toggle_secondary");
+                    }
+                    if matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live) {
+                        ui.separator();
+                        for view in ViewportMode::ALL.into_iter().rev() {
+                            if ui
+                                .selectable_label(self.viewport_mode == view, view.label())
+                                .on_hover_text(
+                                    "Switch viewport: 2D Map, Split (FPV + 2D Map), or full FPV windshield (shortcut: V)",
+                                )
+                                .clicked()
+                            {
+                                self.viewport_mode = view;
+                                self.logger.record(
+                                    "viewport_mode_change",
+                                    json!({"view": format!("{view:?}")}),
+                                );
+                            }
+                        }
                     }
                 }
             });
@@ -3952,8 +4112,152 @@ impl MouseApp {
         }
     }
 
+    fn build_fpv_overlay(&self) -> FpvOverlayState {
+        if self.mode == WorkbenchMode::Live {
+            let ts = &self.live.teleop_status;
+            let (v_mps, omega_rps, reflex_scale) = if ts.udp_active {
+                (ts.applied_v_mps, ts.applied_omega_rps, ts.reflex_scale)
+            } else {
+                (self.cockpit_cmd.v_mps, self.cockpit_cmd.omega_rps, 1.0)
+            };
+            let drive_lockout = if !self.live.stage2_motion_enabled {
+                None
+            } else if self
+                .live
+                .power
+                .as_ref()
+                .is_some_and(|p| p.tether_state != moused::power::TetherState::Disconnected)
+            {
+                Some("TETHER LOCKED — Confirm Unplugged")
+            } else if !self.live.step_armed {
+                Some("DISARMED — check Arm motion")
+            } else if self.cockpit_gear == Gear::Park {
+                Some("IN PARK — shift to G1–G3")
+            } else {
+                None
+            };
+            FpvOverlayState {
+                pose: self.live.pose(),
+                v_mps,
+                omega_rps,
+                forward_clearance_m: self
+                    .live
+                    .last_lidar_clearance
+                    .and_then(|c| c.forward_clearance_m),
+                reflex_scale,
+                reflex_veto: ts.reflex_veto
+                    || self
+                        .live
+                        .last_lidar_clearance
+                        .is_some_and(|c| c.reflex_veto),
+                gimbal_pan_deg: self.live.gimbal_pan_deg,
+                gimbal_tilt_deg: self.live.gimbal_tilt_deg,
+                gear_label: self.cockpit_gear.label(),
+                clutch_label: self.cockpit_cmd.clutch_role.label(),
+                mode_badge: "LIVE FPV".to_owned(),
+                fps: (self.live.camera_fps > 0.1).then_some(self.live.camera_fps),
+                drive_lockout,
+            }
+        } else {
+            let snap = self.runtime.snapshot();
+            FpvOverlayState {
+                pose: self.runtime.pose(),
+                v_mps: self.cockpit_cmd.v_mps,
+                omega_rps: self.cockpit_cmd.omega_rps,
+                forward_clearance_m: self.playground_fwd_clearance_m,
+                reflex_scale: self.playground_reflex_scale,
+                reflex_veto: self.playground_reflex_scale <= 0.01 || snap.last_veto.is_some(),
+                gimbal_pan_deg: self.sim_gimbal_pan_deg,
+                gimbal_tilt_deg: self.sim_gimbal_tilt_deg,
+                gear_label: self.cockpit_gear.label(),
+                clutch_label: self.cockpit_cmd.clutch_role.label(),
+                mode_badge: format!("SIM 3D FPV · {}", snap.layout.label()),
+                fps: None,
+                drive_lockout: (self.cockpit_gear == Gear::Park)
+                    .then_some("IN PARK — shift to G1–G3"),
+            }
+        }
+    }
+
+    fn render_fpv_in_rect(&mut self, ui: &mut Ui, avail: Rect) {
+        let response = ui.allocate_rect(avail, Sense::click_and_drag());
+        if self.mode == WorkbenchMode::Playground {
+            if response.double_clicked() {
+                self.sim_gimbal_pan_deg = 0.0;
+                self.sim_gimbal_tilt_deg = 0.0;
+            } else if response.dragged_by(egui::PointerButton::Primary) {
+                let d = response.drag_delta();
+                let (new_pan, new_tilt) = apply_gimbal_deltas(
+                    self.sim_gimbal_pan_deg,
+                    self.sim_gimbal_tilt_deg,
+                    d.x * 0.25,
+                    -d.y * 0.18,
+                );
+                self.sim_gimbal_pan_deg = new_pan;
+                self.sim_gimbal_tilt_deg = new_tilt;
+            }
+        }
+
+        let overlay = self.build_fpv_overlay();
+        let painter = ui.painter_at(avail);
+        if self.mode == WorkbenchMode::Playground {
+            let mount = self.active_mount().clone();
+            fpv::render_sim_fpv_3d(
+                &painter,
+                avail,
+                self.runtime.room(),
+                &mount,
+                self.runtime.last_samples(),
+                &self.cached_candidates,
+                &overlay,
+            );
+        } else {
+            let tex = self
+                .live_camera_texture
+                .as_ref()
+                .map(|t| (t.id(), t.size()));
+            let err = if self
+                .live
+                .standby
+                .as_ref()
+                .is_some_and(crate::live::LiveStandbyStatus::is_standby)
+            {
+                Some("Rover in standby — click Wake or drive to resume FPV")
+            } else if !self.live.camera_enabled {
+                Some("Live camera paused — enable Camera in inspector")
+            } else {
+                self.live.camera_error.as_deref()
+            };
+            fpv::render_live_camera_fpv(&painter, avail, tex, err, &overlay);
+        }
+    }
+
     fn render_viewport(&mut self, ctx: &Context, ui: &mut Ui) {
         let avail = ui.available_rect_before_wrap();
+        let effective_view = if matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live)
+        {
+            self.viewport_mode
+        } else {
+            ViewportMode::Map
+        };
+        match effective_view {
+            ViewportMode::Map => self.render_map_in_rect(ctx, ui, avail),
+            ViewportMode::Fpv => self.render_fpv_in_rect(ui, avail),
+            ViewportMode::Split => {
+                let gap = 8.0_f32;
+                let fpv_h = ((avail.height() - gap) * 0.56)
+                    .clamp(140.0, (avail.height() - 140.0).max(140.0));
+                let fpv_rect =
+                    Rect::from_min_max(avail.min, pos2(avail.right(), avail.top() + fpv_h));
+                let map_rect =
+                    Rect::from_min_max(pos2(avail.left(), fpv_rect.bottom() + gap), avail.max);
+                self.render_fpv_in_rect(ui, fpv_rect);
+                self.render_map_in_rect(ctx, ui, map_rect);
+            }
+        }
+    }
+
+    fn render_map_in_rect(&mut self, ctx: &Context, ui: &mut Ui, avail: Rect) {
         let response = ui.allocate_rect(avail, Sense::click_and_drag());
 
         // Scroll-wheel zoom inside viewport.
