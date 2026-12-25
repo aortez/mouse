@@ -2,6 +2,7 @@ mod acoustic;
 mod align;
 mod bench;
 mod brain;
+mod depth_check;
 mod effectiveness;
 mod explore;
 mod gimbal;
@@ -25,6 +26,8 @@ use std::{env, process::ExitCode};
 use mouse_sim::one_more_scan::{ScreenSide, Station, scan};
 
 const HELP: &str = "Usage: mouse status [HOST[:7421]] [--rover HOST[:7421]] [--json]
+       mouse depth-check [HOST[:7421]] [--wake] [--scene-cm CARPET,DROP,HARDWOOD] [--save FILE] [--json]
+       mouse depth-check --replay FILE [--scene-cm CARPET,DROP,HARDWOOD] [--json]
        mouse doctor [HOST[:7421]] [--rover HOST[:7421]] [--json]
        mouse logs [HOST[:7421]] [--rover HOST[:7421]] [--daemon|--power|--chat] [--lines N] [--follow] [--json]
        mouse attach [HOST[:7421]] [--rover HOST[:7421]] [--vlm-url URL] [--vlm-model ID]
@@ -115,6 +118,12 @@ fn main() -> ExitCode {
     match args.as_slice() {
         [cmd, rest @ ..] if cmd == "status" => {
             if let Err(message) = ops::run_status(rest) {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "depth-check" => {
+            if let Err(message) = depth_check::run(rest) {
                 eprintln!("{message}");
                 return ExitCode::from(2);
             }

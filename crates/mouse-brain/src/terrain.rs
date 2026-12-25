@@ -1,6 +1,7 @@
 //! Read-only front depth and terrain at a single decision point.
 //! Only a parked burst can support fusion. This does not infer free space,
 //! traversability, material, or the absence of a drop.
+pub mod check;
 mod estimate;
 mod gravity;
 pub mod profiles;

@@ -9,7 +9,7 @@ use mouse_sim::{
 };
 use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, serde::Deserialize, PartialEq)]
 pub struct Cell {
     /// Right, forward and up relative to the nominal floor under the pivot.
     pub xyz_mm: [f64; 3],

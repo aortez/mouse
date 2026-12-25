@@ -2,7 +2,7 @@
 //! are millimetres right, forward and up from the floor below the ToF window.
 //! Missing data never contributes free space. No box model or camera required.
 use crate::tof::{Grid, Mount, ZONE_DEG};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const LASER_HEIGHT_MM: f64 = 165.;
 pub const HALF_WIDTH_MM: f64 = 750.;
@@ -14,7 +14,7 @@ pub const NEAR_MM: f64 = 650.;
 const MATCH_MM: f64 = 45.;
 pub(crate) const DEPTH_BAND_MM: u16 = 30;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Floor,
@@ -25,14 +25,14 @@ pub enum Kind {
     Raised,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct LaserHit {
     pub xyz_mm: [f64; 3],
     pub sweeps: usize,
     pub bearing_bin_deg: i16,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Sample {
     pub row: usize,
     pub col: usize,
@@ -48,7 +48,7 @@ pub struct Sample {
     pub kind: Kind,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Surface {
     pub kind: Kind,
     /// Indices into LocalMap.samples, never a bounding volume.
@@ -58,7 +58,7 @@ pub struct Surface {
     pub height_span_mm: [f64; 2],
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct LocalMap {
     pub mount: Mount,
     pub lidar_origin_mm: [f64; 3],
