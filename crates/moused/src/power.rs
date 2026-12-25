@@ -522,6 +522,9 @@ struct SettledBaseline {
 struct SuspectedAttach {
     base_v: f64,
     base_ocv: f64,
+    /// Lowest qualifying synchronized 3-sample OCV ceiling across the onset scan so an older
+    /// settling sample cannot tighten the partial-recovery or sustained-sag motion retention.
+    settle_base_ocv: f64,
     base_has_cur: bool,
     p2_mono_ms: u64,
     from_plateau: bool,
@@ -1665,29 +1668,28 @@ impl PowerTracker {
             }
             // When plateau-backed suspicion (provisional or previously corroborated) falls below
             // the stronger holding predicates on synchronized current recovery, retain it
-            // non-promotingly while OCV still sits >= +40 mV above the battery baseline within
-            // `PRIOR_PLATEAU_WINDOW_MS`; release immediately on a pure-IR return (< +40 mV).
+            // non-promotingly while OCV still sits >= +40 mV above the settled battery baseline
+            // within `PRIOR_PLATEAU_WINDOW_MS`; release immediately on a pure-IR return (< +40 mV).
             if inst_has_cur
                 && s.base_has_cur
                 && s.from_plateau
                 && prior_recent
-                && inst_ocv - s.base_ocv >= 0.04 - V_EPS
+                && inst_ocv - s.settle_base_ocv >= 0.04 - V_EPS
             {
                 return Some(SuspectedAttach {
                     corroborated: None,
                     ..s
                 });
             }
-            // During current resynchronization (`!has_cur && inst_has_cur`), retain previously
-            // corroborated non-plateau fast-attachment suspicion while synchronized OCV remains
-            // elevated by >= CORROBORATE_OCV_V (150 mV) above the battery baseline, releasing
-            // immediately on a genuine return to battery voltage.
-            if !has_cur
-                && inst_has_cur
+            // Retain previously corroborated non-plateau fast-attachment suspicion while
+            // synchronized OCV remains elevated by >= CORROBORATE_OCV_V (150 mV) above the
+            // settled battery baseline (across both resynchronization and sustained intermediate
+            // sags), releasing immediately on a genuine return to battery voltage.
+            if inst_has_cur
                 && s.corroborated.is_some()
                 && s.base_has_cur
                 && !s.from_plateau
-                && inst_ocv - s.base_ocv >= CORROBORATE_OCV_V - V_EPS
+                && inst_ocv - s.settle_base_ocv >= CORROBORATE_OCV_V - V_EPS
             {
                 return Some(s);
             }
@@ -1770,6 +1772,7 @@ impl PowerTracker {
                 let candidate = SuspectedAttach {
                     base_v: base.ema_v,
                     base_ocv: base.ocv_v,
+                    settle_base_ocv: base.ocv_v,
                     base_has_cur: base.has_bus_current,
                     p2_mono_ms: base.p2_mono_ms,
                     from_plateau: plateau_return,
@@ -1787,11 +1790,11 @@ impl PowerTracker {
             return fallback_unmeasured;
         }
         // Prefer the oldest qualifying synchronized baseline inside [0, 30 s] so its p2_ms ages
-        // past 4 s promptly for confirmation without resetting on every new tick, while letting
-        // plateau-return detection prefer a lower settled synchronized OCV ceiling over an older
-        // window contaminated by a post-unplug settling sample (and falling back to a mixed/
-        // unmeasured window only if no synchronized window qualifies).
-        let mut best_synced: Option<(SuspectedAttach, f64)> = None;
+        // past 4 s promptly for confirmation without resetting on every new tick, while tracking
+        // the lowest qualifying synchronized 3-sample OCV ceiling (`settle_base_ocv`) across the
+        // scan so a post-unplug settling sample never biases partial-recovery motion retention.
+        // Fall back to a mixed/unmeasured window only if no synchronized window qualifies.
+        let mut best_synced: Option<SuspectedAttach> = None;
         for i in 0..=hist_len - SUSTAINED_BASELINE_SAMPLES {
             let p0 = self.idle_history[i];
             let p1 = self.idle_history[i + 1];
@@ -1878,8 +1881,6 @@ impl PowerTracker {
                     .iter()
                     .map(|p| p.ocv_v)
                     .fold(f64::NEG_INFINITY, f64::max);
-                let min_ocv = win.iter().map(|p| p.ocv_v).fold(f64::INFINITY, f64::min);
-                let ocv_span = bocv - min_ocv;
                 let all_cur = win.iter().all(|p| p.has_bus_current);
                 let corroborated = if (inst_full_ok || inst_return_ok) && inst_has_cur {
                     Some((inst_v, inst_ocv))
@@ -1889,37 +1890,18 @@ impl PowerTracker {
                 let candidate = SuspectedAttach {
                     base_v: bv,
                     base_ocv: bocv,
+                    settle_base_ocv: bocv,
                     base_has_cur: all_cur,
                     p2_mono_ms: p2.mono_ms,
                     from_plateau: return_ok,
                     corroborated,
                 };
                 if candidate.base_has_cur {
-                    if !return_ok && best_synced.is_none() {
-                        return Some(candidate);
-                    }
-                    if return_ok {
-                        let replace = match best_synced {
-                            None => true,
-                            Some((prev, prev_span)) => {
-                                let prev_aged =
-                                    now_ms.saturating_sub(prev.p2_mono_ms) >= SHORT_JUMP_MIN_AGE_MS;
-                                let cand_aged = now_ms.saturating_sub(candidate.p2_mono_ms)
-                                    >= SHORT_JUMP_MIN_AGE_MS;
-                                let min_drop = if candidate.corroborated.is_none() {
-                                    1e-5
-                                } else {
-                                    0.005
-                                };
-                                candidate.base_ocv < prev.base_ocv - min_drop
-                                    && (cand_aged
-                                        || !prev_aged
-                                        || prev_span > V_EPS
-                                        || candidate.corroborated.is_none())
-                            }
-                        };
-                        if replace {
-                            best_synced = Some((candidate, ocv_span));
+                    match &mut best_synced {
+                        None => best_synced = Some(candidate),
+                        Some(best) => {
+                            best.settle_base_ocv = best.settle_base_ocv.min(bocv);
+                            best.from_plateau |= return_ok;
                         }
                     }
                 } else {
@@ -1927,7 +1909,7 @@ impl PowerTracker {
                 }
             }
         }
-        best_synced.map(|(c, _)| c).or(fallback_unmeasured)
+        best_synced.or(fallback_unmeasured)
     }
 
     fn has_credible_attach_jump_at(&self, now_ms: u64) -> bool {
@@ -3547,7 +3529,16 @@ impl PowerTracker {
                         })
                     })
                     .flatten();
-                let jump_trigger = (!in_load_decrease_transient && allow_inferred_attach)
+                // On current-equipped trackers recovering from missing current (`!has_fresh_current`
+                // with a same-frame measured current), do not let a lagging raw EMA jump commit
+                // when same-frame synchronized evidence has already cleared `attach_suspected_baseline`.
+                let recovery_disproved_raw = self.ever_saw_bus_current
+                    && !has_fresh_current
+                    && self.last_frame_current_a.is_some()
+                    && self.attach_suspected_baseline.is_none();
+                let jump_trigger = (!in_load_decrease_transient
+                    && allow_inferred_attach
+                    && !recovery_disproved_raw)
                     .then(|| {
                         short_rise_raw.map(|(dv, vp)| {
                             (PendingStateKind::AttachFast, vp, format!("+{dv:.2} V jump"))
@@ -10891,6 +10882,7 @@ mod tests {
             tr.attach_suspected_baseline = Some(SuspectedAttach {
                 base_v: 12.03,
                 base_ocv: 12.1175,
+                settle_base_ocv: 12.1175,
                 base_has_cur,
                 p2_mono_ms: 1_000,
                 from_plateau: true,
@@ -10922,6 +10914,7 @@ mod tests {
             tr.attach_suspected_baseline = Some(SuspectedAttach {
                 base_v: 12.03,
                 base_ocv: 12.1175,
+                settle_base_ocv: 12.1175,
                 base_has_cur: true,
                 p2_mono_ms: 1_000,
                 from_plateau: true,
@@ -11812,6 +11805,146 @@ mod tests {
                 "{name}: failed to confirm AttachMedium"
             );
             assert_eq!(tr.snapshot().tether_state, TetherState::Connected, "{name}");
+        }
+
+        // 4. B1 measured-first phase sweep: valid current on the very first replug frame (`first`),
+        // across the first 10 frames (`ten`), or throughout (`all`) must still track the lowest
+        // settled 3-sample OCV ceiling (`settle_base_ocv`) across all 20 sampling phases:
+        for start in ["first", "ten", "all"] {
+            for delta in [0i32, 40, 44] {
+                for shift in (0u64..1_000).step_by(50) {
+                    let mut tr = PowerTracker::new(None);
+                    let zero = 18_000 - shift;
+                    let mut attached = false;
+                    for t in (0u64..=zero + 14_000).step_by(50) {
+                        let dt = t as i64 - zero as i64;
+                        let (v, ma) = match dt {
+                            ..=-10_001 => (12.42, 350),
+                            -10_000..=-1 => (12.15, 350),
+                            0..=4_999 => (12.03, 350),
+                            5_000..=5_499 => (
+                                12.15,
+                                if (start == "first" && dt == 5_000)
+                                    || start == "ten"
+                                    || start == "all"
+                                {
+                                    350
+                                } else {
+                                    0
+                                },
+                            ),
+                            5_500..=7_999 if start != "all" => (12.06, 0),
+                            _ if delta == 0 => (12.03, 350),
+                            _ if dt < 9_500 => (12.06, 350 + 4 * (delta - 30)),
+                            _ => (12.06, 710),
+                        };
+                        let a = (ma > 0).then_some(ma as f64 / 1000.0);
+                        let evs =
+                            tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
+                        if evs
+                            .iter()
+                            .any(|e| e.kind == PowerEventKind::ChargerAttached)
+                        {
+                            attached = true;
+                        }
+                        if dt == 4_000 {
+                            assert!(
+                                tr.operator_disconnect_block_reason_at(t).is_none(),
+                                "{start} +{delta}mV shift={shift}: blocked at confirm"
+                            );
+                            tr.set_tether_state(
+                                TetherState::Disconnected,
+                                "operator",
+                                t,
+                                unix0 + t / 1000,
+                            );
+                        }
+                        if dt >= 5_000 {
+                            let release_at = if start == "all" { 5_500 } else { 8_000 };
+                            let expect_open = delta == 0 && dt >= release_at;
+                            assert_eq!(
+                                tr.motion_block_reason_at(t).is_none(),
+                                expect_open,
+                                "{start} +{delta}mV shift={shift} dt={dt}: wrong motion auth"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        attached,
+                        delta >= 40,
+                        "{start} +{delta}mV shift={shift}: attach mismatch"
+                    );
+                }
+            }
+        }
+
+        // 5. B2 extended fast-attachment sag: sustained +150..+190 mV intermediate sag (1-3 s,
+        // both after overflow and with uninterrupted current) must preserve motion veto while
+        // keeping stronger confirmation requirements:
+        for (label, sag_cv, hold_ms, with_ovf) in [
+            ("ovf_15cV_1s", 15, 1_000u64, true),
+            ("ovf_19cV_1s", 19, 1_000, true),
+            ("ovf_19cV_3s", 19, 3_000, true),
+            ("clean_19cV_1s", 19, 1_000, false),
+        ] {
+            let mut tr = PowerTracker::new(None);
+            let mut attached = false;
+            for t in (0u64..=19_000).step_by(50) {
+                let v = if t < 10_000 {
+                    11.75
+                } else if (11_050..11_050 + hold_ms).contains(&t) {
+                    11.75 + sag_cv as f64 / 100.0
+                } else {
+                    12.00
+                };
+                let a = (!(with_ovf && t == 11_000)).then_some(0.35);
+                let evs = tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
+                if evs
+                    .iter()
+                    .any(|e| e.kind == PowerEventKind::ChargerAttached)
+                {
+                    attached = true;
+                }
+                if t == 5_000 {
+                    tr.set_tether_state(TetherState::Disconnected, "operator", t, unix0 + 5);
+                }
+                if t >= 10_000 {
+                    assert!(
+                        tr.motion_block_reason_at(t).is_some(),
+                        "{label}: dropped motion veto at t={t}ms"
+                    );
+                }
+            }
+            assert!(attached, "{label}: failed to attach after sag recovery");
+        }
+
+        // 6. N1: lagging raw EMA jump must not commit on a genuine battery-return frame when
+        // same-frame synchronized current has already cleared `attach_suspected_baseline`:
+        for gain_cv in [40, 50] {
+            let mut tr = PowerTracker::new(None);
+            for t in (0u64..=17_050).step_by(50) {
+                let v = if (10_000..13_050).contains(&t) {
+                    11.75 + gain_cv as f64 / 100.0
+                } else {
+                    11.75
+                };
+                let a = (t != 13_000).then_some(0.35);
+                let evs = tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
+                assert!(
+                    !evs.iter()
+                        .any(|e| e.kind == PowerEventKind::ChargerAttached),
+                    "return +{gain_cv}cV: false ChargerAttached at t={t}ms"
+                );
+                if t == 5_000 {
+                    tr.set_tether_state(TetherState::Disconnected, "operator", t, unix0 + 5);
+                }
+                if t >= 13_050 {
+                    assert!(
+                        tr.motion_block_reason_at(t).is_none(),
+                        "return +{gain_cv}cV: failed to release on battery return at t={t}ms"
+                    );
+                }
+            }
         }
     }
 }
