@@ -907,12 +907,14 @@ impl PowerTracker {
     }
 
     /// Load-compensated 3S float floor matching `FLOAT_CHARGE_MIN_V` (`12.12 V`) at the minimum
-    /// synchronized idle current observed in the current charging cycle, making float protection
-    /// invariant to camera/load ordering while preserving unplugs strictly below `12.12 V`.
+    /// synchronized active idle current observed in the current charging cycle (floored at
+    /// `DEFAULT_FLOAT_IDLE_A = 0.45 A` so low-power standby USB VBUS gating at ~0.35 A does not
+    /// depress the OCV floor and trap subsequent unplugs under higher active/FPV loads).
     fn float_charge_min_ocv_v(&self) -> f64 {
         let base_i = self
             .cycle_min_idle_current_a
-            .unwrap_or(DEFAULT_FLOAT_IDLE_A);
+            .unwrap_or(DEFAULT_FLOAT_IDLE_A)
+            .max(DEFAULT_FLOAT_IDLE_A);
         FLOAT_CHARGE_MIN_V + base_i * PACK_R_INT_OHM
     }
 
@@ -6870,5 +6872,72 @@ mod tests {
             live_unplug_op.observe_with_bus(t, unix0 + t / 1000, v, true, Some(a), Some(v * a));
         }
         assert_eq!(live_unplug_op.snapshot().state, PowerState::Discharging);
+    }
+
+    #[test]
+    fn standby_low_current_float_does_not_trap_unplug_under_fpv_load() {
+        let unix0 = 1_798_165_876u64;
+        let feed_step =
+            |tr: &mut PowerTracker, t_start: u64, t_end: u64, step_ms: u64, v: f64, a: f64| {
+                let mut t = t_start;
+                while t < t_end {
+                    t += step_ms;
+                    tr.observe_with_bus(t, unix0 + t / 1000, v, true, Some(a), Some(v * a));
+                }
+            };
+
+        // Reproduces real hardware trace:
+        // 1. Active on AC at 12.23 V @ 0.46 A -> enters low-power standby (0.35 A, 4.3 W) ->
+        //    float plateau latches Charging at 12.26 V @ 0.35 A after ~10 min.
+        // 2. Wakes for FPV (camera + fan = 0.59 A, 7.1 W) and unplugs -> bus drops to 12.07 V
+        //    (OCV 12.2175 V, -0.13 V OCV below the 12.3475 V standby float plateau).
+        // Operator Confirm Unplugged must succeed promptly and automatic DetachSlope must fire
+        // within ~25 s instead of staying trapped for ~6 min by the 0.35 A standby OCV floor.
+        let mut tr = PowerTracker::new(None);
+        tr.observe_with_bus(0, unix0, 12.23, true, Some(0.46), Some(12.23 * 0.46));
+        feed_step(&mut tr, 0, 360_000, 1_000, 12.23, 0.46);
+        feed_step(&mut tr, 360_000, 620_000, 1_000, 12.26, 0.35);
+        assert_eq!(tr.snapshot().state, PowerState::Charging);
+        assert_eq!(tr.snapshot().tether_state, TetherState::Connected);
+        // Settle 60 s in standby at 20 Hz, then wake + unplug under 0.59 A FPV load at 12.07 V.
+        feed_step(&mut tr, 620_000, 680_000, 50, 12.26, 0.35);
+        feed_step(&mut tr, 680_000, 686_000, 50, 12.07, 0.59);
+
+        assert!(
+            tr.operator_disconnect_block_reason_at(686_000).is_none(),
+            "unplug after standby (12.26V@0.35A -> 12.07V@0.59A) must allow Confirm Unplugged: {:?}",
+            tr.operator_disconnect_block_reason_at(686_000)
+        );
+        // Continuing without operator click must also auto-detach via DetachSlope within 25 s.
+        feed_step(&mut tr, 686_000, 710_000, 50, 12.07, 0.59);
+        assert_eq!(
+            tr.snapshot().state,
+            PowerState::Discharging,
+            "unplug after standby must auto-detach promptly instead of waiting 6 min"
+        );
+
+        // Control: waking from low-power standby (0.35 A -> 0.59 A FPV load) while STILL plugged
+        // into AC (both nominal 12.26 V and worst-case 12.12 V float with pure IR sag, ΔOCV = 0)
+        // must remain Charging and still reject Confirm Unplugged.
+        for (active_v, float_v, sag_v, label) in [
+            (12.23, 12.26, 12.20, "nominal_standby_float_still_plugged"),
+            (12.09, 12.12, 12.06, "low_standby_float_still_plugged"),
+        ] {
+            let mut ctrl = PowerTracker::new(None);
+            ctrl.observe_with_bus(0, unix0, active_v, true, Some(0.46), Some(active_v * 0.46));
+            feed_step(&mut ctrl, 0, 360_000, 1_000, active_v, 0.46);
+            feed_step(&mut ctrl, 360_000, 620_000, 1_000, float_v, 0.35);
+            assert_eq!(ctrl.snapshot().state, PowerState::Charging, "{label}");
+            feed_step(&mut ctrl, 620_000, 680_000, 50, float_v, 0.35);
+            feed_step(&mut ctrl, 680_000, 710_000, 50, sag_v, 0.59);
+            assert!(
+                ctrl.snapshot().state.is_on_charger(),
+                "{label}: pure IR wake sag while still plugged must stay Charging"
+            );
+            assert!(
+                ctrl.operator_disconnect_block_reason_at(710_000).is_some(),
+                "{label}: pure IR wake sag while still plugged must reject Confirm Unplugged"
+            );
+        }
     }
 }
