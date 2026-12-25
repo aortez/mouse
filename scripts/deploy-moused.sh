@@ -1,21 +1,39 @@
 #!/usr/bin/env bash
-# Cross-compile static ARM64 moused + mouse-motion and deploy moused.service to a Pi rover.
-# Usage: scripts/deploy-moused.sh USER@HOST [--no-enable]
+# Select the physical layout before staging anything on the rover.
 set -euo pipefail
 
-if [ "$#" -lt 1 ]; then
-  echo "Usage: $0 USER@HOST [--no-enable]" >&2
+usage() {
+  echo "Usage: $0 USER@HOST --profile original|centered [--no-enable]" >&2
+  echo "       $0 --print-unit --profile original|centered" >&2
   exit 2
-fi
+}
 
-TARGET="$1"
+[[ $# == 3 || ( $# == 4 && $4 == --no-enable ) ]] || usage
+[[ $2 == --profile ]] || usage
+TARGET=$1
+PROFILE=$3
 ENABLE_SERVICE=1
-if [ "${2:-}" = "--no-enable" ]; then
-  ENABLE_SERVICE=0
-fi
+if [[ ${4:-} == --no-enable ]]; then ENABLE_SERVICE=0; fi
+case "$PROFILE" in
+  centered) CAMERA=rpicam; MIC=Device; TOF=auto ;;
+  original) CAMERA=/dev/mouse-camera; MIC=Camera; TOF=none ;;
+  *) usage ;;
+esac
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
+
+render_unit() {
+  sed -e "s|__MOUSE_USER__|$1|g" -e "s|__MOUSE_HOME__|$2|g" \
+    -e "s|__MOUSE_RIG__|$PROFILE|g" -e "s|__MOUSE_CAMERA__|$CAMERA|g" \
+    -e "s|__MOUSE_MIC__|$MIC|g" -e "s|__MOUSE_TOF__|$TOF|g" deploy/moused.service
+}
+
+if [[ $TARGET == --print-unit ]]; then
+  render_unit rover /home/rover
+  exit 0
+fi
+[[ -n $TARGET && $TARGET != -* ]] || usage
 
 echo "Building static ARM64 (aarch64-unknown-linux-musl) moused + mouse-motion..."
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc \
@@ -33,7 +51,7 @@ scp -q "$MOUSED_BIN" "${TARGET}:~/.local/bin/moused.new"
 scp -q "$MOTION_BIN" "${TARGET}:~/.local/bin/mouse-motion.new"
 scp -q "scripts/step_guard.py" "${TARGET}:~/.local/bin/step_guard.py.new"
 
-UNIT_CONTENT="$(sed -e "s|__MOUSE_USER__|${REMOTE_USER}|g" -e "s|__MOUSE_HOME__|${REMOTE_HOME}|g" deploy/moused.service)"
+UNIT_CONTENT="$(render_unit "$REMOTE_USER" "$REMOTE_HOME")"
 JOURNALD_CONTENT="$(cat deploy/mouse-journald.conf)"
 WIFI_PS_CONTENT="$(cat deploy/mouse-wifi-powersave.service)"
 CPU_GOV_CONTENT="$(cat deploy/mouse-cpu-governor.service)"
@@ -67,7 +85,7 @@ if ! sudo cmp -s /etc/udev/rules.d/99-mouse-devices.rules /etc/udev/rules.d/99-m
 else
   sudo rm -f /etc/udev/rules.d/99-mouse-devices.rules.new
 fi
-if [ "\${UDEV_UPDATED}" = "1" ] || [ ! -e /dev/mouse-lidar ] || [ ! -e /dev/mouse-camera ]; then
+if [ "\${UDEV_UPDATED}" = "1" ] || [ ! -e /dev/mouse-lidar ] || { [ "$PROFILE" = original ] && [ ! -e /dev/mouse-camera ]; }; then
   sudo udevadm control --reload-rules
   sudo udevadm trigger --subsystem-match=tty --subsystem-match=video4linux
   sudo udevadm settle --timeout=5 || true
@@ -90,7 +108,12 @@ if [ "\${ENABLE_SERVICE}" = "1" ]; then
     exit 1
   fi
   ls -l /dev/mouse-lidar
-  if [ -e /dev/mouse-camera ]; then
+  if [ "$PROFILE" = "centered" ]; then
+    if ! command -v rpicam-vid >/dev/null; then
+      echo "ERROR: centered profile requires rpicam-vid" >&2
+      exit 1
+    fi
+  elif [ -e /dev/mouse-camera ]; then
     ls -l /dev/mouse-camera
   else
     echo "WARN: /dev/mouse-camera not present (camera will stay offline until attached)" >&2
@@ -127,7 +150,11 @@ if [ "\${ENABLE_SERVICE}" = "1" ]; then
   sudo systemctl restart moused.service
   sleep 1.2
   systemctl is-active moused.service
-  curl -fsS http://127.0.0.1:7421/health
+  curl -fsS -m 3 http://127.0.0.1:7421/status | python3 -c '
+import json, sys
+if json.load(sys.stdin).get("sensor_rig") != "$PROFILE":
+    sys.exit("Unexpected live sensor rig. Check moused.service drop-ins.")'
+  curl -fsS -m 3 http://127.0.0.1:7421/health
   echo ""
 else
   echo "Installed binaries and unit without changing active service (--no-enable)."

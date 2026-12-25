@@ -2055,7 +2055,7 @@ impl MouseApp {
             }
         });
 
-        // Stage 2 persistent motion/gimbal controls (or legacy SSH step controls).
+        // Only the persistent supervisor can arm motion.
         if self.live.can_control_motion() {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -2094,12 +2094,7 @@ impl MouseApp {
                     );
                 }
 
-                let arm_label = if self.live.stage2_motion_enabled {
-                    "Arm motion (WASD + glide)"
-                } else {
-                    "Arm single-step moves"
-                };
-                ui.checkbox(&mut self.live.step_armed, arm_label)
+                ui.checkbox(&mut self.live.step_armed, "Arm motion (WASD + glide)")
                     .on_hover_text(
                         "Enable Pi-supervised moves (0.16 m/s fwd, gyro pivot, 10 Hz LiDAR Reflex, 300 ms ESP32 watchdog; Stage 2 also unlocks smooth WASD/Arrow driving & waypoint gliding)",
                     );

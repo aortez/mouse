@@ -89,8 +89,8 @@ and resuming a stock background service on every connection.
     `POST /stop` never reset the idle timer or wake a sleeping rover.
   - Control from CLI via `mouse standby [on|off|status]` and `mouse wake`.
 - **Live USB acoustic DSP (`--acoustic-device DEV`, #25 Phase 2):**
-  Enabled by default in `deploy/moused.service` (`--acoustic-device
-  hw:CARD=Camera,DEV=0`). Streams raw `S16_LE` PCM from ALSA (`arecord`, 20 ms
+  The deployment profile selects the chassis microphones for centered
+  and the camera microphone for original. Streams raw `S16_LE` PCM from ALSA (`arecord`, 20 ms
   periods, zero C library dependencies so static musl cross-compiles stay
   intact) on a dedicated worker thread, runs the shared preallocated
   `1024`-sample Hann STFT extractor (`mouse_brain::acoustic::AcousticExtractor`)
@@ -205,7 +205,9 @@ diagnostic profiles never select a live calibration.
 Set `--sensor-rig centered` on the **daemon** for the centre-mounted LD19.
 Select the camera and microphones separately. Check the effective systemd
 command after any install. A drop-in that overrides `ExecStart` needs the
-flag too. An omitted flag selects the original rig for existing installations.
+flag too. Live motion requires
+one explicit rig. Untagged recordings and read-only tools retain the
+original default.
 
 | Rig | Raw angle forward | LD19 ahead of turn centre | Rear mask in raw angles | ToF ahead of LD19 | Approx. scan height |
 | --- | --- | --- | --- | --- | --- |
@@ -309,8 +311,11 @@ Read `motion.last_step.final_heading_error_deg` or the same field in `GET /motio
 INA219 5V-bus draw by ~0.9 W without hurting LiDAR, UART, or HTTP latency).
 
 ```sh
-# Cross-compile static ARM64 moused + mouse-motion and switch from stock service to moused.service
-scripts/deploy-moused.sh USER@ROVER_HOST
+# Preview without a build or network access
+scripts/deploy-moused.sh --print-unit --profile centered
+
+# Choose the actual layout. This installs and restarts a motion-enabled service.
+scripts/deploy-moused.sh USER@ROVER_HOST --profile centered
 
 # Connect mouse-desktop directly over LAN TCP (instant, no SSH pause/resume churn)
 cargo run --release --locked -p mouse-desktop -- --connect ROVER_HOST:7420
@@ -318,6 +323,20 @@ cargo run --release --locked -p mouse-desktop -- --connect ROVER_HOST:7420
 # Or over SSH (automatically attaches to local moused.service on 127.0.0.1:7420 when running)
 cargo run --release --locked -p mouse-desktop -- --connect ssh://USER@ROVER_HOST
 
-# Instant rollback to stock web UI if ever needed:
-ssh USER@ROVER_HOST 'sudo systemctl disable --now moused.service && sudo systemctl enable --now rasprover.service'
+# Inspect local service overrides and the actual rig while parked
+ssh USER@ROVER_HOST 'systemctl cat moused.service'
+curl -fsS http://ROVER_HOST:7421/status | jq .sensor_rig
 ```
+
+Select `--profile centered` for the centered LD19, fixed CSI camera,
+chassis microphones and Pico (`--tof auto`). Use `--profile original` for
+the front-mounted LD19 and USB camera with its own microphone. The original
+profile leaves depth off. Add private IMU alignment and recorder paths
+locally. The installer leaves systemd drop-ins in place. Inspect them before
+updating. If an override replaces `ExecStart`, keep the matching rig and devices.
+
+The unit sets `MOUSE_EXPECTED_SENSOR_RIG` independently of the command line.
+A missing or conflicting rig stops startup before opening the ports. This
+only checks the configuration. Check the forward sector
+with a stationary target after hardware changes. Roll back with the previous
+matching binary and unit, keeping the rig and calibration together.
