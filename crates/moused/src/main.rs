@@ -36,6 +36,7 @@ Options:
   --stdio                      Stream NDJSON over stdout (for on-demand SSH sessions)
   --listen ADDR:PORT           Listen for NDJSON TCP clients (default: 127.0.0.1:7420)
   --http ADDR:PORT             Enable HTTP status/metrics/snapshot server (implies --daemon)
+  --teleop ADDR:PORT           Enable low-latency UDP teleop socket (e.g. 0.0.0.0:7422, implies --daemon)
   --lidar DEV                  LD19 serial device (default: /dev/ttyUSB0)
   --uart DEV                   ESP32 UART device or 'none' (default: /dev/ttyAMA0)
   --tof auto|BY-ID|none        Fixed Pico 8x8 depth reader (daemon only, default none)
@@ -105,6 +106,7 @@ fn main() -> ExitCode {
     let mut stdio = false;
     let mut listen = String::from("127.0.0.1:7420");
     let mut http: Option<String> = None;
+    let mut teleop: Option<String> = None;
     let mut lidar = String::from("/dev/ttyUSB0");
     let mut uart = String::from("/dev/ttyAMA0");
     let mut tof = None;
@@ -158,6 +160,15 @@ fn main() -> ExitCode {
                 "--http" => {
                     http = Some(val()?.to_owned());
                     daemon_mode = true;
+                }
+                "--teleop" => {
+                    let v = val()?;
+                    if v == "none" {
+                        teleop = None;
+                    } else {
+                        teleop = Some(v.to_owned());
+                        daemon_mode = true;
+                    }
                 }
                 "--lidar" => lidar = val()?.to_owned(),
                 "--uart" => uart = val()?.to_owned(),
@@ -352,6 +363,7 @@ fn main() -> ExitCode {
         let cfg = DaemonConfig {
             listen_addr: listen,
             http_addr: http,
+            teleop_addr: teleop,
             lidar_dev: lidar,
             uart_dev: (uart != "none").then_some(uart),
             tof_dev: tof,

@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -42,6 +42,10 @@ use moused::{
     },
     power::{BatteryLevel, PowerState, TetherState},
     session::{SESSION_VERSION, SessionEvent, SessionRecord, SessionTelemetry},
+    teleop::{
+        CockpitCommand, DEFAULT_TELEOP_LEASE_MS, DEFAULT_TELEOP_PORT, MAX_TELEOP_PACKET_BYTES,
+        TeleopOp, TeleopPacket, TeleopReply,
+    },
 };
 
 use crate::timeline::StepMetrics;
@@ -215,6 +219,36 @@ impl LiveStandbyStatus {
     }
 }
 
+/// Live 50 Hz UDP teleop link & soft-wall Reflex feedback status.
+#[derive(Clone, Debug)]
+pub struct LiveTeleopStatus {
+    pub udp_active: bool,
+    pub addr: Option<String>,
+    pub rtt_ms: Option<f32>,
+    pub applied_v_mps: f64,
+    pub applied_omega_rps: f64,
+    pub reflex_scale: f64,
+    pub reflex_veto: bool,
+    pub waking: bool,
+    pub last_error: Option<String>,
+}
+
+impl Default for LiveTeleopStatus {
+    fn default() -> Self {
+        Self {
+            udp_active: false,
+            addr: None,
+            rtt_ms: None,
+            applied_v_mps: 0.0,
+            applied_omega_rps: 0.0,
+            reflex_scale: 1.0,
+            reflex_veto: false,
+            waking: false,
+            last_error: None,
+        }
+    }
+}
+
 /// Pi 5 host power/thermal metrics and `/devices` subsystem health summary.
 #[derive(Clone, Debug, Default)]
 pub struct LiveHostHealth {
@@ -338,6 +372,7 @@ enum Stage2Cmd {
         omega_rps: f64,
         lease_ms: u64,
         allow_reverse: bool,
+        soft_wall: bool,
         issued_at: Instant,
     },
     Stop,
@@ -530,6 +565,7 @@ impl Stage2Client {
                         mut omega_rps,
                         mut lease_ms,
                         mut allow_reverse,
+                        mut soft_wall,
                         mut issued_at,
                     } => {
                         // Coalesce queued Drive renewals and preempt immediately if Stop arrived.
@@ -541,12 +577,14 @@ impl Stage2Client {
                                     omega_rps: nw,
                                     lease_ms: nl,
                                     allow_reverse: nr,
+                                    soft_wall: ns,
                                     issued_at: nt,
                                 } => {
                                     v_mps = nv;
                                     omega_rps = nw;
                                     lease_ms = nl;
                                     allow_reverse = nr;
+                                    soft_wall = ns;
                                     issued_at = nt;
                                 }
                                 Stage2Cmd::Stop => {
@@ -568,6 +606,7 @@ impl Stage2Client {
                             "omega_rps": omega_rps,
                             "lease_ms": lease_ms,
                             "allow_reverse": allow_reverse,
+                            "soft_wall": soft_wall,
                         })
                         .to_string();
                         if let Ok((code, resp)) =
@@ -733,6 +772,173 @@ impl Stage2Client {
         let _ = cmd_tx.send(Stage2Cmd::Probe);
         Self {
             http_addr,
+            tx: cmd_tx,
+            rx: rep_rx,
+            _handle: handle,
+        }
+    }
+}
+
+/// Derive the UDP teleop control address (`HOST:7422` by default) from a Stage 2 HTTP address.
+pub fn derive_teleop_udp_addr(http_addr: &str, explicit_port: Option<u16>) -> Option<String> {
+    let trimmed = http_addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host = trimmed.rsplit_once(':').map_or(trimmed, |(h, _)| h).trim();
+    if host.is_empty() {
+        return None;
+    }
+    let port = explicit_port.unwrap_or(DEFAULT_TELEOP_PORT);
+    Some(format!("{host}:{port}"))
+}
+
+enum TeleopClientCmd {
+    Ping,
+    Drive {
+        v_mps: f64,
+        omega_rps: f64,
+        lease_ms: u64,
+        allow_reverse: bool,
+        soft_wall: bool,
+        issued_at: Instant,
+    },
+    Stop,
+    Gimbal {
+        pan_deg: f64,
+        tilt_deg: f64,
+        center: bool,
+    },
+}
+
+struct TeleopUdpClient {
+    addr: String,
+    tx: Sender<TeleopClientCmd>,
+    rx: Receiver<LiveTeleopStatus>,
+    _handle: JoinHandle<()>,
+}
+
+impl TeleopUdpClient {
+    fn spawn(addr: String) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<TeleopClientCmd>();
+        let (rep_tx, rep_rx) = mpsc::channel::<LiveTeleopStatus>();
+        let addr_bg = addr.clone();
+        let handle = thread::spawn(move || {
+            let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+                return;
+            };
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(60)));
+            let session_id = (SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(1, |d| d.subsec_nanos())
+                ^ std::process::id())
+            .max(1);
+            let mut seq = 0u64;
+            let mut target_sock: Option<std::net::SocketAddr> = None;
+            let mut buf = [0u8; MAX_TELEOP_PACKET_BYTES];
+
+            while let Ok(first_cmd) = cmd_rx.recv() {
+                let mut cmd = first_cmd;
+                // Coalesce queued Drive intents; Stop always preempts immediately.
+                if matches!(cmd, TeleopClientCmd::Drive { .. }) {
+                    while let Ok(next) = cmd_rx.try_recv() {
+                        match next {
+                            TeleopClientCmd::Stop => {
+                                cmd = TeleopClientCmd::Stop;
+                                break;
+                            }
+                            TeleopClientCmd::Drive { .. } => {
+                                cmd = next;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let TeleopClientCmd::Drive { issued_at, .. } = &cmd
+                    && issued_at.elapsed() > Duration::from_millis(90)
+                {
+                    continue;
+                }
+                if target_sock.is_none() {
+                    target_sock = addr_bg.to_socket_addrs().ok().and_then(|mut it| it.next());
+                }
+                let Some(dest) = target_sock else {
+                    continue;
+                };
+                seq += 1;
+                let op = match cmd {
+                    TeleopClientCmd::Ping => TeleopOp::Ping,
+                    TeleopClientCmd::Stop => TeleopOp::Stop,
+                    TeleopClientCmd::Drive {
+                        v_mps,
+                        omega_rps,
+                        lease_ms,
+                        allow_reverse,
+                        soft_wall,
+                        ..
+                    } => TeleopOp::Drive {
+                        v_mps,
+                        omega_rps,
+                        lease_ms,
+                        allow_reverse,
+                        soft_wall,
+                    },
+                    TeleopClientCmd::Gimbal {
+                        pan_deg,
+                        tilt_deg,
+                        center,
+                    } => TeleopOp::Gimbal {
+                        pan_deg,
+                        tilt_deg,
+                        center,
+                    },
+                };
+                let pkt = TeleopPacket {
+                    session_id,
+                    seq,
+                    op,
+                };
+                let Ok(wire) = serde_json::to_vec(&pkt) else {
+                    continue;
+                };
+                let t0 = Instant::now();
+                if sock.send_to(&wire, dest).is_err() {
+                    continue;
+                }
+                let deadline = Instant::now() + Duration::from_millis(65);
+                let mut got_reply: Option<TeleopReply> = None;
+                while Instant::now() < deadline {
+                    match sock.recv_from(&mut buf) {
+                        Ok((n, _)) => {
+                            if let Ok(rep) = serde_json::from_slice::<TeleopReply>(&buf[..n])
+                                && rep.seq == seq
+                            {
+                                got_reply = Some(rep);
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if let Some(rep) = got_reply {
+                    let rtt_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    let _ = rep_tx.send(LiveTeleopStatus {
+                        udp_active: true,
+                        addr: Some(addr_bg.clone()),
+                        rtt_ms: Some(rtt_ms),
+                        applied_v_mps: rep.applied_v_mps,
+                        applied_omega_rps: rep.applied_omega_rps,
+                        reflex_scale: rep.reflex_scale,
+                        reflex_veto: rep.reflex_veto,
+                        waking: rep.waking,
+                        last_error: rep.error,
+                    });
+                }
+            }
+        });
+        let _ = cmd_tx.send(TeleopClientCmd::Ping);
+        Self {
+            addr,
             tx: cmd_tx,
             rx: rep_rx,
             _handle: handle,
@@ -914,6 +1120,7 @@ impl Drop for CameraWorker {
 struct StatusDiag {
     host: LiveHostHealth,
     standby: Option<LiveStandbyStatus>,
+    teleop_port: Option<u16>,
     acoustic: Option<LiveAcousticHealth>,
     motion_policy: Option<String>,
     last_stop_reason: Option<String>,
@@ -1238,10 +1445,15 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         .get("standby")
         .filter(|x| x.is_object())
         .and_then(parse_standby_status);
+    let teleop_port = v
+        .get("teleop_port")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok());
 
     DiagMsg::Status(Box::new(StatusDiag {
         host,
         standby,
+        teleop_port,
         acoustic,
         motion_policy,
         last_stop_reason,
@@ -1693,6 +1905,7 @@ pub struct LiveRoverState {
     pub acoustic: LiveAcousticState,
     pub terrain: Option<LiveTerrainState>,
     pub standby: Option<LiveStandbyStatus>,
+    pub teleop_status: LiveTeleopStatus,
     pub host_health: Option<LiveHostHealth>,
     pub motion_diag: LiveMotionDiagnostics,
     pub last_lidar_clearance: Option<LidarClearance>,
@@ -1742,6 +1955,7 @@ pub struct LiveRoverState {
     worker: Option<ActiveWorker>,
     active_step: Option<ActiveStep>,
     stage2_client: Option<Stage2Client>,
+    teleop_udp: Option<TeleopUdpClient>,
     stage2_http_override: Option<String>,
     stage2_active_step: Option<(u64, String)>,
     live_drive_active: bool,
@@ -1788,6 +2002,7 @@ impl LiveRoverState {
             acoustic: LiveAcousticState::default(),
             terrain: None,
             standby: None,
+            teleop_status: LiveTeleopStatus::default(),
             host_health: None,
             motion_diag: LiveMotionDiagnostics::default(),
             last_lidar_clearance: None,
@@ -1834,6 +2049,7 @@ impl LiveRoverState {
             worker: None,
             active_step: None,
             stage2_client: None,
+            teleop_udp: None,
             stage2_http_override: None,
             stage2_active_step: None,
             live_drive_active: false,
@@ -2030,6 +2246,9 @@ impl LiveRoverState {
         self.last_drive_cmd = (0.0, 0.0);
         self.last_drive_sent = None;
         let had_glide = self.active_glide.take().is_some();
+        if let Some(udp) = &self.teleop_udp {
+            let _ = udp.tx.send(TeleopClientCmd::Stop);
+        }
         if let Some(client) = &self.stage2_client {
             let _ = client.tx.send(Stage2Cmd::Stop);
         }
@@ -2117,9 +2336,37 @@ impl LiveRoverState {
         Ok(label)
     }
 
-    /// Update continuous WASD / Arrow smooth arc driving over Stage 2 `POST /drive`.
-    /// Sends leased renewals every ~80 ms while active and an immediate `POST /stop` on release.
+    /// Update continuous WASD / Arrow smooth arc driving over Stage 2 UDP `:7422` (or HTTP `/drive` fallback).
     pub fn update_manual_drive(&mut self, v_mps: f64, omega_rps: f64) {
+        let allow_reverse = v_mps < 0.0 && self.allow_reverse_drive;
+        let v_clamped = if v_mps < 0.0 && !self.allow_reverse_drive {
+            0.0
+        } else {
+            v_mps
+        };
+        self.send_continuous_drive(v_clamped, omega_rps, allow_reverse, true);
+    }
+
+    /// Update continuous gamepad / cockpit driving from a normalized [`CockpitCommand`].
+    /// Uses 50 Hz UDP `:7422` with soft-wall proportional Reflex when available, falling back
+    /// cleanly to Stage 2 HTTP `POST /drive`.
+    pub fn update_cockpit_drive(&mut self, cmd: CockpitCommand) {
+        let allow_reverse = cmd.allow_reverse || (cmd.v_mps < 0.0 && self.allow_reverse_drive);
+        let v_clamped = if cmd.v_mps < 0.0 && !allow_reverse {
+            0.0
+        } else {
+            cmd.v_mps
+        };
+        self.send_continuous_drive(v_clamped, cmd.omega_rps, allow_reverse, true);
+    }
+
+    fn send_continuous_drive(
+        &mut self,
+        v_clamped: f64,
+        omega_rps: f64,
+        allow_reverse: bool,
+        soft_wall: bool,
+    ) {
         if !self.stage2_motion_enabled
             || !self.step_armed
             || self.is_stepping()
@@ -2131,37 +2378,41 @@ impl LiveRoverState {
             }
             return;
         }
-        let moving = v_mps.abs() > 1e-4 || omega_rps.abs() > 1e-4;
+        let moving = v_clamped.abs() > 1e-4 || omega_rps.abs() > 1e-4;
         if !moving {
             if self.live_drive_active {
                 self.stop_manual_drive();
             }
             return;
         }
-        let allow_reverse = v_mps < 0.0 && self.allow_reverse_drive;
-        let v_clamped = if v_mps < 0.0 && !self.allow_reverse_drive {
-            0.0
+        let use_udp = self.teleop_status.udp_active && self.teleop_udp.is_some();
+        let renew_period = if use_udp {
+            Duration::from_millis(20)
         } else {
-            v_mps
+            Duration::from_millis(80)
         };
-        if v_clamped.abs() <= 1e-4 && omega_rps.abs() <= 1e-4 {
-            if self.live_drive_active {
-                self.stop_manual_drive();
-            }
-            return;
-        }
         let cmd_changed = (v_clamped - self.last_drive_cmd.0).abs() > 1e-3
             || (omega_rps - self.last_drive_cmd.1).abs() > 1e-3;
         let due_renew = self
             .last_drive_sent
-            .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(80));
+            .is_none_or(|prev| prev.elapsed() >= renew_period);
         if !self.live_drive_active || cmd_changed || due_renew {
-            if let Some(client) = &self.stage2_client {
+            if use_udp && let Some(udp) = &self.teleop_udp {
+                let _ = udp.tx.send(TeleopClientCmd::Drive {
+                    v_mps: v_clamped,
+                    omega_rps,
+                    lease_ms: DEFAULT_TELEOP_LEASE_MS,
+                    allow_reverse,
+                    soft_wall,
+                    issued_at: Instant::now(),
+                });
+            } else if let Some(client) = &self.stage2_client {
                 let _ = client.tx.send(Stage2Cmd::Drive {
                     v_mps: v_clamped,
                     omega_rps,
                     lease_ms: 200,
                     allow_reverse,
+                    soft_wall,
                     issued_at: Instant::now(),
                 });
             }
@@ -2179,19 +2430,30 @@ impl LiveRoverState {
             self.live_drive_active = false;
             self.last_drive_cmd = (0.0, 0.0);
             self.last_drive_sent = None;
+            if let Some(udp) = &self.teleop_udp {
+                let _ = udp.tx.send(TeleopClientCmd::Stop);
+            }
             if let Some(client) = &self.stage2_client {
                 let _ = client.tx.send(Stage2Cmd::Stop);
             }
         }
     }
 
-    /// Command safe pan/tilt gimbal orientation over Stage 2 `POST /gimbal`.
+    /// Command safe pan/tilt gimbal orientation over UDP teleop (when active) or Stage 2 `POST /gimbal`.
     pub fn send_gimbal(&mut self, pan_deg: f32, tilt_deg: f32) {
         let pan = f64::from(pan_deg).clamp(GIMBAL_PAN_MIN_DEG, GIMBAL_PAN_MAX_DEG);
         let tilt = f64::from(tilt_deg).clamp(GIMBAL_TILT_MIN_DEG, GIMBAL_TILT_MAX_DEG);
         self.gimbal_pan_deg = pan as f32;
         self.gimbal_tilt_deg = tilt as f32;
-        if let Some(client) = &self.stage2_client {
+        if self.teleop_status.udp_active
+            && let Some(udp) = &self.teleop_udp
+        {
+            let _ = udp.tx.send(TeleopClientCmd::Gimbal {
+                pan_deg: pan,
+                tilt_deg: tilt,
+                center: false,
+            });
+        } else if let Some(client) = &self.stage2_client {
             let _ = client.tx.send(Stage2Cmd::Gimbal {
                 pan_deg: pan,
                 tilt_deg: tilt,
@@ -2200,11 +2462,19 @@ impl LiveRoverState {
         }
     }
 
-    /// Center the gimbal (`pan=0°, tilt=0°`) over Stage 2 `POST /gimbal`.
+    /// Center the gimbal (`pan=0°, tilt=0°`) over UDP teleop (when active) or Stage 2 `POST /gimbal`.
     pub fn center_gimbal(&mut self) {
         self.gimbal_pan_deg = 0.0;
         self.gimbal_tilt_deg = 0.0;
-        if let Some(client) = &self.stage2_client {
+        if self.teleop_status.udp_active
+            && let Some(udp) = &self.teleop_udp
+        {
+            let _ = udp.tx.send(TeleopClientCmd::Gimbal {
+                pan_deg: 0.0,
+                tilt_deg: 0.0,
+                center: true,
+            });
+        } else if let Some(client) = &self.stage2_client {
             let _ = client.tx.send(Stage2Cmd::Gimbal {
                 pan_deg: 0.0,
                 tilt_deg: 0.0,
@@ -2764,9 +3034,13 @@ impl LiveRoverState {
         self.acoustic = LiveAcousticState::default();
         self.terrain = None;
         self.standby = None;
+        self.teleop_status = LiveTeleopStatus::default();
         self.host_health = None;
         self.motion_diag = LiveMotionDiagnostics::default();
         if let Some(http_addr) = http_target {
+            if let Some(udp_addr) = derive_teleop_udp_addr(&http_addr, None) {
+                self.teleop_udp = Some(TeleopUdpClient::spawn(udp_addr));
+            }
             self.camera_worker = Some(CameraWorker::spawn(http_addr.clone(), self.camera_enabled));
             self.diagnostics_worker = Some(DiagnosticsWorker::spawn(
                 http_addr.clone(),
@@ -2783,6 +3057,8 @@ impl LiveRoverState {
         self.camera_worker = None;
         self.diagnostics_worker = None;
         self.stage2_client = None;
+        self.teleop_udp = None;
+        self.teleop_status = LiveTeleopStatus::default();
         self.stage2_motion_enabled = false;
         self.stage2_active_step = None;
         self.click_waypoint_world = None;
@@ -2943,6 +3219,7 @@ impl LiveRoverState {
                         let StatusDiag {
                             host,
                             standby,
+                            teleop_port,
                             acoustic,
                             motion_policy,
                             last_stop_reason,
@@ -2952,6 +3229,15 @@ impl LiveRoverState {
                         } = *st;
                         if standby.is_some() {
                             self.standby = standby;
+                        }
+                        if let Some(port) = teleop_port
+                            && let Some(client) = &self.stage2_client
+                            && let Some(desired) =
+                                derive_teleop_udp_addr(&client.http_addr, Some(port))
+                            && self.teleop_udp.as_ref().map(|u| u.addr.as_str())
+                                != Some(desired.as_str())
+                        {
+                            self.teleop_udp = Some(TeleopUdpClient::spawn(desired));
                         }
                         if let Some(prev) = &mut self.host_health {
                             prev.cpu_pct = host.cpu_pct;
@@ -3001,6 +3287,14 @@ impl LiveRoverState {
                         }
                     }
                 }
+            }
+        }
+
+        // Drain async low-latency UDP teleop feedback.
+        if let Some(udp) = &self.teleop_udp {
+            while let Ok(st) = udp.rx.try_recv() {
+                updated = true;
+                self.teleop_status = st;
             }
         }
 
@@ -3571,6 +3865,7 @@ impl LiveRoverState {
                         omega_rps,
                         lease_ms: 200,
                         allow_reverse: false,
+                        soft_wall: false,
                         issued_at: now,
                     });
                 }
@@ -5208,5 +5503,71 @@ mod tests {
         stop_http.store(true, Ordering::Relaxed);
         let _ = http_thread.join();
         let _ = tcp_thread.join();
+    }
+
+    #[test]
+    fn teleop_udp_client_sends_drive_and_receives_soft_wall_feedback() {
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        srv.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; MAX_TELEOP_PACKET_BYTES];
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((n, peer)) = srv.recv_from(&mut buf) else {
+                    continue;
+                };
+                let Ok(pkt) = serde_json::from_slice::<TeleopPacket>(&buf[..n]) else {
+                    continue;
+                };
+                let (v, w, scale) = match pkt.op {
+                    TeleopOp::Drive {
+                        v_mps, omega_rps, ..
+                    } => (v_mps * 0.5, omega_rps, 0.5),
+                    _ => (0.0, 0.0, 1.0),
+                };
+                let reply = TeleopReply {
+                    seq: pkt.seq,
+                    ok: true,
+                    code: 200,
+                    applied_v_mps: v,
+                    applied_omega_rps: w,
+                    reflex_scale: scale,
+                    forward_clearance_m: Some(0.39),
+                    reflex_veto: false,
+                    mode: "drive".to_owned(),
+                    waking: false,
+                    error: None,
+                };
+                let wire = serde_json::to_vec(&reply).unwrap();
+                let _ = srv.send_to(&wire, peer);
+            }
+        });
+
+        let client = TeleopUdpClient::spawn(addr.to_string());
+        let ping_st = client.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(ping_st.udp_active);
+        assert!(ping_st.rtt_ms.is_some());
+
+        client
+            .tx
+            .send(TeleopClientCmd::Drive {
+                v_mps: 0.14,
+                omega_rps: 0.25,
+                lease_ms: DEFAULT_TELEOP_LEASE_MS,
+                allow_reverse: false,
+                soft_wall: true,
+                issued_at: Instant::now(),
+            })
+            .unwrap();
+        let drv_st = client.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!((drv_st.applied_v_mps - 0.07).abs() < 1e-6);
+        assert!((drv_st.reflex_scale - 0.5).abs() < 1e-6);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
     }
 }
