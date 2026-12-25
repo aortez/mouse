@@ -6,6 +6,55 @@ reads a single snapshot. The daemon and offline CLI call it on demand.
 Reading terrain has no effect on pose, occupancy, landmarks, motion or
 Reflex. A level reading does **not** establish a safe path.
 
+## Quick parked depth check
+
+Park all four wheels on a flat, clear patch with at least 50 cm of the same
+surface ahead. Use the fixed ToF window as the origin for distances. Running
+the check without scene measurements uses the average of the carpet and
+hardwood range corrections. It needs no reference box.
+
+```sh
+mouse depth-check HOST --wake
+mouse depth-check HOST --wake --scene-cm 52,1,34 --save check.ndjson
+mouse depth-check --replay check.ndjson --scene-cm 52,1,34 --json
+```
+
+The optional scene argument is the carpet length, positive drop and hardwood
+length in centimetres. The example places a broad upright face 86 cm ahead.
+The scene selects the carpet correction and excludes the edge from the fit.
+It also checks the backstop distance against the two sensors separately.
+The drop is supplied by the operator. Only the count of candidate zones in
+the hardwood interval is reported. A return near the base of the box cannot
+establish the height of the hardwood.
+
+The CLI reads `/status` and `/terrain`. Only `--wake` permits waking a
+sleeping rover. The usual standby timer applies. There are no camera,
+gimbal, wheel or configuration commands. `--save` creates a new private
+file of terrain responses. `--replay` also accepts the terrain NDJSON from
+`mouse gym sensors --capture DIR --terrain --ndjson`. It works offline.
+
+### Interpreting the result
+
+- The check uses three non-overlapping, nine-frame observations accepted by
+  the existing parked estimator. Overlapping windows and unavailable polls
+  add no votes. Missing rows, a short recording or a missing reference face
+  in a measured scene yield `insufficient`.
+- Floor error is the median absolute vertical residual after the per-zone
+  floor correction, using the **saved** pitch. Rows 5 and 7 estimate effective
+  pitch relative to the floor at the saved sensor height and roll. Row 6
+  tests that estimate independently. Each row needs at least five stable
+  zones including support on both sides. Chassis tilt, floor slope and a
+  shifted bracket can all affect this estimate.
+- A near low or raised return, a median or held-out error over 10 mm, a
+  90th percentile error over 15 mm, a pitch change over 1.5° or a spread
+  over 1° across windows calls for a recheck. For a measured scene the
+  permitted backstop deviations are 40 mm from the reference and 30 mm
+  between instruments. These are provisional diagnostic tolerances.
+- Inspect `floor_check` in JSON for `consistent`, `recheck` or
+  `insufficient`. A successful command means the report was produced.
+  The check assumes level ground even if IMU tilt is unavailable. It
+  never updates the calibration or grants clearance for motion.
+
 ## Try it without hardware
 
 Run these commands from the repository root. Each scene samples one

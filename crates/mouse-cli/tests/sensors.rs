@@ -1518,3 +1518,74 @@ fn recheck_report_embeds_the_seeded_simulation_without_external_resources() {
         !page.contains("__REPORT__") && !page.contains("https://") && !page.contains("http://")
     );
 }
+
+#[test]
+fn depth_check_replays_only_distinct_parked_windows() {
+    let tmp = Fixture::new("quick-depth");
+    let window = |scene: &str| {
+        rows(&["sensors", "--terrain", "--scene", scene, "--ndjson"])
+            .pop()
+            .unwrap()
+    };
+    let mut input = window("carpet");
+    let check = |data: &[Value]| {
+        let path = tmp.write(
+            "check.ndjson",
+            data.iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        Command::new(env!("CARGO_BIN_EXE_mouse"))
+            .args(["depth-check", "--replay", &path, "--json"])
+            .env("MOUSE_ROVER", "invalid.invalid")
+            .output()
+            .unwrap()
+    };
+    let report = |data: &[Value]| {
+        let out = check(data);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let repeated = report(&vec![input.clone(); 4]);
+    assert_eq!(repeated["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(repeated["floor_check"], "insufficient");
+    let series = |sample: &Value| {
+        (0..3)
+            .map(|i| {
+                let mut v = sample.clone();
+                for path in [
+                    "/stamp/seq",
+                    "/observation/first_seq",
+                    "/observation/last_seq",
+                    "/summary/first_seq",
+                    "/summary/last_seq",
+                ] {
+                    let f = v.pointer_mut(path).unwrap();
+                    *f = json!(f.as_u64().unwrap() + 9 * i);
+                }
+                for path in [
+                    "/stamp/captured_ms",
+                    "/stamp/available_ms",
+                    "/decision_ms",
+                    "/observation/first_ms",
+                    "/observation/last_ms",
+                ] {
+                    let f = v.pointer_mut(path).unwrap();
+                    *f = json!(f.as_u64().unwrap() + 600 * i);
+                }
+                v
+            })
+            .collect::<Vec<_>>()
+    };
+    let ok = report(&series(&input));
+    assert_eq!(ok["floor_check"], "consistent");
+    assert!(ok["measured_drop_mm"].is_null());
+    assert_eq!(report(&series(&window("box")))["floor_check"], "recheck");
+    input["decision_ms"] = json!(1000);
+    assert!(!check(&[input]).status.success());
+}
