@@ -1468,21 +1468,25 @@ enum DiagMsg {
 struct DiagnosticsWorker {
     stop: Arc<AtomicBool>,
     poll_terrain: Arc<AtomicBool>,
+    fast_terrain: Arc<AtomicBool>,
     refresh_now: Arc<AtomicBool>,
     rx: Receiver<DiagMsg>,
     _handle: JoinHandle<()>,
 }
 
 const LIVE_TERRAIN_POLL_PERIOD: Duration = Duration::from_millis(500);
+const LIVE_TERRAIN_FAST_POLL_PERIOD: Duration = Duration::from_millis(150);
 const LIVE_STATUS_POLL_PERIOD: Duration = Duration::from_millis(1_500);
 const LIVE_ACOUSTIC_HISTORY_LEN: usize = 180;
 
 impl DiagnosticsWorker {
-    fn spawn(http_addr: String, initial_poll_terrain: bool) -> Self {
+    fn spawn(http_addr: String, initial_poll_terrain: bool, initial_fast_terrain: bool) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let poll_terrain = Arc::new(AtomicBool::new(initial_poll_terrain));
         let poll_terrain_bg = Arc::clone(&poll_terrain);
+        let fast_terrain = Arc::new(AtomicBool::new(initial_fast_terrain));
+        let fast_terrain_bg = Arc::clone(&fast_terrain);
         let refresh_now = Arc::new(AtomicBool::new(true));
         let refresh_now_bg = Arc::clone(&refresh_now);
         let (tx, rx) = mpsc::sync_channel::<DiagMsg>(8);
@@ -1518,11 +1522,15 @@ impl DiagnosticsWorker {
                     break;
                 }
 
+                let terrain_period = if fast_terrain_bg.load(Ordering::Relaxed) {
+                    LIVE_TERRAIN_FAST_POLL_PERIOD
+                } else {
+                    LIVE_TERRAIN_POLL_PERIOD
+                };
                 let terrain_cooled = terrain_404_until.is_none_or(|t| now >= t);
                 if poll_terrain_bg.load(Ordering::Relaxed)
                     && terrain_cooled
-                    && (forced
-                        || now.saturating_duration_since(last_terrain) >= LIVE_TERRAIN_POLL_PERIOD)
+                    && (forced || now.saturating_duration_since(last_terrain) >= terrain_period)
                 {
                     last_terrain = now;
                     match stage2_http_request(&http_addr, "GET", "/terrain", None) {
@@ -1563,8 +1571,13 @@ impl DiagnosticsWorker {
                     }
                 }
 
-                // Sleep in short slices so stop or forced refresh wakes promptly.
-                for _ in 0..10 {
+                // Sleep in short slices so stop, forced refresh, or fast ToF polling wakes promptly.
+                let slices = if fast_terrain_bg.load(Ordering::Relaxed) {
+                    4
+                } else {
+                    10
+                };
+                for _ in 0..slices {
                     if stop_bg.load(Ordering::Relaxed) || refresh_now_bg.load(Ordering::Relaxed) {
                         break;
                     }
@@ -1576,6 +1589,7 @@ impl DiagnosticsWorker {
         Self {
             stop,
             poll_terrain,
+            fast_terrain,
             refresh_now,
             rx,
             _handle: handle,
@@ -2263,6 +2277,7 @@ pub struct LiveRoverState {
     camera_worker: Option<CameraWorker>,
     diagnostics_worker: Option<DiagnosticsWorker>,
     terrain_poll_enabled: bool,
+    terrain_fast_poll: bool,
     last_cam_frame_at: Option<Instant>,
     vlm_rx: Option<Receiver<VlmBgMsg>>,
     auto_steps_remaining: usize,
@@ -2359,6 +2374,7 @@ impl LiveRoverState {
             camera_worker: None,
             diagnostics_worker: None,
             terrain_poll_enabled: true,
+            terrain_fast_poll: false,
             last_cam_frame_at: None,
             vlm_rx: None,
             auto_steps_remaining: 0,
@@ -2886,6 +2902,14 @@ impl LiveRoverState {
         self.terrain_poll_enabled = enabled;
         if let Some(diag) = &self.diagnostics_worker {
             diag.poll_terrain.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    /// Control whether `/terrain` polls at the higher ~6.7 Hz cadence used by Live Sensors 3D.
+    pub fn set_terrain_fast_poll(&mut self, fast: bool) {
+        self.terrain_fast_poll = fast;
+        if let Some(diag) = &self.diagnostics_worker {
+            diag.fast_terrain.store(fast, Ordering::Relaxed);
         }
     }
 
@@ -3423,6 +3447,7 @@ impl LiveRoverState {
             self.diagnostics_worker = Some(DiagnosticsWorker::spawn(
                 http_addr.clone(),
                 self.terrain_poll_enabled,
+                self.terrain_fast_poll,
             ));
             self.stage2_client = Some(Stage2Client::spawn(http_addr));
         }
@@ -3603,6 +3628,8 @@ impl LiveRoverState {
         if let Some(diag) = &self.diagnostics_worker {
             diag.poll_terrain
                 .store(self.terrain_poll_enabled, Ordering::Relaxed);
+            diag.fast_terrain
+                .store(self.terrain_fast_poll, Ordering::Relaxed);
             while let Ok(msg) = diag.rx.try_recv() {
                 diag_msgs.push(msg);
             }

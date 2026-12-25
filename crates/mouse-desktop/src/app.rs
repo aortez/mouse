@@ -31,7 +31,10 @@ use moused::teleop::{
 };
 use serde_json::json;
 
-use crate::fpv::{self, FpvCameraGeometry, FpvOverlayState};
+use crate::fpv::{
+    self, FpvCameraGeometry, FpvOverlayState, LiveFpvSource, SensorCameraView, SensorLandmark,
+    SensorTofView, SensorWorldScene,
+};
 pub use crate::inspector::{InspectorCard, InspectorColumn, InspectorLayout};
 use crate::live::{LiveRoverState, LiveStatus, TerrainCellKind, next_step_spec_for_candidate};
 use crate::log::Logger;
@@ -180,6 +183,8 @@ struct GridTextureKey {
 pub struct MouseApp {
     mode: WorkbenchMode,
     viewport_mode: ViewportMode,
+    live_fpv_source: LiveFpvSource,
+    sensor_camera_view: SensorCameraView,
     mount: Mount,
     mask_enabled: bool,
     saved_mask: Vec<(f64, f64)>,
@@ -339,6 +344,8 @@ impl MouseApp {
         let mut app = Self {
             mode,
             viewport_mode: config.viewport_mode,
+            live_fpv_source: LiveFpvSource::Camera,
+            sensor_camera_view: SensorCameraView::FirstPerson,
             mount: config.mount,
             mask_enabled,
             saved_mask,
@@ -410,6 +417,30 @@ impl MouseApp {
 
     pub fn set_viewport_mode(&mut self, mode: ViewportMode) {
         self.viewport_mode = mode;
+    }
+
+    pub fn live_fpv_source(&self) -> LiveFpvSource {
+        self.live_fpv_source
+    }
+
+    pub fn set_live_fpv_source(&mut self, source: LiveFpvSource) {
+        self.live_fpv_source = source;
+    }
+
+    pub fn sensor_camera_view(&self) -> SensorCameraView {
+        self.sensor_camera_view
+    }
+
+    pub fn set_sensor_camera_view(&mut self, view: SensorCameraView) {
+        self.sensor_camera_view = view;
+    }
+
+    fn showing_3d_world(&self) -> bool {
+        self.viewport_mode != ViewportMode::Map
+            && (self.mode == WorkbenchMode::Playground
+                || self.mode == WorkbenchMode::Recorded
+                || (self.mode == WorkbenchMode::Live
+                    && self.live_fpv_source == LiveFpvSource::Sensors3d))
     }
 
     pub fn secondary_column_open(&self) -> bool {
@@ -650,6 +681,9 @@ impl MouseApp {
                 self.refresh_candidates();
             }
         }
+        let live_sensor_fpv = self.mode == WorkbenchMode::Live
+            && self.viewport_mode != ViewportMode::Map
+            && self.live_fpv_source == LiveFpvSource::Sensors3d;
         let terrain_card_open = self.mode == WorkbenchMode::Live
             && self.live.is_connected()
             && !self
@@ -658,19 +692,25 @@ impl MouseApp {
             && (self.inspector_layout.column_of(InspectorCard::FrontTerrain)
                 == Some(InspectorColumn::Primary)
                 || self.inspector_layout.secondary_column_open);
-        self.live.set_terrain_poll_enabled(terrain_card_open);
-        let want_fast_cam =
-            self.mode == WorkbenchMode::Live && self.viewport_mode != ViewportMode::Map;
+        self.live.set_terrain_poll_enabled(
+            terrain_card_open || (live_sensor_fpv && self.live.is_connected()),
+        );
+        self.live
+            .set_terrain_fast_poll(live_sensor_fpv && self.live.is_connected());
+        let want_fast_cam = self.mode == WorkbenchMode::Live
+            && self.viewport_mode != ViewportMode::Map
+            && self.live_fpv_source == LiveFpvSource::Camera;
         self.live
             .set_camera_target_fps(if want_fast_cam { 30 } else { 5 });
-        let live_fpv_streaming = want_fast_cam
-            && self.live.is_connected()
-            && self.live.camera_enabled
-            && !self
-                .live
-                .standby
-                .as_ref()
-                .is_some_and(crate::live::LiveStandbyStatus::is_standby);
+        let live_fpv_streaming = self.live.is_connected()
+            && (live_sensor_fpv
+                || (want_fast_cam
+                    && self.live.camera_enabled
+                    && !self
+                        .live
+                        .standby
+                        .as_ref()
+                        .is_some_and(crate::live::LiveStandbyStatus::is_standby)));
         if self.live.is_stepping()
             || self.live.is_auto_stepping()
             || self.live.is_live_driving()
@@ -762,22 +802,79 @@ impl MouseApp {
         }
 
         if !ctx.egui_wants_keyboard_input()
-            && matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live)
-            && ctx.input(|i| i.key_pressed(Key::V))
+            && matches!(
+                self.mode,
+                WorkbenchMode::Playground | WorkbenchMode::Live | WorkbenchMode::Recorded
+            )
         {
-            self.viewport_mode = self.viewport_mode.next();
-            self.logger.record(
-                "viewport_mode_change",
-                json!({"view": format!("{:?}", self.viewport_mode)}),
-            );
+            if ctx.input(|i| i.key_pressed(Key::V)) {
+                self.viewport_mode = self.viewport_mode.next();
+                self.logger.record(
+                    "viewport_mode_change",
+                    json!({"view": format!("{:?}", self.viewport_mode)}),
+                );
+            }
+            if self.mode == WorkbenchMode::Live
+                && self.viewport_mode != ViewportMode::Map
+                && ctx.input(|i| i.key_pressed(Key::F))
+            {
+                self.live_fpv_source = self.live_fpv_source.toggle();
+                self.logger.record(
+                    "live_fpv_source_change",
+                    json!({"source": format!("{:?}", self.live_fpv_source)}),
+                );
+            }
+            if self.showing_3d_world() && ctx.input(|i| i.key_pressed(Key::T)) {
+                self.sensor_camera_view = self.sensor_camera_view.toggle();
+                self.logger.record(
+                    "sensor_camera_view_change",
+                    json!({"camera_view": format!("{:?}", self.sensor_camera_view)}),
+                );
+            }
+        }
+
+        // Virtual Q/E/C look-around in 3D Sensor World (Live Sensors 3D and Recorded replay).
+        if !ctx.egui_wants_keyboard_input()
+            && self.showing_3d_world()
+            && self.mode != WorkbenchMode::Playground
+        {
+            let (glance_l, glance_r, glance_center) = ctx.input(|i| {
+                (
+                    i.key_down(Key::Q),
+                    i.key_down(Key::E),
+                    i.key_pressed(Key::C),
+                )
+            });
+            if glance_center {
+                self.sim_gimbal_pan_deg = 0.0;
+                self.sim_gimbal_tilt_deg = 0.0;
+            }
+            let d_pan =
+                (if glance_r { 95.0 } else { 0.0 } - if glance_l { 95.0 } else { 0.0 }) * dt_f32;
+            if d_pan.abs() > 0.05 {
+                let (new_pan, new_tilt) = apply_gimbal_deltas(
+                    self.sim_gimbal_pan_deg,
+                    self.sim_gimbal_tilt_deg,
+                    d_pan,
+                    0.0,
+                );
+                self.sim_gimbal_pan_deg = new_pan;
+                self.sim_gimbal_tilt_deg = new_tilt;
+                ctx.request_repaint();
+            }
         }
 
         if self.mode == WorkbenchMode::Live {
             let wants_kb = ctx.egui_wants_keyboard_input();
             let focused = ctx.input(|i| i.focused);
             if pad_active && focused {
-                if d_gcenter > 0 && self.live.stage2_motion_enabled && self.live.has_gimbal() {
-                    self.live.center_gimbal();
+                if d_gcenter > 0 {
+                    if self.showing_3d_world() {
+                        self.sim_gimbal_pan_deg = 0.0;
+                        self.sim_gimbal_tilt_deg = 0.0;
+                    } else if self.live.stage2_motion_enabled && self.live.has_gimbal() {
+                        self.live.center_gimbal();
+                    }
                 }
                 if d_arm > 0 && self.live.stage2_motion_enabled {
                     self.live.step_armed = !self.live.step_armed;
@@ -833,26 +930,37 @@ impl MouseApp {
                 };
                 let pad_cmd = CockpitMapper::default().map(pad_input, dt_f32);
 
-                // Stream continuous gimbal pan/tilt from right stick (or decoupled clutch steer) at ~15 Hz.
+                // Pan/tilt the virtual 3D camera in Sensors 3D (never touching hardware /gimbal),
+                // or stream physical gimbal pan/tilt when viewing the live camera on a gimbal rig.
                 if pad_active
-                    && self.live.has_gimbal()
                     && (pad_cmd.gimbal_delta_pan_deg.abs() > 0.05
                         || pad_cmd.gimbal_delta_tilt_deg.abs() > 0.05)
                 {
-                    let (new_pan, new_tilt) = apply_gimbal_deltas(
-                        self.live.gimbal_pan_deg,
-                        self.live.gimbal_tilt_deg,
-                        pad_cmd.gimbal_delta_pan_deg,
-                        pad_cmd.gimbal_delta_tilt_deg,
-                    );
-                    self.live.gimbal_pan_deg = new_pan;
-                    self.live.gimbal_tilt_deg = new_tilt;
-                    let due_gimbal = self
-                        .last_gimbal_stick_tx
-                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(65));
-                    if due_gimbal {
-                        self.live.send_gimbal(new_pan, new_tilt);
-                        self.last_gimbal_stick_tx = Some(Instant::now());
+                    if self.showing_3d_world() {
+                        let (new_pan, new_tilt) = apply_gimbal_deltas(
+                            self.sim_gimbal_pan_deg,
+                            self.sim_gimbal_tilt_deg,
+                            pad_cmd.gimbal_delta_pan_deg,
+                            pad_cmd.gimbal_delta_tilt_deg,
+                        );
+                        self.sim_gimbal_pan_deg = new_pan;
+                        self.sim_gimbal_tilt_deg = new_tilt;
+                    } else if self.live.has_gimbal() {
+                        let (new_pan, new_tilt) = apply_gimbal_deltas(
+                            self.live.gimbal_pan_deg,
+                            self.live.gimbal_tilt_deg,
+                            pad_cmd.gimbal_delta_pan_deg,
+                            pad_cmd.gimbal_delta_tilt_deg,
+                        );
+                        self.live.gimbal_pan_deg = new_pan;
+                        self.live.gimbal_tilt_deg = new_tilt;
+                        let due_gimbal = self
+                            .last_gimbal_stick_tx
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(65));
+                        if due_gimbal {
+                            self.live.send_gimbal(new_pan, new_tilt);
+                            self.last_gimbal_stick_tx = Some(Instant::now());
+                        }
                     }
                 }
 
@@ -1662,7 +1770,10 @@ impl MouseApp {
                             !self.inspector_layout.secondary_column_open;
                         self.persist_inspector_layout("toggle_secondary");
                     }
-                    if matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live) {
+                    if matches!(
+                        self.mode,
+                        WorkbenchMode::Playground | WorkbenchMode::Live | WorkbenchMode::Recorded
+                    ) {
                         ui.separator();
                         for view in ViewportMode::ALL.into_iter().rev() {
                             if ui
@@ -4200,10 +4311,26 @@ impl MouseApp {
             } else {
                 None
             };
-            let (gimbal_pan_deg, gimbal_tilt_deg) = if self.live.has_gimbal() {
+            let sensor_3d = self.live_fpv_source == LiveFpvSource::Sensors3d;
+            let (gimbal_pan_deg, gimbal_tilt_deg) = if sensor_3d {
+                (self.sim_gimbal_pan_deg, self.sim_gimbal_tilt_deg)
+            } else if self.live.has_gimbal() {
                 (self.live.gimbal_pan_deg, self.live.gimbal_tilt_deg)
             } else {
                 (0.0, 0.0)
+            };
+            let camera_view = if sensor_3d {
+                self.sensor_camera_view
+            } else {
+                SensorCameraView::FirstPerson
+            };
+            let mode_badge = if sensor_3d {
+                format!(
+                    "LIVE SENSORS 3D · {}",
+                    self.sensor_camera_view.label().to_uppercase()
+                )
+            } else {
+                "LIVE FPV".to_owned()
             };
             FpvOverlayState {
                 pose: self.live.pose(),
@@ -4222,11 +4349,46 @@ impl MouseApp {
                 gimbal_pan_deg,
                 gimbal_tilt_deg,
                 camera_geom: FpvCameraGeometry::for_rig(self.live.sensor_rig()),
+                camera_view,
                 gear_label: self.cockpit_gear.label(),
                 clutch_label: self.cockpit_cmd.clutch_role.label(),
-                mode_badge: "LIVE FPV".to_owned(),
-                fps: (self.live.camera_fps > 0.1).then_some(self.live.camera_fps),
+                mode_badge,
+                fps: (!sensor_3d && self.live.camera_fps > 0.1).then_some(self.live.camera_fps),
                 drive_lockout,
+            }
+        } else if self.mode == WorkbenchMode::Recorded {
+            let pose = self
+                .recorded
+                .as_ref()
+                .and_then(TimelinePlayer::current_frame)
+                .map_or_else(Pose::default, |f| f.pose);
+            let rec_rig = self
+                .recorded
+                .as_ref()
+                .map(|rec| rec.current_mount(&self.mount))
+                .filter(|m| *m == &mouse_sim::rig::SensorRig::Centered.lidar())
+                .map_or(mouse_sim::rig::SensorRig::Original, |_| {
+                    mouse_sim::rig::SensorRig::Centered
+                });
+            FpvOverlayState {
+                pose,
+                v_mps: 0.0,
+                omega_rps: 0.0,
+                forward_clearance_m: None,
+                reflex_scale: 1.0,
+                reflex_veto: false,
+                gimbal_pan_deg: self.sim_gimbal_pan_deg,
+                gimbal_tilt_deg: self.sim_gimbal_tilt_deg,
+                camera_geom: FpvCameraGeometry::for_rig(rec_rig),
+                camera_view: self.sensor_camera_view,
+                gear_label: "P",
+                clutch_label: "REPLAY",
+                mode_badge: format!(
+                    "REPLAY SENSORS 3D · {}",
+                    self.sensor_camera_view.label().to_uppercase()
+                ),
+                fps: None,
+                drive_lockout: None,
             }
         } else {
             let snap = self.runtime.snapshot();
@@ -4240,9 +4402,14 @@ impl MouseApp {
                 gimbal_pan_deg: self.sim_gimbal_pan_deg,
                 gimbal_tilt_deg: self.sim_gimbal_tilt_deg,
                 camera_geom: FpvCameraGeometry::ORIGINAL,
+                camera_view: self.sensor_camera_view,
                 gear_label: self.cockpit_gear.label(),
                 clutch_label: self.cockpit_cmd.clutch_role.label(),
-                mode_badge: format!("SIM 3D FPV · {}", snap.layout.label()),
+                mode_badge: format!(
+                    "SIM 3D {} · {}",
+                    self.sensor_camera_view.label().to_uppercase(),
+                    snap.layout.label()
+                ),
                 fps: None,
                 drive_lockout: (self.cockpit_gear == Gear::Park)
                     .then_some("IN PARK — shift to G1–G3"),
@@ -4252,7 +4419,7 @@ impl MouseApp {
 
     fn render_fpv_in_rect(&mut self, ui: &mut Ui, avail: Rect) {
         let response = ui.allocate_rect(avail, Sense::click_and_drag());
-        if self.mode == WorkbenchMode::Playground {
+        if self.showing_3d_world() {
             if response.double_clicked() {
                 self.sim_gimbal_pan_deg = 0.0;
                 self.sim_gimbal_tilt_deg = 0.0;
@@ -4282,6 +4449,66 @@ impl MouseApp {
                 &self.cached_candidates,
                 &overlay,
             );
+        } else if self.mode == WorkbenchMode::Recorded {
+            if let Some(rec) = &self.recorded {
+                let mount = rec.current_mount(&self.mount).clone();
+                let samples = rec
+                    .current_frame()
+                    .map_or(&[][..], |frame| frame.samples.as_slice());
+                let laser_height_m = if mount == mouse_sim::rig::SensorRig::Centered.lidar() {
+                    mouse_sim::rig::SensorRig::Centered.laser_height_mm() / 1000.0
+                } else {
+                    mouse_sim::rig::SensorRig::Original.laser_height_mm() / 1000.0
+                };
+                let scene = SensorWorldScene {
+                    grid: rec.grid(),
+                    mount: &mount,
+                    samples,
+                    laser_height_m,
+                    tof: None,
+                    landmarks: &[],
+                    candidates: &self.cached_candidates,
+                };
+                fpv::render_sensor_fpv_3d(&painter, avail, &scene, &overlay);
+            }
+        } else if self.live_fpv_source == LiveFpvSource::Sensors3d {
+            let rig = self.live.sensor_rig();
+            let mount = self.active_mount().clone();
+            let tof = self
+                .live
+                .terrain
+                .as_ref()
+                .filter(|t| t.available)
+                .map(|t| SensorTofView {
+                    mount: rig.depth(),
+                    raw_mm: t.raw_mm,
+                    cell_kinds: t.cell_kinds,
+                });
+            let landmarks: Vec<SensorLandmark> = self
+                .live
+                .landmarks
+                .iter()
+                .map(|lm| {
+                    let (x_m, y_m) = self.live.landmark_desktop_xy(lm);
+                    SensorLandmark {
+                        name: lm.name.clone(),
+                        x_m,
+                        y_m,
+                        radius_m: lm.radius_m,
+                        low_obstacle: lm.low_obstacle,
+                    }
+                })
+                .collect();
+            let scene = SensorWorldScene {
+                grid: self.live.grid(),
+                mount: &mount,
+                samples: self.live.last_samples(),
+                laser_height_m: rig.laser_height_mm() / 1000.0,
+                tof,
+                landmarks: &landmarks,
+                candidates: &self.cached_candidates,
+            };
+            fpv::render_sensor_fpv_3d(&painter, avail, &scene, &overlay);
         } else {
             let tex = self
                 .live_camera_texture
@@ -4304,13 +4531,78 @@ impl MouseApp {
     }
 
     fn render_viewport(&mut self, ctx: &Context, ui: &mut Ui) {
-        let avail = ui.available_rect_before_wrap();
-        let effective_view = if matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live)
-        {
+        let effective_view = if matches!(
+            self.mode,
+            WorkbenchMode::Playground | WorkbenchMode::Live | WorkbenchMode::Recorded
+        ) {
             self.viewport_mode
         } else {
             ViewportMode::Map
         };
+        if effective_view != ViewportMode::Map {
+            ui.horizontal_wrapped(|ui| {
+                if self.mode == WorkbenchMode::Live {
+                    ui.label(
+                        RichText::new("FPV:")
+                            .size(11.5_f32)
+                            .color(Color32::from_rgb(162, 182, 199)),
+                    );
+                    for src in LiveFpvSource::ALL {
+                        if ui
+                            .selectable_label(self.live_fpv_source == src, src.label())
+                            .on_hover_text(
+                                "Switch Live FPV source: rover Camera video vs live 3D Sensor World (SLAM walls, 360° LiDAR, 8×8 ToF, landmarks; shortcut: F)",
+                            )
+                            .clicked()
+                        {
+                            self.live_fpv_source = src;
+                            self.logger.record(
+                                "live_fpv_source_change",
+                                json!({"source": format!("{src:?}")}),
+                            );
+                        }
+                    }
+                    if self.showing_3d_world() {
+                        ui.separator();
+                    }
+                }
+                if self.showing_3d_world() {
+                    ui.label(
+                        RichText::new("View:")
+                            .size(11.5_f32)
+                            .color(Color32::from_rgb(162, 182, 199)),
+                    );
+                    for cam_view in SensorCameraView::ALL {
+                        if ui
+                            .selectable_label(self.sensor_camera_view == cam_view, cam_view.label())
+                            .on_hover_text(
+                                "Switch 3D perspective: 1st-Person eye-level vs 3rd-Person Chase Cam showing chassis, 360° LiDAR, and front ToF (shortcut: T)",
+                            )
+                            .clicked()
+                        {
+                            self.sensor_camera_view = cam_view;
+                            self.logger.record(
+                                "sensor_camera_view_change",
+                                json!({"camera_view": format!("{cam_view:?}")}),
+                            );
+                        }
+                    }
+                    ui.separator();
+                    let hint = if self.mode == WorkbenchMode::Live {
+                        "Drag / Q·E glance · C center · F source · T view"
+                    } else {
+                        "Drag / Q·E glance · C center · T view"
+                    };
+                    ui.label(
+                        RichText::new(hint)
+                            .size(11.0_f32)
+                            .color(Color32::from_rgb(132, 152, 170)),
+                    );
+                }
+            });
+            ui.add_space(4.0);
+        }
+        let avail = ui.available_rect_before_wrap();
         match effective_view {
             ViewportMode::Map => self.render_map_in_rect(ctx, ui, avail),
             ViewportMode::Fpv => self.render_fpv_in_rect(ui, avail),
