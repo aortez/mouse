@@ -285,7 +285,8 @@ the protective film. Recheck these offsets after a mount or sensor change.
   horizontal range. Local map points are right, forward, up in mm from
   the floor below the ToF window. The nearest point and the cluster
   center can be at different distances.
-* The laser plane is 165 mm above the nominal floor. At least three
+* The laser plane is about 150 mm above the nominal floor on the centered
+  rig and 165 mm on the original rig. At least three
   compatible sweeps in the window can anchor a tall surface. A distant
   wall cannot erase a low object. Missing laser support leaves depth
   evidence unanchored.
@@ -298,5 +299,7 @@ the protective film. Recheck these offsets after a mount or sensor change.
 The [stock geometry](../crates/mouse-sim/src/terrain.rs) uses the
 [RaspRover PT dimensions](https://www.waveshare.com/rasprover.htm) and
 [PT model](https://files.waveshare.com/wiki/RaspRover/RaspRover_PT_PI4B_AI_Kit_step.zip)
-for 97 mm wheelbase and 129.9 mm track. Mouse's ToF window is 40 mm
-ahead of the scanner, 98 mm ahead of the pivot and 130 mm above the floor.
+for 97 mm wheelbase and 129.9 mm track. Mouse's fixed ToF window
+is 98 mm ahead of the pivot and 130 mm above the floor. It is 95 mm ahead
+of the centered scanner and 40 mm ahead of the original scanner. See the
+[paired mount settings](moused.md#scanner-and-fixed-depth-geometry).
