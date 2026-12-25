@@ -464,6 +464,24 @@ fn live_session_ndjson_round_trip_reproduces_exact_map_recommendations_and_contr
         .seek(paused_step, &fallback);
     assert!(!replay_app.recorded_timeline().unwrap().current_integrated());
     assert_eq!(replay_app.active_grid().counts(), counts_before_paused);
+
+    // Verify Recorded Captures renders the 3D Sensor World in FPV and Chase Cam without panicking.
+    let mut replay_harness = Harness::builder()
+        .with_size([1280.0, 960.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), replay_app);
+    replay_harness.step();
+    replay_harness.get_by_label("FPV").click();
+    replay_harness.step();
+    assert_eq!(replay_harness.state().viewport_mode(), ViewportMode::Fpv);
+    replay_harness.get_by_label("Chase").click();
+    replay_harness.step();
+    assert_eq!(
+        replay_harness.state().sensor_camera_view(),
+        mouse_desktop::fpv::SensorCameraView::Chase
+    );
+    replay_harness.get_by_label("Split").click();
+    replay_harness.step();
+    assert_eq!(replay_harness.state().viewport_mode(), ViewportMode::Split);
 }
 
 #[test]
@@ -988,9 +1006,20 @@ fn live_rover_renders_acoustic_front_terrain_fault_banner_and_motion_lab_effecti
                     })
                     .to_string(),
                 ),
-                ("GET", "/landmarks") => {
-                    ("200 OK", serde_json::json!({"landmarks": []}).to_string())
-                }
+                ("GET", "/landmarks") => (
+                    "200 OK",
+                    serde_json::json!({
+                        "landmarks": [{
+                            "id": 1,
+                            "name": "chair",
+                            "x_m": 0.45,
+                            "y_m": 0.25,
+                            "radius_m": 0.12,
+                            "low_obstacle": true
+                        }]
+                    })
+                    .to_string(),
+                ),
                 _ => ("404 Not Found", "{}".to_owned()),
             };
             let resp = format!(
@@ -1040,7 +1069,21 @@ fn live_rover_renders_acoustic_front_terrain_fault_banner_and_motion_lab_effecti
             transient: Some(true),
         })
         .unwrap();
+        let raw_hex: String = synthetic_ld19_stream()
+            .into_iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let scan = serde_json::to_string(&moused::StreamEvent::Scan {
+            rig: mouse_sim::rig::SensorRig::Centered,
+            seq: 1,
+            mono_ms: 90,
+            crc_errors: 0,
+            raw_hex,
+            perception: None,
+        })
+        .unwrap();
         let _ = writeln!(s, "{hello}");
+        let _ = writeln!(s, "{scan}");
         let _ = writeln!(s, "{ac}");
         let _ = s.flush();
         std::thread::sleep(Duration::from_millis(900));
@@ -1100,7 +1143,8 @@ fn live_rover_renders_acoustic_front_terrain_fault_banner_and_motion_lab_effecti
     for _ in 0..45 {
         harness.step();
         let st = harness.state().live_state();
-        if st.acoustic.frames_received >= 1
+        if st.scans_received >= 1
+            && st.acoustic.frames_received >= 1
             && st.terrain.is_some()
             && st.motion_diag.motion_fault.is_some()
             && st.stage2_motion_enabled
@@ -1111,9 +1155,34 @@ fn live_rover_renders_acoustic_front_terrain_fault_banner_and_motion_lab_effecti
     }
     harness.step();
 
-    // Verify new cards and fault banner render cleanly, then acknowledge latch via the UI button.
+    // Exercise live 3D Sensor World (extruded SLAM walls + 360° LiDAR + 8x8 ToF + landmarks + Chase Cam).
+    harness.get_by_label("FPV").click();
+    harness.step();
+    harness.get_by_label("Sensors 3D").click();
+    harness.step();
+    assert_eq!(
+        harness.state().live_fpv_source(),
+        mouse_desktop::fpv::LiveFpvSource::Sensors3d
+    );
+    harness.get_by_label("Chase").click();
+    harness.step();
+    assert_eq!(
+        harness.state().sensor_camera_view(),
+        mouse_desktop::fpv::SensorCameraView::Chase
+    );
+    harness.get_by_label("Split").click();
+    harness.step();
+    harness.get_by_label("2D Map").click();
+    harness.step();
+
+    // Verify new cards, live camera rotation toggle, and fault banner render cleanly.
     harness.get_by_label("Live Acoustic");
     harness.get_by_label("Front Terrain (8x8 ToF)");
+    harness.get_by_label("Rot 0°").click();
+    harness.step();
+    assert_eq!(harness.state().inspector_layout().camera_rotation_deg, 90);
+    harness.step();
+    harness.get_by_label("Rot 90°");
     harness
         .get_by_label("Acknowledge & Clear (POST /stop)")
         .click();
@@ -1176,8 +1245,86 @@ fn gui_switches_playground_between_map_split_and_3d_fpv() {
     harness.get_by_label("FPV").click();
     harness.step();
     assert_eq!(harness.state().viewport_mode(), ViewportMode::Fpv);
+    assert_eq!(
+        harness.state().sensor_camera_view(),
+        mouse_desktop::fpv::SensorCameraView::FirstPerson
+    );
+
+    harness.get_by_label("Chase").click();
+    harness.step();
+    assert_eq!(
+        harness.state().sensor_camera_view(),
+        mouse_desktop::fpv::SensorCameraView::Chase
+    );
+
+    harness.get_by_label("1st-Person").click();
+    harness.step();
+    assert_eq!(
+        harness.state().sensor_camera_view(),
+        mouse_desktop::fpv::SensorCameraView::FirstPerson
+    );
+
+    // Switch to Live Rover mode and toggle Camera <-> Sensors 3D and 1st-Person <-> Chase.
+    harness.get_by_label("Live Rover").click();
+    harness.step();
+    assert_eq!(harness.state().mode(), WorkbenchMode::Live);
+    assert_eq!(
+        harness.state().live_fpv_source(),
+        mouse_desktop::fpv::LiveFpvSource::Camera
+    );
+
+    harness.get_by_label("Sensors 3D").click();
+    harness.step();
+    assert_eq!(
+        harness.state().live_fpv_source(),
+        mouse_desktop::fpv::LiveFpvSource::Sensors3d
+    );
+    harness.get_by_label("Chase").click();
+    harness.step();
+    assert_eq!(
+        harness.state().sensor_camera_view(),
+        mouse_desktop::fpv::SensorCameraView::Chase
+    );
+
+    harness.get_by_label("Split").click();
+    harness.step();
+    assert_eq!(harness.state().viewport_mode(), ViewportMode::Split);
+
+    harness.get_by_label("Camera").click();
+    harness.step();
+    assert_eq!(
+        harness.state().live_fpv_source(),
+        mouse_desktop::fpv::LiveFpvSource::Camera
+    );
 
     harness.get_by_label("2D Map").click();
     harness.step();
     assert_eq!(harness.state().viewport_mode(), ViewportMode::Map);
+
+    // Exercise Full Cockpit (Zen) mode and ultrawide 32:9 side-by-side Split + cylindrical 3D.
+    let mut uw_app = MouseApp::new(DesktopConfig {
+        mode: WorkbenchMode::Playground,
+        viewport_mode: ViewportMode::Split,
+        layout: RoomLayout::TwoRooms,
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+    uw_app.set_sensor_camera_view(mouse_desktop::fpv::SensorCameraView::Chase);
+    let mut uw_harness = Harness::builder()
+        .with_size([5120.0, 1440.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), uw_app);
+    uw_harness.step();
+    assert!(!uw_harness.state().zen_cockpit());
+
+    uw_harness.get_by_label("Full Cockpit").click();
+    uw_harness.step();
+    assert!(uw_harness.state().zen_cockpit());
+
+    uw_harness.state_mut().set_viewport_mode(ViewportMode::Fpv);
+    uw_harness.step();
+    assert_eq!(uw_harness.state().viewport_mode(), ViewportMode::Fpv);
+
+    uw_harness.get_by_label("Exit Full (Z)").click();
+    uw_harness.step();
+    assert!(!uw_harness.state().zen_cockpit());
 }

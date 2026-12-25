@@ -31,7 +31,10 @@ use moused::teleop::{
 };
 use serde_json::json;
 
-use crate::fpv::{self, FpvCameraGeometry, FpvOverlayState};
+use crate::fpv::{
+    self, FpvCameraGeometry, FpvOverlayState, LiveFpvSource, SensorCameraView, SensorLandmark,
+    SensorTofView, SensorWorldScene,
+};
 pub use crate::inspector::{InspectorCard, InspectorColumn, InspectorLayout};
 use crate::live::{LiveRoverState, LiveStatus, TerrainCellKind, next_step_spec_for_candidate};
 use crate::log::Logger;
@@ -180,6 +183,10 @@ struct GridTextureKey {
 pub struct MouseApp {
     mode: WorkbenchMode,
     viewport_mode: ViewportMode,
+    live_fpv_source: LiveFpvSource,
+    sensor_camera_view: SensorCameraView,
+    zen_cockpit: bool,
+    os_fullscreen: bool,
     mount: Mount,
     mask_enabled: bool,
     saved_mask: Vec<(f64, f64)>,
@@ -220,6 +227,7 @@ pub struct MouseApp {
     texture_key: Option<GridTextureKey>,
     live_camera_texture: Option<TextureHandle>,
     live_camera_texture_gen: u64,
+    live_camera_texture_rot: u16,
     theme_applied: bool,
 
     screenshot_path: Option<PathBuf>,
@@ -339,6 +347,10 @@ impl MouseApp {
         let mut app = Self {
             mode,
             viewport_mode: config.viewport_mode,
+            live_fpv_source: LiveFpvSource::Camera,
+            sensor_camera_view: SensorCameraView::FirstPerson,
+            zen_cockpit: false,
+            os_fullscreen: false,
             mount: config.mount,
             mask_enabled,
             saved_mask,
@@ -374,6 +386,7 @@ impl MouseApp {
             texture_key: None,
             live_camera_texture: None,
             live_camera_texture_gen: 0,
+            live_camera_texture_rot: 0,
             theme_applied: false,
             screenshot_path: config.screenshot_path,
             screenshot_requested: false,
@@ -410,6 +423,46 @@ impl MouseApp {
 
     pub fn set_viewport_mode(&mut self, mode: ViewportMode) {
         self.viewport_mode = mode;
+    }
+
+    pub fn live_fpv_source(&self) -> LiveFpvSource {
+        self.live_fpv_source
+    }
+
+    pub fn set_live_fpv_source(&mut self, source: LiveFpvSource) {
+        self.live_fpv_source = source;
+    }
+
+    pub fn sensor_camera_view(&self) -> SensorCameraView {
+        self.sensor_camera_view
+    }
+
+    pub fn set_sensor_camera_view(&mut self, view: SensorCameraView) {
+        self.sensor_camera_view = view;
+    }
+
+    pub fn zen_cockpit(&self) -> bool {
+        self.zen_cockpit
+    }
+
+    pub fn set_zen_cockpit(&mut self, zen: bool) {
+        self.zen_cockpit = zen;
+    }
+
+    fn zen_active(&self) -> bool {
+        self.zen_cockpit
+            && matches!(
+                self.mode,
+                WorkbenchMode::Playground | WorkbenchMode::Live | WorkbenchMode::Recorded
+            )
+    }
+
+    fn showing_3d_world(&self) -> bool {
+        self.viewport_mode != ViewportMode::Map
+            && (self.mode == WorkbenchMode::Playground
+                || self.mode == WorkbenchMode::Recorded
+                || (self.mode == WorkbenchMode::Live
+                    && self.live_fpv_source == LiveFpvSource::Sensors3d))
     }
 
     pub fn secondary_column_open(&self) -> bool {
@@ -650,6 +703,9 @@ impl MouseApp {
                 self.refresh_candidates();
             }
         }
+        let live_sensor_fpv = self.mode == WorkbenchMode::Live
+            && self.viewport_mode != ViewportMode::Map
+            && self.live_fpv_source == LiveFpvSource::Sensors3d;
         let terrain_card_open = self.mode == WorkbenchMode::Live
             && self.live.is_connected()
             && !self
@@ -658,19 +714,25 @@ impl MouseApp {
             && (self.inspector_layout.column_of(InspectorCard::FrontTerrain)
                 == Some(InspectorColumn::Primary)
                 || self.inspector_layout.secondary_column_open);
-        self.live.set_terrain_poll_enabled(terrain_card_open);
-        let want_fast_cam =
-            self.mode == WorkbenchMode::Live && self.viewport_mode != ViewportMode::Map;
+        self.live.set_terrain_poll_enabled(
+            terrain_card_open || (live_sensor_fpv && self.live.is_connected()),
+        );
+        self.live
+            .set_terrain_fast_poll(live_sensor_fpv && self.live.is_connected());
+        let want_fast_cam = self.mode == WorkbenchMode::Live
+            && self.viewport_mode != ViewportMode::Map
+            && self.live_fpv_source == LiveFpvSource::Camera;
         self.live
             .set_camera_target_fps(if want_fast_cam { 30 } else { 5 });
-        let live_fpv_streaming = want_fast_cam
-            && self.live.is_connected()
-            && self.live.camera_enabled
-            && !self
-                .live
-                .standby
-                .as_ref()
-                .is_some_and(crate::live::LiveStandbyStatus::is_standby);
+        let live_fpv_streaming = self.live.is_connected()
+            && (live_sensor_fpv
+                || (want_fast_cam
+                    && self.live.camera_enabled
+                    && !self
+                        .live
+                        .standby
+                        .as_ref()
+                        .is_some_and(crate::live::LiveStandbyStatus::is_standby)));
         if self.live.is_stepping()
             || self.live.is_auto_stepping()
             || self.live.is_live_driving()
@@ -681,10 +743,18 @@ impl MouseApp {
         } else if self.live.is_connected() || self.live.vlm_busy {
             ctx.request_repaint_after(Duration::from_millis(66));
         }
-        if self.live.camera_frame_gen != self.live_camera_texture_gen
+        let cam_rot = self.inspector_layout.camera_rotation_deg;
+        if (self.live.camera_frame_gen != self.live_camera_texture_gen
+            || cam_rot != self.live_camera_texture_rot)
             && let Some(frame) = &self.live.camera_latest
         {
-            let img = ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+            let img = if cam_rot.is_multiple_of(360) {
+                ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba)
+            } else {
+                let (dims, rotated) =
+                    fpv::rotate_rgba_cw(&frame.rgba, frame.width, frame.height, cam_rot);
+                ColorImage::from_rgba_unmultiplied(dims, &rotated)
+            };
             match &mut self.live_camera_texture {
                 Some(tex) => tex.set(img, TextureOptions::LINEAR),
                 None => {
@@ -693,6 +763,7 @@ impl MouseApp {
                 }
             }
             self.live_camera_texture_gen = self.live.camera_frame_gen;
+            self.live_camera_texture_rot = cam_rot;
         }
         let drive_mode_active =
             matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live);
@@ -761,23 +832,93 @@ impl MouseApp {
             }
         }
 
+        if !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::F11)) {
+            let next = !ctx.input(|i| i.viewport().fullscreen.unwrap_or(self.os_fullscreen));
+            self.os_fullscreen = next;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(next));
+            self.logger
+                .record("os_fullscreen_toggle", json!({"fullscreen": next}));
+        }
+
         if !ctx.egui_wants_keyboard_input()
-            && matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live)
-            && ctx.input(|i| i.key_pressed(Key::V))
+            && matches!(
+                self.mode,
+                WorkbenchMode::Playground | WorkbenchMode::Live | WorkbenchMode::Recorded
+            )
         {
-            self.viewport_mode = self.viewport_mode.next();
-            self.logger.record(
-                "viewport_mode_change",
-                json!({"view": format!("{:?}", self.viewport_mode)}),
-            );
+            if ctx.input(|i| i.key_pressed(Key::V)) {
+                self.viewport_mode = self.viewport_mode.next();
+                self.logger.record(
+                    "viewport_mode_change",
+                    json!({"view": format!("{:?}", self.viewport_mode)}),
+                );
+            }
+            if self.mode == WorkbenchMode::Live
+                && self.viewport_mode != ViewportMode::Map
+                && ctx.input(|i| i.key_pressed(Key::F))
+            {
+                self.live_fpv_source = self.live_fpv_source.toggle();
+                self.logger.record(
+                    "live_fpv_source_change",
+                    json!({"source": format!("{:?}", self.live_fpv_source)}),
+                );
+            }
+            if self.showing_3d_world() && ctx.input(|i| i.key_pressed(Key::T)) {
+                self.sensor_camera_view = self.sensor_camera_view.toggle();
+                self.logger.record(
+                    "sensor_camera_view_change",
+                    json!({"camera_view": format!("{:?}", self.sensor_camera_view)}),
+                );
+            }
+            if ctx.input(|i| i.key_pressed(Key::Z)) {
+                self.zen_cockpit = !self.zen_cockpit;
+                self.logger
+                    .record("zen_cockpit_toggle", json!({"zen": self.zen_cockpit}));
+            }
+        }
+
+        // Virtual Q/E/C look-around in 3D Sensor World (Live Sensors 3D and Recorded replay).
+        if !ctx.egui_wants_keyboard_input()
+            && self.showing_3d_world()
+            && self.mode != WorkbenchMode::Playground
+        {
+            let (glance_l, glance_r, glance_center) = ctx.input(|i| {
+                (
+                    i.key_down(Key::Q),
+                    i.key_down(Key::E),
+                    i.key_pressed(Key::C),
+                )
+            });
+            if glance_center {
+                self.sim_gimbal_pan_deg = 0.0;
+                self.sim_gimbal_tilt_deg = 0.0;
+            }
+            let d_pan =
+                (if glance_r { 95.0 } else { 0.0 } - if glance_l { 95.0 } else { 0.0 }) * dt_f32;
+            if d_pan.abs() > 0.05 {
+                let (new_pan, new_tilt) = apply_gimbal_deltas(
+                    self.sim_gimbal_pan_deg,
+                    self.sim_gimbal_tilt_deg,
+                    d_pan,
+                    0.0,
+                );
+                self.sim_gimbal_pan_deg = new_pan;
+                self.sim_gimbal_tilt_deg = new_tilt;
+                ctx.request_repaint();
+            }
         }
 
         if self.mode == WorkbenchMode::Live {
             let wants_kb = ctx.egui_wants_keyboard_input();
             let focused = ctx.input(|i| i.focused);
             if pad_active && focused {
-                if d_gcenter > 0 && self.live.stage2_motion_enabled && self.live.has_gimbal() {
-                    self.live.center_gimbal();
+                if d_gcenter > 0 {
+                    if self.showing_3d_world() {
+                        self.sim_gimbal_pan_deg = 0.0;
+                        self.sim_gimbal_tilt_deg = 0.0;
+                    } else if self.live.stage2_motion_enabled && self.live.has_gimbal() {
+                        self.live.center_gimbal();
+                    }
                 }
                 if d_arm > 0 && self.live.stage2_motion_enabled {
                     self.live.step_armed = !self.live.step_armed;
@@ -833,26 +974,37 @@ impl MouseApp {
                 };
                 let pad_cmd = CockpitMapper::default().map(pad_input, dt_f32);
 
-                // Stream continuous gimbal pan/tilt from right stick (or decoupled clutch steer) at ~15 Hz.
+                // Pan/tilt the virtual 3D camera in Sensors 3D (never touching hardware /gimbal),
+                // or stream physical gimbal pan/tilt when viewing the live camera on a gimbal rig.
                 if pad_active
-                    && self.live.has_gimbal()
                     && (pad_cmd.gimbal_delta_pan_deg.abs() > 0.05
                         || pad_cmd.gimbal_delta_tilt_deg.abs() > 0.05)
                 {
-                    let (new_pan, new_tilt) = apply_gimbal_deltas(
-                        self.live.gimbal_pan_deg,
-                        self.live.gimbal_tilt_deg,
-                        pad_cmd.gimbal_delta_pan_deg,
-                        pad_cmd.gimbal_delta_tilt_deg,
-                    );
-                    self.live.gimbal_pan_deg = new_pan;
-                    self.live.gimbal_tilt_deg = new_tilt;
-                    let due_gimbal = self
-                        .last_gimbal_stick_tx
-                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(65));
-                    if due_gimbal {
-                        self.live.send_gimbal(new_pan, new_tilt);
-                        self.last_gimbal_stick_tx = Some(Instant::now());
+                    if self.showing_3d_world() {
+                        let (new_pan, new_tilt) = apply_gimbal_deltas(
+                            self.sim_gimbal_pan_deg,
+                            self.sim_gimbal_tilt_deg,
+                            pad_cmd.gimbal_delta_pan_deg,
+                            pad_cmd.gimbal_delta_tilt_deg,
+                        );
+                        self.sim_gimbal_pan_deg = new_pan;
+                        self.sim_gimbal_tilt_deg = new_tilt;
+                    } else if self.live.has_gimbal() {
+                        let (new_pan, new_tilt) = apply_gimbal_deltas(
+                            self.live.gimbal_pan_deg,
+                            self.live.gimbal_tilt_deg,
+                            pad_cmd.gimbal_delta_pan_deg,
+                            pad_cmd.gimbal_delta_tilt_deg,
+                        );
+                        self.live.gimbal_pan_deg = new_pan;
+                        self.live.gimbal_tilt_deg = new_tilt;
+                        let due_gimbal = self
+                            .last_gimbal_stick_tx
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(65));
+                        if due_gimbal {
+                            self.live.send_gimbal(new_pan, new_tilt);
+                            self.last_gimbal_stick_tx = Some(Instant::now());
+                        }
                     }
                 }
 
@@ -1184,30 +1336,37 @@ impl MouseApp {
         }
         self.tick(&ctx);
 
-        egui::Panel::top("top_bar")
-            .frame(
-                egui::Frame::NONE
-                    .fill(Color32::from_rgb(14, 24, 35))
-                    .inner_margin(Margin::symmetric(16, 10))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
-            )
-            .show_inside(ui, |ui| {
-                self.render_top_bar(ui);
-            });
+        let zen = self.zen_active();
 
-        if matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live) {
-            egui::Panel::bottom("cockpit_hud")
-                .resizable(false)
+        if !zen {
+            egui::Panel::top("top_bar")
                 .frame(
                     egui::Frame::NONE
-                        .fill(Color32::from_rgb(13, 22, 32))
-                        .inner_margin(Margin::symmetric(16, 6))
+                        .fill(Color32::from_rgb(14, 24, 35))
+                        .inner_margin(Margin::symmetric(16, 10))
                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
                 )
-                .show_inside(ui, |ui| self.render_cockpit_hud(ui));
+                .show_inside(ui, |ui| {
+                    self.render_top_bar(ui);
+                });
+
+            if matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live) {
+                egui::Panel::bottom("cockpit_hud")
+                    .resizable(false)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(13, 22, 32))
+                            .inner_margin(Margin::symmetric(16, 6))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
+                    )
+                    .show_inside(ui, |ui| self.render_cockpit_hud(ui));
+            }
         }
 
-        if self.mode == WorkbenchMode::MotionLab {
+        if zen {
+            // Inspector panels stay hidden in Full Cockpit / Zen mode so the viewport
+            // spans edge-to-edge across the entire window / monitor.
+        } else if self.mode == WorkbenchMode::MotionLab {
             egui::Panel::right("inspector")
                 .resizable(false)
                 .exact_size(380.0)
@@ -1359,7 +1518,7 @@ impl MouseApp {
             .frame(
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(10, 17, 24))
-                    .inner_margin(Margin::same(12)),
+                    .inner_margin(Margin::same(if zen { 0 } else { 12 })),
             )
             .show_inside(ui, |ui| {
                 if self.mode == WorkbenchMode::MotionLab {
@@ -1662,7 +1821,10 @@ impl MouseApp {
                             !self.inspector_layout.secondary_column_open;
                         self.persist_inspector_layout("toggle_secondary");
                     }
-                    if matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live) {
+                    if matches!(
+                        self.mode,
+                        WorkbenchMode::Playground | WorkbenchMode::Live | WorkbenchMode::Recorded
+                    ) {
                         ui.separator();
                         for view in ViewportMode::ALL.into_iter().rev() {
                             if ui
@@ -3547,16 +3709,27 @@ impl MouseApp {
                         .color(Color32::from_rgb(71, 240, 166)),
                 );
             }
-            if !self.live.has_gimbal() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let rot_label = format!("Rot {}°", self.inspector_layout.camera_rotation_deg);
+                if ui
+                    .small_button(rot_label)
+                    .on_hover_text(
+                        "Rotate live camera display 90° clockwise (desktop-side, persisted in layout)",
+                    )
+                    .clicked()
+                {
+                    let deg = self.inspector_layout.cycle_camera_rotation_cw();
+                    self.persist_inspector_layout("camera_rotation");
+                    self.logger
+                        .record("live_camera_rotation", json!({"deg": deg}));
+                }
+                if !self.live.has_gimbal() {
                     ui.label(
                         RichText::new("Fixed CSI")
                             .font(FontId::monospace(10.5))
                             .color(Color32::from_rgb(142, 162, 180)),
                     );
-                });
-            } else if self.live.stage2_motion_enabled {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                } else if self.live.stage2_motion_enabled {
                     ui.label(
                         RichText::new(format!(
                             "P {:+.0}° T {:+.0}°",
@@ -3565,14 +3738,23 @@ impl MouseApp {
                         .font(FontId::monospace(10.5))
                         .color(Color32::from_rgb(142, 162, 180)),
                     );
-                });
-            }
+                }
+            });
         });
         if self.live.camera_enabled {
             if let Some(tex) = &self.live_camera_texture {
-                let w = ui.available_width().max(120.0_f32);
-                let h = (w * 0.75_f32).min(230.0_f32);
-                ui.image(egui::load::SizedTexture::new(tex.id(), vec2(w, h)));
+                let [tw, th] = tex.size();
+                let aspect = (tw.max(1) as f32) / (th.max(1) as f32);
+                let max_w = ui.available_width().max(120.0_f32);
+                let max_h = if aspect < 1.0 { 280.0_f32 } else { 230.0_f32 };
+                let (w, h) = if max_w / max_h > aspect {
+                    (max_h * aspect, max_h)
+                } else {
+                    (max_w, max_w / aspect)
+                };
+                ui.vertical_centered(|ui| {
+                    ui.image(egui::load::SizedTexture::new(tex.id(), vec2(w, h)));
+                });
             } else if let Some(err) = &self.live.camera_error {
                 ui.label(
                     RichText::new(err)
@@ -4195,10 +4377,26 @@ impl MouseApp {
             } else {
                 None
             };
-            let (gimbal_pan_deg, gimbal_tilt_deg) = if self.live.has_gimbal() {
+            let sensor_3d = self.live_fpv_source == LiveFpvSource::Sensors3d;
+            let (gimbal_pan_deg, gimbal_tilt_deg) = if sensor_3d {
+                (self.sim_gimbal_pan_deg, self.sim_gimbal_tilt_deg)
+            } else if self.live.has_gimbal() {
                 (self.live.gimbal_pan_deg, self.live.gimbal_tilt_deg)
             } else {
                 (0.0, 0.0)
+            };
+            let camera_view = if sensor_3d {
+                self.sensor_camera_view
+            } else {
+                SensorCameraView::FirstPerson
+            };
+            let mode_badge = if sensor_3d {
+                format!(
+                    "LIVE SENSORS 3D · {}",
+                    self.sensor_camera_view.label().to_uppercase()
+                )
+            } else {
+                "LIVE FPV".to_owned()
             };
             FpvOverlayState {
                 pose: self.live.pose(),
@@ -4216,12 +4414,48 @@ impl MouseApp {
                         .is_some_and(|c| c.reflex_veto),
                 gimbal_pan_deg,
                 gimbal_tilt_deg,
-                camera_geom: FpvCameraGeometry::for_rig(self.live.sensor_rig()),
+                camera_geom: FpvCameraGeometry::for_rig(self.live.sensor_rig())
+                    .rotated_deg(self.inspector_layout.camera_rotation_deg),
+                camera_view,
                 gear_label: self.cockpit_gear.label(),
                 clutch_label: self.cockpit_cmd.clutch_role.label(),
-                mode_badge: "LIVE FPV".to_owned(),
-                fps: (self.live.camera_fps > 0.1).then_some(self.live.camera_fps),
+                mode_badge,
+                fps: (!sensor_3d && self.live.camera_fps > 0.1).then_some(self.live.camera_fps),
                 drive_lockout,
+            }
+        } else if self.mode == WorkbenchMode::Recorded {
+            let pose = self
+                .recorded
+                .as_ref()
+                .and_then(TimelinePlayer::current_frame)
+                .map_or_else(Pose::default, |f| f.pose);
+            let rec_rig = self
+                .recorded
+                .as_ref()
+                .map(|rec| rec.current_mount(&self.mount))
+                .filter(|m| *m == &mouse_sim::rig::SensorRig::Centered.lidar())
+                .map_or(mouse_sim::rig::SensorRig::Original, |_| {
+                    mouse_sim::rig::SensorRig::Centered
+                });
+            FpvOverlayState {
+                pose,
+                v_mps: 0.0,
+                omega_rps: 0.0,
+                forward_clearance_m: None,
+                reflex_scale: 1.0,
+                reflex_veto: false,
+                gimbal_pan_deg: self.sim_gimbal_pan_deg,
+                gimbal_tilt_deg: self.sim_gimbal_tilt_deg,
+                camera_geom: FpvCameraGeometry::for_rig(rec_rig),
+                camera_view: self.sensor_camera_view,
+                gear_label: "P",
+                clutch_label: "REPLAY",
+                mode_badge: format!(
+                    "REPLAY SENSORS 3D · {}",
+                    self.sensor_camera_view.label().to_uppercase()
+                ),
+                fps: None,
+                drive_lockout: None,
             }
         } else {
             let snap = self.runtime.snapshot();
@@ -4235,9 +4469,14 @@ impl MouseApp {
                 gimbal_pan_deg: self.sim_gimbal_pan_deg,
                 gimbal_tilt_deg: self.sim_gimbal_tilt_deg,
                 camera_geom: FpvCameraGeometry::ORIGINAL,
+                camera_view: self.sensor_camera_view,
                 gear_label: self.cockpit_gear.label(),
                 clutch_label: self.cockpit_cmd.clutch_role.label(),
-                mode_badge: format!("SIM 3D FPV · {}", snap.layout.label()),
+                mode_badge: format!(
+                    "SIM 3D {} · {}",
+                    self.sensor_camera_view.label().to_uppercase(),
+                    snap.layout.label()
+                ),
                 fps: None,
                 drive_lockout: (self.cockpit_gear == Gear::Park)
                     .then_some("IN PARK — shift to G1–G3"),
@@ -4247,7 +4486,7 @@ impl MouseApp {
 
     fn render_fpv_in_rect(&mut self, ui: &mut Ui, avail: Rect) {
         let response = ui.allocate_rect(avail, Sense::click_and_drag());
-        if self.mode == WorkbenchMode::Playground {
+        if self.showing_3d_world() {
             if response.double_clicked() {
                 self.sim_gimbal_pan_deg = 0.0;
                 self.sim_gimbal_tilt_deg = 0.0;
@@ -4277,6 +4516,72 @@ impl MouseApp {
                 &self.cached_candidates,
                 &overlay,
             );
+        } else if self.mode == WorkbenchMode::Recorded {
+            if let Some(rec) = &self.recorded {
+                let mount = rec.current_mount(&self.mount).clone();
+                let samples = rec
+                    .current_frame()
+                    .map_or(&[][..], |frame| frame.samples.as_slice());
+                let laser_height_m = if mount == mouse_sim::rig::SensorRig::Centered.lidar() {
+                    mouse_sim::rig::SensorRig::Centered.laser_height_mm() / 1000.0
+                } else {
+                    mouse_sim::rig::SensorRig::Original.laser_height_mm() / 1000.0
+                };
+                let scene = SensorWorldScene {
+                    grid: rec.grid(),
+                    mount: &mount,
+                    samples,
+                    laser_height_m,
+                    tof: None,
+                    landmarks: &[],
+                    candidates: &self.cached_candidates,
+                };
+                fpv::render_sensor_fpv_3d(&painter, avail, &scene, &overlay);
+            }
+        } else if self.live_fpv_source == LiveFpvSource::Sensors3d {
+            let rig = self.live.sensor_rig();
+            let mount = self.active_mount().clone();
+            let tof = self
+                .live
+                .terrain
+                .as_ref()
+                .filter(|t| {
+                    t.available
+                        || t.raw_mm
+                            .iter()
+                            .flatten()
+                            .any(|&mm| (20..=3200).contains(&mm))
+                })
+                .map(|t| SensorTofView {
+                    mount: rig.depth(),
+                    raw_mm: t.raw_mm,
+                    cell_kinds: t.cell_kinds,
+                });
+            let landmarks: Vec<SensorLandmark> = self
+                .live
+                .landmarks
+                .iter()
+                .map(|lm| {
+                    let (x_m, y_m) = self.live.landmark_desktop_xy(lm);
+                    SensorLandmark {
+                        name: lm.name.clone(),
+                        x_m,
+                        y_m,
+                        radius_m: lm.radius_m,
+                        low_obstacle: lm.low_obstacle,
+                    }
+                })
+                .collect();
+            let scene = SensorWorldScene {
+                grid: self.live.grid(),
+                mount: &mount,
+                samples: self.live.last_samples(),
+                laser_height_m: rig.laser_height_mm() / 1000.0,
+                tof,
+                landmarks: &landmarks,
+                candidates: &self.cached_candidates,
+            };
+            fpv::render_sensor_fpv_3d(&painter, avail, &scene, &overlay);
         } else {
             let tex = self
                 .live_camera_texture
@@ -4299,27 +4604,211 @@ impl MouseApp {
     }
 
     fn render_viewport(&mut self, ctx: &Context, ui: &mut Ui) {
-        let avail = ui.available_rect_before_wrap();
-        let effective_view = if matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live)
-        {
+        let effective_view = if matches!(
+            self.mode,
+            WorkbenchMode::Playground | WorkbenchMode::Live | WorkbenchMode::Recorded
+        ) {
             self.viewport_mode
         } else {
             ViewportMode::Map
         };
+        let zen = self.zen_active();
+        if effective_view != ViewportMode::Map && !zen {
+            ui.horizontal_wrapped(|ui| {
+                if self.mode == WorkbenchMode::Live {
+                    ui.label(
+                        RichText::new("FPV:")
+                            .size(11.5_f32)
+                            .color(Color32::from_rgb(162, 182, 199)),
+                    );
+                    for src in LiveFpvSource::ALL {
+                        if ui
+                            .selectable_label(self.live_fpv_source == src, src.label())
+                            .on_hover_text(
+                                "Switch Live FPV source: rover Camera video vs live 3D Sensor World (SLAM walls, 360° LiDAR, 8×8 ToF, landmarks; shortcut: F)",
+                            )
+                            .clicked()
+                        {
+                            self.live_fpv_source = src;
+                            self.logger.record(
+                                "live_fpv_source_change",
+                                json!({"source": format!("{src:?}")}),
+                            );
+                        }
+                    }
+                    if self.live_fpv_source == LiveFpvSource::Camera {
+                        let rot_label = format!("Rot {}°", self.inspector_layout.camera_rotation_deg);
+                        if ui
+                            .small_button(rot_label)
+                            .on_hover_text(
+                                "Rotate live camera display 90° clockwise (desktop-side, persisted in layout)",
+                            )
+                            .clicked()
+                        {
+                            let deg = self.inspector_layout.cycle_camera_rotation_cw();
+                            self.persist_inspector_layout("camera_rotation");
+                            self.logger
+                                .record("live_camera_rotation", json!({"deg": deg}));
+                        }
+                    }
+                    ui.separator();
+                }
+                if self.showing_3d_world() {
+                    ui.label(
+                        RichText::new("View:")
+                            .size(11.5_f32)
+                            .color(Color32::from_rgb(162, 182, 199)),
+                    );
+                    for cam_view in SensorCameraView::ALL {
+                        if ui
+                            .selectable_label(self.sensor_camera_view == cam_view, cam_view.label())
+                            .on_hover_text(
+                                "Switch 3D perspective: 1st-Person eye-level vs 3rd-Person Chase Cam showing chassis, 360° LiDAR, and front ToF (shortcut: T)",
+                            )
+                            .clicked()
+                        {
+                            self.sensor_camera_view = cam_view;
+                            self.logger.record(
+                                "sensor_camera_view_change",
+                                json!({"camera_view": format!("{cam_view:?}")}),
+                            );
+                        }
+                    }
+                    if self.live_fpv_source == LiveFpvSource::Camera {
+                        let rot_label = format!("Rot {}°", self.inspector_layout.camera_rotation_deg);
+                        if ui
+                            .small_button(rot_label)
+                            .on_hover_text(
+                                "Rotate live camera display 90° clockwise (desktop-side, persisted in layout)",
+                            )
+                            .clicked()
+                        {
+                            let deg = self.inspector_layout.cycle_camera_rotation_cw();
+                            self.persist_inspector_layout("camera_rotation");
+                            self.logger
+                                .record("live_camera_rotation", json!({"deg": deg}));
+                        }
+                    }
+                    ui.separator();
+                }
+                if ui
+                    .small_button("Full Cockpit")
+                    .on_hover_text(
+                        "Hide toolbars and sidebars so the viewport fills the entire window (shortcut: Z; press F11 for OS fullscreen)",
+                    )
+                    .clicked()
+                {
+                    self.zen_cockpit = true;
+                    self.logger
+                        .record("zen_cockpit_toggle", json!({"zen": true}));
+                }
+                if self.showing_3d_world() {
+                    ui.separator();
+                    let hint = if self.mode == WorkbenchMode::Live {
+                        "Drag / Q·E glance · C center · F source · T view · Z full · F11 screen"
+                    } else {
+                        "Drag / Q·E glance · C center · T view · Z full · F11 screen"
+                    };
+                    ui.label(
+                        RichText::new(hint)
+                            .size(11.0_f32)
+                            .color(Color32::from_rgb(132, 152, 170)),
+                    );
+                }
+            });
+            ui.add_space(4.0);
+        }
+        let avail = ui.available_rect_before_wrap();
         match effective_view {
             ViewportMode::Map => self.render_map_in_rect(ctx, ui, avail),
             ViewportMode::Fpv => self.render_fpv_in_rect(ui, avail),
             ViewportMode::Split => {
                 let gap = 8.0_f32;
-                let fpv_h = ((avail.height() - gap) * 0.56)
-                    .clamp(140.0, (avail.height() - 140.0).max(140.0));
-                let fpv_rect =
-                    Rect::from_min_max(avail.min, pos2(avail.right(), avail.top() + fpv_h));
-                let map_rect =
-                    Rect::from_min_max(pos2(avail.left(), fpv_rect.bottom() + gap), avail.max);
-                self.render_fpv_in_rect(ui, fpv_rect);
-                self.render_map_in_rect(ctx, ui, map_rect);
+                if avail.width() > avail.height() * 1.85 && avail.width() >= 1050.0 {
+                    // Ultrawide layout: side-by-side 3D windshield (62%) + full-height 2D Map (38%).
+                    let fpv_w = ((avail.width() - gap) * 0.62)
+                        .clamp(320.0, (avail.width() - 300.0).max(320.0));
+                    let fpv_rect =
+                        Rect::from_min_max(avail.min, pos2(avail.left() + fpv_w, avail.bottom()));
+                    let map_rect =
+                        Rect::from_min_max(pos2(fpv_rect.right() + gap, avail.top()), avail.max);
+                    self.render_fpv_in_rect(ui, fpv_rect);
+                    self.render_map_in_rect(ctx, ui, map_rect);
+                } else {
+                    let fpv_h = ((avail.height() - gap) * 0.56)
+                        .clamp(140.0, (avail.height() - 140.0).max(140.0));
+                    let fpv_rect =
+                        Rect::from_min_max(avail.min, pos2(avail.right(), avail.top() + fpv_h));
+                    let map_rect =
+                        Rect::from_min_max(pos2(avail.left(), fpv_rect.bottom() + gap), avail.max);
+                    self.render_fpv_in_rect(ui, fpv_rect);
+                    self.render_map_in_rect(ctx, ui, map_rect);
+                }
             }
+        }
+        if zen {
+            let bar_w = 230.0_f32;
+            egui::Area::new(egui::Id::new("zen_cockpit_controls"))
+                .fixed_pos(pos2(
+                    (avail.right() - bar_w - 10.0).max(avail.left() + 10.0),
+                    avail.top() + 10.0,
+                ))
+                .default_size(egui::vec2(bar_w, 28.0))
+                .movable(false)
+                .sense(Sense::hover())
+                .fade_in(false)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    ui.set_width(bar_w);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(10, 18, 28, 195))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(64, 96, 118, 175),
+                            ))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button("Exit Full (Z)")
+                                        .on_hover_text(
+                                            "Restore workbench toolbars and inspector panels",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.zen_cockpit = false;
+                                        self.logger
+                                            .record("zen_cockpit_toggle", json!({"zen": false}));
+                                    }
+                                    let is_fs = ctx.input(|i| {
+                                        i.viewport().fullscreen.unwrap_or(self.os_fullscreen)
+                                    });
+                                    let fs_label = if is_fs {
+                                        "Window (F11)"
+                                    } else {
+                                        "Screen (F11)"
+                                    };
+                                    if ui
+                                        .small_button(fs_label)
+                                        .on_hover_text("Toggle OS fullscreen (F11)")
+                                        .clicked()
+                                    {
+                                        let next = !is_fs;
+                                        self.os_fullscreen = next;
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                            next,
+                                        ));
+                                        self.logger.record(
+                                            "os_fullscreen_toggle",
+                                            json!({"fullscreen": next}),
+                                        );
+                                    }
+                                });
+                            });
+                    });
+                });
         }
     }
 
