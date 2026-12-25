@@ -53,6 +53,7 @@ pub struct FpvOverlayState {
     pub clutch_label: &'static str,
     pub mode_badge: String,
     pub fps: Option<f32>,
+    pub drive_lockout: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -850,9 +851,33 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
         Color32::from_rgb(105, 227, 206),
     );
 
-    // 4. Obstacle clearance / Soft-Wall Reflex callout when close.
-    if let Some(clr) = overlay.forward_clearance_m
-        && (clr < 0.85 || overlay.reflex_scale < 0.98 || overlay.reflex_veto)
+    // 4. Drive lockout or obstacle clearance / Soft-Wall Reflex callout.
+    if let Some(lockout) = overlay.drive_lockout {
+        let col = Color32::from_rgb(255, 192, 96);
+        let box_rect = Rect::from_center_size(
+            pos2(rect.center().x, rect.bottom() - 22.0),
+            eframe::egui::vec2(lockout.len() as f32 * 6.8 + 18.0, 22.0),
+        );
+        p.rect_filled(
+            box_rect,
+            4.0_f32,
+            Color32::from_rgba_unmultiplied(18, 22, 28, 215),
+        );
+        p.rect_stroke(
+            box_rect,
+            4.0_f32,
+            Stroke::new(1.2_f32, col),
+            StrokeKind::Inside,
+        );
+        p.text(
+            box_rect.center(),
+            Align2::CENTER_CENTER,
+            lockout,
+            FontId::monospace(10.5),
+            col,
+        );
+    } else if let Some(clr) = overlay.forward_clearance_m
+        && (clr < 0.65 || overlay.reflex_scale < 0.98 || overlay.reflex_veto)
     {
         let (msg, col) = if overlay.reflex_veto || overlay.reflex_scale <= 0.01 {
             (

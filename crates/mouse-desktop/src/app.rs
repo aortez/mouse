@@ -1050,12 +1050,12 @@ impl MouseApp {
                 .fold(f64::INFINITY, f64::min);
             self.playground_fwd_clearance_m = fwd_clr.is_finite().then_some(fwd_clr);
             if lin > 0.0 && fwd_clr.is_finite() {
-                let scale = if fwd_clr <= 0.24 {
+                let scale = if fwd_clr <= 0.245 {
                     0.0
-                } else if fwd_clr >= 0.55 {
+                } else if fwd_clr >= 0.36 {
                     1.0
                 } else {
-                    ((fwd_clr - 0.24) / (0.55 - 0.24)).clamp(0.0, 1.0)
+                    ((fwd_clr - 0.245) / (0.36 - 0.245)).clamp(0.0, 1.0).sqrt()
                 };
                 self.playground_reflex_scale = scale;
                 lin *= scale;
@@ -1449,6 +1449,22 @@ impl MouseApp {
                 let ts = &self.live.teleop_status;
                 if ts.waking {
                     ("WAKING ~3s".to_owned(), Color32::from_rgb(138, 198, 255))
+                } else if !self.live.stage2_motion_enabled {
+                    ("READ-ONLY".to_owned(), Color32::from_rgb(142, 162, 180))
+                } else if self
+                    .live
+                    .power
+                    .as_ref()
+                    .is_some_and(|p| p.tether_state != moused::power::TetherState::Disconnected)
+                {
+                    (
+                        "TETHER LOCKED".to_owned(),
+                        Color32::from_rgb(255, 187, 105),
+                    )
+                } else if !self.live.step_armed {
+                    ("DISARMED".to_owned(), Color32::from_rgb(255, 187, 105))
+                } else if self.cockpit_gear == Gear::Park {
+                    ("IN PARK".to_owned(), Color32::from_rgb(255, 187, 105))
                 } else if ts.udp_active {
                     let rtt = ts
                         .rtt_ms
@@ -1469,10 +1485,8 @@ impl MouseApp {
                             Color32::from_rgb(71, 240, 166),
                         )
                     }
-                } else if self.live.stage2_motion_enabled {
-                    ("HTTP /drive".to_owned(), Color32::from_rgb(142, 162, 180))
                 } else {
-                    ("READ-ONLY".to_owned(), Color32::from_rgb(142, 162, 180))
+                    ("HTTP /drive".to_owned(), Color32::from_rgb(142, 162, 180))
                 }
             } else {
                 let s = self.playground_reflex_scale;
@@ -4102,6 +4116,22 @@ impl MouseApp {
             } else {
                 (self.cockpit_cmd.v_mps, self.cockpit_cmd.omega_rps, 1.0)
             };
+            let drive_lockout = if !self.live.stage2_motion_enabled {
+                None
+            } else if self
+                .live
+                .power
+                .as_ref()
+                .is_some_and(|p| p.tether_state != moused::power::TetherState::Disconnected)
+            {
+                Some("TETHER LOCKED — Confirm Unplugged")
+            } else if !self.live.step_armed {
+                Some("DISARMED — check Arm motion")
+            } else if self.cockpit_gear == Gear::Park {
+                Some("IN PARK — shift to G1–G3")
+            } else {
+                None
+            };
             FpvOverlayState {
                 pose: self.live.pose(),
                 v_mps,
@@ -4122,6 +4152,7 @@ impl MouseApp {
                 clutch_label: self.cockpit_cmd.clutch_role.label(),
                 mode_badge: "LIVE FPV".to_owned(),
                 fps: (self.live.camera_fps > 0.1).then_some(self.live.camera_fps),
+                drive_lockout,
             }
         } else {
             let snap = self.runtime.snapshot();
@@ -4138,6 +4169,8 @@ impl MouseApp {
                 clutch_label: self.cockpit_cmd.clutch_role.label(),
                 mode_badge: format!("SIM 3D FPV · {}", snap.layout.label()),
                 fps: None,
+                drive_lockout: (self.cockpit_gear == Gear::Park)
+                    .then_some("IN PARK — shift to G1–G3"),
             }
         }
     }

@@ -189,10 +189,12 @@ const CURVED_EMERGENCY_FRONT_M: f64 = 0.165;
 const MIN_FORWARD_CLEARANCE_M: f64 = 0.26;
 const STOP_CLEARANCE_M: f64 = 0.21;
 const BRAKING_MARGIN_M: f64 = 0.035;
-/// Soft-wall proportional Reflex starts tapering forward speed below this corridor clearance.
-const SOFT_WALL_START_M: f64 = 0.55;
+/// Soft-wall proportional Reflex starts tapering straight-ahead speed below this corridor clearance.
+const SOFT_WALL_START_M: f64 = 0.36;
+/// Soft-wall front bumper taper start while actively steering/curving (`|omega| >= 0.25 rad/s`).
+const SOFT_WALL_CURVED_FRONT_START_M: f64 = 0.24;
 /// Soft-wall curved-arc margin taper begins below this clearance margin.
-const SOFT_WALL_ARC_START_M: f64 = 0.16;
+const SOFT_WALL_ARC_START_M: f64 = 0.085;
 /// Minimum LD19 return confidence accepted for obstacle Reflex (rejects weak glass/multipath glints).
 const MIN_LIDAR_CONFIDENCE: u8 = 15;
 const MASK_START_DEG: f64 = 66.0;
@@ -4310,26 +4312,33 @@ fn soft_wall_scale_for(
     omega_rps: f64,
 ) -> f64 {
     let traveled = speed_mps.max(0.0) * age_s;
-    let hard_floor = if omega_rps.abs() < CURVED_ARC_OMEGA_THRESHOLD_RPS {
+    let turning = omega_rps.abs() >= CURVED_ARC_OMEGA_THRESHOLD_RPS;
+    let hard_floor = if !turning {
         STOP_CLEARANCE_M + BRAKING_MARGIN_M
     } else {
         CURVED_EMERGENCY_FRONT_M
     };
-    let front_scale =
-        if scan.clearance.reflex_veto && omega_rps.abs() < CURVED_ARC_OMEGA_THRESHOLD_RPS {
+    let soft_start = if !turning {
+        SOFT_WALL_START_M
+    } else {
+        SOFT_WALL_CURVED_FRONT_START_M
+    };
+    let front_scale = if scan.clearance.reflex_veto && !turning {
+        0.0
+    } else if let Some(clr) = scan.clearance.forward_clearance_m {
+        let eff = clr - traveled;
+        if eff <= hard_floor {
             0.0
-        } else if let Some(clr) = scan.clearance.forward_clearance_m {
-            let eff = clr - traveled;
-            if eff <= hard_floor {
-                0.0
-            } else if eff >= SOFT_WALL_START_M {
-                1.0
-            } else {
-                ((eff - hard_floor) / (SOFT_WALL_START_M - hard_floor)).clamp(0.0, 1.0)
-            }
+        } else if eff >= soft_start {
+            1.0
         } else {
-            0.0
-        };
+            ((eff - hard_floor) / (soft_start - hard_floor))
+                .clamp(0.0, 1.0)
+                .sqrt()
+        }
+    } else {
+        0.0
+    };
     let arc_scale = if let Some((margin, _, _, _)) = combined_arc_margin_detail_for(
         &scan.near_points,
         virtual_obstacles,
@@ -4344,6 +4353,7 @@ fn soft_wall_scale_for(
         } else {
             ((margin - CURVED_ARC_MIN_MARGIN_M) / (SOFT_WALL_ARC_START_M - CURVED_ARC_MIN_MARGIN_M))
                 .clamp(0.0, 1.0)
+                .sqrt()
         }
     } else {
         1.0
@@ -7950,8 +7960,8 @@ mod tests {
             raw_line: None,
         });
 
-        // 1. Open space (1.10 m) -> unrestricted (reflex_scale == 1.0).
-        sup.observe_lidar(100, &synth_ld19_rev(1100));
+        // 1. Indoor cruising clearance (0.42 m) -> unrestricted (reflex_scale == 1.0).
+        sup.observe_lidar(100, &synth_ld19_rev(420));
         let _ = sup
             .set_drive_with_soft_wall(
                 100,
@@ -7968,8 +7978,8 @@ mod tests {
         assert!((scale_open - 1.0).abs() < 1e-6);
         assert!((v_open - 0.20).abs() < 1e-6);
 
-        // 2. Mid soft-wall zone (0.38 m front wall) -> forward speed tapered smoothly between 0 and 0.20.
-        sup.observe_lidar(150, &synth_ld19_rev(380));
+        // 2. Close soft-wall zone (0.30 m front wall) -> gentle sqrt taper between 0 and 0.20.
+        sup.observe_lidar(150, &synth_ld19_rev(300));
         let _ = sup
             .set_drive_with_soft_wall(
                 150,
@@ -7984,10 +7994,10 @@ mod tests {
             .unwrap();
         let (v_mid, _, scale_mid) = sup.drive_feedback();
         assert!(
-            scale_mid > 0.15 && scale_mid < 0.75,
-            "expected proportional taper at 0.38m, got scale={scale_mid}"
+            scale_mid > 0.45 && scale_mid < 0.85,
+            "expected gentle sqrt taper at 0.30m, got scale={scale_mid}"
         );
-        assert!(v_mid > 0.03 && v_mid < 0.15, "v_mid={v_mid}");
+        assert!(v_mid > 0.09 && v_mid < 0.17, "v_mid={v_mid}");
 
         // 3. Hard stop floor (0.20 m wall): pushing straight forward halts cleanly (v == 0).
         sup.observe_lidar(200, &synth_ld19_rev(200));
