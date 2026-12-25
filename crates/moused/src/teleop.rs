@@ -1059,20 +1059,14 @@ mod linux_evdev {
                                         BTN_TR2 => {
                                             tr2_down = pressed;
                                         }
-                                        BTN_THUMBR => {
-                                            if rising {
-                                                g.gimbal_center_edges += 1;
-                                            }
+                                        BTN_THUMBR if rising => {
+                                            g.gimbal_center_edges += 1;
                                         }
-                                        BTN_START => {
-                                            if rising {
-                                                g.wake_edges += 1;
-                                            }
+                                        BTN_START if rising => {
+                                            g.wake_edges += 1;
                                         }
-                                        BTN_SELECT | BTN_THUMBL => {
-                                            if rising {
-                                                g.shift_down_edges += 1;
-                                            }
+                                        BTN_SELECT | BTN_THUMBL if rising => {
+                                            g.shift_down_edges += 1;
                                         }
                                         _ => {}
                                     }
