@@ -569,6 +569,9 @@ pub struct PowerTracker {
     latest_float_plateau: Option<ChargePlateau>,
     /// True while `moused` has explicitly entered low-power standby (USB VBUS gated off).
     low_power_standby: bool,
+    /// Monotonic timestamp when `moused` entered the current low-power standby period, so a
+    /// brief standby blip cannot borrow prior active-mode history to arm standby-wake relaxation.
+    low_power_standby_since_ms: Option<u64>,
     /// Two-phase standby-wake unplug tracker (`Pending` -> `Corroborated`) captured strictly on a
     /// settled `true -> false` standby wake transition with fresh synchronized current.
     standby_wake: Option<StandbyWakeState>,
@@ -714,6 +717,7 @@ impl PowerTracker {
             sustained_peak: None,
             latest_float_plateau: None,
             low_power_standby: false,
+            low_power_standby_since_ms: None,
             standby_wake: None,
             latest_charging_plateau: None,
             last_settled_baseline: None,
@@ -986,7 +990,14 @@ impl PowerTracker {
         let was_standby = self.low_power_standby;
         self.low_power_standby = active;
         self.standby_wake = None;
-        if active || !was_standby {
+        if active {
+            self.low_power_standby_since_ms = Some(mono_ms);
+            return;
+        }
+        let Some(standby_since_ms) = self.low_power_standby_since_ms.take() else {
+            return;
+        };
+        if !was_standby {
             return;
         }
         // Only capture a `Pending` standby-wake candidate when waking from a genuinely settled,
@@ -1032,7 +1043,8 @@ impl PowerTracker {
             self.idle_history[hlen - 2],
             self.idle_history[hlen - 1],
         ];
-        if mono_ms.saturating_sub(tail[2].mono_ms) > TELEMETRY_GAP_RESET_MS
+        if tail[0].mono_ms < standby_since_ms
+            || mono_ms.saturating_sub(tail[2].mono_ms) > TELEMETRY_GAP_RESET_MS
             || tail[2].mono_ms.saturating_sub(tail[0].mono_ms) > SUSTAINED_BASELINE_MAX_SPAN_MS
         {
             return;
@@ -1113,7 +1125,13 @@ impl PowerTracker {
     /// active up to `STANDBY_WAKE_GRACE_MS` unless voltage/OCV rebound (against the pre-wake ref
     /// or the observed filtered/instantaneous low), telemetry continuity breaks, or valid current
     /// is absent for longer than `TELEMETRY_GAP_RESET_MS`.
-    fn update_standby_wake_state(&mut self, mono_ms: u64, v_volts: f64, has_cur_now: bool) {
+    fn update_standby_wake_state(
+        &mut self,
+        mono_ms: u64,
+        v_volts: f64,
+        has_cur_now: bool,
+        prev_valid_current_ms: Option<u64>,
+    ) {
         let Some(state) = self.standby_wake else {
             return;
         };
@@ -1234,8 +1252,7 @@ impl PowerTracker {
                 mut min_inst_ocv_v,
                 wake_mono_ms,
             } => {
-                let current_stale = self
-                    .last_valid_current_ms
+                let current_stale = prev_valid_current_ms
                     .is_none_or(|ts| mono_ms.saturating_sub(ts) > TELEMETRY_GAP_RESET_MS);
                 let ref_rebounded = v_volts >= FLOAT_CHARGE_MIN_V - V_EPS
                     || self.idle_ema_v >= FLOAT_CHARGE_MIN_V - V_EPS
@@ -1604,15 +1621,11 @@ impl PowerTracker {
             let prior_recent = self
                 .prior_charge_plateau
                 .is_some_and(|p| now_ms.saturating_sub(p.mono_ms) <= PRIOR_PLATEAU_WINDOW_MS);
-            // Preserve an uncorroborated synchronized provisional suspicion across unresolved
-            // current loss (e.g. a load step pulling raw voltage down while INA219 is still
-            // overflowed) so recovered current must corroborate or disprove it.
-            if !inst_has_cur
-                && s.corroborated.is_none()
-                && s.base_has_cur
-                && s.from_plateau
-                && prior_recent
-            {
+            // Preserve recent plateau-based suspicion backed by a synchronized battery baseline
+            // across unresolved current loss (both uncorroborated and previously corroborated),
+            // so a load step pulling raw voltage down during INA219 saturation cannot drop the
+            // motion veto until recovered current corroborates or disproves attachment.
+            if !inst_has_cur && s.base_has_cur && s.from_plateau && prior_recent {
                 return Some(s);
             }
             // Uncorroborated provisional suspicion must release immediately once a fresh
@@ -1658,6 +1671,11 @@ impl PowerTracker {
         // an isolated earlier overflow does not hide a subsequent synchronized battery baseline.
         let mut fallback_unmeasured: Option<SuspectedAttach> = None;
 
+        // During current recovery (`!has_cur && inst_has_cur`), rely on same-frame synchronized
+        // instantaneous V+I rather than filtered OCV/raw fallback (which still uses stale slow
+        // `ema_current_a` until the 3-frame streak resyncs) so pure-IR recovery releases on frame 1.
+        let use_filt = has_cur || !inst_has_cur;
+
         // Check retained pre-outage and pre-motion settled baselines so charger attachment across
         // chained outages or right after sustained driving/settling still vetoes on frame 1.
         for base in [
@@ -1667,20 +1685,20 @@ impl PowerTracker {
         .into_iter()
         .flatten()
         {
-            let eff_has_cur = has_cur || self.idle_current_a.is_some();
             let spans_ld = self
                 .last_load_decrease_ms
                 .is_some_and(|ts| ts >= base.p2_mono_ms);
-            let filt_full = Self::matches_full_attach_jump(
-                cur_v,
-                cur_ocv,
-                eff_has_cur,
-                base.ema_v,
-                base.ocv_v,
-                base.has_bus_current,
-                spans_ld,
-                false,
-            );
+            let filt_full = use_filt
+                && Self::matches_full_attach_jump(
+                    cur_v,
+                    cur_ocv,
+                    has_cur,
+                    base.ema_v,
+                    base.ocv_v,
+                    base.has_bus_current,
+                    spans_ld,
+                    false,
+                );
             let inst_full = Self::matches_full_attach_jump(
                 inst_v,
                 inst_ocv,
@@ -1691,17 +1709,18 @@ impl PowerTracker {
                 spans_ld,
                 false,
             );
-            let filt_return = self.matches_plateau_return(
-                cur_v,
-                cur_ocv,
-                eff_has_cur,
-                base.ema_v,
-                base.ocv_v,
-                base.has_bus_current,
-                spans_ld,
-                false,
-                now_ms,
-            );
+            let filt_return = use_filt
+                && self.matches_plateau_return(
+                    cur_v,
+                    cur_ocv,
+                    has_cur,
+                    base.ema_v,
+                    base.ocv_v,
+                    base.has_bus_current,
+                    spans_ld,
+                    false,
+                    now_ms,
+                );
             let inst_return = self.matches_plateau_return(
                 inst_v,
                 inst_ocv,
@@ -1725,7 +1744,7 @@ impl PowerTracker {
                 let corroborated = if (inst_full || inst_return) && inst_has_cur {
                     Some((inst_v, inst_ocv))
                 } else {
-                    eff_has_cur.then_some((cur_v, cur_ocv))
+                    has_cur.then_some((cur_v, cur_ocv))
                 };
                 let candidate = SuspectedAttach {
                     base_v: base.ema_v,
@@ -1762,19 +1781,20 @@ impl PowerTracker {
             let spans_ld = self
                 .last_load_decrease_ms
                 .is_some_and(|ts| ts >= p0.mono_ms);
-            let filt_full_ok = win.iter().all(|p| {
-                let p_ld = spans_ld || p.in_load_decrease_transient;
-                Self::matches_full_attach_jump(
-                    cur_v,
-                    cur_ocv,
-                    has_cur,
-                    p.ema_v,
-                    p.ocv_v,
-                    p.has_bus_current,
-                    p_ld,
-                    false,
-                )
-            });
+            let filt_full_ok = use_filt
+                && win.iter().all(|p| {
+                    let p_ld = spans_ld || p.in_load_decrease_transient;
+                    Self::matches_full_attach_jump(
+                        cur_v,
+                        cur_ocv,
+                        has_cur,
+                        p.ema_v,
+                        p.ocv_v,
+                        p.has_bus_current,
+                        p_ld,
+                        false,
+                    )
+                });
             let inst_full_ok = win.iter().all(|p| {
                 let p_ld = spans_ld || p.in_load_decrease_transient;
                 Self::matches_full_attach_jump(
@@ -1788,20 +1808,21 @@ impl PowerTracker {
                     false,
                 )
             });
-            let filt_return_ok = win.iter().all(|p| {
-                let p_ld = spans_ld || p.in_load_decrease_transient;
-                self.matches_plateau_return(
-                    cur_v,
-                    cur_ocv,
-                    has_cur,
-                    p.ema_v,
-                    p.ocv_v,
-                    p.has_bus_current,
-                    p_ld,
-                    false,
-                    now_ms,
-                )
-            });
+            let filt_return_ok = use_filt
+                && win.iter().all(|p| {
+                    let p_ld = spans_ld || p.in_load_decrease_transient;
+                    self.matches_plateau_return(
+                        cur_v,
+                        cur_ocv,
+                        has_cur,
+                        p.ema_v,
+                        p.ocv_v,
+                        p.has_bus_current,
+                        p_ld,
+                        false,
+                        now_ms,
+                    )
+                });
             let inst_return_ok = win.iter().all(|p| {
                 let p_ld = spans_ld || p.in_load_decrease_transient;
                 self.matches_plateau_return(
@@ -2554,6 +2575,7 @@ impl PowerTracker {
         self.snapshot.cycle_duration_s =
             self.cycle_duration_offset_s + mono_ms.saturating_sub(self.cycle_started_ms) / 1000;
         let valid_current_in_frame = current_a.is_some_and(|a| a.is_finite() && a >= 0.0);
+        let prev_valid_current_ms = self.last_valid_current_ms;
         self.last_frame_current_a = current_a.filter(|a| a.is_finite() && *a >= 0.0);
         if valid_current_in_frame {
             self.last_valid_current_ms = Some(mono_ms);
@@ -2593,9 +2615,7 @@ impl PowerTracker {
             self.pending_transition = None;
             self.float_flat = None;
             self.float_ema_window.clear();
-            if matches!(self.standby_wake, Some(StandbyWakeState::Pending { .. })) {
-                self.standby_wake = None;
-            }
+            self.standby_wake = None;
         } else {
             let idle_start = *self.idle_since_ms.get_or_insert(mono_ms);
             let idle_for_ms = mono_ms.saturating_sub(idle_start);
@@ -2690,7 +2710,12 @@ impl PowerTracker {
                         Some(self.cycle_min_idle_current_a.map_or(i, |prev| prev.min(i)));
                 }
 
-                self.update_standby_wake_state(mono_ms, v_volts, has_cur_now);
+                self.update_standby_wake_state(
+                    mono_ms,
+                    v_volts,
+                    has_cur_now,
+                    prev_valid_current_ms,
+                );
 
                 // Conservatively track downward float plateaus (>= 12.12 V) once either:
                 //  1. raw `v_volts` stays flat within 0.005 V for >= 700 ms (crisp float dwells
@@ -3560,6 +3585,7 @@ impl PowerTracker {
                     )
                 });
                 let slow_cv_trigger = (allow_inferred_attach
+                    && (!self.ever_saw_bus_current || has_fresh_current)
                     && idle_for_ms >= SLOW_CHARGE_MIN_SPAN_MS)
                     .then(|| {
                         slow_charge_ref.and_then(|(t_ref, ocv_ref, wh_ref, _)| {
@@ -3580,6 +3606,7 @@ impl PowerTracker {
                     })
                     .flatten();
                 let float_plateau_trigger = (allow_inferred_attach
+                    && (!self.ever_saw_bus_current || has_fresh_current)
                     && idle_for_ms >= FLOAT_CHARGE_MIN_SPAN_MS
                     && ema >= FLOAT_CHARGE_MIN_V - V_EPS)
                     .then(|| {
@@ -3979,6 +4006,26 @@ impl PowerTracker {
             // different sustained voltage plateau (e.g. 12.42 -> 12.15 V under extended
             // overflow) to update the departed plateau.
             return;
+        }
+        if let Some(prev) = self.latest_charging_plateau
+            && prev.has_bus_current
+            && plat.has_bus_current
+            && plat.ocv_v > prev.ocv_v + V_EPS
+        {
+            let stale_after_loss = self
+                .last_charging_current_loss_ms
+                .is_some_and(|loss_ms| loss_ms >= prev.mono_ms);
+            let same_or_post_loss_band = if stale_after_loss {
+                plat.ema_v <= prev.ema_v + REPLUG_PLATEAU_TOL_V + V_EPS
+            } else {
+                plat.ema_v <= prev.ema_v + 0.005 + V_EPS
+            };
+            if same_or_post_loss_band {
+                // Never raise an established measured charging plateau's OCV at the same
+                // voltage level (or within `REPLUG_PLATEAU_TOL_V` during unresolved post-loss
+                // recovery) from a load increase or float wiggle.
+                return;
+            }
         }
         if plat.has_bus_current
             && self
@@ -10837,6 +10884,187 @@ mod tests {
                 tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
             }
             assert!(tr.snapshot().state.is_on_charger());
+        }
+    }
+
+    #[test]
+    fn recovered_overflow_preserves_monotonic_upgrades_corroborated_sag_wake_and_medium_guards() {
+        let unix0 = 1_798_165_876u64;
+        // B1 (float validity upgrade & peak wiggle must never raise an established measured
+        // replug plateau), B2 (one valid current frame during saturation must not defeat
+        // prolonged sag retention), B3 (wheel movement clears Corroborated wake and sparse
+        // 2.2 s valid-current gap invalidates before overwriting `last_valid_current_ms`),
+        // N1 (`slow_cv_trigger` gated against uncorroborated provisional overflow), N2
+        // (frame-1 pure-IR release after telemetry gap or wheel motion), and standby entry
+        // timestamp rejecting a 50 ms standby blip:
+        for name in [
+            "recovery",
+            "recovery2",
+            "higher",
+            "same",
+            "one",
+            "slow",
+            "irgap",
+            "irmove",
+            "settle",
+            "settle_auto",
+            "sparse",
+            "stale",
+            "stale2",
+            "short",
+        ] {
+            let mut tr = PowerTracker::new(None);
+            let mut ret = 75_000u64;
+            let mut click_at = 74_000u64;
+            for t in (0u64..=705_000).step_by(50) {
+                let mut idle = true;
+                let mut standby = false;
+                let (v, i) = match name {
+                    "one" => match t {
+                        0..60_000 => (12.42, 0.35),
+                        60_000..70_000 => (12.15, 0.35),
+                        70_000..75_000 => (12.03, 0.35),
+                        75_000..75_500 => (12.15, if t == 75_450 { 0.35 } else { 0.0 }),
+                        75_500..78_000 => (12.06, 0.0),
+                        _ => (12.06, 0.71),
+                    },
+                    "recovery" | "recovery2" => match t {
+                        0..60_000 => (12.42, 0.35),
+                        60_000..65_000 => (12.15, 0.35),
+                        65_000..66_000 => (12.13, 0.0),
+                        66_000..70_000 => (if name == "recovery" { 12.15 } else { 12.13 }, 0.59),
+                        70_000..75_000 => (11.91, 0.59),
+                        _ => (12.09, 0.59),
+                    },
+                    "higher" | "same" => match t {
+                        0..10_000 => (11.75, 0.35),
+                        10_000..65_000 => (12.15, 0.35),
+                        65_000 => (12.15, 0.0),
+                        65_050..70_000 => (12.15, if name == "higher" { 0.59 } else { 0.35 }),
+                        70_000..75_000 => (11.91, 0.59),
+                        _ => (12.09, 0.59),
+                    },
+                    "slow" | "irgap" | "irmove" => {
+                        ret = match name {
+                            "slow" => 400_000,
+                            "irgap" => 83_000,
+                            _ => 114_000,
+                        };
+                        if name == "irgap" && (80_000..ret).contains(&t) {
+                            continue;
+                        }
+                        if name == "irmove" && (80_000..ret).contains(&t) {
+                            idle = false;
+                        }
+                        match t {
+                            0..62_500 => (12.42, 0.35),
+                            62_500..63_500 => (12.15, 0.35),
+                            63_500..65_000 => (12.15, 0.51),
+                            65_000..70_000 => (12.06, 0.71),
+                            _ if t < ret => (11.95, 0.71),
+                            _ if t < ret + if name == "slow" { 15_000 } else { 500 } => {
+                                (12.04, 0.0)
+                            }
+                            _ => (12.04, 0.35),
+                        }
+                    }
+                    _ => {
+                        ret = 680_050;
+                        click_at = if name == "settle_auto" {
+                            u64::MAX
+                        } else {
+                            688_000
+                        };
+                        standby =
+                            t >= if name == "short" { 680_000 } else { 360_050 } && t <= 680_000;
+                        if matches!(name, "settle" | "settle_auto") && t == 681_050 {
+                            idle = false;
+                        }
+                        if name == "sparse" && (681_800..683_250).contains(&t) {
+                            continue;
+                        }
+                        match t {
+                            0..=360_000 => (12.23, 0.46),
+                            360_050..=680_000 => (12.26, 0.35),
+                            681_100..681_300 if matches!(name, "settle" | "settle_auto") => {
+                                (12.20, 0.59)
+                            }
+                            681_100..683_100 if matches!(name, "stale" | "sparse") => (12.07, 0.0),
+                            681_100..683_150 if name == "stale2" => (12.07, 0.0),
+                            _ => (12.07, 0.59),
+                        }
+                    }
+                };
+                tr.set_low_power_standby(standby, t);
+                let a = (i > 0.0).then_some(i);
+                let evs = tr.observe_with_bus(t, unix0 + t / 1000, v, idle, a, a.map(|x| x * v));
+                if t == click_at {
+                    if matches!(name, "settle" | "sparse" | "stale" | "stale2" | "short") {
+                        assert!(
+                            tr.operator_disconnect_block_reason_at(t).is_some(),
+                            "{name}: invalidated wake must reject operator clear at t={t}ms"
+                        );
+                    } else {
+                        assert!(
+                            tr.operator_disconnect_block_reason_at(t).is_none(),
+                            "{name}: expected legitimate clear at t={t}ms"
+                        );
+                        tr.set_tether_state(
+                            TetherState::Disconnected,
+                            "operator",
+                            t,
+                            unix0 + t / 1000,
+                        );
+                        assert!(tr.motion_block_reason_at(t).is_none(), "{name}");
+                    }
+                }
+                match name {
+                    "recovery" | "recovery2" | "higher" | "same" | "one" if t >= ret => {
+                        assert!(
+                            tr.motion_block_reason_at(t).is_some()
+                                && tr.operator_disconnect_block_reason_at(t).is_some(),
+                            "{name}: replug authorized at t={t}ms"
+                        );
+                    }
+                    "slow" | "irgap" | "irmove" if t >= ret => {
+                        assert!(
+                            !tr.snapshot().state.is_on_charger(),
+                            "{name}: false ChargerAttached at t={t}ms"
+                        );
+                        let miss = if name == "slow" { 15_000 } else { 500 };
+                        if t >= ret + miss {
+                            assert!(
+                                tr.motion_block_reason_at(t).is_none()
+                                    && tr.operator_disconnect_block_reason_at(t).is_none(),
+                                "{name}: delayed pure-IR release at t={t}ms (dt={}ms)",
+                                t - (ret + miss)
+                            );
+                        }
+                    }
+                    "settle" | "settle_auto" | "sparse" | "stale" | "stale2" | "short"
+                        if t >= ret =>
+                    {
+                        assert!(
+                            !evs.iter()
+                                .any(|e| e.kind == PowerEventKind::ChargerDetached),
+                            "{name}: unexpected ChargerDetached at t={t}ms"
+                        );
+                        assert!(
+                            tr.snapshot().state.is_on_charger()
+                                && tr.motion_block_reason_at(t).is_some()
+                                && tr.operator_disconnect_block_reason_at(t).is_some(),
+                            "{name}: lost charger lock at t={t}ms"
+                        );
+                    }
+                    _ => {}
+                }
+                if t >= ret + 22_000 {
+                    break;
+                }
+            }
+            if matches!(name, "recovery" | "recovery2" | "higher" | "same" | "one") {
+                assert_eq!(tr.snapshot().tether_state, TetherState::Connected, "{name}");
+            }
         }
     }
 }
