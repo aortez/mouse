@@ -22,9 +22,12 @@ and resuming a stock background service on every connection.
     `:7420` without ever interrupting telemetry or Grafana metrics.
   - Supports smooth leased continuous velocity/arc driving (`POST /drive`,
     `lease_ms ∈ [50, 250]`, `<= 0.215 m/s` wheel cap, explicit `allow_reverse`
-    gate) with instant unsmoothed stop on `POST /stop`, lease expiry, obstacle
-    veto, stale sensors (`> 300 ms` LiDAR / `> 200 ms` telemetry), or `< 10.50 V`
-    battery.
+    gate, optional proportional `soft_wall` Reflex speed tapering) plus a
+    low-latency 50 Hz UDP teleop control socket (`--teleop 0.0.0.0:7422`,
+    sequence-numbered packets, 180 ms deadman lease, standby auto-wake, and
+    compact Reflex/clearance feedback) with instant unsmoothed stop on
+    `POST /stop` / UDP `stop`, lease expiry, obstacle veto, stale sensors
+    (`> 300 ms` LiDAR / `> 200 ms` telemetry), or `< 10.50 V` battery.
   - With ESP32 v7, `GET /status` exposes `esp32.stall_mask` (1 left, 2 right,
     3 both), `stalls_total`, `recoveries_left` and `recoveries_right`. Recovery
     counts indicate that the PI controller cleared a braking correction. They
@@ -138,7 +141,8 @@ and resuming a stock background service on every connection.
   - `GET /motion/last-trace` — Motion Lab JSON trace of the most recent completed step (including `moused_version`, `esp32_fw`, `requested_distance_m`, `requested_speed_mps`, `effectiveness_policy`, `effectiveness_events`, and `stop_request`/`tx`/`uart_tx` microsecond timestamps)
   - `POST /step` — start one bounded step (`{"move":"forward:0.15"}`, `{"move":"forward:0.40@0.12"}` or `{"move":"forward:0.40","speed_mps":0.12}` in `0.08..=0.20 m/s` up to `0.60 m`, or `{"move":"pivot:45"}`) → `202 Accepted`
   - `POST /path` or `POST /path/queue` — follow blended waypoints with an [optional final approach heading](#final-approach-heading)
-  - `POST /drive` — start/renew a leased smooth arc drive (`{"v_mps":0.12,"omega_rps":0.3,"lease_ms":200}`)
+  - `POST /drive` — start/renew a leased smooth arc drive (`{"v_mps":0.12,"omega_rps":0.3,"lease_ms":200,"soft_wall":false}`)
+  - `UDP --teleop 0.0.0.0:7422` — low-latency 50 Hz teleop channel (`drive` with soft-wall Reflex, `gimbal`, `stop`, `ping`; exposes `teleop_port` in `/health` and `/status`)
   - `POST /stop` — global immediate unsmoothed zero-stop (wakes the UART writer immediately and returns `stop_request_us`)
   - `POST /gimbal` — safe pan/tilt orientation (`{"pan_deg":0,"tilt_deg":0}` or `{"center":true}`)
   - `GET /events` — JSON array of recorded power events

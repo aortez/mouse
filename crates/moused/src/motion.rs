@@ -189,6 +189,10 @@ const CURVED_EMERGENCY_FRONT_M: f64 = 0.165;
 const MIN_FORWARD_CLEARANCE_M: f64 = 0.26;
 const STOP_CLEARANCE_M: f64 = 0.21;
 const BRAKING_MARGIN_M: f64 = 0.035;
+/// Soft-wall proportional Reflex starts tapering forward speed below this corridor clearance.
+const SOFT_WALL_START_M: f64 = 0.55;
+/// Soft-wall curved-arc margin taper begins below this clearance margin.
+const SOFT_WALL_ARC_START_M: f64 = 0.16;
 /// Minimum LD19 return confidence accepted for obstacle Reflex (rejects weak glass/multipath glints).
 const MIN_LIDAR_CONFIDENCE: u8 = 15;
 const MASK_START_DEG: f64 = 66.0;
@@ -1520,6 +1524,7 @@ pub struct MotionSupervisor {
     idle_gz_initialized: bool,
     last_telemetry_meta: TelemetryMeta,
     last_yaw_rate_rps: f64,
+    last_reflex_scale: f64,
     gimbal: GimbalState,
     last_stop_reason: Option<StopReason>,
     motor_stall: Option<MotorProgress>,
@@ -1553,6 +1558,7 @@ impl MotionSupervisor {
             idle_gz_initialized: false,
             last_telemetry_meta: TelemetryMeta::default(),
             last_yaw_rate_rps: 0.0,
+            last_reflex_scale: 1.0,
             gimbal: GimbalState::default(),
             last_stop_reason: None,
             motor_stall: None,
@@ -1581,6 +1587,15 @@ impl MotionSupervisor {
 
     pub fn set_lidar_fix(&mut self, fix: Option<Fix>) {
         self.last_lidar_fix = fix;
+    }
+
+    /// Current applied drive velocity `(v_mps, omega_rps)` and soft-wall `reflex_scale` (`0..=1`).
+    pub fn drive_feedback(&self) -> (f64, f64, f64) {
+        let (v, w) = match &self.mode {
+            Mode::Drive(drv) => (drv.target_v_mps, drv.target_omega_rps),
+            _ => (0.0, 0.0),
+        };
+        (v, w, self.last_reflex_scale)
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -3031,6 +3046,22 @@ impl MotionSupervisor {
         now_ms: u64,
         req: DriveRequest,
     ) -> Result<SupervisorOutputs, (u16, String)> {
+        self.set_drive_with_soft_wall(now_ms, req, false)
+    }
+
+    /// Start or renew a leased continuous smooth velocity/arc drive, optionally enabling
+    /// proportional "soft-wall" Reflex speed tapering before reaching the hard stop floor.
+    ///
+    /// Soft-wall mode ONLY reduces forward speed (`reflex_scale <= 1.0`) and never weakens
+    /// hard clearance, tether, battery, stall, or effectiveness safety gates. At the hard
+    /// stop floor, straight forward motion halts cleanly while in-place escape pivoting
+    /// remains allowed.
+    pub fn set_drive_with_soft_wall(
+        &mut self,
+        now_ms: u64,
+        req: DriveRequest,
+        soft_wall: bool,
+    ) -> Result<SupervisorOutputs, (u16, String)> {
         if !self.enabled {
             return Err((
                 403,
@@ -3049,6 +3080,7 @@ impl MotionSupervisor {
 
         // Zero drive request acts as an immediate stop.
         if req.v_mps.abs() < 1e-4 && req.omega_rps.abs() < 1e-4 {
+            self.last_reflex_scale = 1.0;
             return Ok(self.stop(now_ms, StopReason::OperatorStop));
         }
 
@@ -3085,13 +3117,14 @@ impl MotionSupervisor {
             ));
         }
 
-        let v_clamped = req
+        let mut v_clamped = req
             .v_mps
             .clamp(-MAX_DRIVE_REVERSE_MPS, MAX_DRIVE_LINEAR_MPS);
         let omega_clamped = req
             .omega_rps
             .clamp(-MAX_DRIVE_OMEGA_RPS, MAX_DRIVE_OMEGA_RPS);
         let lease_ms = req.lease_ms.clamp(MIN_DRIVE_LEASE_MS, MAX_DRIVE_LEASE_MS);
+        let mut reflex_scale = 1.0;
 
         if v_clamped > 0.0 {
             let Some(scan) = &self.last_lidar else {
@@ -3104,17 +3137,52 @@ impl MotionSupervisor {
                 return Err((503, "LiDAR scan is stale".to_owned()));
             }
             let age_s = age_ms as f64 / 1000.0;
-            if let Err((reason, msg)) = self.check_arc_clearance(
+            if soft_wall {
+                if !scan.clearance.forward_coverage_ok {
+                    self.last_reflex_scale = 0.0;
+                    self.last_stop_reason = Some(StopReason::ObstacleVeto);
+                    return Err((409, "forward LiDAR coverage incomplete".to_owned()));
+                }
+                reflex_scale = soft_wall_scale_for(
+                    scan,
+                    &self.virtual_obstacles,
+                    age_s,
+                    v_clamped,
+                    omega_clamped,
+                );
+                let mut v_scaled = v_clamped * reflex_scale;
+                if v_scaled < 0.015
+                    || self
+                        .check_arc_clearance(
+                            scan,
+                            age_s,
+                            v_scaled,
+                            omega_clamped,
+                            STOP_CLEARANCE_M + BRAKING_MARGIN_M,
+                        )
+                        .is_err()
+                {
+                    v_scaled = 0.0;
+                    reflex_scale = 0.0;
+                }
+                v_clamped = v_scaled;
+                if v_clamped <= 1e-4 && omega_clamped.abs() <= 1e-4 {
+                    self.last_reflex_scale = 0.0;
+                    return Ok(self.stop(now_ms, StopReason::ObstacleVeto));
+                }
+            } else if let Err((reason, msg)) = self.check_arc_clearance(
                 scan,
                 age_s,
                 v_clamped,
                 omega_clamped,
                 STOP_CLEARANCE_M + BRAKING_MARGIN_M,
             ) {
+                self.last_reflex_scale = 0.0;
                 self.last_stop_reason = Some(reason);
                 return Err((409, msg));
             }
         }
+        self.last_reflex_scale = reflex_scale;
 
         let expires = now_ms.saturating_add(lease_ms);
         match &mut self.mode {
@@ -4232,6 +4300,55 @@ fn combined_arc_margin_detail_for(
         (None, Some(y)) => Some(y),
         (None, None) => None,
     }
+}
+
+fn soft_wall_scale_for(
+    scan: &LastLidarScan,
+    virtual_obstacles: &[(f32, f32)],
+    age_s: f64,
+    speed_mps: f64,
+    omega_rps: f64,
+) -> f64 {
+    let traveled = speed_mps.max(0.0) * age_s;
+    let hard_floor = if omega_rps.abs() < CURVED_ARC_OMEGA_THRESHOLD_RPS {
+        STOP_CLEARANCE_M + BRAKING_MARGIN_M
+    } else {
+        CURVED_EMERGENCY_FRONT_M
+    };
+    let front_scale =
+        if scan.clearance.reflex_veto && omega_rps.abs() < CURVED_ARC_OMEGA_THRESHOLD_RPS {
+            0.0
+        } else if let Some(clr) = scan.clearance.forward_clearance_m {
+            let eff = clr - traveled;
+            if eff <= hard_floor {
+                0.0
+            } else if eff >= SOFT_WALL_START_M {
+                1.0
+            } else {
+                ((eff - hard_floor) / (SOFT_WALL_START_M - hard_floor)).clamp(0.0, 1.0)
+            }
+        } else {
+            0.0
+        };
+    let arc_scale = if let Some((margin, _, _, _)) = combined_arc_margin_detail_for(
+        &scan.near_points,
+        virtual_obstacles,
+        speed_mps,
+        omega_rps,
+        age_s,
+    ) {
+        if margin <= CURVED_ARC_MIN_MARGIN_M {
+            0.0
+        } else if margin >= SOFT_WALL_ARC_START_M {
+            1.0
+        } else {
+            ((margin - CURVED_ARC_MIN_MARGIN_M) / (SOFT_WALL_ARC_START_M - CURVED_ARC_MIN_MARGIN_M))
+                .clamp(0.0, 1.0)
+        }
+    } else {
+        1.0
+    };
+    front_scale.min(arc_scale)
 }
 
 fn check_arc_clearance_for(
@@ -7815,5 +7932,98 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn soft_wall_reflex_tapers_forward_speed_and_allows_escape_pivot_at_hard_floor() {
+        let mut sup = MotionSupervisor::new(true);
+        sup.observe_telemetry(TelemetryInput {
+            mono_ms: 100,
+            v_volts: 11.8,
+            l_mps: 0.0,
+            r_mps: 0.0,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            gz_raw: 0,
+            raw_line: None,
+        });
+
+        // 1. Open space (1.10 m) -> unrestricted (reflex_scale == 1.0).
+        sup.observe_lidar(100, &synth_ld19_rev(1100));
+        let _ = sup
+            .set_drive_with_soft_wall(
+                100,
+                DriveRequest {
+                    v_mps: 0.20,
+                    omega_rps: 0.0,
+                    lease_ms: 200,
+                    allow_reverse: false,
+                },
+                true,
+            )
+            .unwrap();
+        let (v_open, _, scale_open) = sup.drive_feedback();
+        assert!((scale_open - 1.0).abs() < 1e-6);
+        assert!((v_open - 0.20).abs() < 1e-6);
+
+        // 2. Mid soft-wall zone (0.38 m front wall) -> forward speed tapered smoothly between 0 and 0.20.
+        sup.observe_lidar(150, &synth_ld19_rev(380));
+        let _ = sup
+            .set_drive_with_soft_wall(
+                150,
+                DriveRequest {
+                    v_mps: 0.20,
+                    omega_rps: 0.0,
+                    lease_ms: 200,
+                    allow_reverse: false,
+                },
+                true,
+            )
+            .unwrap();
+        let (v_mid, _, scale_mid) = sup.drive_feedback();
+        assert!(
+            scale_mid > 0.15 && scale_mid < 0.75,
+            "expected proportional taper at 0.38m, got scale={scale_mid}"
+        );
+        assert!(v_mid > 0.03 && v_mid < 0.15, "v_mid={v_mid}");
+
+        // 3. Hard stop floor (0.20 m wall): pushing straight forward halts cleanly (v == 0).
+        sup.observe_lidar(200, &synth_ld19_rev(200));
+        let _ = sup
+            .set_drive_with_soft_wall(
+                200,
+                DriveRequest {
+                    v_mps: 0.20,
+                    omega_rps: 0.0,
+                    lease_ms: 200,
+                    allow_reverse: false,
+                },
+                true,
+            )
+            .unwrap();
+        let (v_stop, w_stop, scale_stop) = sup.drive_feedback();
+        assert_eq!(v_stop, 0.0);
+        assert_eq!(w_stop, 0.0);
+        assert_eq!(scale_stop, 0.0);
+
+        // 4. Still at 0.20 m wall, steering left/right unlocks pure in-place escape pivot (v == 0, omega != 0).
+        let _ = sup
+            .set_drive_with_soft_wall(
+                220,
+                DriveRequest {
+                    v_mps: 0.20,
+                    omega_rps: 1.0,
+                    lease_ms: 200,
+                    allow_reverse: false,
+                },
+                true,
+            )
+            .unwrap();
+        let (v_esc, w_esc, scale_esc) = sup.drive_feedback();
+        assert_eq!(v_esc, 0.0);
+        assert!((w_esc - 1.0).abs() < 1e-6);
+        assert_eq!(scale_esc, 0.0);
     }
 }

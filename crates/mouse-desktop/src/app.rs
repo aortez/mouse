@@ -25,6 +25,10 @@ use mouse_sim::{
     scan_match::SearchWindow,
 };
 use moused::session::SessionRecord;
+use moused::teleop::{
+    ClutchMode, ClutchRole, CockpitCommand, CockpitConfig, CockpitInput, CockpitMapper,
+    GamepadDriveLayout, GamepadMonitor, GamepadSnapshot, Gear, apply_gimbal_deltas,
+};
 use serde_json::json;
 
 pub use crate::inspector::{InspectorCard, InspectorColumn, InspectorLayout};
@@ -182,6 +186,20 @@ pub struct MouseApp {
     screenshot_requested: bool,
     rendered_frames: u32,
     logger: Logger,
+
+    gamepad: GamepadMonitor,
+    gamepad_enabled: bool,
+    gamepad_layout: GamepadDriveLayout,
+    analog_clutch_on_rstick: bool,
+    cockpit_gear: Gear,
+    cockpit_clutch_mode: ClutchMode,
+    cockpit_input: CockpitInput,
+    cockpit_cmd: CockpitCommand,
+    gamepad_snapshot: GamepadSnapshot,
+    gamepad_prev_edges: [u64; 7],
+    gamepad_was_driving: bool,
+    last_gimbal_stick_tx: Option<Instant>,
+    playground_reflex_scale: f64,
 }
 
 impl MouseApp {
@@ -317,6 +335,19 @@ impl MouseApp {
             screenshot_requested: false,
             rendered_frames: 0,
             logger: config.logger,
+            gamepad: GamepadMonitor::spawn(),
+            gamepad_enabled: true,
+            gamepad_layout: GamepadDriveLayout::TwinStick,
+            analog_clutch_on_rstick: false,
+            cockpit_gear: Gear::Gear2,
+            cockpit_clutch_mode: ClutchMode::PivotAndFeather,
+            cockpit_input: CockpitInput::default(),
+            cockpit_cmd: CockpitCommand::default(),
+            gamepad_snapshot: GamepadSnapshot::default(),
+            gamepad_prev_edges: [0; 7],
+            gamepad_was_driving: false,
+            last_gimbal_stick_tx: None,
+            playground_reflex_scale: 1.0,
         };
         app.refresh_candidates();
         Ok(app)
@@ -589,9 +620,88 @@ impl MouseApp {
         if self.mode == WorkbenchMode::MotionLab {
             return;
         }
+        let dt_f32 = ctx.input(|i| i.stable_dt.clamp(0.005, 0.1));
+        self.gamepad_snapshot = self.gamepad.snapshot();
+        let pad_active = self.gamepad_enabled && self.gamepad_snapshot.connected;
+        let pad_deflected = pad_active
+            && (self.gamepad_snapshot.lx.abs() > 0.08
+                || self.gamepad_snapshot.ly.abs() > 0.08
+                || self.gamepad_snapshot.rx.abs() > 0.08
+                || self.gamepad_snapshot.ry.abs() > 0.08
+                || self.gamepad_snapshot.hat_x.abs() > 0.1
+                || self.gamepad_snapshot.rt > 0.04
+                || self.gamepad_snapshot.lt > 0.04
+                || self.gamepad_snapshot.lb_clutch > 0.04);
+        if pad_deflected && matches!(self.mode, WorkbenchMode::Live | WorkbenchMode::Playground) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+
+        // Process rising button edges on the connected gamepad (never missed between frames).
+        let edges = [
+            self.gamepad_snapshot.shift_up_edges,
+            self.gamepad_snapshot.shift_down_edges,
+            self.gamepad_snapshot.estop_edges,
+            self.gamepad_snapshot.clutch_mode_edges,
+            self.gamepad_snapshot.gimbal_center_edges,
+            self.gamepad_snapshot.wake_edges,
+            self.gamepad_snapshot.arm_edges,
+        ];
+        let edge_delta = |idx: usize| edges[idx].saturating_sub(self.gamepad_prev_edges[idx]);
+        let d_up = edge_delta(0);
+        let d_down = edge_delta(1);
+        let d_estop = edge_delta(2);
+        let d_cmode = edge_delta(3);
+        let d_gcenter = edge_delta(4);
+        let d_wake = edge_delta(5);
+        let d_arm = edge_delta(6);
+        self.gamepad_prev_edges = edges;
+
+        if pad_active && matches!(self.mode, WorkbenchMode::Live | WorkbenchMode::Playground) {
+            for _ in 0..d_up {
+                self.cockpit_gear = self.cockpit_gear.shift_up();
+            }
+            for _ in 0..d_down {
+                self.cockpit_gear = self.cockpit_gear.shift_down();
+            }
+            if d_cmode % 2 == 1 {
+                self.cockpit_clutch_mode = self.cockpit_clutch_mode.toggle();
+            }
+            if d_estop > 0 {
+                self.cockpit_gear = Gear::Park;
+                if self.mode == WorkbenchMode::Live {
+                    self.live.emergency_stop();
+                    self.logger.record("live_gamepad_estop", json!({}));
+                } else {
+                    self.runtime.execute(RuntimeCommand::SetManualWheels {
+                        left_mps: 0.0,
+                        right_mps: 0.0,
+                    });
+                }
+            }
+        }
+
         if self.mode == WorkbenchMode::Live {
             let wants_kb = ctx.egui_wants_keyboard_input();
             let focused = ctx.input(|i| i.focused);
+            if pad_active && focused {
+                if d_gcenter > 0 && self.live.stage2_motion_enabled {
+                    self.live.center_gimbal();
+                }
+                if d_arm > 0 && self.live.stage2_motion_enabled {
+                    self.live.step_armed = !self.live.step_armed;
+                    if !self.live.step_armed {
+                        self.live.stop_manual_drive();
+                    }
+                }
+                if d_wake > 0 {
+                    let is_asleep = self.live.standby.as_ref().is_some_and(|s| s.is_standby());
+                    if is_asleep {
+                        self.live.set_standby(false);
+                    } else if self.cockpit_gear == Gear::Park {
+                        self.live.set_standby(true);
+                    }
+                }
+            }
             if !wants_kb
                 && self.live.can_control_motion()
                 && ctx.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Escape))
@@ -601,15 +711,56 @@ impl MouseApp {
                 return;
             }
             if !focused || wants_kb {
+                self.gamepad_was_driving = false;
                 self.live.stop_manual_drive();
                 return;
             }
             if self.live.stage2_motion_enabled
-                && self.live.step_armed
                 && !self.live.is_stepping()
                 && !self.live.is_auto_stepping()
                 && !self.live.is_gliding()
             {
+                let pad_input = if pad_active {
+                    self.gamepad_snapshot.to_cockpit_input(
+                        self.cockpit_gear,
+                        self.cockpit_clutch_mode,
+                        self.gamepad_layout,
+                        self.analog_clutch_on_rstick,
+                    )
+                } else {
+                    CockpitInput {
+                        gear: self.cockpit_gear,
+                        clutch_mode: self.cockpit_clutch_mode,
+                        ..CockpitInput::default()
+                    }
+                };
+                let pad_cmd = CockpitMapper::default().map(pad_input, dt_f32);
+
+                // Stream continuous gimbal pan/tilt from right stick (or decoupled clutch steer) at ~15 Hz.
+                if pad_active
+                    && (pad_cmd.gimbal_delta_pan_deg.abs() > 0.05
+                        || pad_cmd.gimbal_delta_tilt_deg.abs() > 0.05)
+                {
+                    let (new_pan, new_tilt) = apply_gimbal_deltas(
+                        self.live.gimbal_pan_deg,
+                        self.live.gimbal_tilt_deg,
+                        pad_cmd.gimbal_delta_pan_deg,
+                        pad_cmd.gimbal_delta_tilt_deg,
+                    );
+                    self.live.gimbal_pan_deg = new_pan;
+                    self.live.gimbal_tilt_deg = new_tilt;
+                    let due_gimbal = self
+                        .last_gimbal_stick_tx
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(65));
+                    if due_gimbal {
+                        self.live.send_gimbal(new_pan, new_tilt);
+                        self.last_gimbal_stick_tx = Some(Instant::now());
+                    }
+                }
+
+                let pad_wheel_intent =
+                    pad_active && (pad_cmd.v_mps.abs() > 1e-4 || pad_cmd.omega_rps.abs() > 1e-4);
+
                 let (fwd, back, left, right) = ctx.input(|i| {
                     (
                         i.key_down(Key::W) || i.key_down(Key::ArrowUp),
@@ -618,28 +769,70 @@ impl MouseApp {
                         i.key_down(Key::D) || i.key_down(Key::ArrowRight),
                     )
                 });
-                let v = if fwd {
-                    0.15
-                } else if back {
-                    -0.07
+                let kb_active = fwd || back || left || right;
+
+                if self.live.step_armed && pad_wheel_intent {
+                    self.cockpit_input = pad_input;
+                    self.cockpit_cmd = pad_cmd;
+                    self.gamepad_was_driving = true;
+                    self.live.update_cockpit_drive(pad_cmd);
+                } else if self.live.step_armed && kb_active {
+                    self.gamepad_was_driving = false;
+                    let v = if fwd {
+                        0.15
+                    } else if back {
+                        -0.07
+                    } else {
+                        0.0
+                    };
+                    let omega = if right {
+                        if fwd || back { 0.75 } else { 0.95 }
+                    } else if left {
+                        if fwd || back { -0.75 } else { -0.95 }
+                    } else {
+                        0.0
+                    };
+                    self.cockpit_input = CockpitInput {
+                        throttle: if fwd { 0.75 } else { 0.0 },
+                        brake: if back { 0.75 } else { 0.0 },
+                        steer: if right {
+                            1.0
+                        } else if left {
+                            -1.0
+                        } else {
+                            0.0
+                        },
+                        gear: if back {
+                            Gear::Reverse
+                        } else {
+                            self.cockpit_gear
+                        },
+                        clutch_mode: self.cockpit_clutch_mode,
+                        ..CockpitInput::default()
+                    };
+                    self.cockpit_cmd = CockpitCommand {
+                        v_mps: v,
+                        omega_rps: omega,
+                        allow_reverse: back && self.live.allow_reverse_drive,
+                        ..CockpitCommand::default()
+                    };
+                    self.live.update_manual_drive(v, omega);
                 } else {
-                    0.0
-                };
-                let omega = if right {
-                    if fwd || back { 0.75 } else { 0.95 }
-                } else if left {
-                    if fwd || back { -0.75 } else { -0.95 }
-                } else {
-                    0.0
-                };
-                self.live.update_manual_drive(v, omega);
+                    self.cockpit_input = pad_input;
+                    self.cockpit_cmd = pad_cmd;
+                    if self.gamepad_was_driving || self.live.is_live_driving() {
+                        self.gamepad_was_driving = false;
+                        self.live.stop_manual_drive();
+                    }
+                }
             } else {
+                self.gamepad_was_driving = false;
                 self.live.stop_manual_drive();
             }
             return;
         }
 
-        let dt = ctx.input(|i| i.stable_dt.clamp(0.005, 0.1) as f64);
+        let dt = dt_f32 as f64;
 
         if self.mode == WorkbenchMode::Playground {
             let (fwd, back, left, right) = ctx.input(|i| {
@@ -650,20 +843,109 @@ impl MouseApp {
                     i.key_down(Key::D) || i.key_down(Key::ArrowRight),
                 )
             });
-            let lin = if fwd {
-                0.38
-            } else if back {
-                -0.28
+            let kb_active = fwd || back || left || right;
+
+            let sim_mapper = CockpitMapper::new(CockpitConfig {
+                linear_scale: 1.9,
+                omega_scale: 1.15,
+                ..CockpitConfig::default()
+            });
+            let pad_input = if pad_active {
+                self.gamepad_snapshot.to_cockpit_input(
+                    self.cockpit_gear,
+                    self.cockpit_clutch_mode,
+                    self.gamepad_layout,
+                    self.analog_clutch_on_rstick,
+                )
             } else {
-                0.0
+                CockpitInput {
+                    gear: self.cockpit_gear,
+                    clutch_mode: self.cockpit_clutch_mode,
+                    ..CockpitInput::default()
+                }
             };
-            let turn = if right {
-                1.35
-            } else if left {
-                -1.35
+            let pad_cmd = sim_mapper.map(pad_input, dt_f32);
+            let pad_wheel_intent =
+                pad_active && (pad_cmd.v_mps.abs() > 1e-4 || pad_cmd.omega_rps.abs() > 1e-4);
+
+            let (mut lin, turn) = if pad_wheel_intent {
+                self.cockpit_input = pad_input;
+                self.cockpit_cmd = pad_cmd;
+                (pad_cmd.v_mps, pad_cmd.omega_rps)
+            } else if kb_active {
+                let v = if fwd {
+                    0.38
+                } else if back {
+                    -0.28
+                } else {
+                    0.0
+                };
+                let w = if right {
+                    1.35
+                } else if left {
+                    -1.35
+                } else {
+                    0.0
+                };
+                self.cockpit_input = CockpitInput {
+                    throttle: if fwd { 1.0 } else { 0.0 },
+                    brake: if back { 1.0 } else { 0.0 },
+                    steer: if right {
+                        1.0
+                    } else if left {
+                        -1.0
+                    } else {
+                        0.0
+                    },
+                    gear: if back {
+                        Gear::Reverse
+                    } else {
+                        self.cockpit_gear
+                    },
+                    clutch_mode: self.cockpit_clutch_mode,
+                    ..CockpitInput::default()
+                };
+                self.cockpit_cmd = CockpitCommand {
+                    v_mps: v,
+                    omega_rps: w,
+                    allow_reverse: back,
+                    ..CockpitCommand::default()
+                };
+                (v, w)
             } else {
-                0.0
+                self.cockpit_input = pad_input;
+                self.cockpit_cmd = pad_cmd;
+                (0.0, 0.0)
             };
+
+            // Preview soft-wall proportional Reflex in Playground so desk testing feels like real Mouse!
+            let snap_before = self.runtime.snapshot();
+            let polar = self.runtime.polar_observation(None);
+            let fwd_clr = polar
+                .bins
+                .iter()
+                .filter(|b| b.bearing_deg.abs() <= 20.0 && !b.masked && !b.missing)
+                .filter_map(|b| b.range_m.map(f64::from))
+                .fold(f64::INFINITY, f64::min);
+            if lin > 0.0 && fwd_clr.is_finite() {
+                let scale = if fwd_clr <= 0.24 {
+                    0.0
+                } else if fwd_clr >= 0.55 {
+                    1.0
+                } else {
+                    ((fwd_clr - 0.24) / (0.55 - 0.24)).clamp(0.0, 1.0)
+                };
+                self.playground_reflex_scale = scale;
+                lin *= scale;
+                self.cockpit_cmd.v_mps = lin;
+            } else {
+                self.playground_reflex_scale = if snap_before.last_veto.is_some() {
+                    0.0
+                } else {
+                    1.0
+                };
+            }
+
             let half_diff = 0.5 * turn * TRACK_WIDTH_M;
             let manual_l = lin + half_diff;
             let manual_r = lin - half_diff;
@@ -754,6 +1036,9 @@ impl MouseApp {
         let ctx = ui.ctx().clone();
         if !self.theme_applied {
             Self::apply_theme(&ctx);
+            let ctx_wake = ctx.clone();
+            self.gamepad
+                .set_on_event(move || ctx_wake.request_repaint());
             self.theme_applied = true;
         }
         self.tick(&ctx);
@@ -768,6 +1053,18 @@ impl MouseApp {
             .show_inside(ui, |ui| {
                 self.render_top_bar(ui);
             });
+
+        if matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live) {
+            egui::Panel::bottom("cockpit_hud")
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(13, 22, 32))
+                        .inner_margin(Margin::symmetric(16, 6))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
+                )
+                .show_inside(ui, |ui| self.render_cockpit_hud(ui));
+        }
 
         if self.mode == WorkbenchMode::MotionLab {
             egui::Panel::right("inspector")
@@ -932,6 +1229,187 @@ impl MouseApp {
             });
 
         self.handle_headless_screenshot(&ctx);
+    }
+
+    fn render_cockpit_hud(&mut self, ui: &mut Ui) {
+        let pad_connected = self.gamepad_snapshot.connected;
+        let inp = self.cockpit_input;
+        let cmd = self.cockpit_cmd;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            let (pad_text, pad_col) = if pad_connected && self.gamepad_enabled {
+                let short_name: String = self
+                    .gamepad_snapshot
+                    .device_name
+                    .chars()
+                    .take(26)
+                    .collect();
+                (format!("PAD: {short_name}"), Color32::from_rgb(71, 240, 166))
+            } else if pad_connected {
+                (
+                    "PAD: paused".to_owned(),
+                    Color32::from_rgb(255, 187, 105),
+                )
+            } else {
+                (
+                    "COCKPIT: WASD / plug gamepad".to_owned(),
+                    Color32::from_rgb(142, 162, 180),
+                )
+            };
+            ui.checkbox(&mut self.gamepad_enabled, "")
+                .on_hover_text(
+                    "Gamepad controls (Twin-Stick default for SN30 Pro):\n\
+                     • Twin-Stick: Left Stick X = steer, Right Stick ↑/↓ = variable throttle & brake\n\
+                     • Triggers: Left Stick X = steer, RT/LT = throttle & brake, Right Stick = gimbal\n\
+                     • LB (or Stick Clutch ↓): variable clutch (feather / tank pivot / gimbal decouple)\n\
+                     • D-Pad ↑/↓ or RB/Select: shift gear (P / R / 1 / 2 / 3)\n\
+                     • D-Pad ←/→ + R3 (or Right Stick): gimbal pan/tilt & center\n\
+                     • B: E-STOP + Park  |  A: Arm  |  X: Clutch mode  |  Y/Start: Wake/Standby",
+                );
+            ui.label(
+                RichText::new(pad_text)
+                    .font(FontId::monospace(10.5))
+                    .color(pad_col)
+                    .strong(),
+            );
+
+            ui.separator();
+
+            if ui.small_button("-").on_hover_text("Shift down").clicked() {
+                self.cockpit_gear = self.cockpit_gear.shift_down();
+            }
+            let gear_col = match self.cockpit_gear {
+                Gear::Park => Color32::from_rgb(162, 182, 199),
+                Gear::Reverse => Color32::from_rgb(255, 187, 105),
+                Gear::Gear1 | Gear::Gear2 => Color32::from_rgb(105, 227, 206),
+                Gear::Gear3 => Color32::from_rgb(71, 240, 166),
+            };
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(20, 34, 48))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(8, 2))
+                .stroke(Stroke::new(1.0_f32, gear_col))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("GEAR {}", self.cockpit_gear.label()))
+                            .font(FontId::monospace(11.5))
+                            .color(gear_col)
+                            .strong(),
+                    )
+                    .on_hover_text(self.cockpit_gear.description());
+                });
+            if ui.small_button("+").on_hover_text("Shift up").clicked() {
+                self.cockpit_gear = self.cockpit_gear.shift_up();
+            }
+
+            ui.separator();
+
+            draw_cockpit_bar(ui, "THR", inp.throttle, Color32::from_rgb(71, 240, 166));
+            draw_cockpit_bar(ui, "BRK", inp.brake, Color32::from_rgb(235, 96, 96));
+            let clt_col = match cmd.clutch_role {
+                ClutchRole::TankPivot => Color32::from_rgb(255, 187, 105),
+                ClutchRole::GimbalDecouple => Color32::from_rgb(138, 198, 255),
+                _ => Color32::from_rgb(235, 198, 92),
+            };
+            draw_cockpit_bar(ui, "CLT", inp.clutch, clt_col);
+            ui.label(
+                RichText::new(cmd.clutch_role.label())
+                    .font(FontId::monospace(9.5))
+                    .color(clt_col),
+            );
+            draw_cockpit_steer_bar(ui, inp.steer);
+
+            ui.separator();
+
+            let (link_label, link_col) = if self.mode == WorkbenchMode::Live {
+                let ts = &self.live.teleop_status;
+                if ts.waking {
+                    ("WAKING ~3s".to_owned(), Color32::from_rgb(138, 198, 255))
+                } else if ts.udp_active {
+                    let rtt = ts
+                        .rtt_ms
+                        .map_or_else(String::new, |ms| format!(" {ms:.0}ms"));
+                    if ts.reflex_scale <= 0.01 && ts.reflex_veto {
+                        (
+                            format!("UDP{rtt} · REFLEX STOP"),
+                            Color32::from_rgb(235, 96, 96),
+                        )
+                    } else if ts.reflex_scale < 0.98 {
+                        (
+                            format!("UDP{rtt} · SOFT WALL {:.0}%", ts.reflex_scale * 100.0),
+                            Color32::from_rgb(255, 187, 105),
+                        )
+                    } else {
+                        (
+                            format!("UDP{rtt} · OK"),
+                            Color32::from_rgb(71, 240, 166),
+                        )
+                    }
+                } else if self.live.stage2_motion_enabled {
+                    ("HTTP /drive".to_owned(), Color32::from_rgb(142, 162, 180))
+                } else {
+                    ("READ-ONLY".to_owned(), Color32::from_rgb(142, 162, 180))
+                }
+            } else {
+                let s = self.playground_reflex_scale;
+                if s <= 0.01 {
+                    ("SIM · REFLEX STOP".to_owned(), Color32::from_rgb(235, 96, 96))
+                } else if s < 0.98 {
+                    (
+                        format!("SIM · SOFT WALL {:.0}%", s * 100.0),
+                        Color32::from_rgb(255, 187, 105),
+                    )
+                } else {
+                    ("SIM · CLEAR".to_owned(), Color32::from_rgb(105, 227, 206))
+                }
+            };
+            ui.label(
+                RichText::new(format!(
+                    "v={:+.2}m/s  w={:+.0}°/s",
+                    cmd.v_mps,
+                    cmd.omega_rps.to_degrees()
+                ))
+                .font(FontId::monospace(10.5))
+                .color(Color32::from_rgb(212, 227, 240)),
+            );
+            ui.label(
+                RichText::new(link_label)
+                    .font(FontId::monospace(10.5))
+                    .color(link_col)
+                    .strong(),
+            );
+
+            ui.separator();
+
+            if ui
+                .small_button(self.gamepad_layout.label())
+                .on_hover_text(
+                    "Switch gamepad layout: Twin-Stick (default: L-Stick X steer, R-Stick ↑/↓ throttle & brake) vs Triggers (RT/LT throttle/brake)",
+                )
+                .clicked()
+            {
+                self.gamepad_layout = self.gamepad_layout.toggle();
+            }
+            if ui
+                .small_button(self.cockpit_clutch_mode.label())
+                .on_hover_text("Toggle clutch behavior: Pivot/Feather vs Gimbal Decouple (Gamepad X)")
+                .clicked()
+            {
+                self.cockpit_clutch_mode = self.cockpit_clutch_mode.toggle();
+            }
+            let stick_clutch_tip = match self.gamepad_layout {
+                GamepadDriveLayout::TwinStick => {
+                    "Use Left Stick ↓ as continuous 0–100% analog clutch (with 22% deadzone)"
+                }
+                GamepadDriveLayout::Triggers => {
+                    "Use Right Stick ↓ as continuous 0–100% analog clutch"
+                }
+            };
+            ui.checkbox(&mut self.analog_clutch_on_rstick, "Stick Clutch")
+                .on_hover_text(stick_clutch_tip);
+        });
     }
 
     fn render_top_bar(&mut self, ui: &mut Ui) {
@@ -4086,6 +4564,66 @@ fn draw_rover(
         Stroke::new(2.0_f32, Color32::from_rgb(237, 245, 252)),
     );
     painter.circle_filled(scanner_pt, 3.6, Color32::from_rgb(236, 151, 214));
+}
+
+fn draw_cockpit_bar(ui: &mut Ui, label: &str, value: f32, fill_color: Color32) {
+    let frac = value.clamp(0.0, 1.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.label(
+            RichText::new(label)
+                .font(FontId::monospace(9.5))
+                .color(Color32::from_rgb(142, 162, 180)),
+        );
+        let (rect, _) = ui.allocate_exact_size(vec2(48.0, 10.0), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 3.0_f32, Color32::from_rgb(22, 34, 46));
+        if frac > 0.01 {
+            let fill =
+                Rect::from_min_max(rect.min, pos2(rect.min.x + rect.width() * frac, rect.max.y));
+            painter.rect_filled(fill, 3.0_f32, fill_color);
+        }
+        painter.rect_stroke(
+            rect,
+            3.0_f32,
+            Stroke::new(1.0_f32, Color32::from_rgb(46, 66, 84)),
+            StrokeKind::Inside,
+        );
+    });
+}
+
+fn draw_cockpit_steer_bar(ui: &mut Ui, steer: f32) {
+    let s = steer.clamp(-1.0, 1.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.label(
+            RichText::new("STR")
+                .font(FontId::monospace(9.5))
+                .color(Color32::from_rgb(142, 162, 180)),
+        );
+        let (rect, _) = ui.allocate_exact_size(vec2(64.0, 10.0), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 3.0_f32, Color32::from_rgb(22, 34, 46));
+        let cx = rect.center().x;
+        painter.line_segment(
+            [pos2(cx, rect.min.y), pos2(cx, rect.max.y)],
+            Stroke::new(1.0_f32, Color32::from_rgb(76, 98, 118)),
+        );
+        if s.abs() > 0.02 {
+            let x1 = cx + (rect.width() * 0.5) * s;
+            let fill = Rect::from_min_max(
+                pos2(cx.min(x1), rect.min.y + 1.0),
+                pos2(cx.max(x1), rect.max.y - 1.0),
+            );
+            painter.rect_filled(fill, 2.0_f32, Color32::from_rgb(105, 227, 206));
+        }
+        painter.rect_stroke(
+            rect,
+            3.0_f32,
+            Stroke::new(1.0_f32, Color32::from_rgb(46, 66, 84)),
+            StrokeKind::Inside,
+        );
+    });
 }
 
 fn format_remaining_hm(minutes: f64) -> String {
