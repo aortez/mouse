@@ -1678,6 +1678,19 @@ impl PowerTracker {
                     ..s
                 });
             }
+            // During current resynchronization (`!has_cur && inst_has_cur`), retain previously
+            // corroborated non-plateau fast-attachment suspicion while synchronized OCV remains
+            // elevated by >= CORROBORATE_OCV_V (150 mV) above the battery baseline, releasing
+            // immediately on a genuine return to battery voltage.
+            if !has_cur
+                && inst_has_cur
+                && s.corroborated.is_some()
+                && s.base_has_cur
+                && !s.from_plateau
+                && inst_ocv - s.base_ocv >= CORROBORATE_OCV_V - V_EPS
+            {
+                return Some(s);
+            }
         }
 
         // Prefer qualifying fully-synchronized baselines over older mixed/unmeasured windows so
@@ -1774,8 +1787,11 @@ impl PowerTracker {
             return fallback_unmeasured;
         }
         // Prefer the oldest qualifying synchronized baseline inside [0, 30 s] so its p2_ms ages
-        // past 4 s promptly for confirmation without resetting on every new tick, falling back
-        // to an older mixed/unmeasured window only if no synchronized window qualifies.
+        // past 4 s promptly for confirmation without resetting on every new tick, while letting
+        // plateau-return detection prefer a lower settled synchronized OCV ceiling over an older
+        // window contaminated by a post-unplug settling sample (and falling back to a mixed/
+        // unmeasured window only if no synchronized window qualifies).
+        let mut best_synced: Option<(SuspectedAttach, f64)> = None;
         for i in 0..=hist_len - SUSTAINED_BASELINE_SAMPLES {
             let p0 = self.idle_history[i];
             let p1 = self.idle_history[i + 1];
@@ -1862,6 +1878,8 @@ impl PowerTracker {
                     .iter()
                     .map(|p| p.ocv_v)
                     .fold(f64::NEG_INFINITY, f64::max);
+                let min_ocv = win.iter().map(|p| p.ocv_v).fold(f64::INFINITY, f64::min);
+                let ocv_span = bocv - min_ocv;
                 let all_cur = win.iter().all(|p| p.has_bus_current);
                 let corroborated = if (inst_full_ok || inst_return_ok) && inst_has_cur {
                     Some((inst_v, inst_ocv))
@@ -1877,12 +1895,39 @@ impl PowerTracker {
                     corroborated,
                 };
                 if candidate.base_has_cur {
-                    return Some(candidate);
+                    if !return_ok && best_synced.is_none() {
+                        return Some(candidate);
+                    }
+                    if return_ok {
+                        let replace = match best_synced {
+                            None => true,
+                            Some((prev, prev_span)) => {
+                                let prev_aged =
+                                    now_ms.saturating_sub(prev.p2_mono_ms) >= SHORT_JUMP_MIN_AGE_MS;
+                                let cand_aged = now_ms.saturating_sub(candidate.p2_mono_ms)
+                                    >= SHORT_JUMP_MIN_AGE_MS;
+                                let min_drop = if candidate.corroborated.is_none() {
+                                    1e-5
+                                } else {
+                                    0.005
+                                };
+                                candidate.base_ocv < prev.base_ocv - min_drop
+                                    && (cand_aged
+                                        || !prev_aged
+                                        || prev_span > V_EPS
+                                        || candidate.corroborated.is_none())
+                            }
+                        };
+                        if replace {
+                            best_synced = Some((candidate, ocv_span));
+                        }
+                    }
+                } else {
+                    fallback_unmeasured.get_or_insert(candidate);
                 }
-                fallback_unmeasured.get_or_insert(candidate);
             }
         }
-        fallback_unmeasured
+        best_synced.map(|(c, _)| c).or(fallback_unmeasured)
     }
 
     fn has_credible_attach_jump_at(&self, now_ms: u64) -> bool {
@@ -3655,19 +3700,19 @@ impl PowerTracker {
                     })
                     .flatten();
 
+                let pending_medium = matches!(
+                    self.pending_transition,
+                    Some((PendingStateKind::AttachMedium, _, _))
+                );
+                let medium_trigger = slow_cv_trigger.or(float_plateau_trigger);
                 let paused_medium_attach = allow_inferred_attach
                     && self.ever_saw_bus_current
                     && !has_fresh_current
-                    && matches!(
-                        self.pending_transition,
-                        Some((PendingStateKind::AttachMedium, _, _))
-                    );
+                    && pending_medium;
                 let inst_medium_holds = allow_inferred_attach
                     && has_fresh_current
-                    && matches!(
-                        self.pending_transition,
-                        Some((PendingStateKind::AttachMedium, _, _))
-                    )
+                    && pending_medium
+                    && medium_trigger.is_none()
                     && self.last_frame_current_a.is_some_and(|inst_cur| {
                         let inst_v = self.snapshot.v_volts;
                         let inst_ocv = inst_v + inst_cur * PACK_R_INT_OHM;
@@ -3690,6 +3735,21 @@ impl PowerTracker {
                             });
                         slow_ok || float_ok
                     });
+                // Preserve an already-pending, still-supported `AttachMedium` transition ahead of
+                // competing triggers (such as a transient slope or high-voltage pulse) so a
+                // subsequent current dropout cannot discard the medium-term motion veto.
+                let active_trigger = if pending_medium && medium_trigger.is_some() {
+                    medium_trigger
+                } else if inst_medium_holds {
+                    None
+                } else {
+                    jump_ocv_trigger
+                        .or(jump_trigger)
+                        .or(suspected_or_replug_trigger)
+                        .or(high_trigger)
+                        .or(slope_trigger)
+                        .or(medium_trigger)
+                };
 
                 if paused_medium_attach {
                     // Preserve an already-pending medium-term attachment veto across temporary
@@ -3700,14 +3760,7 @@ impl PowerTracker {
                             .saturating_add(prev_gap_ms.unwrap_or_default())
                             .min(mono_ms);
                     }
-                } else if let Some((kind, prev_v, reason)) = jump_ocv_trigger
-                    .or(jump_trigger)
-                    .or(suspected_or_replug_trigger)
-                    .or(high_trigger)
-                    .or(slope_trigger)
-                    .or(slow_cv_trigger)
-                    .or(float_plateau_trigger)
-                {
+                } else if let Some((kind, prev_v, reason)) = active_trigger {
                     let hold_ms = if matches!(
                         kind,
                         PendingStateKind::AttachFast | PendingStateKind::AttachFastOcv
@@ -11555,6 +11608,210 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn phase_shifted_replug_fast_resync_and_repeated_medium_dropout_guards() {
+        let unix0 = 1_798_165_876u64;
+
+        // 1. B1: systematic 20-phase (0..950 ms at 50 ms step) sweep relative to the 1 Hz
+        // `idle_history` sampler ensures a settling post-unplug sample never defeats the +40 mV
+        // replug retention rule (`one40`, `one50`, `one60`, `sag60`) while preserving immediate
+        // pure-IR release (`oneIR`) across all 20 phases:
+        for name in ["one40", "one50", "one60", "sag60", "oneIR"] {
+            for shift in (0u64..1_000).step_by(50) {
+                let mut tr = PowerTracker::new(None);
+                let zero = 18_000 - shift;
+                for t in (0u64..=zero + 13_000).step_by(50) {
+                    let phase = t as i64 - zero as i64;
+                    let (v, ma) = match phase {
+                        ..=-10_001 => (12.42, 350),
+                        -10_000..=-1 => (12.15, 350),
+                        0..=4_999 => (12.03, 350),
+                        5_000..=5_499 => (
+                            12.15,
+                            if phase == 5_450 && name.starts_with("one") {
+                                350
+                            } else {
+                                0
+                            },
+                        ),
+                        5_500..=7_999 => (12.06, 0),
+                        _ if name == "oneIR" => (12.03, 350),
+                        8_000..=9_499 => (
+                            12.06,
+                            match name {
+                                "one40" => 390,
+                                "one50" => 430,
+                                _ => 470,
+                            },
+                        ),
+                        _ => (12.06, 710),
+                    };
+                    let a = (ma > 0).then_some(ma as f64 / 1000.0);
+                    tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
+                    if phase == 4_000 {
+                        assert!(
+                            tr.operator_disconnect_block_reason_at(t).is_none(),
+                            "{name} shift={shift}: blocked at confirm"
+                        );
+                        tr.set_tether_state(
+                            TetherState::Disconnected,
+                            "operator",
+                            t,
+                            unix0 + t / 1000,
+                        );
+                    }
+                    if phase >= 5_000 {
+                        let expect_open = name == "oneIR" && phase >= 8_000;
+                        assert_eq!(
+                            tr.motion_block_reason_at(t).is_none(),
+                            expect_open,
+                            "{name} shift={shift} phase={phase}: wrong motion authorization"
+                        );
+                        assert_eq!(
+                            tr.operator_disconnect_block_reason_at(t).is_none(),
+                            expect_open,
+                            "{name} shift={shift} phase={phase}: wrong confirm authorization"
+                        );
+                    }
+                }
+                if name != "oneIR" {
+                    assert_eq!(
+                        tr.snapshot().tether_state,
+                        TetherState::Connected,
+                        "{name} shift={shift}: failed to reattach"
+                    );
+                }
+            }
+        }
+
+        // 2. B2: corroborated non-plateau fast attachment retains suspicion and pending hold across
+        // 2-frame current resynchronization while synchronized OCV stays >= +150 mV (`normal_jump`,
+        // `normal_dip`, `normal_replug`), while releasing immediately on genuine return to battery
+        // (`fast_ir`):
+        for name in ["normal_jump", "normal_dip", "normal_replug", "fast_ir"] {
+            let mut tr = PowerTracker::new(None);
+            let mut attached_at = None;
+            for t in (0u64..=17_000).step_by(50) {
+                let (v, a) = match t {
+                    0..10_000 => (11.75, Some(0.35)),
+                    10_000..11_000 => (12.00, Some(0.35)),
+                    11_000 => (12.00, None),
+                    11_050..11_150 => match name {
+                        "normal_dip" => (11.90, Some(0.35)),
+                        "normal_replug" => (11.93, Some(0.43)),
+                        "fast_ir" => (11.75, Some(0.35)),
+                        _ => (11.94, Some(0.35)),
+                    },
+                    _ if name == "fast_ir" => (11.75, Some(0.35)),
+                    _ => (12.00, Some(0.35)),
+                };
+                let evs = tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
+                if evs
+                    .iter()
+                    .any(|e| e.kind == PowerEventKind::ChargerAttached)
+                {
+                    attached_at.get_or_insert(t);
+                }
+                if t == 5_000 {
+                    assert!(tr.operator_disconnect_block_reason_at(t).is_none());
+                    tr.set_tether_state(TetherState::Disconnected, "operator", t, unix0 + 5);
+                }
+                if t >= 10_000 {
+                    let expect_open = name == "fast_ir" && t >= 11_050;
+                    assert_eq!(
+                        tr.motion_block_reason_at(t).is_none(),
+                        expect_open,
+                        "{name} t={t}ms: wrong motion authorization"
+                    );
+                }
+            }
+            if name == "fast_ir" {
+                assert_eq!(attached_at, None, "fast_ir must not attach");
+            } else {
+                assert_eq!(
+                    attached_at,
+                    Some(13_200),
+                    "{name}: fast attach timer must not reset across resync"
+                );
+            }
+        }
+
+        // 3. B3: repeated current dropouts separated by 3 synchronized frames while a competing
+        // slope or high-voltage pulse is present must not overwrite an already-supported
+        // `AttachMedium` veto (`cv_peak`, `float_peak`, `cv_flip2`, `float_high_pulse`):
+        for name in ["cv_peak", "float_peak", "cv_flip2", "float_high_pulse"] {
+            let mut tr = PowerTracker::new(None);
+            let is_float = name.starts_with("float");
+            let (start_veto, base) = if is_float {
+                (605_000u64, 608_000u64)
+            } else {
+                (300_000u64, 308_000u64)
+            };
+            let mut attached_at = None;
+            for t in (0u64..=base + 14_000).step_by(50) {
+                let dt = t as i64 - base as i64;
+                let v0 = if is_float {
+                    12.20
+                } else {
+                    11.95 + (t / 50_000).min(5) as f64 * 0.01
+                };
+                let (dv, di, miss) = match name {
+                    "cv_flip2" => {
+                        let dv = if dt < 0 {
+                            0.0
+                        } else if dt < 500 {
+                            -0.06
+                        } else {
+                            0.06
+                        };
+                        let miss = (0..500).contains(&dt) || dt == 700;
+                        (dv, -4.0 * dv, miss)
+                    }
+                    "float_high_pulse" => {
+                        let dv = if (0..650).contains(&dt) { 0.16 } else { 0.0 };
+                        let miss = (0..500).contains(&dt) || (650..1_200).contains(&dt);
+                        (dv, 0.0, miss)
+                    }
+                    _ => {
+                        let dv = if (0..650).contains(&dt) { 0.06 } else { 0.0 };
+                        let miss = (0..500).contains(&dt) || dt == 650;
+                        (dv, 0.0, miss)
+                    }
+                };
+                let v = v0 + dv;
+                let i = 0.59 + di;
+                let a = (!miss).then_some(i);
+                let evs = tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
+                if evs
+                    .iter()
+                    .any(|e| e.kind == PowerEventKind::ChargerAttached)
+                {
+                    assert!(
+                        tr.has_fresh_bus_current(),
+                        "{name}: attached without current"
+                    );
+                    attached_at.get_or_insert(t);
+                }
+                if t == 5_000 {
+                    assert!(tr.operator_disconnect_block_reason_at(t).is_none());
+                    tr.set_tether_state(TetherState::Disconnected, "operator", t, unix0 + 5);
+                }
+                if t >= start_veto {
+                    assert!(
+                        tr.motion_block_reason_at(t).is_some()
+                            && tr.operator_disconnect_block_reason_at(t).is_some(),
+                        "{name}: lost AttachMedium veto at t={t}ms"
+                    );
+                }
+            }
+            assert!(
+                attached_at.is_some(),
+                "{name}: failed to confirm AttachMedium"
+            );
+            assert_eq!(tr.snapshot().tether_state, TetherState::Connected, "{name}");
         }
     }
 }
