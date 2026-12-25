@@ -21,22 +21,59 @@ use mouse_sim::{
     ld19::Sample,
     occupancy::{Mount, Pose, RayKind},
     patrol::DynamicRoom,
+    rig::SensorRig,
 };
 
-/// Real Mouse camera lens height above floor (metres).
-const CAMERA_HEIGHT_M: f64 = 0.20;
-/// Camera forward offset from chassis turning center (metres).
-const CAMERA_FORWARD_OFFSET_M: f64 = 0.03;
 /// Real LD19 LiDAR plane height above floor (metres).
 const LIDAR_HEIGHT_M: f64 = 0.15;
-/// Default horizontal field of view matching Mouse's wide-angle USB camera.
-const DEFAULT_HFOV_DEG: f64 = 74.0;
-/// Default gentle downward pitch so floor grid & front trajectory are immediately visible.
-const DEFAULT_BASE_PITCH_DEG: f64 = -5.0;
 /// Half chassis width for front-wheel trajectory guide rails (metres).
 const CHASSIS_HALF_WIDTH_M: f64 = 0.105;
 /// Near clipping plane depth in camera space (metres).
 const NEAR_PLANE_M: f64 = 0.07;
+
+/// Physical camera lens placement and field-of-view used for FPV AR projection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FpvCameraGeometry {
+    /// Lens height above floor (metres).
+    pub height_m: f64,
+    /// Lens forward offset ahead of chassis turning center (metres).
+    pub forward_offset_m: f64,
+    /// Lens lateral offset right of chassis centerline (metres; negative = left).
+    pub right_offset_m: f64,
+    /// Horizontal field of view of the streamed frame (degrees).
+    pub hfov_deg: f64,
+    /// Fixed lens pitch downward/upward from horizontal (degrees; negative = downward).
+    pub base_pitch_deg: f64,
+}
+
+impl FpvCameraGeometry {
+    /// Original top pan-tilt USB camera mount.
+    pub const ORIGINAL: Self = Self {
+        height_m: 0.20,
+        forward_offset_m: 0.03,
+        right_offset_m: 0.0,
+        hfov_deg: 74.0,
+        base_pitch_deg: -5.0,
+    };
+
+    /// Provisional fixed front CSI IMX708 (standard FOV) mount on the centered-LiDAR rig:
+    /// positioned roughly 3 cm left of the fixed front ToF window (98 mm forward, 130 mm high).
+    /// Streaming 640×480 (4:3) from the 16:9 IMX708 sensor (66°×41°) crops horizontally to ~53°.
+    pub const CENTERED_CSI: Self = Self {
+        height_m: 0.13,
+        forward_offset_m: 0.098,
+        right_offset_m: -0.03,
+        hfov_deg: 53.0,
+        base_pitch_deg: -5.0,
+    };
+
+    pub const fn for_rig(rig: SensorRig) -> Self {
+        match rig {
+            SensorRig::Original => Self::ORIGINAL,
+            SensorRig::Centered => Self::CENTERED_CSI,
+        }
+    }
+}
 
 /// Shared cockpit telemetry rendered over both 3D Simulation FPV and Live Camera FPV.
 #[derive(Clone, Debug)]
@@ -49,6 +86,7 @@ pub struct FpvOverlayState {
     pub reflex_veto: bool,
     pub gimbal_pan_deg: f32,
     pub gimbal_tilt_deg: f32,
+    pub camera_geom: FpvCameraGeometry,
     pub gear_label: &'static str,
     pub clutch_label: &'static str,
     pub mode_badge: String,
@@ -69,17 +107,23 @@ struct FpvCamera {
 }
 
 impl FpvCamera {
-    fn from_pose(pose: Pose, gimbal_pan_deg: f32, gimbal_tilt_deg: f32, rect: Rect) -> Self {
+    fn from_pose(
+        pose: Pose,
+        gimbal_pan_deg: f32,
+        gimbal_tilt_deg: f32,
+        geom: FpvCameraGeometry,
+        rect: Rect,
+    ) -> Self {
         let body_rad = pose.heading_deg.to_radians();
         let (sin_b, cos_b) = body_rad.sin_cos();
         let yaw_rad = (pose.heading_deg + f64::from(gimbal_pan_deg)).to_radians();
-        let pitch_rad = (f64::from(gimbal_tilt_deg) + DEFAULT_BASE_PITCH_DEG).to_radians();
-        let hfov_rad = DEFAULT_HFOV_DEG.to_radians();
+        let pitch_rad = (f64::from(gimbal_tilt_deg) + geom.base_pitch_deg).to_radians();
+        let hfov_rad = geom.hfov_deg.to_radians();
         let focal_px = (f64::from(rect.width()).max(1.0) * 0.5) / (hfov_rad * 0.5).tan();
         Self {
-            pos_x: pose.x_m + sin_b * CAMERA_FORWARD_OFFSET_M,
-            pos_y: pose.y_m + cos_b * CAMERA_FORWARD_OFFSET_M,
-            pos_z: CAMERA_HEIGHT_M,
+            pos_x: pose.x_m + sin_b * geom.forward_offset_m + cos_b * geom.right_offset_m,
+            pos_y: pose.y_m + cos_b * geom.forward_offset_m - sin_b * geom.right_offset_m,
+            pos_z: geom.height_m,
             yaw_rad,
             pitch_rad,
             hfov_rad,
@@ -372,6 +416,7 @@ pub fn render_sim_fpv_3d(
         overlay.pose,
         overlay.gimbal_pan_deg,
         overlay.gimbal_tilt_deg,
+        overlay.camera_geom,
         rect,
     );
 
@@ -658,6 +703,7 @@ pub fn render_live_camera_fpv(
         overlay.pose,
         overlay.gimbal_pan_deg,
         overlay.gimbal_tilt_deg,
+        overlay.camera_geom,
         img_rect,
     );
     draw_fpv_ar_overlay(&p, img_rect, &cam, overlay);
@@ -955,17 +1001,37 @@ mod tests {
     #[test]
     fn fpv_camera_projects_forward_center_and_clips_behind_near_plane() {
         let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(640.0, 480.0));
-        let cam = FpvCamera::from_pose(Pose::default(), 0.0, 5.0, rect);
+        let geom = FpvCameraGeometry::ORIGINAL;
+        let cam = FpvCamera::from_pose(Pose::default(), 0.0, 5.0, geom, rect);
         // Point directly ahead at camera eye height projects cleanly to viewport center.
-        let (pt, depth) = cam.project_world(0.0, 1.03, CAMERA_HEIGHT_M).unwrap();
+        let (pt, depth) = cam.project_world(0.0, 1.03, geom.height_m).unwrap();
         assert!((pt.x - 320.0).abs() < 1.0, "pt={pt:?}");
         assert!((pt.y - 240.0).abs() < 1.0, "pt={pt:?}");
         assert!((depth - 1.0).abs() < 1e-3);
 
         // Point behind camera returns None; segment straddling near plane clips cleanly.
-        assert!(cam.project_world(0.0, -0.5, CAMERA_HEIGHT_M).is_none());
+        assert!(cam.project_world(0.0, -0.5, geom.height_m).is_none());
         let clipped = cam.project_segment((0.0, -0.5, 0.0), (0.0, 1.5, 0.0));
         assert!(clipped.is_some());
+    }
+
+    #[test]
+    fn centered_csi_geometry_shifts_chassis_centerline_right_for_left_offset_lens() {
+        let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(640.0, 480.0));
+        let geom = FpvCameraGeometry::for_rig(SensorRig::Centered);
+        assert_eq!(geom, FpvCameraGeometry::CENTERED_CSI);
+        // Level pitch (cancel -5° base pitch) to inspect lateral offset cleanly.
+        let cam = FpvCamera::from_pose(Pose::default(), 0.0, 5.0, geom, rect);
+        // A point on the chassis centerline 0.50 m ahead of the lens sits 3 cm right of camera axis.
+        let (pt, depth) = cam
+            .project_world(0.0, geom.forward_offset_m + 0.50, geom.height_m)
+            .unwrap();
+        assert!((depth - 0.50).abs() < 1e-3);
+        assert!(
+            pt.x > 340.0 && pt.x < 375.0,
+            "left-offset lens should project chassis centerline right of center, got pt={pt:?}"
+        );
+        assert!((pt.y - 240.0).abs() < 1.0, "pt={pt:?}");
     }
 
     #[test]

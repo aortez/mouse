@@ -31,7 +31,7 @@ use moused::teleop::{
 };
 use serde_json::json;
 
-use crate::fpv::{self, FpvOverlayState};
+use crate::fpv::{self, FpvCameraGeometry, FpvOverlayState};
 pub use crate::inspector::{InspectorCard, InspectorColumn, InspectorLayout};
 use crate::live::{LiveRoverState, LiveStatus, TerrainCellKind, next_step_spec_for_candidate};
 use crate::log::Logger;
@@ -479,6 +479,10 @@ impl MouseApp {
         self.recorded.as_mut()
     }
 
+    fn live_has_gimbal(&self) -> bool {
+        self.mode != WorkbenchMode::Live || self.live.has_gimbal()
+    }
+
     pub fn active_mount(&self) -> &Mount {
         if self.mode == WorkbenchMode::Live
             && let Some(scan) = self.live.point().scan()
@@ -740,7 +744,7 @@ impl MouseApp {
             for _ in 0..d_down {
                 self.cockpit_gear = self.cockpit_gear.shift_down();
             }
-            if d_cmode % 2 == 1 {
+            if d_cmode % 2 == 1 && self.live_has_gimbal() {
                 self.cockpit_clutch_mode = self.cockpit_clutch_mode.toggle();
             }
             if d_estop > 0 {
@@ -772,7 +776,7 @@ impl MouseApp {
             let wants_kb = ctx.egui_wants_keyboard_input();
             let focused = ctx.input(|i| i.focused);
             if pad_active && focused {
-                if d_gcenter > 0 && self.live.stage2_motion_enabled {
+                if d_gcenter > 0 && self.live.stage2_motion_enabled && self.live.has_gimbal() {
                     self.live.center_gimbal();
                 }
                 if d_arm > 0 && self.live.stage2_motion_enabled {
@@ -808,17 +812,22 @@ impl MouseApp {
                 && !self.live.is_auto_stepping()
                 && !self.live.is_gliding()
             {
+                let live_clutch_mode = if self.live.has_gimbal() {
+                    self.cockpit_clutch_mode
+                } else {
+                    ClutchMode::PivotAndFeather
+                };
                 let pad_input = if pad_active {
                     self.gamepad_snapshot.to_cockpit_input(
                         self.cockpit_gear,
-                        self.cockpit_clutch_mode,
+                        live_clutch_mode,
                         self.gamepad_layout,
                         self.analog_clutch_on_rstick,
                     )
                 } else {
                     CockpitInput {
                         gear: self.cockpit_gear,
-                        clutch_mode: self.cockpit_clutch_mode,
+                        clutch_mode: live_clutch_mode,
                         ..CockpitInput::default()
                     }
                 };
@@ -826,6 +835,7 @@ impl MouseApp {
 
                 // Stream continuous gimbal pan/tilt from right stick (or decoupled clutch steer) at ~15 Hz.
                 if pad_active
+                    && self.live.has_gimbal()
                     && (pad_cmd.gimbal_delta_pan_deg.abs() > 0.05
                         || pad_cmd.gimbal_delta_tilt_deg.abs() > 0.05)
                 {
@@ -895,7 +905,7 @@ impl MouseApp {
                         } else {
                             self.cockpit_gear
                         },
-                        clutch_mode: self.cockpit_clutch_mode,
+                        clutch_mode: live_clutch_mode,
                         ..CockpitInput::default()
                     };
                     self.cockpit_cmd = CockpitCommand {
@@ -1389,16 +1399,24 @@ impl MouseApp {
                     Color32::from_rgb(142, 162, 180),
                 )
             };
+            let pad_help = if self.live_has_gimbal() {
+                "Gamepad controls (Twin-Stick default for SN30 Pro):\n\
+                 • Twin-Stick: Left Stick X = steer, Right Stick ↑/↓ = variable throttle & brake\n\
+                 • Triggers: Left Stick X = steer, RT/LT = throttle & brake, Right Stick = gimbal\n\
+                 • LB (or Stick Clutch ↓): variable clutch (feather / tank pivot / gimbal decouple)\n\
+                 • D-Pad ↑/↓ or RB/Select: shift gear (P / R / 1 / 2 / 3)\n\
+                 • D-Pad ←/→ + R3 (or Right Stick): gimbal pan/tilt & center\n\
+                 • B: E-STOP + Park  |  A: Arm  |  X: Clutch mode  |  Y/Start: Wake/Standby"
+            } else {
+                "Gamepad controls (Twin-Stick default · fixed front CSI camera):\n\
+                 • Twin-Stick: Left Stick X = steer, Right Stick ↑/↓ = variable throttle & brake\n\
+                 • Triggers: Left Stick X = steer, RT/LT = throttle & brake\n\
+                 • LB (or Stick Clutch ↓): variable clutch (feather / tank pivot)\n\
+                 • D-Pad ↑/↓ or RB/Select: shift gear (P / R / 1 / 2 / 3)\n\
+                 • B: E-STOP + Park  |  A: Arm  |  Y/Start: Wake/Standby"
+            };
             ui.checkbox(&mut self.gamepad_enabled, "")
-                .on_hover_text(
-                    "Gamepad controls (Twin-Stick default for SN30 Pro):\n\
-                     • Twin-Stick: Left Stick X = steer, Right Stick ↑/↓ = variable throttle & brake\n\
-                     • Triggers: Left Stick X = steer, RT/LT = throttle & brake, Right Stick = gimbal\n\
-                     • LB (or Stick Clutch ↓): variable clutch (feather / tank pivot / gimbal decouple)\n\
-                     • D-Pad ↑/↓ or RB/Select: shift gear (P / R / 1 / 2 / 3)\n\
-                     • D-Pad ←/→ + R3 (or Right Stick): gimbal pan/tilt & center\n\
-                     • B: E-STOP + Park  |  A: Arm  |  X: Clutch mode  |  Y/Start: Wake/Standby",
-                );
+                .on_hover_text(pad_help);
             ui.label(
                 RichText::new(pad_text)
                     .font(FontId::monospace(10.5))
@@ -1537,12 +1555,24 @@ impl MouseApp {
             {
                 self.gamepad_layout = self.gamepad_layout.toggle();
             }
-            if ui
-                .small_button(self.cockpit_clutch_mode.label())
-                .on_hover_text("Toggle clutch behavior: Pivot/Feather vs Gimbal Decouple (Gamepad X)")
-                .clicked()
-            {
-                self.cockpit_clutch_mode = self.cockpit_clutch_mode.toggle();
+            if self.live_has_gimbal() {
+                if ui
+                    .small_button(self.cockpit_clutch_mode.label())
+                    .on_hover_text(
+                        "Toggle clutch behavior: Pivot/Feather vs Gimbal Decouple (Gamepad X)",
+                    )
+                    .clicked()
+                {
+                    self.cockpit_clutch_mode = self.cockpit_clutch_mode.toggle();
+                }
+            } else {
+                ui.add_enabled(
+                    false,
+                    egui::Button::new(ClutchMode::PivotAndFeather.label()).small(),
+                )
+                .on_disabled_hover_text(
+                    "Fixed camera on centered rig — clutch stays in Pivot/Feather mode",
+                );
             }
             let stick_clutch_tip = match self.gamepad_layout {
                 GamepadDriveLayout::TwinStick => {
@@ -2112,10 +2142,13 @@ impl MouseApp {
                         .on_hover_text(
                             "Follow the Pi pose and map updates. Custom calibration or a raw stream uses the same estimator locally.",
                         );
+                    let reverse_tip = if self.live.has_gimbal() {
+                        "Explicitly enable slow S/Down reverse driving (rear gimbal blind sector)"
+                    } else {
+                        "Explicitly enable slow S/Down reverse driving (no rear camera or depth sensor)"
+                    };
                     ui.checkbox(&mut self.live.allow_reverse_drive, "Allow reverse")
-                        .on_hover_text(
-                            "Explicitly enable slow S/Down reverse driving (rear gimbal blind sector)",
-                        );
+                        .on_hover_text(reverse_tip);
                 }
 
                 if !self.live.is_stepping()
@@ -2262,38 +2295,42 @@ impl MouseApp {
                 }
             });
 
-            if self.live.stage2_motion_enabled {
+            if self.live.stage2_motion_enabled && (self.live.has_gimbal() || self.live.step_armed) {
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("Gimbal:")
-                            .size(12.0_f32)
-                            .color(Color32::from_rgb(162, 182, 199)),
-                    );
-                    let pan_resp = ui.add(
-                        egui::Slider::new(&mut self.live.gimbal_pan_deg, -90.0_f32..=90.0_f32)
-                            .text("Pan°")
-                            .step_by(1.0),
-                    );
-                    let tilt_resp = ui.add(
-                        egui::Slider::new(&mut self.live.gimbal_tilt_deg, -25.0_f32..=80.0_f32)
-                            .text("Tilt°")
-                            .step_by(1.0),
-                    );
-                    if pan_resp.drag_stopped()
-                        || tilt_resp.drag_stopped()
-                        || pan_resp.lost_focus()
-                        || tilt_resp.lost_focus()
-                    {
-                        let p = self.live.gimbal_pan_deg;
-                        let t = self.live.gimbal_tilt_deg;
-                        self.live.send_gimbal(p, t);
-                    }
-                    if ui.button("Center").clicked() {
-                        self.live.center_gimbal();
+                    if self.live.has_gimbal() {
+                        ui.label(
+                            RichText::new("Gimbal:")
+                                .size(12.0_f32)
+                                .color(Color32::from_rgb(162, 182, 199)),
+                        );
+                        let pan_resp = ui.add(
+                            egui::Slider::new(&mut self.live.gimbal_pan_deg, -90.0_f32..=90.0_f32)
+                                .text("Pan°")
+                                .step_by(1.0),
+                        );
+                        let tilt_resp = ui.add(
+                            egui::Slider::new(&mut self.live.gimbal_tilt_deg, -25.0_f32..=80.0_f32)
+                                .text("Tilt°")
+                                .step_by(1.0),
+                        );
+                        if pan_resp.drag_stopped()
+                            || tilt_resp.drag_stopped()
+                            || pan_resp.lost_focus()
+                            || tilt_resp.lost_focus()
+                        {
+                            let p = self.live.gimbal_pan_deg;
+                            let t = self.live.gimbal_tilt_deg;
+                            self.live.send_gimbal(p, t);
+                        }
+                        if ui.button("Center").clicked() {
+                            self.live.center_gimbal();
+                        }
+                        if self.live.step_armed {
+                            ui.separator();
+                        }
                     }
                     if self.live.step_armed {
-                        ui.separator();
                         ui.label(
                             RichText::new("WASD / Arrows: smooth arc drive (200 ms lease)")
                                 .size(11.5_f32)
@@ -2755,18 +2792,24 @@ impl MouseApp {
         if self.mode == WorkbenchMode::Live {
             if let Some(tel) = self.live.telemetry {
                 draw_battery_estimator_widget(ui, tel.v_volts, self.live.power.as_ref());
-                let gimbal = match (tel.pan_deg, tel.tilt_deg) {
-                    (Some(pan), Some(tilt)) => format!("Gimbal pan {pan:+.1}° tilt {tilt:+.1}°"),
-                    _ if self.live.stage2_motion_enabled => {
-                        format!(
-                            "Gimbal {:+.0}° / {:+.0}°",
-                            self.live.gimbal_pan_deg, self.live.gimbal_tilt_deg
-                        )
+                let camera_status = if !self.live.has_gimbal() {
+                    "Camera: fixed front CSI (IMX708)".to_owned()
+                } else {
+                    match (tel.pan_deg, tel.tilt_deg) {
+                        (Some(pan), Some(tilt)) => {
+                            format!("Gimbal pan {pan:+.1}° tilt {tilt:+.1}°")
+                        }
+                        _ if self.live.stage2_motion_enabled => {
+                            format!(
+                                "Gimbal {:+.0}° / {:+.0}°",
+                                self.live.gimbal_pan_deg, self.live.gimbal_tilt_deg
+                            )
+                        }
+                        _ => "Gimbal angles unavailable".to_owned(),
                     }
-                    _ => "Gimbal angles unavailable".to_owned(),
                 };
                 ui.label(
-                    RichText::new(gimbal)
+                    RichText::new(camera_status)
                         .font(FontId::monospace(11.0))
                         .color(Color32::from_rgb(162, 182, 199)),
                 );
@@ -3509,7 +3552,15 @@ impl MouseApp {
                         .color(Color32::from_rgb(71, 240, 166)),
                 );
             }
-            if self.live.stage2_motion_enabled {
+            if !self.live.has_gimbal() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("Fixed CSI")
+                            .font(FontId::monospace(10.5))
+                            .color(Color32::from_rgb(142, 162, 180)),
+                    );
+                });
+            } else if self.live.stage2_motion_enabled {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!(
@@ -3542,7 +3593,7 @@ impl MouseApp {
             }
         } else {
             ui.label(
-                RichText::new("Camera paused (rover shuts /dev/video0 after 10 s)")
+                RichText::new("Camera paused (rover stops camera stream after 10 s)")
                     .font(FontId::monospace(10.5))
                     .color(Color32::from_rgb(122, 140, 156)),
             );
@@ -3891,7 +3942,8 @@ impl MouseApp {
 
     fn render_card_calibration(&mut self, ui: &mut Ui) {
         if self.mode == WorkbenchMode::Live
-            && *self.active_mount() == mouse_sim::rig::SensorRig::Centered.lidar()
+            && (self.live.sensor_rig() == mouse_sim::rig::SensorRig::Centered
+                || *self.active_mount() == mouse_sim::rig::SensorRig::Centered.lidar())
         {
             ui.label("Pi calibration · centered LD19");
             ui.label("Forward 90° · no gimbal mask");
@@ -4148,6 +4200,11 @@ impl MouseApp {
             } else {
                 None
             };
+            let (gimbal_pan_deg, gimbal_tilt_deg) = if self.live.has_gimbal() {
+                (self.live.gimbal_pan_deg, self.live.gimbal_tilt_deg)
+            } else {
+                (0.0, 0.0)
+            };
             FpvOverlayState {
                 pose: self.live.pose(),
                 v_mps,
@@ -4162,8 +4219,9 @@ impl MouseApp {
                         .live
                         .last_lidar_clearance
                         .is_some_and(|c| c.reflex_veto),
-                gimbal_pan_deg: self.live.gimbal_pan_deg,
-                gimbal_tilt_deg: self.live.gimbal_tilt_deg,
+                gimbal_pan_deg,
+                gimbal_tilt_deg,
+                camera_geom: FpvCameraGeometry::for_rig(self.live.sensor_rig()),
                 gear_label: self.cockpit_gear.label(),
                 clutch_label: self.cockpit_cmd.clutch_role.label(),
                 mode_badge: "LIVE FPV".to_owned(),
@@ -4181,6 +4239,7 @@ impl MouseApp {
                 reflex_veto: self.playground_reflex_scale <= 0.01 || snap.last_veto.is_some(),
                 gimbal_pan_deg: self.sim_gimbal_pan_deg,
                 gimbal_tilt_deg: self.sim_gimbal_tilt_deg,
+                camera_geom: FpvCameraGeometry::ORIGINAL,
                 gear_label: self.cockpit_gear.label(),
                 clutch_label: self.cockpit_cmd.clutch_role.label(),
                 mode_badge: format!("SIM 3D FPV · {}", snap.layout.label()),

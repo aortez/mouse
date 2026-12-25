@@ -1442,6 +1442,7 @@ impl Drop for CameraWorker {
 
 struct StatusDiag {
     host: LiveHostHealth,
+    sensor_rig: Option<SensorRig>,
     standby: Option<LiveStandbyStatus>,
     teleop_port: Option<u16>,
     acoustic: Option<LiveAcousticHealth>,
@@ -1768,6 +1769,10 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         .get("standby")
         .filter(|x| x.is_object())
         .and_then(parse_standby_status);
+    let sensor_rig = v
+        .get("sensor_rig")
+        .and_then(serde_json::Value::as_str)
+        .and_then(SensorRig::named);
     let teleop_port = v
         .get("teleop_port")
         .and_then(serde_json::Value::as_u64)
@@ -1775,6 +1780,7 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
 
     DiagMsg::Status(Box::new(StatusDiag {
         host,
+        sensor_rig,
         standby,
         teleop_port,
         acoustic,
@@ -2766,8 +2772,35 @@ impl LiveRoverState {
         }
     }
 
+    pub fn sensor_rig(&self) -> SensorRig {
+        self.sensor_rig
+    }
+
+    pub fn has_gimbal(&self) -> bool {
+        self.sensor_rig.is_original()
+    }
+
+    fn apply_sensor_rig(&mut self, rig: SensorRig) {
+        if self.sensor_rig != rig {
+            if self.point().scan().is_some() {
+                self.clear_map();
+            }
+            self.sensor_rig = rig;
+            self.pi_frame = None;
+        }
+        if !rig.is_original() {
+            self.gimbal_pan_deg = 0.0;
+            self.gimbal_tilt_deg = 0.0;
+        }
+    }
+
     /// Command safe pan/tilt gimbal orientation over UDP teleop (when active) or Stage 2 `POST /gimbal`.
     pub fn send_gimbal(&mut self, pan_deg: f32, tilt_deg: f32) {
+        if !self.has_gimbal() {
+            self.gimbal_pan_deg = 0.0;
+            self.gimbal_tilt_deg = 0.0;
+            return;
+        }
         let pan = f64::from(pan_deg).clamp(GIMBAL_PAN_MIN_DEG, GIMBAL_PAN_MAX_DEG);
         let tilt = f64::from(tilt_deg).clamp(GIMBAL_TILT_MIN_DEG, GIMBAL_TILT_MAX_DEG);
         self.gimbal_pan_deg = pan as f32;
@@ -2793,6 +2826,9 @@ impl LiveRoverState {
     pub fn center_gimbal(&mut self) {
         self.gimbal_pan_deg = 0.0;
         self.gimbal_tilt_deg = 0.0;
+        if !self.has_gimbal() {
+            return;
+        }
         if self.teleop_status.udp_active
             && let Some(udp) = &self.teleop_udp
         {
@@ -3563,11 +3599,17 @@ impl LiveRoverState {
         }
 
         // Drain background diagnostics (/terrain, /status, /devices) without touching the UI thread.
+        let mut diag_msgs = Vec::new();
         if let Some(diag) = &self.diagnostics_worker {
             diag.poll_terrain
                 .store(self.terrain_poll_enabled, Ordering::Relaxed);
             while let Ok(msg) = diag.rx.try_recv() {
-                updated = true;
+                diag_msgs.push(msg);
+            }
+        }
+        if !diag_msgs.is_empty() {
+            updated = true;
+            for msg in diag_msgs {
                 match msg {
                     DiagMsg::Terrain(t) => {
                         self.terrain = Some(*t);
@@ -3575,6 +3617,7 @@ impl LiveRoverState {
                     DiagMsg::Status(st) => {
                         let StatusDiag {
                             host,
+                            sensor_rig,
                             standby,
                             teleop_port,
                             acoustic,
@@ -3584,6 +3627,9 @@ impl LiveRoverState {
                             motor_stall,
                             recent_effectiveness,
                         } = *st;
+                        if let Some(rig) = sensor_rig {
+                            self.apply_sensor_rig(rig);
+                        }
                         if standby.is_some() {
                             self.standby = standby;
                         }
@@ -3722,8 +3768,13 @@ impl LiveRoverState {
                     tilt_deg,
                 } => {
                     self.stage2_motion_enabled = motion_enabled;
-                    self.gimbal_pan_deg = pan_deg;
-                    self.gimbal_tilt_deg = tilt_deg;
+                    if self.has_gimbal() {
+                        self.gimbal_pan_deg = pan_deg;
+                        self.gimbal_tilt_deg = tilt_deg;
+                    } else {
+                        self.gimbal_pan_deg = 0.0;
+                        self.gimbal_tilt_deg = 0.0;
+                    }
                     if let Some(client) = &self.stage2_client {
                         let _ = client.tx.send(Stage2Cmd::FetchLandmarks);
                         self.last_landmarks_poll = Some(Instant::now());
@@ -3940,13 +3991,7 @@ impl LiveRoverState {
                         self.saved_notice = Some("Repeated or late scan dropped".into());
                         continue;
                     }
-                    if self.sensor_rig != rig {
-                        if self.point().scan().is_some() {
-                            self.clear_map();
-                        }
-                        self.sensor_rig = rig;
-                        self.pi_frame = None;
-                    }
+                    self.apply_sensor_rig(rig);
                     mount = if rig.is_original() {
                         fallback
                     } else {
@@ -6103,5 +6148,46 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
         assert_eq!(got_seq, Some(7));
+    }
+
+    #[test]
+    fn status_diag_parses_centered_rig_and_locks_fixed_camera_gimbal() {
+        let centered_msg = parse_status_diag(&serde_json::json!({
+            "sensor_rig": "centered",
+            "host": {},
+            "esp32": {},
+            "motion": {}
+        }));
+        match centered_msg {
+            DiagMsg::Status(st) => assert_eq!(st.sensor_rig, Some(SensorRig::Centered)),
+            _ => panic!("expected DiagMsg::Status"),
+        }
+
+        let missing_msg = parse_status_diag(&serde_json::json!({
+            "host": {},
+            "esp32": {},
+            "motion": {}
+        }));
+        match missing_msg {
+            DiagMsg::Status(st) => assert_eq!(st.sensor_rig, None),
+            _ => panic!("expected DiagMsg::Status"),
+        }
+
+        let mut live = LiveRoverState::new(6.0, DEFAULT_CELL_M, None);
+        assert!(live.has_gimbal());
+        live.send_gimbal(25.0, -10.0);
+        assert_eq!(live.gimbal_pan_deg, 25.0);
+        assert_eq!(live.gimbal_tilt_deg, -10.0);
+
+        // Switching to the centered fixed-camera rig zeroes gimbal angles and suppresses writes.
+        live.apply_sensor_rig(SensorRig::Centered);
+        assert_eq!(live.sensor_rig(), SensorRig::Centered);
+        assert!(!live.has_gimbal());
+        assert_eq!(live.gimbal_pan_deg, 0.0);
+        assert_eq!(live.gimbal_tilt_deg, 0.0);
+
+        live.send_gimbal(30.0, 15.0);
+        assert_eq!(live.gimbal_pan_deg, 0.0);
+        assert_eq!(live.gimbal_tilt_deg, 0.0);
     }
 }
