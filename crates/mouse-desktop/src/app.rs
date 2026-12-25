@@ -4577,16 +4577,16 @@ fn draw_cockpit_bar(ui: &mut Ui, label: &str, value: f32, fill_color: Color32) {
         );
         let (rect, _) = ui.allocate_exact_size(vec2(48.0, 10.0), Sense::hover());
         let painter = ui.painter();
-        painter.rect_filled(rect, 3.0, Color32::from_rgb(22, 34, 46));
+        painter.rect_filled(rect, 3.0_f32, Color32::from_rgb(22, 34, 46));
         if frac > 0.01 {
             let fill =
                 Rect::from_min_max(rect.min, pos2(rect.min.x + rect.width() * frac, rect.max.y));
-            painter.rect_filled(fill, 3.0, fill_color);
+            painter.rect_filled(fill, 3.0_f32, fill_color);
         }
         painter.rect_stroke(
             rect,
-            3.0,
-            Stroke::new(1.0, Color32::from_rgb(46, 66, 84)),
+            3.0_f32,
+            Stroke::new(1.0_f32, Color32::from_rgb(46, 66, 84)),
             StrokeKind::Inside,
         );
     });
@@ -4603,11 +4603,11 @@ fn draw_cockpit_steer_bar(ui: &mut Ui, steer: f32) {
         );
         let (rect, _) = ui.allocate_exact_size(vec2(64.0, 10.0), Sense::hover());
         let painter = ui.painter();
-        painter.rect_filled(rect, 3.0, Color32::from_rgb(22, 34, 46));
+        painter.rect_filled(rect, 3.0_f32, Color32::from_rgb(22, 34, 46));
         let cx = rect.center().x;
         painter.line_segment(
             [pos2(cx, rect.min.y), pos2(cx, rect.max.y)],
-            Stroke::new(1.0, Color32::from_rgb(76, 98, 118)),
+            Stroke::new(1.0_f32, Color32::from_rgb(76, 98, 118)),
         );
         if s.abs() > 0.02 {
             let x1 = cx + (rect.width() * 0.5) * s;
@@ -4615,12 +4615,12 @@ fn draw_cockpit_steer_bar(ui: &mut Ui, steer: f32) {
                 pos2(cx.min(x1), rect.min.y + 1.0),
                 pos2(cx.max(x1), rect.max.y - 1.0),
             );
-            painter.rect_filled(fill, 2.0, Color32::from_rgb(105, 227, 206));
+            painter.rect_filled(fill, 2.0_f32, Color32::from_rgb(105, 227, 206));
         }
         painter.rect_stroke(
             rect,
-            3.0,
-            Stroke::new(1.0, Color32::from_rgb(46, 66, 84)),
+            3.0_f32,
+            Stroke::new(1.0_f32, Color32::from_rgb(46, 66, 84)),
             StrokeKind::Inside,
         );
     });
