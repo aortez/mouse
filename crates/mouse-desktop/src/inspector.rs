@@ -145,6 +145,8 @@ pub struct InspectorLayout {
     pub collapsed_cards: BTreeSet<InspectorCard>,
     /// Clockwise desktop display rotation for the live rover camera (`0`, `90`, `180`, `270`).
     pub camera_rotation_deg: u16,
+    /// Whether to show the corner live camera Picture-in-Picture inside Live `Sensors 3D`.
+    pub sensor_3d_camera_pip: bool,
 }
 
 impl Default for InspectorLayout {
@@ -169,6 +171,7 @@ impl Default for InspectorLayout {
             ],
             collapsed_cards: BTreeSet::new(),
             camera_rotation_deg: 0,
+            sensor_3d_camera_pip: true,
         }
     }
 }
@@ -336,6 +339,7 @@ impl InspectorLayout {
             "secondary_cards": self.secondary_cards.iter().map(|c| c.key()).collect::<Vec<_>>(),
             "collapsed_cards": self.collapsed_cards.iter().map(|c| c.key()).collect::<Vec<_>>(),
             "camera_rotation_deg": self.camera_rotation_deg,
+            "sensor_3d_camera_pip": self.sensor_3d_camera_pip,
         })
     }
 
@@ -403,12 +407,18 @@ impl InspectorLayout {
             _ => 0,
         };
 
+        let sensor_3d_camera_pip = value
+            .get("sensor_3d_camera_pip")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
         Self {
             secondary_column_open,
             primary_cards,
             secondary_cards,
             collapsed_cards,
             camera_rotation_deg,
+            sensor_3d_camera_pip,
         }
     }
 
@@ -511,6 +521,7 @@ mod tests {
         layout.toggle_collapsed(InspectorCard::BeliefHistory);
         layout.move_to_other_column(InspectorCard::Layers);
         assert_eq!(layout.cycle_camera_rotation_cw(), 90);
+        layout.sensor_3d_camera_pip = false;
 
         let dir = std::env::temp_dir().join(format!("mouse-layout-test-{}", std::process::id()));
         let path = dir.join("desktop_layout.json");

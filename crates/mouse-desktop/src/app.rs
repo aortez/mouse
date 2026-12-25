@@ -719,14 +719,22 @@ impl MouseApp {
         );
         self.live
             .set_terrain_fast_poll(live_sensor_fpv && self.live.is_connected());
-        let want_fast_cam = self.mode == WorkbenchMode::Live
+        let want_full_cam = self.mode == WorkbenchMode::Live
             && self.viewport_mode != ViewportMode::Map
             && self.live_fpv_source == LiveFpvSource::Camera;
-        self.live
-            .set_camera_target_fps(if want_fast_cam { 30 } else { 5 });
+        let want_pip_cam = live_sensor_fpv
+            && self.inspector_layout.sensor_3d_camera_pip
+            && self.live.camera_enabled;
+        self.live.set_camera_target_fps(if want_full_cam {
+            30
+        } else if want_pip_cam {
+            15
+        } else {
+            5
+        });
         let live_fpv_streaming = self.live.is_connected()
             && (live_sensor_fpv
-                || (want_fast_cam
+                || (want_full_cam
                     && self.live.camera_enabled
                     && !self
                         .live
@@ -861,6 +869,19 @@ impl MouseApp {
                 self.logger.record(
                     "live_fpv_source_change",
                     json!({"source": format!("{:?}", self.live_fpv_source)}),
+                );
+            }
+            if self.mode == WorkbenchMode::Live
+                && self.viewport_mode != ViewportMode::Map
+                && self.live_fpv_source == LiveFpvSource::Sensors3d
+                && ctx.input(|i| i.key_pressed(Key::P))
+            {
+                self.inspector_layout.sensor_3d_camera_pip =
+                    !self.inspector_layout.sensor_3d_camera_pip;
+                self.persist_inspector_layout("toggle_camera_pip");
+                self.logger.record(
+                    "live_camera_pip_toggle",
+                    json!({"enabled": self.inspector_layout.sensor_3d_camera_pip}),
                 );
             }
             if self.showing_3d_world() && ctx.input(|i| i.key_pressed(Key::T)) {
@@ -4485,8 +4506,23 @@ impl MouseApp {
     }
 
     fn render_fpv_in_rect(&mut self, ui: &mut Ui, avail: Rect) {
+        let pip_rect = if self.mode == WorkbenchMode::Live
+            && self.live_fpv_source == LiveFpvSource::Sensors3d
+            && self.inspector_layout.sensor_3d_camera_pip
+        {
+            fpv::camera_pip_rect(avail, self.live_camera_texture.as_ref().map(|t| t.size()))
+        } else {
+            None
+        };
         let response = ui.allocate_rect(avail, Sense::click_and_drag());
-        if self.showing_3d_world() {
+        let pointer_in_pip = response
+            .interact_pointer_pos()
+            .is_some_and(|pos| pip_rect.is_some_and(|r| r.contains(pos)));
+        if pointer_in_pip && response.clicked() {
+            self.live_fpv_source = LiveFpvSource::Camera;
+            self.logger
+                .record("live_fpv_source_change", json!({"source": "Camera"}));
+        } else if self.showing_3d_world() && !pointer_in_pip {
             if response.double_clicked() {
                 self.sim_gimbal_pan_deg = 0.0;
                 self.sim_gimbal_tilt_deg = 0.0;
@@ -4582,6 +4618,28 @@ impl MouseApp {
                 candidates: &self.cached_candidates,
             };
             fpv::render_sensor_fpv_3d(&painter, avail, &scene, &overlay);
+            if let Some(pip_rect) = pip_rect {
+                let tex = self
+                    .live_camera_texture
+                    .as_ref()
+                    .map(|t| (t.id(), t.size()));
+                let status = if self
+                    .live
+                    .standby
+                    .as_ref()
+                    .is_some_and(crate::live::LiveStandbyStatus::is_standby)
+                {
+                    Some("Standby")
+                } else if !self.live.camera_enabled {
+                    Some("Camera paused")
+                } else if !self.live.is_connected() {
+                    Some("Offline")
+                } else {
+                    self.live.camera_error.as_deref()
+                };
+                let fps = (self.live.camera_fps > 0.1).then_some(self.live.camera_fps);
+                fpv::draw_camera_pip(&painter, pip_rect, tex, status, fps);
+            }
         } else {
             let tex = self
                 .live_camera_texture
@@ -4650,6 +4708,20 @@ impl MouseApp {
                             self.logger
                                 .record("live_camera_rotation", json!({"deg": deg}));
                         }
+                    } else if ui
+                        .selectable_label(self.inspector_layout.sensor_3d_camera_pip, "Cam PiP")
+                        .on_hover_text(
+                            "Show or hide the corner live camera Picture-in-Picture inset inside Sensors 3D (shortcut: P; click inset to expand)",
+                        )
+                        .clicked()
+                    {
+                        self.inspector_layout.sensor_3d_camera_pip =
+                            !self.inspector_layout.sensor_3d_camera_pip;
+                        self.persist_inspector_layout("toggle_camera_pip");
+                        self.logger.record(
+                            "live_camera_pip_toggle",
+                            json!({"enabled": self.inspector_layout.sensor_3d_camera_pip}),
+                        );
                     }
                     ui.separator();
                 }
@@ -4674,21 +4746,6 @@ impl MouseApp {
                             );
                         }
                     }
-                    if self.live_fpv_source == LiveFpvSource::Camera {
-                        let rot_label = format!("Rot {}°", self.inspector_layout.camera_rotation_deg);
-                        if ui
-                            .small_button(rot_label)
-                            .on_hover_text(
-                                "Rotate live camera display 90° clockwise (desktop-side, persisted in layout)",
-                            )
-                            .clicked()
-                        {
-                            let deg = self.inspector_layout.cycle_camera_rotation_cw();
-                            self.persist_inspector_layout("camera_rotation");
-                            self.logger
-                                .record("live_camera_rotation", json!({"deg": deg}));
-                        }
-                    }
                     ui.separator();
                 }
                 if ui
@@ -4705,7 +4762,7 @@ impl MouseApp {
                 if self.showing_3d_world() {
                     ui.separator();
                     let hint = if self.mode == WorkbenchMode::Live {
-                        "Drag / Q·E glance · C center · F source · T view · Z full · F11 screen"
+                        "Drag / Q·E glance · C center · F source · P PiP · T view · Z full · F11 screen"
                     } else {
                         "Drag / Q·E glance · C center · T view · Z full · F11 screen"
                     };
