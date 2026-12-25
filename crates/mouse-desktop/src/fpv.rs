@@ -33,13 +33,21 @@ const CHASSIS_HALF_WIDTH_M: f64 = 0.105;
 /// Near clipping plane depth in camera space (metres).
 const NEAR_PLANE_M: f64 = 0.07;
 /// Nominal distance (metres) the 3rd-person Chase Cam trails behind Mouse's turning center.
-const CHASE_CAM_BACK_M: f64 = 0.44;
+const CHASE_CAM_BACK_M: f64 = 0.56;
 /// Nominal Chase Cam height above floor (metres).
-const CHASE_CAM_HEIGHT_M: f64 = 0.34;
+const CHASE_CAM_HEIGHT_M: f64 = 0.38;
 /// Nominal Chase Cam downward pitch (degrees).
-const CHASE_CAM_PITCH_DEG: f64 = -24.0;
-/// Chase Cam horizontal FOV (degrees) for wide side/front clearance awareness.
-const CHASE_CAM_HFOV_DEG: f64 = 78.0;
+const CHASE_CAM_PITCH_DEG: f64 = -18.0;
+/// Hor+ target vertical FOV (degrees) for synthetic 1st-Person 3D views (~98° HFOV at 16:9).
+const SYNTH_1P_VFOV_DEG: f64 = 66.0;
+/// Minimum horizontal FOV (degrees) for synthetic 1st-Person 3D views on narrower panes.
+const SYNTH_1P_MIN_HFOV_DEG: f64 = 92.0;
+/// Hor+ target vertical FOV (degrees) for 3rd-Person Chase Cam views.
+const SYNTH_CHASE_VFOV_DEG: f64 = 68.0;
+/// Minimum horizontal FOV (degrees) for 3rd-Person Chase Cam views.
+const SYNTH_CHASE_MIN_HFOV_DEG: f64 = 94.0;
+/// Maximum horizontal FOV (degrees) on ultra-wide Split panes to prevent edge fisheye.
+const SYNTH_MAX_HFOV_DEG: f64 = 116.0;
 
 /// What fills the FPV viewport in Live mode (rover camera pixels vs 3D sensor world).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -196,6 +204,31 @@ struct FpvCamera {
     hfov_rad: f64,
     rect: Rect,
     focal_px: f64,
+    /// Synthetic 2.5D views use 2-point y-sheared pitch so vertical wall columns,
+    /// floor grid, LiDAR dots, ToF points, and Chase chassis share one exact projection.
+    /// Real camera FPV uses true 3D lens pitch (`false`) to match physical camera pixels.
+    y_shear_pitch: bool,
+}
+
+/// Compute Hor+ focal length and effective horizontal FOV for synthetic 3D viewports.
+///
+/// Pins vertical FOV on landscape/Split panes (avoiding "Vert-" vertical zoom-in),
+/// maintains a wide minimum horizontal FOV on narrower panes, and caps horizontal FOV
+/// on ultra-wide banners to avoid edge fisheye.
+fn synthetic_focal_and_hfov(
+    rect: Rect,
+    target_vfov_deg: f64,
+    min_hfov_deg: f64,
+    max_hfov_deg: f64,
+) -> (f64, f64) {
+    let half_w = (f64::from(rect.width()) * 0.5).max(1.0);
+    let half_h = (f64::from(rect.height()) * 0.5).max(1.0);
+    let focal_v = half_h / (target_vfov_deg.to_radians() * 0.5).tan();
+    let focal_min = half_w / (max_hfov_deg.to_radians() * 0.5).tan();
+    let focal_max = half_w / (min_hfov_deg.to_radians() * 0.5).tan();
+    let focal_px = focal_v.clamp(focal_min, focal_max);
+    let hfov_rad = 2.0 * (half_w / focal_px).atan();
+    (focal_px, hfov_rad)
 }
 
 impl FpvCamera {
@@ -221,36 +254,61 @@ impl FpvCamera {
             hfov_rad,
             rect,
             focal_px,
+            y_shear_pitch: false,
         }
     }
 
-    /// Construct either a first-person driver's-eye camera or a spring-arm 3rd-person Chase Cam
-    /// pulled back behind Mouse (clamped cleanly in front of any rear wall at `rear_clearance_m`).
+    /// Construct a Hor+ synthetic 3D camera (either centered 1st-Person driver's-eye or a
+    /// spring-arm 3rd-person Chase Cam clamped cleanly in front of any rear wall).
     fn for_view(
         pose: Pose,
         gimbal_pan_deg: f32,
         gimbal_tilt_deg: f32,
-        geom: FpvCameraGeometry,
         view: SensorCameraView,
         rear_clearance_m: Option<f64>,
         rect: Rect,
     ) -> Self {
+        let yaw_rad = (pose.heading_deg + f64::from(gimbal_pan_deg)).to_radians();
+        let (sin_y, cos_y) = yaw_rad.sin_cos();
         match view {
             SensorCameraView::FirstPerson => {
-                Self::from_pose(pose, gimbal_pan_deg, gimbal_tilt_deg, geom, rect)
+                let body_rad = pose.heading_deg.to_radians();
+                let (sin_b, cos_b) = body_rad.sin_cos();
+                let pitch_rad = (f64::from(gimbal_tilt_deg) - 6.0)
+                    .clamp(-55.0, 45.0)
+                    .to_radians();
+                let (focal_px, hfov_rad) = synthetic_focal_and_hfov(
+                    rect,
+                    SYNTH_1P_VFOV_DEG,
+                    SYNTH_1P_MIN_HFOV_DEG,
+                    SYNTH_MAX_HFOV_DEG,
+                );
+                Self {
+                    pos_x: pose.x_m + sin_b * 0.03,
+                    pos_y: pose.y_m + cos_b * 0.03,
+                    pos_z: 0.20,
+                    yaw_rad,
+                    pitch_rad,
+                    hfov_rad,
+                    rect,
+                    focal_px,
+                    y_shear_pitch: true,
+                }
             }
             SensorCameraView::Chase => {
-                let yaw_rad = (pose.heading_deg + f64::from(gimbal_pan_deg)).to_radians();
-                let (sin_y, cos_y) = yaw_rad.sin_cos();
                 let back_m = rear_clearance_m.map_or(CHASE_CAM_BACK_M, |clr| {
                     (clr - 0.08).clamp(0.06, CHASE_CAM_BACK_M)
                 });
                 let height_m = 0.24 + (CHASE_CAM_HEIGHT_M - 0.24) * (back_m / CHASE_CAM_BACK_M);
                 let pitch_rad = (f64::from(gimbal_tilt_deg) + CHASE_CAM_PITCH_DEG)
-                    .clamp(-65.0, 20.0)
+                    .clamp(-55.0, 20.0)
                     .to_radians();
-                let hfov_rad = CHASE_CAM_HFOV_DEG.to_radians();
-                let focal_px = (f64::from(rect.width()).max(1.0) * 0.5) / (hfov_rad * 0.5).tan();
+                let (focal_px, hfov_rad) = synthetic_focal_and_hfov(
+                    rect,
+                    SYNTH_CHASE_VFOV_DEG,
+                    SYNTH_CHASE_MIN_HFOV_DEG,
+                    SYNTH_MAX_HFOV_DEG,
+                );
                 Self {
                     pos_x: pose.x_m - sin_y * back_m,
                     pos_y: pose.y_m - cos_y * back_m,
@@ -260,6 +318,7 @@ impl FpvCamera {
                     hfov_rad,
                     rect,
                     focal_px,
+                    y_shear_pitch: true,
                 }
             }
         }
@@ -273,10 +332,15 @@ impl FpvCamera {
         let (sin_y, cos_y) = self.yaw_rad.sin_cos();
         let depth_h = dx * sin_y + dy * cos_y;
         let right = dx * cos_y - dy * sin_y;
-        let (sin_p, cos_p) = self.pitch_rad.sin_cos();
-        let depth = depth_h * cos_p + dz * sin_p;
-        let up = -depth_h * sin_p + dz * cos_p;
-        (right, up, depth)
+        if self.y_shear_pitch {
+            let tan_p = self.pitch_rad.tan();
+            (right, dz - depth_h * tan_p, depth_h)
+        } else {
+            let (sin_p, cos_p) = self.pitch_rad.sin_cos();
+            let depth = depth_h * cos_p + dz * sin_p;
+            let up = -depth_h * sin_p + dz * cos_p;
+            (right, up, depth)
+        }
     }
 
     /// Project a camera-space point `(right, up, depth)` onto screen coordinates.
@@ -299,13 +363,22 @@ impl FpvCamera {
     /// Project a vertical point at horizontal ray depth `depth_h` and world height `wz` to screen Y.
     fn project_column_y(&self, depth_h: f64, wz: f64) -> Option<f32> {
         let dz = wz - self.pos_z;
-        let (sin_p, cos_p) = self.pitch_rad.sin_cos();
-        let depth = depth_h * cos_p + dz * sin_p;
-        if depth <= NEAR_PLANE_M {
-            return None;
+        if self.y_shear_pitch {
+            if depth_h <= NEAR_PLANE_M {
+                return None;
+            }
+            let tan_p = self.pitch_rad.tan();
+            let up = dz - depth_h * tan_p;
+            Some((f64::from(self.rect.center().y) - (up / depth_h) * self.focal_px) as f32)
+        } else {
+            let (sin_p, cos_p) = self.pitch_rad.sin_cos();
+            let depth = depth_h * cos_p + dz * sin_p;
+            if depth <= NEAR_PLANE_M {
+                return None;
+            }
+            let up = -depth_h * sin_p + dz * cos_p;
+            Some((f64::from(self.rect.center().y) - (up / depth) * self.focal_px) as f32)
         }
-        let up = -depth_h * sin_p + dz * cos_p;
-        Some((f64::from(self.rect.center().y) - (up / depth) * self.focal_px) as f32)
     }
 
     /// Horizon screen Y coordinate where horizontal rays (`dz = 0`, `depth_h -> inf`) converge.
@@ -1071,7 +1144,6 @@ pub fn render_sensor_fpv_3d(
         overlay.pose,
         overlay.gimbal_pan_deg,
         overlay.gimbal_tilt_deg,
-        overlay.camera_geom,
         overlay.camera_view,
         rear_clearance,
         rect,
@@ -1301,7 +1373,6 @@ pub fn render_sim_fpv_3d(
         overlay.pose,
         overlay.gimbal_pan_deg,
         overlay.gimbal_tilt_deg,
-        overlay.camera_geom,
         overlay.camera_view,
         rear_clearance,
         rect,
@@ -1712,16 +1783,22 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
         );
     }
 
-    // 3. Top-left mode / FPS pill.
+    // 3. Top-left mode / FPS pill (drops neatly below compass tape on narrow panes to avoid overlap).
     let badge_text = match overlay.fps {
         Some(fps) if fps > 0.1 => format!("{} · {:.0} FPS", overlay.mode_badge, fps),
         _ => overlay.mode_badge.clone(),
     };
-    let badge_pos = pos2(rect.left() + 12.0, rect.top() + 14.0);
+    let badge_w = badge_text.len() as f32 * 6.5 + 14.0;
+    let badge_overlaps_tape = rect.left() + 12.0 + badge_w + 8.0 > tape_rect.left();
+    let badge_pos = if badge_overlaps_tape {
+        pos2(rect.left() + 12.0, tape_rect.bottom() + 8.0)
+    } else {
+        pos2(rect.left() + 12.0, rect.top() + 14.0)
+    };
     p.rect_filled(
         Rect::from_min_size(
             pos2(badge_pos.x - 6.0, badge_pos.y - 4.0),
-            eframe::egui::vec2(badge_text.len() as f32 * 6.5 + 14.0, 20.0),
+            eframe::egui::vec2(badge_w, 20.0),
         ),
         4.0_f32,
         Color32::from_rgba_unmultiplied(10, 18, 28, 190),
@@ -1734,12 +1811,44 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
         Color32::from_rgb(105, 227, 206),
     );
 
-    // 4. Drive lockout or obstacle clearance / Soft-Wall Reflex callout.
+    // 4. Bottom-right compact telemetry pill (gear, speed, clutch role).
+    let right_text = format!(
+        "G{} · {:+.2}m/s · {}",
+        overlay.gear_label, overlay.v_mps, overlay.clutch_label
+    );
+    let r_w = right_text.len() as f32 * 6.5 + 14.0;
+    let r_rect = Rect::from_min_size(
+        pos2(rect.right() - r_w - 10.0, rect.bottom() - 30.0),
+        eframe::egui::vec2(r_w, 20.0),
+    );
+    p.rect_filled(
+        r_rect,
+        4.0_f32,
+        Color32::from_rgba_unmultiplied(10, 18, 28, 190),
+    );
+    p.text(
+        r_rect.center(),
+        Align2::CENTER_CENTER,
+        right_text,
+        FontId::monospace(10.0),
+        Color32::from_rgb(212, 227, 240),
+    );
+
+    // 5. Drive lockout or obstacle clearance / Soft-Wall Reflex callout
+    //    (lifts above the bottom-right telemetry pill on narrow panes so they never collide).
+    let callout_center_y = |box_w: f32| -> f32 {
+        if rect.center().x + box_w * 0.5 + 8.0 > r_rect.left() {
+            r_rect.top() - 16.0
+        } else {
+            rect.bottom() - 22.0
+        }
+    };
     if let Some(lockout) = overlay.drive_lockout {
         let col = Color32::from_rgb(255, 192, 96);
+        let box_w = lockout.len() as f32 * 6.8 + 18.0;
         let box_rect = Rect::from_center_size(
-            pos2(rect.center().x, rect.bottom() - 22.0),
-            eframe::egui::vec2(lockout.len() as f32 * 6.8 + 18.0, 22.0),
+            pos2(rect.center().x, callout_center_y(box_w)),
+            eframe::egui::vec2(box_w, 22.0),
         );
         p.rect_filled(
             box_rect,
@@ -1775,9 +1884,10 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
         } else {
             (format!("CLR {clr:.2}m"), Color32::from_rgb(142, 226, 208))
         };
+        let box_w = msg.len() as f32 * 7.0 + 18.0;
         let box_rect = Rect::from_center_size(
-            pos2(rect.center().x, rect.bottom() - 22.0),
-            eframe::egui::vec2(msg.len() as f32 * 7.0 + 18.0, 22.0),
+            pos2(rect.center().x, callout_center_y(box_w)),
+            eframe::egui::vec2(box_w, 22.0),
         );
         p.rect_filled(
             box_rect,
@@ -1798,29 +1908,6 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
             col,
         );
     }
-
-    // 5. Bottom-right compact telemetry pill (gear, speed, clutch role).
-    let right_text = format!(
-        "G{} · {:+.2}m/s · {}",
-        overlay.gear_label, overlay.v_mps, overlay.clutch_label
-    );
-    let r_w = right_text.len() as f32 * 6.5 + 14.0;
-    let r_rect = Rect::from_min_size(
-        pos2(rect.right() - r_w - 10.0, rect.bottom() - 30.0),
-        eframe::egui::vec2(r_w, 20.0),
-    );
-    p.rect_filled(
-        r_rect,
-        4.0_f32,
-        Color32::from_rgba_unmultiplied(10, 18, 28, 190),
-    );
-    p.text(
-        r_rect.center(),
-        Align2::CENTER_CENTER,
-        right_text,
-        FontId::monospace(10.0),
-        Color32::from_rgb(212, 227, 240),
-    );
 
     p.rect_stroke(
         rect,
@@ -1925,7 +2012,6 @@ mod tests {
             Pose::default(),
             0.0,
             0.0,
-            FpvCameraGeometry::CENTERED_CSI,
             SensorCameraView::Chase,
             None,
             rect,
@@ -1936,7 +2022,6 @@ mod tests {
             Pose::default(),
             0.0,
             0.0,
-            FpvCameraGeometry::CENTERED_CSI,
             SensorCameraView::Chase,
             Some(0.22),
             rect,
@@ -1945,6 +2030,40 @@ mod tests {
             tight_cam.pos_y > open_cam.pos_y && (tight_cam.pos_y - (-0.14)).abs() < 1e-6,
             "spring-arm should keep camera in front of rear wall, got pos_y={}",
             tight_cam.pos_y
+        );
+
+        // Hor+ scaling on a wide Split pane keeps full vertical FOV (never Vert- zoomed in)
+        // and y-sheared 2-point projection keeps walls & 3D overlays locked to the same pixel Y.
+        let split_rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(880.0, 380.0));
+        let split_cam = FpvCamera::for_view(
+            Pose::default(),
+            0.0,
+            0.0,
+            SensorCameraView::FirstPerson,
+            None,
+            split_rect,
+        );
+        let split_vfov_deg = 2.0
+            * ((split_rect.height() as f64 * 0.5) / split_cam.focal_px)
+                .atan()
+                .to_degrees();
+        let split_hfov_deg = split_cam.hfov_rad.to_degrees();
+        assert!(
+            (split_vfov_deg - SYNTH_1P_VFOV_DEG).abs() < 1.0,
+            "Split view must preserve Hor+ vertical FOV, got {split_vfov_deg:.1}°"
+        );
+        assert!(
+            (100.0..=SYNTH_MAX_HFOV_DEG + 0.1).contains(&split_hfov_deg),
+            "Split view should expand HFOV naturally, got {split_hfov_deg:.1}°"
+        );
+        let (pt, depth) = open_cam
+            .project_world(0.35, 1.0 - CHASE_CAM_BACK_M, 0.15)
+            .unwrap();
+        let col_y = open_cam.project_column_y(depth, 0.15).unwrap();
+        assert!(
+            (pt.y - col_y).abs() < 1e-3,
+            "2-point y-sheared wall column Y ({col_y}) must match project_world Y ({})",
+            pt.y
         );
     }
 
