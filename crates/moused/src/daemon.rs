@@ -1,9 +1,10 @@
 //! Persistent multi-client `moused` daemon hub with continuous power monitoring,
 //! opt-in Stage 2 supervised motion/gimbal control (`--enable-motion`), live Pi-side
 //! 2D SLAM map / landmark / viewpoint endpoints, and built-in HTTP endpoints (`/health`,
-//! `/status`, `/events`, `/logs`, `/chat`, `/metrics`, `/snapshot.jpg`, `/standby`, `/wake`,
-//! `/motion`, `/step`, `/waypoint`, `/path`, `/drive`, `/stop`, `/gimbal`, `/tether`,
-//! `/lidar/sectors`, `/perception`, `/terrain`, `/map`, `/map/reset`, `/viewpoints`, `/landmarks`).
+//! `/status`, `/events`, `/logs`, `/chat`, `/metrics`, `/snapshot.jpg`, `/stream.mjpg`,
+//! `/standby`, `/wake`, `/motion`, `/step`, `/waypoint`, `/path`, `/drive`, `/stop`,
+//! `/gimbal`, `/tether`, `/lidar/sectors`, `/perception`, `/terrain`, `/map`,
+//! `/map/reset`, `/viewpoints`, `/landmarks`).
 
 #[cfg(target_os = "linux")]
 mod depth;
@@ -5183,6 +5184,74 @@ fn handle_http_conn(
                 }
             }
         }
+        "/stream.mjpg" => {
+            if wake_from_standby_if_needed(standby, hub, "stream_request") {
+                write_waking_503(&mut stream, standby, head_only);
+                return;
+            }
+            let max_fps = query_param(&query, "fps")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(30)
+                .clamp(1, 30);
+            let min_frame_gap = if max_fps < 30 {
+                Some(Duration::from_secs_f64(1.0 / f64::from(max_fps)))
+            } else {
+                None
+            };
+            let first = match camera.grab(stop) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let body = json!({"error": err}).to_string().into_bytes();
+                    let _ = write_http(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "application/json",
+                        &body,
+                        head_only,
+                    );
+                    return;
+                }
+            };
+            let _ = stream.set_nodelay(true);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=mouseframe\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+            if stream.write_all(hdr.as_bytes()).is_err() || head_only {
+                let _ = stream.flush();
+                return;
+            }
+            let write_part = |s: &mut TcpStream, seq: u64, jpeg: &[u8]| -> io::Result<()> {
+                let part_hdr = format!(
+                    "--mouseframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Frame-Seq: {seq}\r\n\r\n",
+                    jpeg.len()
+                );
+                s.write_all(part_hdr.as_bytes())?;
+                s.write_all(jpeg)?;
+                s.write_all(b"\r\n")?;
+                s.flush()
+            };
+            let (mut last_seq, first_jpeg) = first;
+            if write_part(&mut stream, last_seq, &first_jpeg).is_err() {
+                return;
+            }
+            let mut last_sent = Instant::now();
+            while !stop.load(Ordering::Relaxed) && !standby.is_standby() {
+                let Ok((seq, jpeg)) =
+                    camera.wait_next_frame(last_seq, Duration::from_millis(2_500), stop)
+                else {
+                    break;
+                };
+                last_seq = seq;
+                if let Some(gap) = min_frame_gap
+                    && last_sent.elapsed() < gap
+                {
+                    continue;
+                }
+                if write_part(&mut stream, seq, &jpeg).is_err() {
+                    break;
+                }
+                last_sent = Instant::now();
+            }
+        }
         _ => {
             let _ = write_http(
                 &mut stream,
@@ -5313,14 +5382,6 @@ impl CameraStream {
     }
 
     fn grab(&self, stop: &Arc<AtomicBool>) -> Result<(u64, Arc<Vec<u8>>), String> {
-        let dev = self
-            .device
-            .as_deref()
-            .ok_or_else(|| "camera disabled (--camera none)".to_owned())?;
-        if !std::path::Path::new(dev).exists() {
-            return Err(format!("camera device not found: {dev}"));
-        }
-
         let (lock, cvar) = &*self.inner;
         let mut st = lock
             .lock()
@@ -5335,6 +5396,14 @@ impl CameraStream {
             return Ok((seq, Arc::clone(bytes)));
         }
 
+        let dev = self
+            .device
+            .as_deref()
+            .ok_or_else(|| "camera disabled (--camera none)".to_owned())?;
+        if !std::path::Path::new(dev).exists() {
+            return Err(format!("camera device not found: {dev}"));
+        }
+
         if !st.worker_active {
             st.worker_active = true;
             st.last_error = None;
@@ -5347,6 +5416,9 @@ impl CameraStream {
         let start_seq = st.next_seq;
         let deadline = Instant::now() + CAMERA_FIRST_FRAME_TIMEOUT;
         loop {
+            if st.force_stop {
+                return Err("camera stream stopped".to_owned());
+            }
             if let Some((seq, ts, ref bytes)) = st.latest
                 && (seq > start_seq || ts.elapsed() <= CAMERA_FRESH_WINDOW)
             {
@@ -5368,6 +5440,60 @@ impl CameraStream {
                 .map_err(|_| "camera condvar poisoned".to_owned())?;
             st = guard;
         }
+    }
+
+    /// Block until a JPEG frame newer than `after_seq` arrives (or timeout/stop/force_stop).
+    fn wait_next_frame(
+        &self,
+        after_seq: u64,
+        timeout: Duration,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(u64, Arc<Vec<u8>>), String> {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock
+            .lock()
+            .map_err(|_| "camera state lock poisoned".to_owned())?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if st.force_stop || stop.load(Ordering::Relaxed) {
+                return Err("camera stream stopped".to_owned());
+            }
+            st.last_demand = Some(Instant::now());
+            if let Some((seq, _, ref bytes)) = st.latest
+                && seq > after_seq
+            {
+                return Ok((seq, Arc::clone(bytes)));
+            }
+            if !st.worker_active {
+                return Err(st
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "camera stream inactive".to_owned()));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("timed out waiting for next camera frame".to_owned());
+            }
+            let wait_for = (deadline - now).min(Duration::from_millis(100));
+            let (guard, _) = cvar
+                .wait_timeout(st, wait_for)
+                .map_err(|_| "camera condvar poisoned".to_owned())?;
+            st = guard;
+        }
+    }
+
+    #[cfg(test)]
+    fn push_synthetic_frame(&self, jpeg: Vec<u8>) -> u64 {
+        let (lock, cvar) = &*self.inner;
+        let mut st = lock.lock().unwrap();
+        st.worker_active = true;
+        st.force_stop = false;
+        st.next_seq += 1;
+        let seq = st.next_seq;
+        st.latest = Some((seq, Instant::now(), Arc::new(jpeg)));
+        st.last_error = None;
+        cvar.notify_all();
+        seq
     }
 }
 
@@ -5410,6 +5536,10 @@ fn run_camera_worker(
             "-hide_banner",
             "-loglevel",
             "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
             "-f",
             "v4l2",
             "-input_format",
@@ -5417,7 +5547,7 @@ fn run_camera_worker(
             "-video_size",
             "640x480",
             "-framerate",
-            "10",
+            "30",
             "-i",
             &dev,
             "-f",
@@ -8823,5 +8953,72 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn mjpeg_stream_endpoint_pushes_multipart_frames_and_stops_on_force_stop() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub = Arc::new(Mutex::new(HubState::new(
+            "replay".to_owned(),
+            Instant::now(),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            false,
+            None,
+        )));
+        let standby = hub.lock().unwrap().standby.clone();
+        let camera = Arc::new(CameraStream::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let f1 = vec![0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0xff, 0xd9];
+        let f2 = vec![0xff, 0xd8, 0xff, 0xe0, 0x03, 0x04, 0x05, 0xff, 0xd9];
+        camera.push_synthetic_frame(f1.clone());
+
+        let hub_srv = Arc::clone(&hub);
+        let cam_srv = Arc::clone(&camera);
+        let sb_srv = Arc::clone(&standby);
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_http_conn(stream, &hub_srv, &cam_srv, &sb_srv, &stop_srv);
+        });
+
+        let cam_push = Arc::clone(&camera);
+        let f2_push = f2.clone();
+        let pusher = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            cam_push.push_synthetic_frame(f2_push);
+            thread::sleep(Duration::from_millis(60));
+            cam_push.force_stop();
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
+        write!(
+            client,
+            "GET /stream.mjpg HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        let _ = client.read_to_end(&mut raw);
+
+        pusher.join().unwrap();
+        srv.join().unwrap();
+
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK")
+                && text.contains("multipart/x-mixed-replace; boundary=mouseframe"),
+            "{text}"
+        );
+        assert!(text.contains("X-Frame-Seq: 1"), "{text}");
+        assert!(text.contains("X-Frame-Seq: 2"), "{text}");
+        let mut extract_buf = raw.clone();
+        let frames = extract_jpeg_frames(&mut extract_buf);
+        assert_eq!(frames, vec![f1, f2]);
     }
 }
