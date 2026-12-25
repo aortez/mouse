@@ -115,7 +115,11 @@ fn rotation_survives_restart_and_oversize_does_not_replace_good_data() {
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH)
         .unwrap();
-    fs::write(dir.join(".pending"), "incomplete").unwrap();
+    fs::write(
+        dir.join(".pending"),
+        br#"{"schema":"mouse.imu.flight.v1","records":["#,
+    )
+    .unwrap();
     storage::save(&dir, 9, 0, &clip).unwrap();
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 8);
     assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
@@ -156,6 +160,10 @@ fn reserved_names_cannot_redirect_writes_and_foreign_files_survive() {
     fs::write(dir.join("clip-01.json"), "other").unwrap();
     symlink(&file, dir.join(".pending")).unwrap();
     assert!(storage::save(&dir, 0, 0, &clip).is_err());
+    fs::remove_file(dir.join(".pending")).unwrap();
+    fs::write(dir.join(".pending"), "foreign").unwrap();
+    assert!(storage::save(&dir, 0, 0, &clip).is_err());
+    assert_eq!(fs::read_to_string(dir.join(".pending")).unwrap(), "foreign");
     fs::remove_file(dir.join(".pending")).unwrap();
     storage::save(&dir, 0, 0, &clip).unwrap();
     assert!(dir.join("clip-00.json").is_symlink());

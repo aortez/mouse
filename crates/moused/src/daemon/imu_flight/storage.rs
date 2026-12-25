@@ -46,6 +46,15 @@ pub(super) fn prepare(dir: &Path) -> io::Result<File> {
     Ok(handle)
 }
 
+fn has_header(path: &Path, meta: &fs::Metadata) -> io::Result<bool> {
+    if !meta.is_file() || meta.len() < PREFIX.len() as u64 {
+        return Ok(false);
+    }
+    let mut header = [0; PREFIX.len()];
+    File::open(path)?.read_exact(&mut header)?;
+    Ok(header == PREFIX)
+}
+
 fn slot(dir: &Path) -> io::Result<PathBuf> {
     let mut oldest: Option<(SystemTime, PathBuf)> = None;
     for i in 0..SLOTS {
@@ -55,12 +64,7 @@ fn slot(dir: &Path) -> io::Result<PathBuf> {
             other => other?,
         };
         // Never follow a link or evict a foreign file in a reserved slot.
-        if !meta.is_file() || meta.len() < PREFIX.len() as u64 {
-            continue;
-        }
-        let mut header = [0; PREFIX.len()];
-        File::open(&path)?.read_exact(&mut header)?;
-        if header != PREFIX {
+        if !has_header(&path, &meta)? {
             continue;
         }
         let modified = meta.modified()?;
@@ -103,7 +107,9 @@ pub(super) fn save(
     let temp = dir.join(".pending");
     // This one name is reserved for crash recovery while the lock is held.
     match fs::symlink_metadata(&temp) {
-        Ok(meta) if meta.is_file() => fs::remove_file(&temp)?,
+        Ok(meta) if (meta.is_file() && meta.len() == 0) || has_header(&temp, &meta)? => {
+            fs::remove_file(&temp)?
+        }
         Ok(_) => return Err(io::Error::other("invalid pending file")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e),
