@@ -16,6 +16,7 @@ pub mod patrol;
 pub mod polar;
 pub mod reflex;
 pub mod rig;
+pub mod roam;
 pub mod room;
 pub mod runtime;
 pub mod scan_match;

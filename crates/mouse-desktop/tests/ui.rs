@@ -1257,6 +1257,22 @@ fn gui_switches_playground_between_map_split_and_3d_fpv() {
         mouse_desktop::fpv::SensorCameraView::Chase
     );
 
+    // Enable Drive Around (Cruise) in Playground and step frames to verify smooth roaming.
+    harness.get_by_label("Drive Around (Cruise)").click();
+    for _ in 0..35 {
+        harness.step();
+    }
+    let cruise_snap = harness.state().runtime().snapshot();
+    assert!(cruise_snap.cruise);
+    assert_eq!(cruise_snap.wall_contacts, 0);
+    assert!(
+        cruise_snap.actual_travel_m > 0.05 || cruise_snap.actual_turn_deg > 5.0,
+        "Cruise should actively drive Mouse in Playground"
+    );
+    harness.get_by_label("Drive Around (Cruise)").click();
+    harness.step();
+    assert!(!harness.state().runtime().snapshot().cruise);
+
     harness.get_by_label("1st-Person").click();
     harness.step();
     assert_eq!(
