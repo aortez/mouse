@@ -1,6 +1,8 @@
 //! Passive tap of the existing UART reader. The hub owns the only sender.
 //! There is no subscription, device access, wake request or control output.
 mod storage;
+#[cfg(all(test, unix))]
+mod tests;
 
 use crate::log;
 use mouse_brain::terrain::profiles::{Calibration, Clip, FlightRecorder};
@@ -8,7 +10,7 @@ use serde_json::{Value, json};
 use std::{
     fs::File,
     io::{self, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -35,6 +37,7 @@ struct Sample {
 #[derive(Default)]
 struct Counters {
     processed: AtomicU64,
+    dropped: AtomicU64,
     pending: AtomicBool,
     saved: AtomicU64,
     errors: AtomicU64,
@@ -43,7 +46,6 @@ struct Counters {
 pub(super) struct Input {
     sender: SyncSender<Sample>,
     counters: Arc<Counters>,
-    dropped: u64,
     missing: u64,
 }
 
@@ -56,17 +58,17 @@ impl Input {
         let sample = Sample {
             mono_ms,
             raw: raw.map(str::to_owned),
-            dropped_total: self.dropped,
+            dropped_total: self.counters.dropped.load(Relaxed),
         };
         if self.sender.try_send(sample).is_err() {
-            self.dropped += 1;
+            self.counters.dropped.fetch_add(1, Relaxed);
         }
     }
 
     pub(super) fn status(&self) -> Value {
         json!({
             "processed_total": self.counters.processed.load(Relaxed),
-            "dropped_total": self.dropped,
+            "dropped_total": self.counters.dropped.load(Relaxed),
             "missing_raw_total": self.missing,
             "pending": self.counters.pending.load(Relaxed),
             "saved_total": self.counters.saved.load(Relaxed),
@@ -81,6 +83,12 @@ impl ImuFlightConfig {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "private IMU storage requires Unix",
+            ));
+        }
+        if !self.study.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IMU study must be a regular file",
             ));
         }
         let mut bytes = Vec::new();
@@ -98,63 +106,82 @@ impl ImuFlightConfig {
         let models = study
             .fit()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let (sender, receiver) = mpsc::sync_channel::<Sample>(QUEUE);
-        let counters = Arc::new(Counters::default());
-        let input = Input {
-            sender,
-            counters: counters.clone(),
-            dropped: 0,
-            missing: 0,
-        };
+        let (input, receiver) = channel();
+        let counters = Arc::clone(&input.counters);
+        let dir = self.directory.join("imu-flight-v1");
         let worker = thread::Builder::new()
             .name("imu-flight".into())
             .spawn(move || {
-                let mut recorder = FlightRecorder::new(models);
-                let mut dropped = 0;
-                let dir = self.directory.join("imu-flight-v1");
-                let error = |e: io::Error| {
-                    let n = counters.errors.fetch_add(1, Relaxed) + 1;
-                    if n.is_power_of_two() {
-                        log::warn(
-                            "imu-flight",
-                            &format!("storage failure #{} ({:?})", n, e.kind()),
-                        );
-                    }
-                };
-                // Probe the destination even if the first trigger is days away.
-                // A broken or temporarily missing disk must not stop the daemon.
-                if let Err(e) = storage::prepare(&dir) {
-                    error(e);
-                }
-                let save =
-                    |clip: Clip, dropped| match storage::save(&dir, started_unix_s, dropped, &clip)
-                    {
-                        Ok(()) => {
-                            counters.saved.fetch_add(1, Relaxed);
-                        }
-                        Err(e) => error(e),
-                    };
-                for sample in receiver {
-                    if dropped != sample.dropped_total {
-                        dropped = sample.dropped_total;
-                        // Make even a short queue overrun explicit in the clip.
-                        // Keep the prior identity, but require two fresh windows.
-                        if let Some(clip) = recorder.observe(sample.mono_ms, None) {
-                            save(clip, dropped);
-                        }
-                    }
-                    if let Some(clip) = recorder.observe(sample.mono_ms, sample.raw.as_deref()) {
-                        save(clip, dropped);
-                    }
-                    counters.pending.store(recorder.is_pending(), Relaxed);
-                    counters.processed.fetch_add(1, Relaxed);
-                }
-                if let Some(clip) = recorder.finish() {
-                    save(clip, dropped);
-                }
+                record(
+                    receiver,
+                    FlightRecorder::new(models),
+                    &dir,
+                    started_unix_s,
+                    &counters,
+                );
             })?;
         Ok((input, worker))
     }
+}
+
+fn channel() -> (Input, mpsc::Receiver<Sample>) {
+    let (sender, receiver) = mpsc::sync_channel::<Sample>(QUEUE);
+    let counters = Arc::new(Counters::default());
+    let input = Input {
+        sender,
+        counters,
+        missing: 0,
+    };
+    (input, receiver)
+}
+
+fn record(
+    receiver: impl IntoIterator<Item = Sample>,
+    mut recorder: FlightRecorder,
+    dir: &Path,
+    started_unix_s: u64,
+    counters: &Counters,
+) {
+    let mut dropped = 0;
+    let error = |e: io::Error| {
+        let n = counters.errors.fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            log::warn(
+                "imu-flight",
+                &format!("storage failure #{} ({:?})", n, e.kind()),
+            );
+        }
+    };
+    // Probe the destination even if the first trigger is days away.
+    // A broken or temporarily missing disk must not stop the daemon.
+    if let Err(e) = storage::prepare(dir) {
+        error(e);
+    }
+    let save = |clip: Clip, dropped| match storage::save(dir, started_unix_s, dropped, &clip) {
+        Ok(()) => {
+            counters.saved.fetch_add(1, Relaxed);
+        }
+        Err(e) => error(e),
+    };
+    for sample in receiver {
+        if dropped != sample.dropped_total {
+            dropped = sample.dropped_total;
+            // Make even a short queue overrun explicit in the clip.
+            // Keep the prior identity, but require two fresh windows.
+            if let Some(clip) = recorder.observe(sample.mono_ms, None) {
+                save(clip, dropped);
+            }
+        }
+        if let Some(clip) = recorder.observe(sample.mono_ms, sample.raw.as_deref()) {
+            save(clip, dropped);
+        }
+        counters.pending.store(recorder.is_pending(), Relaxed);
+        counters.processed.fetch_add(1, Relaxed);
+    }
+    if let Some(clip) = recorder.finish() {
+        save(clip, counters.dropped.load(Relaxed));
+    }
+    counters.pending.store(false, Relaxed);
 }
 
 // Stop the recorder after the UART shutdown stop and USB restore. A disk
