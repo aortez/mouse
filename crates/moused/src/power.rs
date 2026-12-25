@@ -493,16 +493,19 @@ enum StandbyWakeState {
     Pending {
         ema_v: f64,
         ocv_v: f64,
+        min_inst_ocv_v: Option<f64>,
         wake_mono_ms: u64,
         active_no_drop_since_ms: Option<u64>,
     },
     /// Post-wake active load and synchronized voltage/OCV drop corroborated an unplug from the
     /// pre-wake standby float plateau; remains active until expiry, rebound (against either the
-    /// pre-wake reference or the observed post-wake low plateau), gap, or cycle reset.
+    /// pre-wake reference or the observed filtered/instantaneous post-wake low plateau), gap, or
+    /// cycle reset.
     Corroborated {
         ema_v: f64,
         ocv_v: f64,
         min_ocv_v: f64,
+        min_inst_ocv_v: f64,
         wake_mono_ms: u64,
     },
 }
@@ -631,6 +634,10 @@ pub struct PowerTracker {
     /// Monotonic timestamp of the most recent unexpected INA219 loss/overflow (blocks raw detach
     /// fallback and operator clear without suppressing conservative upward attachment vetoes).
     last_current_loss_ms: Option<u64>,
+    /// Monotonic timestamp of the most recent unexpected INA219 loss/overflow while on charger;
+    /// forces conservative replug fallback on any older `latest_charging_plateau` until fresh
+    /// synchronized current recovers for >= 300 ms.
+    last_charging_current_loss_ms: Option<u64>,
     /// Monotonic timestamp until which downward raw-voltage detach inference is paused after a load step.
     load_transient_until_ms: u64,
     /// Monotonic timestamp until which upward raw-voltage attach inference is paused after a load decrease.
@@ -728,6 +735,7 @@ impl PowerTracker {
             last_load_step_ms: None,
             last_load_decrease_ms: None,
             last_current_loss_ms: None,
+            last_charging_current_loss_ms: None,
             load_transient_until_ms: 0,
             load_decrease_transient_until_ms: 0,
             ever_moved: false,
@@ -1086,6 +1094,7 @@ impl PowerTracker {
         self.standby_wake = Some(StandbyWakeState::Pending {
             ema_v: ref_v,
             ocv_v: ref_ocv,
+            min_inst_ocv_v: None,
             wake_mono_ms: mono_ms,
             active_no_drop_since_ms: None,
         });
@@ -1094,9 +1103,11 @@ impl PowerTracker {
     /// Advance or invalidate the two-phase standby-wake state on each settled idle telemetry tick.
     /// A `Pending` candidate must corroborate an active-load unplug drop within
     /// `STANDBY_WAKE_QUALIFY_MS` and is invalidated immediately if active wake completes with only
-    /// IR sag, if synchronized current is lost, or if voltage enters CV. A `Corroborated` candidate
-    /// stays active up to `STANDBY_WAKE_GRACE_MS` unless voltage/OCV rebound, telemetry continuity
-    /// breaks, or valid current is absent for longer than `TELEMETRY_GAP_RESET_MS`.
+    /// IR sag, if synchronized current is lost, if instantaneous OCV rebounds >= 40 mV from an
+    /// already-observed qualifying low, or if voltage enters CV. A `Corroborated` candidate stays
+    /// active up to `STANDBY_WAKE_GRACE_MS` unless voltage/OCV rebound (against the pre-wake ref
+    /// or the observed filtered/instantaneous low), telemetry continuity breaks, or valid current
+    /// is absent for longer than `TELEMETRY_GAP_RESET_MS`.
     fn update_standby_wake_state(&mut self, mono_ms: u64, v_volts: f64, has_cur_now: bool) {
         let Some(state) = self.standby_wake else {
             return;
@@ -1118,6 +1129,7 @@ impl PowerTracker {
             StandbyWakeState::Pending {
                 mut ema_v,
                 mut ocv_v,
+                mut min_inst_ocv_v,
                 wake_mono_ms,
                 mut active_no_drop_since_ms,
             } => {
@@ -1132,6 +1144,14 @@ impl PowerTracker {
                     return;
                 };
                 let inst_ocv = v_volts + inst_cur * PACK_R_INT_OHM;
+                // Reject any >= 40 mV synchronized instantaneous rebound from a previously
+                // observed qualifying low BEFORE promotion can occur.
+                if let Some(min_inst) = min_inst_ocv_v
+                    && inst_ocv - min_inst >= 0.04 - V_EPS
+                {
+                    self.standby_wake = None;
+                    return;
+                }
                 // Evaluate any previously latched active-load pure-IR timer BEFORE allowing
                 // promotion or pre-load updates so EMA lag cannot extend the qualification limit
                 // past `STANDBY_WAKE_IR_INVALIDATE_MS`.
@@ -1151,6 +1171,7 @@ impl PowerTracker {
                     self.standby_wake = Some(StandbyWakeState::Pending {
                         ema_v,
                         ocv_v,
+                        min_inst_ocv_v,
                         wake_mono_ms,
                         active_no_drop_since_ms,
                     });
@@ -1170,6 +1191,8 @@ impl PowerTracker {
                         self.standby_wake = None;
                         return;
                     }
+                } else if inst_qualifies {
+                    min_inst_ocv_v = Some(min_inst_ocv_v.map_or(inst_ocv, |m| m.min(inst_ocv)));
                 }
                 let active_load =
                     idle_cur >= active_min_i - CURRENT_EMA_EPS && inst_cur >= active_min_i;
@@ -1184,6 +1207,7 @@ impl PowerTracker {
                         ema_v,
                         ocv_v,
                         min_ocv_v: self.idle_ocv_v,
+                        min_inst_ocv_v: min_inst_ocv_v.unwrap_or(inst_ocv),
                         wake_mono_ms,
                     });
                     return;
@@ -1191,6 +1215,7 @@ impl PowerTracker {
                 self.standby_wake = Some(StandbyWakeState::Pending {
                     ema_v,
                     ocv_v,
+                    min_inst_ocv_v,
                     wake_mono_ms,
                     active_no_drop_since_ms,
                 });
@@ -1199,6 +1224,7 @@ impl PowerTracker {
                 ema_v,
                 ocv_v,
                 mut min_ocv_v,
+                mut min_inst_ocv_v,
                 wake_mono_ms,
             } => {
                 let current_stale = self
@@ -1212,7 +1238,7 @@ impl PowerTracker {
                         .is_some_and(|ic| ocv_v - (v_volts + ic * PACK_R_INT_OHM) < 0.04 - V_EPS);
                 let low_rebounded = (has_cur_now && self.idle_ocv_v - min_ocv_v >= 0.04 - V_EPS)
                     || self.last_frame_current_a.is_some_and(|ic| {
-                        (v_volts + ic * PACK_R_INT_OHM) - min_ocv_v >= 0.04 - V_EPS
+                        (v_volts + ic * PACK_R_INT_OHM) - min_inst_ocv_v >= 0.04 - V_EPS
                     });
                 if mono_ms.saturating_sub(wake_mono_ms) > STANDBY_WAKE_GRACE_MS
                     || current_stale
@@ -1224,10 +1250,14 @@ impl PowerTracker {
                     if has_cur_now {
                         min_ocv_v = min_ocv_v.min(self.idle_ocv_v);
                     }
+                    if let Some(ic) = self.last_frame_current_a {
+                        min_inst_ocv_v = min_inst_ocv_v.min(v_volts + ic * PACK_R_INT_OHM);
+                    }
                     self.standby_wake = Some(StandbyWakeState::Corroborated {
                         ema_v,
                         ocv_v,
                         min_ocv_v,
+                        min_inst_ocv_v,
                         wake_mono_ms,
                     });
                 }
@@ -2446,6 +2476,9 @@ impl PowerTracker {
             self.valid_current_since_ms = None;
         }
         let unexpected_current_loss = self.ever_saw_bus_current && !valid_current_in_frame;
+        if unexpected_current_loss && self.snapshot.state.is_on_charger() {
+            self.last_charging_current_loss_ms = Some(mono_ms);
+        }
         let (current_step_inc, current_step_dec) = current_a
             .filter(|a| a.is_finite() && *a >= 0.0)
             .map_or((false, false), |a| {
@@ -2641,7 +2674,11 @@ impl PowerTracker {
                         // overflow still preserve accurate measured-OCV replug detection.
                         if has_cur_now
                             && self.latest_charging_plateau.is_some_and(|p| {
-                                !p.has_bus_current || self.idle_ocv_v < p.ocv_v - V_EPS
+                                !p.has_bus_current
+                                    || self
+                                        .last_charging_current_loss_ms
+                                        .is_some_and(|loss_ms| loss_ms >= p.mono_ms)
+                                    || self.idle_ocv_v < p.ocv_v - V_EPS
                             })
                             && self
                                 .valid_current_since_ms
@@ -3782,7 +3819,18 @@ impl PowerTracker {
         }
     }
 
-    fn record_charging_plateau(&mut self, plat: ChargePlateau) {
+    fn record_charging_plateau(&mut self, mut plat: ChargePlateau) {
+        // Never let a charging plateau recorded < 300 ms after an on-charger current loss
+        // clear the conservative post-loss replug fallback before synchronized current settles.
+        if plat.has_bus_current
+            && let Some(loss_ms) = self.last_charging_current_loss_ms
+            && plat.mono_ms >= loss_ms
+            && self
+                .valid_current_since_ms
+                .is_none_or(|since| plat.mono_ms.saturating_sub(since) < 300)
+        {
+            plat.mono_ms = loss_ms;
+        }
         if let Some(prev) = self.latest_charging_plateau
             && prev.has_bus_current
             && !plat.has_bus_current
@@ -3890,11 +3938,26 @@ impl PowerTracker {
     }
 
     fn departed_charging_plateau(&self, mono_ms: u64) -> ChargePlateau {
+        let apply_loss_fallback = |plat: ChargePlateau| {
+            let stale_after_loss = self
+                .last_charging_current_loss_ms
+                .is_some_and(|loss_ms| loss_ms >= plat.mono_ms);
+            if stale_after_loss {
+                ChargePlateau {
+                    ema_v: plat.ema_v,
+                    ocv_v: plat.ema_v,
+                    has_bus_current: false,
+                    mono_ms,
+                }
+            } else {
+                ChargePlateau { mono_ms, ..plat }
+            }
+        };
         if let Some(plat) = self.latest_charging_plateau {
-            return ChargePlateau { mono_ms, ..plat };
+            return apply_loss_fallback(plat);
         }
         if let Some(plat) = self.latest_float_plateau {
-            return ChargePlateau { mono_ms, ..plat };
+            return apply_loss_fallback(plat);
         }
         if let Some((pv, pocv, _)) = self.sustained_peak {
             return ChargePlateau {
@@ -3959,6 +4022,7 @@ impl PowerTracker {
         self.last_settled_baseline = None;
         self.post_gap_baseline = None;
         self.pre_motion_baseline = None;
+        self.last_charging_current_loss_ms = None;
         self.cycle_min_idle_current_a =
             if self.snapshot.state.is_on_charger() && self.has_fresh_bus_current() {
                 self.idle_current_a
@@ -7649,36 +7713,88 @@ mod tests {
                 assert_frame_plugged_locked(&ctrl, &evs, t, label);
             }
         }
-        // 4. Active-current exact boundary (N1): 0.439 A stays blocked, while exact 0.440 A and
-        //    0.441 A both corroborate unplug cleanly (confirm within 4 s + auto-detach <= 25 s)
-        //    from both Charging and Full without asymptotic EMA stall.
-        for (active_i, expect_unlock, label) in [
-            (0.439, false, "boundary_0439a_blocked"),
-            (0.440, true, "boundary_0440a_unlocks"),
-            (0.441, true, "boundary_0441a_unlocks"),
-        ] {
-            let mut tr = build_settled_standby_float();
-            tr.set_low_power_standby(false, 680_050);
-            feed_const_bus(&mut tr, 680_000, 684_000, 50, 12.11, Some(active_i));
-            if expect_unlock {
-                assert!(
-                    tr.operator_disconnect_block_reason_at(684_000).is_none(),
-                    "{label}: expected Confirm Unplugged to succeed: {:?}",
-                    tr.operator_disconnect_block_reason_at(684_000)
+        // 4. Active-current exact boundary (N1 / S2): parameterized over BOTH Charging and Full;
+        //    0.439 A stays locked on every frame, while exact 0.440 A and 0.441 A corroborate
+        //    unplug cleanly (confirm within 4 s when Charging + auto-detach <= 25 s from both).
+        for (standby_end_ms, expect_full, state_tag) in
+            [(680_000u64, false, "charging"), (980_000u64, true, "full")]
+        {
+            for (active_i, expect_unlock, i_tag) in [
+                (0.439, false, "0439a_blocked"),
+                (0.440, true, "0440a_unlocks"),
+                (0.441, true, "0441a_unlocks"),
+            ] {
+                let label = format!("boundary_{state_tag}_{i_tag}");
+                let mut tr = PowerTracker::new(None);
+                tr.observe_with_bus(0, unix0, 12.23, true, Some(0.46), Some(12.23 * 0.46));
+                feed_const_bus(&mut tr, 0, 360_000, 1_000, 12.23, Some(0.46));
+                tr.set_low_power_standby(true, 360_050);
+                feed_const_bus(&mut tr, 360_000, 620_000, 1_000, 12.26, Some(0.35));
+                feed_const_bus(
+                    &mut tr,
+                    620_000,
+                    standby_end_ms - 5_000,
+                    1_000,
+                    12.26,
+                    Some(0.35),
                 );
-                feed_const_bus(&mut tr, 684_000, 705_000, 50, 12.11, Some(active_i));
-                assert_eq!(tr.snapshot().state, PowerState::Discharging, "{label}");
-            } else {
-                for t in (684_050u64..=705_000).step_by(50) {
-                    let evs = tr.observe_with_bus(
-                        t,
-                        unix0 + t / 1000,
+                feed_const_bus(
+                    &mut tr,
+                    standby_end_ms - 5_000,
+                    standby_end_ms,
+                    50,
+                    12.26,
+                    Some(0.35),
+                );
+                assert_eq!(
+                    tr.snapshot().state,
+                    if expect_full {
+                        PowerState::Full
+                    } else {
+                        PowerState::Charging
+                    },
+                    "{label}"
+                );
+                let wake = standby_end_ms + 50;
+                tr.set_low_power_standby(false, wake);
+                if expect_unlock {
+                    feed_const_bus(
+                        &mut tr,
+                        standby_end_ms,
+                        standby_end_ms + 4_000,
+                        50,
                         12.11,
-                        true,
                         Some(active_i),
-                        Some(12.11 * active_i),
                     );
-                    assert_frame_plugged_locked(&tr, &evs, t, label);
+                    if !expect_full {
+                        assert!(
+                            tr.operator_disconnect_block_reason_at(standby_end_ms + 4_000)
+                                .is_none(),
+                            "{label}: expected Confirm Unplugged to succeed: {:?}",
+                            tr.operator_disconnect_block_reason_at(standby_end_ms + 4_000)
+                        );
+                    }
+                    feed_const_bus(
+                        &mut tr,
+                        standby_end_ms + 4_000,
+                        standby_end_ms + 25_000,
+                        50,
+                        12.11,
+                        Some(active_i),
+                    );
+                    assert_eq!(tr.snapshot().state, PowerState::Discharging, "{label}");
+                } else {
+                    for t in (wake..=standby_end_ms + 25_000).step_by(50) {
+                        let evs = tr.observe_with_bus(
+                            t,
+                            unix0 + t / 1000,
+                            12.11,
+                            true,
+                            Some(active_i),
+                            Some(12.11 * active_i),
+                        );
+                        assert_frame_plugged_locked(&tr, &evs, t, &label);
+                    }
                 }
             }
         }
@@ -8132,6 +8248,128 @@ mod tests {
             }
         }
 
+        // 3b. Short instantaneous low-plateau rebounds (B2: 150 ms 11.97->12.07, 200 ms
+        //     11.99->12.07), pre-promotion Pending rebounds (B3: 800 ms 12.01->12.11 @ 0.440 A,
+        //     500 ms @ 0.441 A, from both Charging and Full), and raw-only 12.12 V rebound (S1:
+        //     only +12.5 mV compensated rebound, independently exercising `ref_rebounded`):
+        for (v1, v2, cur, hold_ms, expect_full, raw_1212_pulse, label) in [
+            (
+                11.97,
+                12.07,
+                0.59,
+                150u64,
+                false,
+                false,
+                "b2_short_150ms_rebound_charging",
+            ),
+            (
+                11.97,
+                12.07,
+                0.59,
+                150,
+                true,
+                false,
+                "b2_short_150ms_rebound_full",
+            ),
+            (
+                11.99,
+                12.07,
+                0.59,
+                200,
+                false,
+                false,
+                "b2_medium_200ms_rebound",
+            ),
+            (
+                12.01,
+                12.11,
+                0.440,
+                800,
+                false,
+                false,
+                "b3_pending_0440a_rebound_charging",
+            ),
+            (
+                12.01,
+                12.11,
+                0.440,
+                800,
+                true,
+                false,
+                "b3_pending_0440a_rebound_full",
+            ),
+            (
+                12.01,
+                12.11,
+                0.441,
+                500,
+                false,
+                false,
+                "b3_pending_0441a_rebound",
+            ),
+            (
+                12.07,
+                12.07,
+                0.59,
+                1_000,
+                false,
+                true,
+                "s1_raw_only_1212_rebound",
+            ),
+        ] {
+            let mut tr = PowerTracker::new(None);
+            let standby_end_ms = if expect_full { 980_000u64 } else { 680_000u64 };
+            let wake = standby_end_ms + 50;
+            tr.observe_with_bus(0, unix0, 12.23, true, Some(0.46), Some(12.23 * 0.46));
+            feed_const_bus(&mut tr, 0, 360_000, 1_000, 12.23, Some(0.46));
+            tr.set_low_power_standby(true, 360_050);
+            feed_const_bus(&mut tr, 360_000, 620_000, 1_000, 12.26, Some(0.35));
+            feed_const_bus(
+                &mut tr,
+                620_000,
+                standby_end_ms - 5_000,
+                1_000,
+                12.26,
+                Some(0.35),
+            );
+            feed_const_bus(
+                &mut tr,
+                standby_end_ms - 5_000,
+                standby_end_ms,
+                50,
+                12.26,
+                Some(0.35),
+            );
+            assert_eq!(
+                tr.snapshot().state,
+                if expect_full {
+                    PowerState::Full
+                } else {
+                    PowerState::Charging
+                },
+                "{label}"
+            );
+            tr.set_low_power_standby(false, wake);
+            for t in (wake..=wake + 25_000).step_by(50) {
+                let elapsed = t - wake;
+                let (v, a) = if elapsed < hold_ms {
+                    (v1, cur)
+                } else if raw_1212_pulse && elapsed < hold_ms + 150 {
+                    (12.12, 0.44)
+                } else {
+                    (v2, cur)
+                };
+                let evs = tr.observe_with_bus(t, unix0 + t / 1000, v, true, Some(a), Some(v * a));
+                if elapsed >= hold_ms {
+                    assert!(
+                        tr.standby_wake.is_none(),
+                        "{label}: rebound must invalidate standby_wake (t={t}ms)"
+                    );
+                    assert_frame_plugged_locked(&tr, &evs, t, label);
+                }
+            }
+        }
+
         // 4. Corroborated 60 s grace expiry (1 s @ 12.07 -> 65 s @ 12.11 -> 12.06 @ 0.59):
         {
             let mut tr = build_settled_standby_float();
@@ -8362,6 +8600,8 @@ mod tests {
             ZeroRecovery,
             DownwardVoltageStep,
             DownwardCurrentStep,
+            SecondOverflowAfterRecovery,
+            PeriodicOverflowAfterValid,
             LongOvfShort2s,
             SparseEvery3s,
         }
@@ -8480,6 +8720,38 @@ mod tests {
                 "replug_post_recovery_downward_current_step_slope",
             ),
             (
+                OvfPattern::SecondOverflowAfterRecovery,
+                true,
+                0.31,
+                false,
+                12.09,
+                "replug_second_overflow_auto_standby",
+            ),
+            (
+                OvfPattern::SecondOverflowAfterRecovery,
+                true,
+                0.31,
+                true,
+                12.09,
+                "replug_second_overflow_manual_slope",
+            ),
+            (
+                OvfPattern::SecondOverflowAfterRecovery,
+                false,
+                0.31,
+                false,
+                12.09,
+                "replug_second_overflow_no_standby",
+            ),
+            (
+                OvfPattern::PeriodicOverflowAfterValid,
+                true,
+                0.31,
+                false,
+                12.09,
+                "replug_periodic_overflow_after_valid_float",
+            ),
+            (
                 OvfPattern::LongOvfShort2s,
                 true,
                 0.35,
@@ -8533,6 +8805,20 @@ mod tests {
                         67_000..68_000 => (12.15, None),
                         68_000..68_500 => (12.15, Some(0.55)),
                         _ => (12.15, Some(base_i)),
+                    },
+                    OvfPattern::SecondOverflowAfterRecovery => match t {
+                        0..67_000 => (12.42, Some(base_i)),
+                        67_000..68_000 => (12.15, None),
+                        68_000..69_700 => (12.15, Some(0.55)),
+                        69_700 => (12.15, None),
+                        _ => (12.15, Some(base_i)),
+                    },
+                    OvfPattern::PeriodicOverflowAfterValid => match t {
+                        0..60_000 => (12.42, Some(base_i)),
+                        60_000..61_000 => (12.15, None),
+                        61_000..64_000 => (12.15, Some(0.55)),
+                        64_000..65_000 => (12.15, None),
+                        _ => (12.15, (!t.is_multiple_of(250)).then_some(base_i)),
                     },
                     OvfPattern::LongOvfShort2s => (
                         if t < 10_000 { 12.42 } else { 12.15 },
