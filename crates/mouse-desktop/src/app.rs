@@ -227,6 +227,7 @@ pub struct MouseApp {
     texture_key: Option<GridTextureKey>,
     live_camera_texture: Option<TextureHandle>,
     live_camera_texture_gen: u64,
+    live_camera_texture_rot: u16,
     theme_applied: bool,
 
     screenshot_path: Option<PathBuf>,
@@ -385,6 +386,7 @@ impl MouseApp {
             texture_key: None,
             live_camera_texture: None,
             live_camera_texture_gen: 0,
+            live_camera_texture_rot: 0,
             theme_applied: false,
             screenshot_path: config.screenshot_path,
             screenshot_requested: false,
@@ -741,10 +743,18 @@ impl MouseApp {
         } else if self.live.is_connected() || self.live.vlm_busy {
             ctx.request_repaint_after(Duration::from_millis(66));
         }
-        if self.live.camera_frame_gen != self.live_camera_texture_gen
+        let cam_rot = self.inspector_layout.camera_rotation_deg;
+        if (self.live.camera_frame_gen != self.live_camera_texture_gen
+            || cam_rot != self.live_camera_texture_rot)
             && let Some(frame) = &self.live.camera_latest
         {
-            let img = ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+            let img = if cam_rot.is_multiple_of(360) {
+                ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba)
+            } else {
+                let (dims, rotated) =
+                    fpv::rotate_rgba_cw(&frame.rgba, frame.width, frame.height, cam_rot);
+                ColorImage::from_rgba_unmultiplied(dims, &rotated)
+            };
             match &mut self.live_camera_texture {
                 Some(tex) => tex.set(img, TextureOptions::LINEAR),
                 None => {
@@ -753,6 +763,7 @@ impl MouseApp {
                 }
             }
             self.live_camera_texture_gen = self.live.camera_frame_gen;
+            self.live_camera_texture_rot = cam_rot;
         }
         let drive_mode_active =
             matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live);
@@ -3698,16 +3709,27 @@ impl MouseApp {
                         .color(Color32::from_rgb(71, 240, 166)),
                 );
             }
-            if !self.live.has_gimbal() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let rot_label = format!("Rot {}°", self.inspector_layout.camera_rotation_deg);
+                if ui
+                    .small_button(rot_label)
+                    .on_hover_text(
+                        "Rotate live camera display 90° clockwise (desktop-side, persisted in layout)",
+                    )
+                    .clicked()
+                {
+                    let deg = self.inspector_layout.cycle_camera_rotation_cw();
+                    self.persist_inspector_layout("camera_rotation");
+                    self.logger
+                        .record("live_camera_rotation", json!({"deg": deg}));
+                }
+                if !self.live.has_gimbal() {
                     ui.label(
                         RichText::new("Fixed CSI")
                             .font(FontId::monospace(10.5))
                             .color(Color32::from_rgb(142, 162, 180)),
                     );
-                });
-            } else if self.live.stage2_motion_enabled {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                } else if self.live.stage2_motion_enabled {
                     ui.label(
                         RichText::new(format!(
                             "P {:+.0}° T {:+.0}°",
@@ -3716,14 +3738,23 @@ impl MouseApp {
                         .font(FontId::monospace(10.5))
                         .color(Color32::from_rgb(142, 162, 180)),
                     );
-                });
-            }
+                }
+            });
         });
         if self.live.camera_enabled {
             if let Some(tex) = &self.live_camera_texture {
-                let w = ui.available_width().max(120.0_f32);
-                let h = (w * 0.75_f32).min(230.0_f32);
-                ui.image(egui::load::SizedTexture::new(tex.id(), vec2(w, h)));
+                let [tw, th] = tex.size();
+                let aspect = (tw.max(1) as f32) / (th.max(1) as f32);
+                let max_w = ui.available_width().max(120.0_f32);
+                let max_h = if aspect < 1.0 { 280.0_f32 } else { 230.0_f32 };
+                let (w, h) = if max_w / max_h > aspect {
+                    (max_h * aspect, max_h)
+                } else {
+                    (max_w, max_w / aspect)
+                };
+                ui.vertical_centered(|ui| {
+                    ui.image(egui::load::SizedTexture::new(tex.id(), vec2(w, h)));
+                });
             } else if let Some(err) = &self.live.camera_error {
                 ui.label(
                     RichText::new(err)
@@ -4383,7 +4414,8 @@ impl MouseApp {
                         .is_some_and(|c| c.reflex_veto),
                 gimbal_pan_deg,
                 gimbal_tilt_deg,
-                camera_geom: FpvCameraGeometry::for_rig(self.live.sensor_rig()),
+                camera_geom: FpvCameraGeometry::for_rig(self.live.sensor_rig())
+                    .rotated_deg(self.inspector_layout.camera_rotation_deg),
                 camera_view,
                 gear_label: self.cockpit_gear.label(),
                 clutch_label: self.cockpit_cmd.clutch_role.label(),
@@ -4604,6 +4636,21 @@ impl MouseApp {
                             );
                         }
                     }
+                    if self.live_fpv_source == LiveFpvSource::Camera {
+                        let rot_label = format!("Rot {}°", self.inspector_layout.camera_rotation_deg);
+                        if ui
+                            .small_button(rot_label)
+                            .on_hover_text(
+                                "Rotate live camera display 90° clockwise (desktop-side, persisted in layout)",
+                            )
+                            .clicked()
+                        {
+                            let deg = self.inspector_layout.cycle_camera_rotation_cw();
+                            self.persist_inspector_layout("camera_rotation");
+                            self.logger
+                                .record("live_camera_rotation", json!({"deg": deg}));
+                        }
+                    }
                     ui.separator();
                 }
                 if self.showing_3d_world() {
@@ -4625,6 +4672,21 @@ impl MouseApp {
                                 "sensor_camera_view_change",
                                 json!({"camera_view": format!("{cam_view:?}")}),
                             );
+                        }
+                    }
+                    if self.live_fpv_source == LiveFpvSource::Camera {
+                        let rot_label = format!("Rot {}°", self.inspector_layout.camera_rotation_deg);
+                        if ui
+                            .small_button(rot_label)
+                            .on_hover_text(
+                                "Rotate live camera display 90° clockwise (desktop-side, persisted in layout)",
+                            )
+                            .clicked()
+                        {
+                            let deg = self.inspector_layout.cycle_camera_rotation_cw();
+                            self.persist_inspector_layout("camera_rotation");
+                            self.logger
+                                .record("live_camera_rotation", json!({"deg": deg}));
                         }
                     }
                     ui.separator();

@@ -143,6 +143,8 @@ pub struct InspectorLayout {
     pub primary_cards: Vec<InspectorCard>,
     pub secondary_cards: Vec<InspectorCard>,
     pub collapsed_cards: BTreeSet<InspectorCard>,
+    /// Clockwise desktop display rotation for the live rover camera (`0`, `90`, `180`, `270`).
+    pub camera_rotation_deg: u16,
 }
 
 impl Default for InspectorLayout {
@@ -166,6 +168,7 @@ impl Default for InspectorLayout {
                 InspectorCard::Calibration,
             ],
             collapsed_cards: BTreeSet::new(),
+            camera_rotation_deg: 0,
         }
     }
 }
@@ -320,6 +323,11 @@ impl InspectorLayout {
         true
     }
 
+    pub fn cycle_camera_rotation_cw(&mut self) -> u16 {
+        self.camera_rotation_deg = (self.camera_rotation_deg + 90) % 360;
+        self.camera_rotation_deg
+    }
+
     pub fn to_json_value(&self) -> Value {
         json!({
             "version": 1,
@@ -327,6 +335,7 @@ impl InspectorLayout {
             "primary_cards": self.primary_cards.iter().map(|c| c.key()).collect::<Vec<_>>(),
             "secondary_cards": self.secondary_cards.iter().map(|c| c.key()).collect::<Vec<_>>(),
             "collapsed_cards": self.collapsed_cards.iter().map(|c| c.key()).collect::<Vec<_>>(),
+            "camera_rotation_deg": self.camera_rotation_deg,
         })
     }
 
@@ -383,11 +392,23 @@ impl InspectorLayout {
             }
         }
 
+        let camera_rotation_deg = match value
+            .get("camera_rotation_deg")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+        {
+            90 => 90,
+            180 => 180,
+            270 => 270,
+            _ => 0,
+        };
+
         Self {
             secondary_column_open,
             primary_cards,
             secondary_cards,
             collapsed_cards,
+            camera_rotation_deg,
         }
     }
 
@@ -489,6 +510,7 @@ mod tests {
         layout.toggle_collapsed(InspectorCard::Calibration);
         layout.toggle_collapsed(InspectorCard::BeliefHistory);
         layout.move_to_other_column(InspectorCard::Layers);
+        assert_eq!(layout.cycle_camera_rotation_cw(), 90);
 
         let dir = std::env::temp_dir().join(format!("mouse-layout-test-{}", std::process::id()));
         let path = dir.join("desktop_layout.json");

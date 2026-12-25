@@ -1175,9 +1175,14 @@ fn live_rover_renders_acoustic_front_terrain_fault_banner_and_motion_lab_effecti
     harness.get_by_label("2D Map").click();
     harness.step();
 
-    // Verify new cards and fault banner render cleanly, then acknowledge latch via the UI button.
+    // Verify new cards, live camera rotation toggle, and fault banner render cleanly.
     harness.get_by_label("Live Acoustic");
     harness.get_by_label("Front Terrain (8x8 ToF)");
+    harness.get_by_label("Rot 0°").click();
+    harness.step();
+    assert_eq!(harness.state().inspector_layout().camera_rotation_deg, 90);
+    harness.step();
+    harness.get_by_label("Rot 90°");
     harness
         .get_by_label("Acknowledge & Clear (POST /stop)")
         .click();
