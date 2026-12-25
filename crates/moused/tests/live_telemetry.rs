@@ -579,3 +579,6 @@ fn acoustic_device_cli_flag_derives_daemon_mode_from_final_value() {
 
     let _ = std::fs::remove_file(&empty_replay);
 }
+
+#[path = "live_telemetry/imu_flight.rs"]
+mod imu_flight;

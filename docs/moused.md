@@ -191,6 +191,15 @@ this sweep was integrated. [Desktop](desktop.md#live-perception) follows
 these decisions. Clients reading the original raw fields can ignore it.
 The short-lived serial reader still sends raw data alone.
 
+## Optional IMU flight recorder
+
+Use [`--imu-flight STUDY DIR`](imu-study.md#collect-a-transition-on-the-pi)
+to save bounded, private UART clips around changes in stationary gravity.
+The recorder is disabled by default. Its worker continues in standby without
+holding a stream connection open. Inspect `GET /status` → `imu_flight`
+for packet loss, pending capture, saved clips and storage errors. The
+diagnostic profiles never select a live calibration.
+
 ## Camera use during floor trials
 
 Keep the camera centered by default while the mount and cable harness are fragile.

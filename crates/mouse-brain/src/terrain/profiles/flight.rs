@@ -8,7 +8,6 @@ const BEFORE: u64 = 30_000;
 const AFTER: u64 = 60_000;
 const HISTORY: usize = 1024;
 const MAX_PACKETS: usize = 3072;
-const MAX_BYTES: usize = 2048;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Record {
@@ -48,6 +47,9 @@ pub struct FlightRecorder {
 }
 
 impl FlightRecorder {
+    /// Bound the raw body before copying it into an asynchronous queue.
+    pub const MAX_PACKET_BYTES: usize = 2048;
+
     pub fn new(models: Models) -> Self {
         Self {
             detector: Detector::new(models),
@@ -57,6 +59,11 @@ impl FlightRecorder {
             pending: None,
             post_gap: false,
         }
+    }
+
+    /// True while collecting the post-trigger portion of a clip.
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// End the current input stream. Include a partial clip if triggered.
@@ -70,11 +77,11 @@ impl FlightRecorder {
             ready = self.pending.take();
             *self = Self::new(self.detector.models);
         }
-        if self.history.back().is_some_and(|p| ms - p.mono_ms > 150) {
+        let raw = raw.filter(|s| s.len() <= Self::MAX_PACKET_BYTES);
+        if raw.is_none() || self.history.back().is_some_and(|p| ms - p.mono_ms > 150) {
             self.last_history_loss = Some(ms);
             self.post_gap = true;
         }
-        let raw = raw.filter(|s| s.len() <= MAX_BYTES);
         let status = self.detector.observe(ms, raw);
         let start = ms.saturating_sub(BEFORE);
         while self.history.front().is_some_and(|v| v.mono_ms < start) {

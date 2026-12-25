@@ -7,6 +7,8 @@
 
 #[cfg(target_os = "linux")]
 mod depth;
+mod imu_flight;
+pub use imu_flight::ImuFlightConfig;
 use mouse_brain::terrain::{Alignment, Terrain};
 
 use std::collections::VecDeque;
@@ -78,6 +80,7 @@ pub struct DaemonConfig {
     pub camera_dev: Option<String>,
     pub tof_dev: Option<String>,
     pub terrain_alignment: Option<Alignment>,
+    pub imu_flight: Option<ImuFlightConfig>,
     pub power_log: Option<PathBuf>,
     pub power_state: Option<PathBuf>,
     pub chat_log: Option<PathBuf>,
@@ -106,6 +109,7 @@ impl Default for DaemonConfig {
             camera_dev: Some("/dev/video0".to_owned()),
             tof_dev: None,
             terrain_alignment: None,
+            imu_flight: None,
             power_log: None,
             power_state: None,
             chat_log: None,
@@ -324,6 +328,7 @@ struct HubState {
     scans_total: u64,
     crc_errors_total: u64,
     telemetry_total: u64,
+    imu_flight: Option<imu_flight::Input>,
     servo_errors_total: u64,
     next_client_id: u64,
     clients: Vec<ClientSink>,
@@ -450,6 +455,7 @@ impl HubState {
             scans_total: 0,
             crc_errors_total: 0,
             telemetry_total: 0,
+            imu_flight: None,
             servo_errors_total: 0,
             next_client_id: 1,
             clients: Vec::new(),
@@ -955,6 +961,9 @@ impl HubState {
                 ..
             } => {
                 self.telemetry_total += 1;
+                if let Some(input) = &mut self.imu_flight {
+                    input.offer(*mono_ms, raw_esp32.as_deref());
+                }
                 let mut esp32_reset = false;
                 let frame_diag = raw_esp32.as_deref().and_then(parse_esp32_diag);
                 if let Some(diag) = frame_diag.clone() {
@@ -1441,6 +1450,9 @@ impl HubState {
         }
         if let Some(port) = self.teleop_port {
             out["teleop_port"] = json!(port);
+        }
+        if let Some(input) = &self.imu_flight {
+            out["imu_flight"] = input.status();
         }
         out
     }
@@ -2309,6 +2321,12 @@ pub fn run_daemon_with_listeners(
     http_listener: Option<TcpListener>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
+    if config.imu_flight.is_some() && (config.replay_bytes.is_some() || config.uart_dev.is_none()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IMU flight recording requires live UART telemetry",
+        ));
+    }
     if config.tof_dev.is_some() && config.replay_bytes.is_some()
         || config.tof_dev.is_none() && config.terrain_alignment.is_some()
     {
@@ -2435,12 +2453,18 @@ pub fn run_daemon_with_listeners(
     if let Some(ref acfg) = config.acoustic {
         hub_init.acoustic = Some(AcousticTracker::new(acfg));
     }
-    let hub = Arc::new(Mutex::new(hub_init));
-    let camera = Arc::new(CameraStream::new(config.camera_dev.clone()));
-
     // Complete fallible listener setup BEFORE spawning worker threads so setup errors
     // never leave detached background workers running.
     tcp_listener.set_nonblocking(true)?;
+    let flight_worker = if let Some(flight) = config.imu_flight {
+        let (input, worker) = flight.start(hub_init.started_unix_s)?;
+        hub_init.imu_flight = Some(input);
+        Some(worker)
+    } else {
+        None
+    };
+    let hub = Arc::new(Mutex::new(hub_init));
+    let camera = Arc::new(CameraStream::new(config.camera_dev.clone()));
 
     #[cfg(target_os = "linux")]
     let depth_handle = config.tof_dev.map(|device| {
@@ -2630,6 +2654,17 @@ pub fn run_daemon_with_listeners(
         guard.power.save_state();
         let summary = guard.format_status_line();
         log::info("boot", &format!("moused stopping ({summary})"));
+    }
+    if let Some(worker) = flight_worker {
+        // HTTP handlers may still own the hub. Close the sole sender explicitly,
+        // then drain and finish a partial clip without holding the hub lock.
+        drop(
+            hub.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .imu_flight
+                .take(),
+        );
+        imu_flight::finish(worker);
     }
     match accept_err {
         Some(e) => Err(e),

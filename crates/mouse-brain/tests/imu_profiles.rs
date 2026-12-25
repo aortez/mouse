@@ -223,6 +223,33 @@ fn recorder_does_not_confuse_a_long_gap_with_a_full_minute() {
 }
 
 #[test]
+fn missing_bodies_mark_partial_coverage_even_at_regular_receipt_times() {
+    let mut r = FlightRecorder::new(models());
+    let oversized = "x".repeat(FlightRecorder::MAX_PACKET_BYTES + 1);
+    let clip = (0..2200)
+        .find_map(|i| {
+            let line = packet(i, if i < 800 { 8900 } else { 8200 }).to_string();
+            let body = match i {
+                660 => None,
+                1000 => Some(oversized.as_str()),
+                _ => Some(line.as_str()),
+            };
+            r.observe(i * 50, body)
+        })
+        .unwrap();
+    assert!(clip.history_limited && clip.truncated);
+    assert_eq!(clip.records.len(), 1801);
+    assert_eq!(
+        clip.records
+            .iter()
+            .filter(|v| v.raw_esp32.is_none())
+            .count(),
+        2
+    );
+    assert!(!r.is_pending());
+}
+
+#[test]
 fn parked_scenes_separate_the_box_the_seam_and_a_downhill_floor() {
     use mouse_brain::{
         Config, Run, Source,

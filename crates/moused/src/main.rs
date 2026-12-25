@@ -17,7 +17,7 @@ use moused::{
         AcousticConfig, DEFAULT_ACOUSTIC_CHANNELS, DEFAULT_ACOUSTIC_DISCARD_MS,
         DEFAULT_ACOUSTIC_RATE_HZ, DEFAULT_ACOUSTIC_WINDOW,
     },
-    daemon::{DEFAULT_STATUS_INTERVAL_SECS, DaemonConfig, run_daemon},
+    daemon::{DEFAULT_STATUS_INTERVAL_SECS, DaemonConfig, ImuFlightConfig, run_daemon},
     effectiveness::EffectivenessPolicy,
     log::{self, LogLevel},
     serve_replay_tcp, stream_replay_session,
@@ -41,6 +41,7 @@ Options:
   --uart DEV                   ESP32 UART device or 'none' (default: /dev/ttyAMA0)
   --tof auto|BY-ID|none        Fixed Pico 8x8 depth reader (daemon only, default none)
   --terrain-calibration FILE   Three parked IMU references from mouse gym sensors
+  --imu-flight STUDY DIR       Record private IMU transition clips (live daemon UART only)
   --camera DEV                 V4L2 camera device or 'none' (default: /dev/video0)
   --acoustic-device DEV        Opt-in ALSA capture device (e.g. hw:CARD=Camera,DEV=0) or 'none' (implies --daemon)
   --acoustic-rate HZ           Acoustic capture sample rate (default: 48000)
@@ -111,6 +112,7 @@ fn main() -> ExitCode {
     let mut uart = String::from("/dev/ttyAMA0");
     let mut tof = None;
     let mut calibration = None;
+    let mut imu_flight = None;
     let mut camera = String::from("/dev/video0");
     let mut acoustic_device: Option<String> = None;
     let mut acoustic_rate_hz: u32 = DEFAULT_ACOUSTIC_RATE_HZ;
@@ -177,6 +179,19 @@ fn main() -> ExitCode {
                     tof = (arg != "none").then(|| arg.to_owned());
                 }
                 "--terrain-calibration" => calibration = Some(val()?.to_owned()),
+                "--imu-flight" => {
+                    let mut path = || {
+                        let arg = val()?;
+                        if arg.starts_with("--") {
+                            return Err("--imu-flight requires STUDY and DIR".to_owned());
+                        }
+                        Ok(PathBuf::from(arg))
+                    };
+                    imu_flight = Some(ImuFlightConfig {
+                        study: path()?,
+                        directory: path()?,
+                    });
+                }
                 "--camera" => camera = val()?.to_owned(),
                 "--acoustic-device" => {
                     let dev = val()?;
@@ -289,6 +304,12 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    if imu_flight.is_some()
+        && (!daemon_mode || stdio || replay.is_some() || max_clients.is_some() || uart == "none")
+    {
+        eprintln!("--imu-flight requires a live daemon with UART telemetry");
+        return ExitCode::from(2);
+    }
     if (tof.is_some() && (!daemon_mode || replay.is_some()))
         || (calibration.is_some() && tof.is_none())
     {
@@ -368,6 +389,7 @@ fn main() -> ExitCode {
             uart_dev: (uart != "none").then_some(uart),
             tof_dev: tof,
             terrain_alignment,
+            imu_flight,
             camera_dev: (camera != "none").then_some(camera),
             power_log,
             power_state,

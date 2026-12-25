@@ -2,7 +2,8 @@
 
 Compare two calibration hypotheses on a saved Sensor Lab capture. The
 [detector and recorder](../crates/mouse-brain/src/terrain/profiles.rs)
-are offline experiments. Neither command opens a device, connects to Mouse,
+are shared by the offline commands and the optional daemon recorder. The
+offline commands do not open devices or connect to Mouse. Neither path
 changes the active calibration or grants permission to move.
 
 ## Inputs
@@ -118,8 +119,61 @@ packet body or one over 2,048 bytes becomes null and breaks the match.
 A host time reversal closes any active clip and starts a new stream.
 Ending the file early returns a partial clip.
 
-For a future Pi integration, feed the existing telemetry path into a bounded,
-nonblocking worker. Write clips outside the control loop, give them a local
-retention budget and record any dropped inputs. Avoid a monitoring client
-that would hold the Pi awake. Keep terrain comparison read-only until
-verified on held-out scenes.
+## Collect a transition on the Pi
+
+The [daemon](moused.md) recorder is off by default. To enable it, append
+`--imu-flight STUDY DIR` to the **existing** daemon command. Use an absolute
+path to the private study JSON described above and a trusted local directory
+writable by the service user. Use just one daemon per UART. No changes to
+the service unit, active terrain alignment or firmware are required by the
+offline tools.
+
+The option requires Unix, a live daemon with UART telemetry and a regular
+study file of at most 64 KiB. An invalid study stops startup before device
+workers open. A storage failure leaves the daemon running. The observer
+uses the existing parsed telemetry stream, including during idle standby.
+It has no camera, USB or motion dependencies and adds no stream clients.
+It never changes the calibration used by navigation or Reflex.
+
+The hub copies at most 2,048 bytes per packet into a 128-entry queue.
+A separate worker runs the same detector as offline replay and handles all
+clip writes. If the queue fills, the hub discards incoming recorder samples.
+The worker marks the gap with a null packet at the next accepted receipt,
+then requires two fresh quiet windows. A null packet also marks incomplete
+coverage in the lead-in or post-trigger interval. The UART parser may reject
+malformed reports before this point. Check device sequences as well.
+
+`GET /status` includes `imu_flight` only when enabled. The counters reset
+at daemon startup.
+
+| Field | Meaning |
+| --- | --- |
+| `processed_total` | Telemetry packets the worker has consumed |
+| `dropped_total` | Packets rejected by the queue, including a stopped worker |
+| `missing_raw_total` | Incoming packets with missing or oversized bodies |
+| `pending` | A trigger is awaiting the end of the recording window |
+| `saved_total` | Clips written successfully during this process |
+| `storage_errors_total` | Failed directory checks or clip writes |
+
+The daemon keeps private files in `DIR/imu-flight-v1/` (mode 0700). Use a
+dedicated directory. It reserves `.pending` while writing, then atomically
+renames it into one of eight slots, `clip-00.json` through `clip-07.json`
+(mode 0600). It replaces the oldest clip by modification time when full,
+including across restarts. Each file is limited to 4 MiB, for at most
+32 MiB of saved clips and 4 MiB in progress. A write that exceeds the
+limit fails before replacement. Storage errors are counted and logged.
+There is no retry of a lost clip. An orderly shutdown allows up to one
+second for draining and saving a partial clip after hardware shutdown.
+
+The saved JSON has the same clip fields as offline replay plus the
+daemon's `started_unix_s` and cumulative `dropped_total` through the clip.
+Read the local files directly. Keep raw telemetry private.
+
+```sh
+jq -c '{started_unix_s,changes,history_limited,truncated,dropped_total,packets:(.records|length)}' \
+  "$DIR"/imu-flight-v1/clip-*.json
+```
+
+A confirmed change brackets an interval to investigate. Check for motion,
+restarts, missing reports and register readings in that interval before
+drawing conclusions about the accelerometer.
