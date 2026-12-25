@@ -1164,6 +1164,13 @@ fn live_rover_renders_acoustic_front_terrain_fault_banner_and_motion_lab_effecti
         harness.state().live_fpv_source(),
         mouse_desktop::fpv::LiveFpvSource::Sensors3d
     );
+    assert!(harness.state().inspector_layout().sensor_3d_camera_pip);
+    harness.get_by_label("Cam PiP").click();
+    harness.step();
+    assert!(!harness.state().inspector_layout().sensor_3d_camera_pip);
+    harness.get_by_label("Cam PiP").click();
+    harness.step();
+    assert!(harness.state().inspector_layout().sensor_3d_camera_pip);
     harness.get_by_label("Chase").click();
     harness.step();
     assert_eq!(
@@ -1279,6 +1286,13 @@ fn gui_switches_playground_between_map_split_and_3d_fpv() {
         harness.state().live_fpv_source(),
         mouse_desktop::fpv::LiveFpvSource::Sensors3d
     );
+    assert!(harness.state().inspector_layout().sensor_3d_camera_pip);
+    harness.get_by_label("Cam PiP").click();
+    harness.step();
+    assert!(!harness.state().inspector_layout().sensor_3d_camera_pip);
+    harness.get_by_label("Cam PiP").click();
+    harness.step();
+    assert!(harness.state().inspector_layout().sensor_3d_camera_pip);
     harness.get_by_label("Chase").click();
     harness.step();
     assert_eq!(

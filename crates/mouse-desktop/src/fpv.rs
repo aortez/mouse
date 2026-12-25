@@ -1489,6 +1489,98 @@ pub fn render_sensor_fpv_3d(
     draw_fpv_ar_overlay(&p, rect, &cam, overlay);
 }
 
+/// Compute the bottom-left corner Picture-in-Picture rect for live camera video inside
+/// `Sensors 3D`, preserving the rotated texture's aspect ratio. Returns `None` if the
+/// parent viewport is too small to host a legible inset.
+pub fn camera_pip_rect(parent: Rect, texture_size: Option<[usize; 2]>) -> Option<Rect> {
+    if parent.width() < 260.0 || parent.height() < 200.0 {
+        return None;
+    }
+    let aspect = texture_size.map_or(4.0_f32 / 3.0_f32, |[w, h]| {
+        (w.max(1) as f32) / (h.max(1) as f32)
+    });
+    let max_w = (parent.width() * 0.24).clamp(132.0, 340.0);
+    let max_h = (parent.height() * 0.36).clamp(108.0, 290.0);
+    let (draw_w, draw_h) = if max_w / max_h > aspect {
+        (max_h * aspect, max_h)
+    } else {
+        (max_w, max_w / aspect)
+    };
+    let pad = 12.0_f32;
+    let header_h = 18.0_f32;
+    let total_w = draw_w + 4.0;
+    let total_h = draw_h + header_h + 4.0;
+    Some(Rect::from_min_size(
+        pos2(parent.left() + pad, parent.bottom() - pad - total_h),
+        eframe::egui::vec2(total_w, total_h),
+    ))
+}
+
+/// Paint a crisp corner live-camera Picture-in-Picture inset inside `Sensors 3D`.
+pub fn draw_camera_pip(
+    painter: &Painter,
+    pip_rect: Rect,
+    texture: Option<(TextureId, [usize; 2])>,
+    status_text: Option<&str>,
+    fps: Option<f32>,
+) {
+    let p = painter.with_clip_rect(pip_rect);
+    p.rect_filled(
+        pip_rect,
+        6.0_f32,
+        Color32::from_rgba_unmultiplied(10, 18, 28, 224),
+    );
+
+    let header_h = 18.0_f32;
+    let header_label = match fps {
+        Some(f) if f > 0.1 => format!("CAM PiP · {f:.0} FPS"),
+        _ => "CAM PiP".to_owned(),
+    };
+    p.text(
+        pos2(pip_rect.left() + 7.0, pip_rect.top() + 3.0),
+        Align2::LEFT_TOP,
+        header_label,
+        FontId::monospace(9.5),
+        Color32::from_rgb(105, 227, 206),
+    );
+    p.text(
+        pos2(pip_rect.right() - 7.0, pip_rect.top() + 3.0),
+        Align2::RIGHT_TOP,
+        "F / P",
+        FontId::monospace(9.0),
+        Color32::from_rgb(132, 152, 170),
+    );
+
+    let img_rect = Rect::from_min_max(
+        pos2(pip_rect.left() + 2.0, pip_rect.top() + header_h + 2.0),
+        pos2(pip_rect.right() - 2.0, pip_rect.bottom() - 2.0),
+    );
+    if let Some((tex_id, _)) = texture {
+        p.image(
+            tex_id,
+            img_rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        p.rect_filled(img_rect, 3.0_f32, Color32::from_rgb(8, 14, 21));
+        p.text(
+            img_rect.center(),
+            Align2::CENTER_CENTER,
+            status_text.unwrap_or("Waiting for camera..."),
+            FontId::monospace(9.5),
+            Color32::from_rgb(142, 162, 180),
+        );
+    }
+
+    p.rect_stroke(
+        pip_rect,
+        6.0_f32,
+        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(78, 134, 156, 205)),
+        StrokeKind::Inside,
+    );
+}
+
 /// Render a 60 FPS perspective 3D forward-facing driver's-eye view of the simulated
 /// `DynamicRoom`, live LiDAR hit ring, frontier viewpoint beacons, and AR steering HUD.
 pub fn render_sim_fpv_3d(
@@ -2270,5 +2362,20 @@ mod tests {
             "hfov={}",
             csi_90.hfov_deg
         );
+
+        // Camera PiP fits inside ultrawide & split viewports preserving portrait aspect ratio.
+        let uw = Rect::from_min_max(pos2(0.0, 0.0), pos2(5120.0, 1440.0));
+        let pip_portrait = camera_pip_rect(uw, Some([480, 640])).expect("PiP should fit");
+        assert!(uw.contains_rect(pip_portrait));
+        let img_w = pip_portrait.width() - 4.0;
+        let img_h = pip_portrait.height() - 22.0;
+        assert!(
+            ((img_w / img_h) - 0.75).abs() < 0.02,
+            "portrait PiP aspect should stay 3:4, got {:.3}",
+            img_w / img_h
+        );
+        // Tiny viewports hide PiP rather than crowding the 3D scene.
+        let tiny = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 150.0));
+        assert!(camera_pip_rect(tiny, Some([640, 480])).is_none());
     }
 }
