@@ -3,6 +3,7 @@
 mod acoustic;
 mod capture;
 pub(crate) mod desktop;
+mod imu;
 mod recheck;
 mod simulation;
 
@@ -240,6 +241,12 @@ fn track_views(input: Input<'_>, ndjson: bool, alignment: Alignment) -> Result<(
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    if args
+        .first()
+        .is_some_and(|a| a == "--imu-study" || a == "--imu-flight")
+    {
+        return imu::run(args);
+    }
     if let Some((flag, rest)) = args.split_first()
         && flag == "--recheck"
     {
