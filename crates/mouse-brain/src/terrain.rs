@@ -3,6 +3,7 @@
 //! traversability, material, or the absence of a drop.
 mod estimate;
 mod gravity;
+pub mod profiles;
 pub mod tracks;
 
 use crate::{

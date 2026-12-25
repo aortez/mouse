@@ -164,6 +164,15 @@ pub(super) fn parked(
     dir: &Path,
     mut visit: impl FnMut(&Run) -> Result<(), String>,
 ) -> Result<Run, String> {
+    with_packets(dir, |run, _| visit(run))
+}
+
+/// Supply the original v7 packet only on the matching wheel delivery. It
+/// carries diagnostics and motor outputs absent from a generic IMU journal.
+pub(super) fn with_packets(
+    dir: &Path,
+    mut visit: impl FnMut(&Run, Option<&str>) -> Result<(), String>,
+) -> Result<Run, String> {
     let mut run = Run::open(Source::Replay, Config::default()).map_err(|e| e.to_string())?;
     let mut imu = InertialInput::default();
     for (ms, input) in timeline(dir)? {
@@ -192,12 +201,14 @@ pub(super) fn parked(
             Input::Telemetry(gz, raw, mut wheels) => {
                 let (seq, device_seq) =
                     imu.add(&mut run, ms, ms, Timing::Receipt, gz, raw.as_deref())?;
-                visit(&run)?;
+                visit(&run, None)?;
                 wheels.device_seq = device_seq;
                 let mut stamp = Stamp::new(WHEELS, seq, ms, "chassis", "mouse_v1");
                 stamp.timing = Timing::Receipt;
                 run.publish(stamp, wheels)
                     .map_err(|e| format!("wheel feedback: {e}"))?;
+                visit(&run, raw.as_deref())?;
+                continue;
             }
             Input::Depth(seq, raw_mm) => {
                 let mut stamp = Stamp::new(FRONT_DEPTH, seq, ms, "tof", "mouse_v1");
@@ -223,7 +234,7 @@ pub(super) fn parked(
                 .map_err(|e| e.to_string())?;
             }
         }
-        visit(&run)?;
+        visit(&run, None)?;
     }
     Ok(run)
 }

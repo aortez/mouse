@@ -1269,6 +1269,92 @@ fn synthetic_terrain_distinguishes_edges_boxes_and_missing_support() {
 }
 
 #[test]
+fn imu_study_uses_only_earlier_packets_and_retains_the_baseline() {
+    let dir = Fixture::new("imu-study");
+    let folder = dir.0.to_str().unwrap();
+    let g = |v: [i32; 3]| json!({"mean_counts":v,"samples":60,"rms_fraction":0.01});
+    let refs = |z| json!({"level":g([0,0,z]),"front_up":g([800,0,z-35]),"left_up":g([0,625,z-24])});
+    let config = dir.write(
+        "study.json",
+        json!({
+            "schema":"mouse.imu.study.v1","reference":refs(8200),"high":refs(8900),
+            "high_offset_counts":[0,0,700]
+        })
+        .to_string(),
+    );
+    let reference = dir.write("reference.json", refs(8200).to_string());
+    let mut stream = String::new();
+    let mut depths = String::new();
+    let mut grid = [[4000; 8]; 8];
+    for row in &mut grid[4..=5] {
+        row[3..=4].fill(300);
+    }
+    for i in 0..120 {
+        let z = if i < 60 { 8900 } else { 8200 };
+        let mut t = tel();
+        t["mono_ms"] = json!(i * 50);
+        t["raw_esp32"] = json!(
+            json!({"T":1001,"fw":7,"seq":i,"ms":i*50,"ax":i%2,"ay":0,"az":z,
+            "L":0,"R":0,"pl":0,"pr":0,"el":30,"er":40,"stall":0,"gx":1,"gy":-2,"gz":-25})
+            .to_string()
+        );
+        stream += &format!("{t}\n");
+        if i == 3 {
+            stream += &format!("{}\n", laser());
+        }
+        let d = json!({"raw_mm":grid,"estimated_moused_receipt_ms":i*50,"frame":i});
+        depths += &format!("{d}\n");
+    }
+    dir.write("tof.ndjson", depths);
+    let path = dir.write("stream.ndjson", &stream);
+    let study = || rows(&["sensors", "--imu-study", &config, "--capture", folder]);
+    let all = study();
+    let base = rows(&[
+        "sensors",
+        "--terrain",
+        "--capture",
+        folder,
+        "--calibration",
+        &reference,
+        "--ndjson",
+    ]);
+    assert_eq!(base.len(), 120);
+    assert_eq!(base.len(), all.len());
+    for (trial, prior) in all.iter().zip(&base) {
+        assert_eq!(trial["cursor"], prior["cursor"]);
+        assert_eq!(trial["raw_low"], prior["summary"]["low"]);
+        assert_eq!(trial["baseline"]["finding"], prior["summary"]["finding"]);
+        assert_eq!(trial["baseline"]["tilt"], prior["summary"]["tilt"]);
+    }
+    // Depth wins receipt ties. The packet at 2350 ms only affects later frames.
+    assert!(all[47]["direction"].is_null());
+    assert_eq!(all[48]["status"]["profile"], "high");
+    assert_eq!(all[48]["baseline"]["finding"], "untrusted_tilt");
+    assert!(all[48]["raw_low"].as_u64().unwrap() > 0);
+    assert_eq!(all[48]["direction"]["low_above_band"], all[48]["raw_low"]);
+    assert_eq!(all[48]["offset"]["low_above_band"], all[48]["raw_low"]);
+    assert!(all[61]["direction"].is_null());
+    assert_eq!(all[108]["status"]["profile"], "reference");
+    assert_eq!(all[108]["baseline"], all[108]["direction"]);
+    let clips = rows(&["sensors", "--imu-flight", &config, &path]);
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0]["changes"][0]["current"], "reference");
+    assert_eq!(clips[0]["records"].as_array().unwrap().len(), 120);
+    assert_eq!(clips[0]["truncated"], true);
+    dir.write(
+        "stream.ndjson",
+        stream.lines().take(61).collect::<Vec<_>>().join("\n"),
+    );
+    assert_eq!(study()[..=60], all[..=60]);
+    assert!(rows(&["sensors", "--imu-flight", &config, &path]).is_empty());
+    assert!(
+        !run(&["sensors", "--imu-flight", &reference, &path])
+            .status
+            .success()
+    );
+}
+
+#[test]
 fn fit_parked_references_and_replay_the_same_depth_decision() {
     let dir = Fixture::new("gravity");
     let mut refs = Vec::new();
