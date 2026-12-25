@@ -154,7 +154,7 @@ and resuming a stock background service on every connection.
     `mouse_host_fan_*`, `mouse_host_pmic_*`, `mouse_host_ext5v_volts`,
     `mouse_host_memory_*`, `mouse_host_net_*`, `mouse_host_wifi_*`, `mouse_esp32_*`,
     `mouse_motion_*` (including `mouse_motion_fault_latched` and `mouse_motion_effectiveness_events_total`), `mouse_forward_clearance_meters`, `mouse_lidar_scans_total`, etc.)
-  - `GET /snapshot.jpg` — on-demand 640×480 hardware-MJPEG stream cache (`X-Frame-Seq` header, ~2 ms cached response, releases `--camera /dev/video0` automatically after 10 s idle)
+  - `GET /snapshot.jpg` — on-demand 640×480 MJPEG stream cache (`X-Frame-Seq` header, ~2 ms cached response, releases the camera automatically after 10 s idle)
 
 ## Inspect perception
 
@@ -202,9 +202,25 @@ diagnostic profiles never select a live calibration.
 
 ## Camera & low-latency FPV stream (`GET /snapshot.jpg`, `GET /stream.mjpg`)
 
-`moused` captures `640×480` native hardware MJPEG from the USB camera on demand
-(`ffmpeg -vcodec copy` passthrough at up to 30 fps — zero CPU re-encoding,
-auto-stops after 10 s idle or immediately on low-power standby):
+Choose the installed camera in the active daemon command. A systemd drop-in
+that replaces `ExecStart` takes precedence over the packaged unit.
+
+| Hardware | Options | Camera process |
+| --- | --- | --- |
+| Front IMX708 on CSI and onboard microphones | `--camera rpicam --acoustic-device hw:CARD=Device,DEV=0` | `rpicam-vid` on camera 0, MJPEG quality 80 |
+| USB UVC camera with its own microphone | `--camera /dev/mouse-camera --acoustic-device hw:CARD=Camera,DEV=0` | `ffmpeg` copying MJPEG from V4L2 |
+| Camera disabled | `--camera none` | No camera process |
+
+For CSI, check `rpicam-hello --list-cameras` and `arecord -l` on the awake Pi.
+The CSI capture device needs libcamera. The V4L2 path remains for USB MJPEG
+cameras. The chassis audio source reports `chassis_mic` and follows USB
+standby independently of the camera. Use `GET /devices` for device errors
+and `GET /status` for audio frame counts and clipping.
+
+Both camera sources share a single on-demand 640×480 producer at up to 30 fps.
+It stops after 10 seconds without a viewer, on standby or on shutdown.
+On the Pi a stalled producer is released if no complete JPEG arrives for
+four seconds. New requests can then start a fresh process.
 
 - `GET /snapshot.jpg` returns the freshest single JPEG frame with `X-Frame-Seq`.
 - `GET /stream.mjpg` (optional `?fps=N`, `1..=30`, default `30`) pushes
@@ -212,7 +228,8 @@ auto-stops after 10 s idle or immediately on low-power standby):
   camera condvar as each frame arrives, exiting cleanly on client disconnect,
   standby, or daemon shutdown.
 
-Keep the camera centered by default while the mount and cable harness are fragile.
+The fixed CSI camera has no pan or tilt. For the original USB gimbal,
+keep the camera centered by default while the mount and cable harness are fragile.
 Use the LiDAR and a stationary `GET /snapshot.jpg` first. If a specific blind spot
 matters, take one targeted view while parked, staying in the front 180° arc
 (−90° left to +90° right). Avoid routine sweeps, repeated centering commands

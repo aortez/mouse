@@ -6,6 +6,7 @@
 //! `/gimbal`, `/tether`, `/lidar/sectors`, `/perception`, `/terrain`, `/map`,
 //! `/map/reset`, `/viewpoints`, `/landmarks`).
 
+mod camera_source;
 #[cfg(target_os = "linux")]
 mod depth;
 mod imu_flight;
@@ -18,7 +19,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
@@ -2650,6 +2651,7 @@ pub fn run_daemon_with_listeners(
     if let Some(h) = teleop_handle {
         let _ = h.join();
     }
+    camera.shutdown();
     standby.restore_on_shutdown();
     if let Ok(mut guard) = hub.lock() {
         guard.power.save_state();
@@ -5344,10 +5346,8 @@ struct CameraState {
     force_stop: bool,
 }
 
-/// On-demand V4L2 hardware-MJPEG frame cache: spawns one lightweight `ffmpeg`
-/// stream-copy worker while `/snapshot.jpg` is actively polled (returning
-/// subsequent frames in ~2 ms with steady auto-exposure) and automatically
-/// releases `/dev/video0` after 10 s of idle so idle power & CPU stay zero.
+/// A single on-demand MJPEG producer shared by stills and FPV. Idle
+/// timeout and standby apply equally to CSI and USB cameras.
 struct CameraStream {
     device: Option<String>,
     inner: Arc<(Mutex<CameraState>, Condvar)>,
@@ -5372,6 +5372,14 @@ impl CameraStream {
             st.force_stop = true;
             st.last_demand = None;
             cvar.notify_all();
+        }
+    }
+
+    fn shutdown(&self) {
+        self.force_stop();
+        let (lock, cvar) = &*self.inner;
+        if let Ok(st) = lock.lock() {
+            let _ = cvar.wait_timeout_while(st, Duration::from_secs(1), |s| s.worker_active);
         }
     }
 
@@ -5421,6 +5429,9 @@ impl CameraStream {
         let mut st = lock
             .lock()
             .map_err(|_| "camera state lock poisoned".to_owned())?;
+        if stop.load(Ordering::Relaxed) || (st.force_stop && st.worker_active) {
+            return Err("camera stream stopping".to_owned());
+        }
         st.force_stop = false;
         st.last_demand = Some(Instant::now());
 
@@ -5435,12 +5446,13 @@ impl CameraStream {
             .device
             .as_deref()
             .ok_or_else(|| "camera disabled (--camera none)".to_owned())?;
-        if !std::path::Path::new(dev).exists() {
+        if dev != camera_source::RPICAM && !std::path::Path::new(dev).exists() {
             return Err(format!("camera device not found: {dev}"));
         }
 
         if !st.worker_active {
             st.worker_active = true;
+            st.latest = None;
             st.last_error = None;
             let dev_owned = dev.to_owned();
             let inner_bg = Arc::clone(&self.inner);
@@ -5565,43 +5577,26 @@ fn run_camera_worker(
     inner: Arc<(Mutex<CameraState>, Condvar)>,
     stop: Arc<AtomicBool>,
 ) {
-    let (lock, cvar) = &*inner;
-    let spawn_res = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "nobuffer",
-            "-flags",
-            "low_delay",
-            "-f",
-            "v4l2",
-            "-input_format",
-            "mjpeg",
-            "-video_size",
-            "640x480",
-            "-framerate",
-            "30",
-            "-i",
-            &dev,
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "copy",
-            "-",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
+    run_camera_command(camera_source::command(&dev), &dev, inner, stop)
+}
 
+fn run_camera_command(
+    mut command: Command,
+    dev: &str,
+    inner: Arc<(Mutex<CameraState>, Condvar)>,
+    stop: Arc<AtomicBool>,
+) {
+    let (lock, cvar) = &*inner;
+    let spawn_res = command.spawn();
     let mut child = match spawn_res {
         Ok(c) => c,
         Err(e) => {
             if let Ok(mut st) = lock.lock() {
                 st.errors_total += 1;
-                st.last_error = Some(format!("failed to run ffmpeg: {e}"));
+                st.last_error = Some(format!(
+                    "failed to run {}: {e}",
+                    command.get_program().to_string_lossy()
+                ));
                 st.worker_active = false;
                 cvar.notify_all();
             }
@@ -5614,8 +5609,7 @@ fn run_camera_worker(
     );
 
     let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        camera_source::stop(&mut child);
         if let Ok(mut st) = lock.lock() {
             st.last_error = Some("camera stdout unavailable".to_owned());
             st.worker_active = false;
@@ -5628,6 +5622,7 @@ fn run_camera_worker(
     let mut chunk = [0u8; 8192];
     let mut err_msg: Option<String> = None;
 
+    let mut last_frame = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         let should_stop = lock.lock().ok().is_some_and(|st| {
             st.force_stop
@@ -5637,6 +5632,19 @@ fn run_camera_worker(
         });
         if should_stop {
             break;
+        }
+        if last_frame.elapsed() >= CAMERA_FIRST_FRAME_TIMEOUT {
+            err_msg = Some("camera stalled without a complete JPEG".to_owned());
+            break;
+        }
+        #[cfg(unix)]
+        match camera_source::readable(&stdout) {
+            Ok(false) => continue,
+            Err(e) => {
+                err_msg = Some(format!("camera poll error: {e}"));
+                break;
+            }
+            Ok(true) => {}
         }
         match stdout.read(&mut chunk) {
             Ok(0) => {
@@ -5649,6 +5657,7 @@ fn run_camera_worker(
                 if let Some(last) = frames.into_iter().last()
                     && let Ok(mut st) = lock.lock()
                 {
+                    last_frame = Instant::now();
                     st.next_seq += 1;
                     let seq = st.next_seq;
                     st.latest = Some((seq, Instant::now(), Arc::new(last)));
@@ -5664,20 +5673,19 @@ fn run_camera_worker(
         }
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(stdout);
+    camera_source::stop(&mut child);
     log::info("camera", &format!("stopped idle MJPEG stream on {dev}"));
     if let Ok(mut st) = lock.lock() {
         st.worker_active = false;
+        st.latest = None;
         if st.force_stop {
             st.force_stop = false;
             err_msg = None;
         }
         if let Some(msg) = err_msg {
             st.errors_total += 1;
-            if st.latest.is_none() {
-                st.last_error = Some(msg);
-            }
+            st.last_error = Some(msg);
         }
         cvar.notify_all();
     }

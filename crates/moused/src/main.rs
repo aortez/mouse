@@ -42,7 +42,7 @@ Options:
   --tof auto|BY-ID|none        Fixed Pico 8x8 depth reader (daemon only, default none)
   --terrain-calibration FILE   Three parked IMU references from mouse gym sensors
   --imu-flight STUDY DIR       Record private IMU transition clips (live daemon UART only)
-  --camera DEV                 V4L2 camera device or 'none' (default: /dev/video0)
+  --camera DEV|rpicam|none     V4L2 MJPEG path, Pi CSI via rpicam-vid, or off (default: /dev/video0)
   --acoustic-device DEV        Opt-in ALSA capture device (e.g. hw:CARD=Camera,DEV=0) or 'none' (implies --daemon)
   --acoustic-rate HZ           Acoustic capture sample rate (default: 48000)
   --acoustic-channels N        Acoustic capture channels: 1 or 2 (default: 2)
