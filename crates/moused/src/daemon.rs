@@ -1044,6 +1044,8 @@ impl HubState {
                     .as_ref()
                     .filter(|d| d.ina219_overflow != Some(true))
                     .map_or((None, None), |d| (d.current_a, d.power_w));
+                self.power
+                    .set_low_power_standby(self.standby.is_standby(), *mono_ms);
                 let emitted = self.power.observe_with_bus(
                     *mono_ms,
                     now_unix_s(),
