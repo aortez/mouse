@@ -1647,6 +1647,7 @@ pub fn run_look(args: &[String]) -> Result<(), String> {
         if let Some(a) = acc {
             payload["acc"] = json!(a);
         }
+        mouse_vlm::client::require_gimbal(&rover_http)?;
         let (code, val) =
             rover_post_json(&rover_http, "/gimbal", &payload, Duration::from_secs(3))?;
         if code != 200 {
@@ -1701,6 +1702,18 @@ pub fn run_look(args: &[String]) -> Result<(), String> {
             println!("Saved snapshot ({nb} bytes) -> {}", path.display());
         } else if gimbal_resp.is_none() {
             let status = rover_get_json(&rover_http, "/status", Duration::from_secs(3))?;
+            match mouse_vlm::client::camera_mount_from_status(&status) {
+                Some(mouse_sim::rig::CameraMount::PanTilt) => {}
+                mount => {
+                    let description = if mount.is_some() {
+                        "Fixed front camera"
+                    } else {
+                        "Unknown camera mount"
+                    };
+                    println!("{description} (pass --save FILE.jpg to capture a snapshot)");
+                    return Ok(());
+                }
+            }
             let g = &status["motion"]["gimbal"];
             println!(
                 "Gimbal: pan={:+.1}° tilt={:+.1}° (pass PAN [TILT], center, or --save FILE.jpg)",

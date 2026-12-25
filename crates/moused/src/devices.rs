@@ -96,8 +96,8 @@ pub struct Esp32DeviceReport {
 #[derive(Clone, Debug, Serialize)]
 pub struct GimbalDeviceReport {
     pub enabled: bool,
-    pub pan_deg: f64,
-    pub tilt_deg: f64,
+    pub pan_deg: Option<f64>,
+    pub tilt_deg: Option<f64>,
     pub servo_errors_total: u64,
 }
 
@@ -139,9 +139,9 @@ pub struct DeviceEvalInput<'a> {
     pub ina219_overflow: Option<bool>,
     pub camera: CameraHealth,
     pub acoustic: Option<AcousticStatusSnapshot>,
-    pub motion_enabled: bool,
-    pub pan_deg: f64,
-    pub tilt_deg: f64,
+    pub gimbal_enabled: bool,
+    pub pan_deg: Option<f64>,
+    pub tilt_deg: Option<f64>,
     pub servo_errors_total: u64,
     pub power: &'a PowerSnapshot,
     pub host: Option<&'a HostSnapshot>,
@@ -615,7 +615,7 @@ impl DeviceHealthTracker {
             camera: input.camera.clone(),
             acoustic: input.acoustic.clone(),
             gimbal: GimbalDeviceReport {
-                enabled: input.motion_enabled,
+                enabled: input.gimbal_enabled,
                 pan_deg: input.pan_deg,
                 tilt_deg: input.tilt_deg,
                 servo_errors_total: input.servo_errors_total,
@@ -707,9 +707,9 @@ mod tests {
                 last_error: None,
             },
             acoustic: None,
-            motion_enabled: true,
-            pan_deg: 0.0,
-            tilt_deg: 0.0,
+            gimbal_enabled: true,
+            pan_deg: Some(0.0),
+            tilt_deg: Some(0.0),
             servo_errors_total: 0,
             power: &power,
             host: Some(&host),

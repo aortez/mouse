@@ -13,7 +13,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
-use mouse_sim::{effectiveness::Fix, ld19, rig::SensorRig};
+use mouse_sim::{
+    effectiveness::Fix,
+    ld19,
+    rig::{CameraMount, SensorRig},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -1199,7 +1203,8 @@ pub struct MotionStatus {
     pub lidar_age_ms: Option<u64>,
     pub telemetry_age_ms: Option<u64>,
     pub lidar: Option<LidarClearance>,
-    pub gimbal: GimbalState,
+    pub camera_mount: CameraMount,
+    pub gimbal: Option<GimbalState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_stop_reason: Option<StopReason>,
     /// First report of a stall, retained through the firmware's zero acknowledgement.
@@ -1555,6 +1560,7 @@ pub struct MotionSupervisor {
     last_telemetry_meta: TelemetryMeta,
     last_yaw_rate_rps: f64,
     last_reflex_scale: f64,
+    pub(crate) camera_mount: CameraMount,
     gimbal: GimbalState,
     last_stop_reason: Option<StopReason>,
     motor_stall: Option<MotorProgress>,
@@ -1589,6 +1595,7 @@ impl MotionSupervisor {
             last_telemetry_meta: TelemetryMeta::default(),
             last_yaw_rate_rps: 0.0,
             last_reflex_scale: 1.0,
+            camera_mount: CameraMount::PanTilt,
             gimbal: GimbalState::default(),
             last_stop_reason: None,
             motor_stall: None,
@@ -1811,7 +1818,8 @@ impl MotionSupervisor {
                 .as_ref()
                 .map(|t| now_ms.saturating_sub(t.mono_ms)),
             lidar: self.last_lidar.as_ref().map(|scan| scan.clearance),
-            gimbal: self.gimbal,
+            camera_mount: self.camera_mount,
+            gimbal: (self.camera_mount == CameraMount::PanTilt).then_some(self.gimbal),
             last_stop_reason: self.last_stop_reason,
             motor_stall: self.motor_stall,
             effectiveness_policy: self.effectiveness.policy(),
@@ -3449,6 +3457,9 @@ impl MotionSupervisor {
                 403,
                 "motion disabled (start moused with --enable-motion)".to_owned(),
             ));
+        }
+        if self.camera_mount == CameraMount::Fixed {
+            return Err((409, "camera is fixed, use a forward snapshot".to_owned()));
         }
         if !req.pan_deg.is_finite() || !req.tilt_deg.is_finite() {
             return Err((400, "pan_deg and tilt_deg must be finite".to_owned()));

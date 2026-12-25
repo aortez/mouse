@@ -240,6 +240,35 @@ straight-ahead returns on the centred scanner.
   map. The depth reader and IMU flight recorder remain optional. A recorder
   profile cannot authorize motion or override the terrain tilt check.
 
+## Hardware capabilities
+
+Read `hardware` in `GET /status` or `GET /perception`. Both expose
+`mouse.hardware.v1` without waking a sleeping rover.
+
+| Field | Meaning |
+| --- | --- |
+| `sensor_rig`, `lidar` | LD19 orientation, raw mask, offset from the turn center in meters and approximate height in mm. The centered offset is inferred. |
+| `front_depth` | Configured reader, ToF mount, calibration ID and whether an IMU alignment was loaded. Check the current terrain result before using tilt. |
+| `camera.mount`, `camera.source` | `fixed` or `pan_tilt`, independent of `rpicam`, `v4l2` or null when capture is disabled. |
+| `camera.projection_calibrated` | False until the lens pose and horizontal field of view are measured. Both fields are null. A display estimate cannot establish coverage. |
+| `encoder_wheels` | The two measured wheels are front left and front right. The rear motors are driven without independent feedback. |
+| `microphone` | Configured acoustic sensor ID or null. |
+
+Configuration describes the assembly. Check sensor ages and `/devices`
+for current availability. Use measured usable energy for battery estimates.
+The 3S P28A pack's 2.8 Ah cell rating alone cannot establish usable runtime.
+
+The centered profile defaults to a fixed front camera. Original defaults to
+pan-tilt. For a different combination pass `--camera-mount fixed` or
+`--camera-mount pan-tilt`. `GET /motion` includes `camera_mount`. With a fixed
+camera, `gimbal` is null and the device is disabled. A motion-enabled daemon
+rejects both HTTP and UDP gimbal commands with 409 before waking or queuing
+a servo command. Taking a snapshot never turns the chassis. Use
+`mouse look HOST --save view.jpg` for the current view. CLI and VLM clients
+require an explicit `hardware.camera.mount` of `pan_tilt` before aiming.
+Update the daemon first. Gimbal angles or scanner type alone prove nothing
+about which camera is mounted.
+
 ## Camera & low-latency FPV stream (`GET /snapshot.jpg`, `GET /stream.mjpg`)
 
 Choose the installed camera in the active daemon command. A systemd drop-in

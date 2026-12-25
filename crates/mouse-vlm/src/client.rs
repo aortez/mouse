@@ -7,7 +7,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mouse_sim::landmarks::SpatialMap;
+use mouse_sim::{landmarks::SpatialMap, rig::CameraMount};
 use serde_json::{Value, json};
 
 use crate::{
@@ -364,6 +364,11 @@ pub fn fetch_rover_snapshot(rover_http: &str) -> Result<(Option<u64>, Vec<u8>), 
     Ok((resp.frame_seq, resp.body))
 }
 
+/// Never infer whether a camera moves from the scanner, video source or angles.
+pub fn camera_mount_from_status(v: &Value) -> Option<CameraMount> {
+    serde_json::from_value(v.pointer("/hardware/camera/mount")?.clone()).ok()
+}
+
 /// Fetch current onboard vitals (battery, charging state, bus draw, gimbal, temp) from `GET /status`.
 pub fn fetch_rover_vitals(rover_http: &str) -> Option<VlmVitals> {
     let url = parse_http_url(rover_http).ok()?;
@@ -384,7 +389,10 @@ pub fn fetch_rover_vitals(rover_http: &str) -> Option<VlmVitals> {
     let v: Value = serde_json::from_slice(&resp.body).ok()?;
     let p = &v["power"];
     let has_power = p["samples"].as_u64().unwrap_or(0) > 0;
+    let camera_mount = camera_mount_from_status(&v);
+    let gimbal = (camera_mount == Some(CameraMount::PanTilt)).then_some(&v["motion"]["gimbal"]);
     Some(VlmVitals {
+        camera_mount,
         battery_v: has_power.then(|| p["v_volts"].as_f64()).flatten(),
         power_state: has_power
             .then(|| p["state"].as_str().map(ToOwned::to_owned))
@@ -401,8 +409,8 @@ pub fn fetch_rover_vitals(rover_http: &str) -> Option<VlmVitals> {
         remaining_minutes: has_power.then(|| p["remaining_minutes"].as_f64()).flatten(),
         power_w: v["esp32"]["power_w"].as_f64(),
         cycle_duration_s: has_power.then(|| p["cycle_duration_s"].as_u64()).flatten(),
-        gimbal_pan_deg: v["motion"]["gimbal"]["pan_deg"].as_f64(),
-        gimbal_tilt_deg: v["motion"]["gimbal"]["tilt_deg"].as_f64(),
+        gimbal_pan_deg: gimbal.and_then(|g| g["pan_deg"].as_f64()),
+        gimbal_tilt_deg: gimbal.and_then(|g| g["tilt_deg"].as_f64()),
         motion_enabled: v["motion"]["motion_enabled"].as_bool(),
         cpu_temp_c: v["host"]["cpu_temp_c"].as_f64(),
     })
@@ -498,6 +506,7 @@ pub fn post_rover_chat(
             "tether_source": v.tether_source,
             "battery_level": v.battery_level,
             "bus_load_w": v.power_w,
+            "camera_mount": v.camera_mount,
             "gimbal_pan_deg": v.gimbal_pan_deg,
             "gimbal_tilt_deg": v.gimbal_tilt_deg,
             "cpu_temp_c": v.cpu_temp_c,
@@ -572,14 +581,23 @@ pub const DEFAULT_PANORAMA_VIEWS: [(&str, f64, f64); 3] = [
     ("right", 60.0, 5.0),
 ];
 
+/// Only an explicit, enabled gimbal may be aimed. This includes recentering.
+pub fn require_gimbal(rover_http: &str) -> Result<VlmVitals, String> {
+    let vitals = fetch_rover_vitals(rover_http).ok_or("camera capabilities unavailable")?;
+    if vitals.camera_mount != Some(CameraMount::PanTilt) || vitals.motion_enabled != Some(true) {
+        return Err("an enabled pan-tilt camera is required, use a forward snapshot".into());
+    }
+    Ok(vitals)
+}
+
 /// Pan Mouse's gimbal across `views`, wait for servo settling, capture one fresh JPEG per
 /// orientation, and unconditionally recenter the gimbal (`center: true`) afterward.
 pub fn capture_gimbal_panorama(
     rover_http: &str,
     views: &[(&str, f64, f64)],
 ) -> Result<Vec<VlmFrame>, String> {
-    let mut prior =
-        fetch_rover_vitals(rover_http).and_then(|v| v.gimbal_pan_deg.zip(v.gimbal_tilt_deg));
+    let vitals = require_gimbal(rover_http)?;
+    let mut prior = vitals.gimbal_pan_deg.zip(vitals.gimbal_tilt_deg);
     let mut frames = Vec::with_capacity(views.len());
 
     let sweep_res = (|| -> Result<(), String> {
@@ -629,6 +647,19 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn only_explicit_hardware_can_identify_a_movable_camera() {
+        let mut reply =
+            json!({"sensor_rig":"centered","motion":{"gimbal":{"pan_deg":45,"tilt_deg":0}}});
+        assert_eq!(camera_mount_from_status(&reply), None);
+        reply["hardware"] = json!({"camera":{"mount":"fixed"}});
+        assert_eq!(camera_mount_from_status(&reply), Some(CameraMount::Fixed));
+        reply["hardware"]["camera"]["mount"] = json!("pan_tilt");
+        assert_eq!(camera_mount_from_status(&reply), Some(CameraMount::PanTilt));
+        reply["hardware"]["camera"]["mount"] = json!("unknown");
+        assert_eq!(camera_mount_from_status(&reply), None);
+    }
 
     #[test]
     fn settle_delay_prefers_pi_estimate_and_accounts_for_both_axes() {

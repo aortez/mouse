@@ -43,6 +43,7 @@ Options:
   --tof auto|BY-ID|none        Fixed Pico 8x8 depth reader (daemon only, default none)
   --terrain-calibration FILE   Three parked IMU references from mouse gym sensors
   --imu-flight STUDY DIR       Record private IMU transition clips (live daemon UART only)
+  --camera-mount MODE          fixed or pan-tilt (defaults to the selected rig)
   --camera DEV|rpicam|none     V4L2 MJPEG path, Pi CSI via rpicam-vid, or off (default: /dev/video0)
   --acoustic-device DEV        Opt-in ALSA capture device (e.g. hw:CARD=Camera,DEV=0) or 'none' (implies --daemon)
   --acoustic-rate HZ           Acoustic capture sample rate (default: 48000)
@@ -112,6 +113,7 @@ fn main() -> ExitCode {
     let mut lidar = String::from("/dev/ttyUSB0");
     let mut uart = String::from("/dev/ttyAMA0");
     let mut rig = None;
+    let mut camera_mount = None;
     let mut tof = None;
     let mut calibration = None;
     let mut imu_flight = None;
@@ -201,6 +203,16 @@ fn main() -> ExitCode {
                     imu_flight = Some(ImuFlightConfig {
                         study: path()?,
                         directory: path()?,
+                    });
+                }
+                "--camera-mount" => {
+                    if camera_mount.is_some() {
+                        return Err("pass --camera-mount exactly once".into());
+                    }
+                    camera_mount = Some(match val()? {
+                        "fixed" => mouse_sim::rig::CameraMount::Fixed,
+                        "pan-tilt" => mouse_sim::rig::CameraMount::PanTilt,
+                        _ => return Err("--camera-mount requires fixed or pan-tilt".into()),
                     });
                 }
                 "--camera" => camera = val()?.to_owned(),
@@ -417,6 +429,7 @@ fn main() -> ExitCode {
             teleop_addr: teleop,
             lidar_dev: lidar,
             rig: rig.unwrap_or_default(),
+            camera_mount,
             uart_dev: (uart != "none").then_some(uart),
             tof_dev: tof,
             terrain_alignment,
