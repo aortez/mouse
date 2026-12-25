@@ -11,6 +11,7 @@ pub mod planner;
 pub mod power;
 pub mod session;
 pub mod standby;
+pub mod teleop;
 pub mod world;
 
 use std::fmt::Write as _;

@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +48,7 @@ use crate::power::{
     read_tether_gpio,
 };
 use crate::standby::{StandbyCoordinator, UsbPortPowerControl};
+use crate::teleop::{MAX_TELEOP_PACKET_BYTES, TeleopOp, TeleopPacket, TeleopReply};
 use crate::world::{LandmarkUpsert, Navigation};
 use crate::{PROTOCOL_VERSION, RevolutionFramer, StreamEvent, hex_decode, hex_encode};
 #[cfg(unix)]
@@ -71,6 +72,7 @@ pub const DEFAULT_STATUS_INTERVAL_SECS: u64 = 900;
 pub struct DaemonConfig {
     pub listen_addr: String,
     pub http_addr: Option<String>,
+    pub teleop_addr: Option<String>,
     pub lidar_dev: String,
     pub uart_dev: Option<String>,
     pub camera_dev: Option<String>,
@@ -98,6 +100,7 @@ impl Default for DaemonConfig {
         Self {
             listen_addr: "127.0.0.1:7420".to_owned(),
             http_addr: None,
+            teleop_addr: None,
             lidar_dev: "/dev/ttyUSB0".to_owned(),
             uart_dev: Some("/dev/ttyAMA0".to_owned()),
             camera_dev: Some("/dev/video0".to_owned()),
@@ -298,6 +301,7 @@ struct HubState {
     host: HostMetricsTracker,
     devices: DeviceHealthTracker,
     standby: Arc<StandbyCoordinator>,
+    teleop_port: Option<u16>,
     acoustic: Option<AcousticTracker>,
     gimbal_quiet_after_ms: u64,
     last_motion_active_ms: Option<u64>,
@@ -423,6 +427,7 @@ impl HubState {
             host: HostMetricsTracker::new(),
             devices,
             standby,
+            teleop_port: None,
             acoustic: None,
             gimbal_quiet_after_ms: 0,
             last_motion_active_ms: None,
@@ -1339,7 +1344,7 @@ impl HubState {
         let scan_age_ms = self.last_scan_mono_ms.map(|m| now_ms.saturating_sub(m));
         let tel_age_ms = (p.samples > 0).then(|| now_ms.saturating_sub(p.last_mono_ms));
         let motion = self.motion.status(now_ms);
-        json!({
+        let mut out = json!({
             "ok": true,
             "version": PROTOCOL_VERSION,
             "source": self.source,
@@ -1363,7 +1368,11 @@ impl HubState {
             "tether_state": p.tether_state,
             "tether_source": p.tether_source,
             "battery_level": p.level,
-        })
+        });
+        if let Some(port) = self.teleop_port {
+            out["teleop_port"] = json!(port);
+        }
+        out
     }
 
     fn devices_report(&mut self, camera_health: CameraHealth) -> DevicesReport {
@@ -1429,6 +1438,9 @@ impl HubState {
         });
         if let Some(ref ac) = self.acoustic {
             out["acoustic"] = json!(ac.snapshot(now_ms));
+        }
+        if let Some(port) = self.teleop_port {
+            out["teleop_port"] = json!(port);
         }
         out
     }
@@ -2326,6 +2338,18 @@ pub fn run_daemon_with_listeners(
         .as_ref()
         .and_then(|l| l.local_addr().ok())
         .map_or_else(|| "off".to_owned(), |a| a.to_string());
+    let teleop_socket = match &config.teleop_addr {
+        Some(addr) => Some(UdpSocket::bind(addr)?),
+        None => None,
+    };
+    let teleop_port = teleop_socket
+        .as_ref()
+        .and_then(|s| s.local_addr().ok())
+        .map(|a| a.port());
+    let teleop_desc = teleop_socket
+        .as_ref()
+        .and_then(|s| s.local_addr().ok())
+        .map_or_else(|| "off".to_owned(), |a| a.to_string());
     let usb_control = if !config.usb_power_control {
         UsbPortPowerControl::disabled()
     } else if let Some(paths) = config.usb_port_disable_paths.clone() {
@@ -2350,7 +2374,7 @@ pub fn run_daemon_with_listeners(
     log::info(
         "boot",
         &format!(
-            "moused v{PROTOCOL_VERSION} starting source={source} motion={} tcp={listen_desc} http={http_desc} lidar={} uart={} idle_standby={}s usb_ports={usb_ports_n} status_every={}s log={}",
+            "moused v{PROTOCOL_VERSION} starting source={source} motion={} tcp={listen_desc} http={http_desc} teleop={teleop_desc} lidar={} uart={} idle_standby={}s usb_ports={usb_ports_n} status_every={}s log={}",
             if config.enable_motion {
                 "enabled"
             } else {
@@ -2404,6 +2428,7 @@ pub fn run_daemon_with_listeners(
         source == "replay",
     );
     hub_init.standby = Arc::clone(&standby);
+    hub_init.teleop_port = teleop_port;
     hub_init.terrain = config.tof_dev.as_ref().map(|_| Terrain {
         alignment: config.terrain_alignment,
     });
@@ -2550,6 +2575,16 @@ pub fn run_daemon_with_listeners(
         })
     });
 
+    // 3b. Optional low-latency UDP teleop control thread (50 Hz drive/gimbal/stop + Reflex feedback).
+    let teleop_handle = teleop_socket.map(|socket| {
+        let hub_tel = Arc::clone(&hub);
+        let standby_tel = Arc::clone(&standby);
+        let stop_tel = Arc::clone(&stop);
+        thread::spawn(move || {
+            let _ = serve_teleop_udp(socket, hub_tel, standby_tel, stop_tel);
+        })
+    });
+
     // 4. Multi-client NDJSON TCP accept loop on the current thread.
     let mut accept_err: Option<io::Error> = None;
     while !stop.load(Ordering::Relaxed) {
@@ -2585,6 +2620,9 @@ pub fn run_daemon_with_listeners(
         let _ = h.join();
     }
     if let Some(h) = http_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = teleop_handle {
         let _ = h.join();
     }
     standby.restore_on_shutdown();
@@ -3149,6 +3187,275 @@ fn run_live_serial_feed(
     }
 }
 
+fn serve_teleop_udp(
+    socket: UdpSocket,
+    hub: Arc<Mutex<HubState>>,
+    standby: Arc<StandbyCoordinator>,
+    stop: Arc<AtomicBool>,
+) -> io::Result<()> {
+    socket.set_read_timeout(Some(Duration::from_millis(20)))?;
+    let mut buf = [0u8; MAX_TELEOP_PACKET_BYTES];
+    let mut last_seq_state: Option<(std::net::SocketAddr, u32, u64)> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        let (n, peer) = match socket.recv_from(&mut buf) {
+            Ok(pair) => pair,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let Ok(pkt) = serde_json::from_slice::<TeleopPacket>(&buf[..n]) else {
+            let bad = TeleopReply {
+                seq: 0,
+                ok: false,
+                code: 400,
+                applied_v_mps: 0.0,
+                applied_omega_rps: 0.0,
+                reflex_scale: 1.0,
+                forward_clearance_m: None,
+                reflex_veto: false,
+                mode: "unknown".to_owned(),
+                waking: false,
+                error: Some("invalid teleop JSON packet".to_owned()),
+            };
+            if let Ok(wire) = serde_json::to_vec(&bad) {
+                let _ = socket.send_to(&wire, peer);
+            }
+            continue;
+        };
+
+        // Drop stale/reordered UDP packets within the same client session (except Stop/Ping).
+        let is_safety_or_ping = matches!(pkt.op, TeleopOp::Stop | TeleopOp::Ping);
+        if !is_safety_or_ping
+            && let Some((prev_peer, prev_sess, prev_seq)) = last_seq_state
+            && peer == prev_peer
+            && pkt.session_id == prev_sess
+            && pkt.seq <= prev_seq
+        {
+            continue;
+        }
+        if !matches!(pkt.op, TeleopOp::Ping) {
+            last_seq_state = Some((peer, pkt.session_id, pkt.seq));
+        }
+
+        let reply = handle_teleop_packet(&pkt, &hub, &standby);
+        if let Ok(wire) = serde_json::to_vec(&reply) {
+            let _ = socket.send_to(&wire, peer);
+        }
+    }
+    Ok(())
+}
+
+fn handle_teleop_packet(
+    pkt: &TeleopPacket,
+    hub: &Arc<Mutex<HubState>>,
+    standby: &Arc<StandbyCoordinator>,
+) -> TeleopReply {
+    let make_snapshot_reply =
+        |g: &HubState, ok: bool, code: u16, waking: bool, err: Option<String>| {
+            let now_ms = g.mono_ms();
+            let st = g.motion.status(now_ms);
+            let (applied_v, applied_w, reflex_scale) = g.motion.drive_feedback();
+            let mode = if standby.is_standby() {
+                "standby".to_owned()
+            } else {
+                st.mode.to_owned()
+            };
+            TeleopReply {
+                seq: pkt.seq,
+                ok,
+                code,
+                applied_v_mps: applied_v,
+                applied_omega_rps: applied_w,
+                reflex_scale,
+                forward_clearance_m: st.lidar.and_then(|l| l.forward_clearance_m),
+                reflex_veto: st.lidar.is_some_and(|l| l.reflex_veto) || reflex_scale <= 0.0,
+                mode,
+                waking,
+                error: err,
+            }
+        };
+
+    match pkt.op {
+        TeleopOp::Ping => match hub.lock() {
+            Ok(g) => make_snapshot_reply(&g, true, 200, false, None),
+            Err(_) => TeleopReply {
+                seq: pkt.seq,
+                ok: false,
+                code: 500,
+                applied_v_mps: 0.0,
+                applied_omega_rps: 0.0,
+                reflex_scale: 1.0,
+                forward_clearance_m: None,
+                reflex_veto: false,
+                mode: "error".to_owned(),
+                waking: false,
+                error: Some("hub lock poisoned".to_owned()),
+            },
+        },
+        TeleopOp::Stop => match hub.lock() {
+            Ok(mut g) => {
+                g.pending_replan = None;
+                let req_us = g.mono_us();
+                let now_ms = req_us / 1_000;
+                let out = g.motion.operator_stop_at_us(now_ms, req_us);
+                g.apply_motion_outputs(now_ms, out);
+                make_snapshot_reply(&g, true, 200, false, None)
+            }
+            Err(_) => TeleopReply {
+                seq: pkt.seq,
+                ok: false,
+                code: 500,
+                applied_v_mps: 0.0,
+                applied_omega_rps: 0.0,
+                reflex_scale: 1.0,
+                forward_clearance_m: None,
+                reflex_veto: false,
+                mode: "error".to_owned(),
+                waking: false,
+                error: Some("hub lock poisoned".to_owned()),
+            },
+        },
+        TeleopOp::Drive {
+            v_mps,
+            omega_rps,
+            lease_ms,
+            allow_reverse,
+            soft_wall,
+        } => {
+            let motion_enabled = hub.lock().is_ok_and(|g| g.motion.is_enabled());
+            if motion_enabled && wake_from_standby_if_needed(standby, hub, "teleop_drive") {
+                return TeleopReply {
+                    seq: pkt.seq,
+                    ok: false,
+                    code: 503,
+                    applied_v_mps: 0.0,
+                    applied_omega_rps: 0.0,
+                    reflex_scale: 0.0,
+                    forward_clearance_m: None,
+                    reflex_veto: false,
+                    mode: "standby".to_owned(),
+                    waking: true,
+                    error: Some("rover waking from low-power standby; retry in ~3s".to_owned()),
+                };
+            }
+            match hub.lock() {
+                Ok(mut g) => {
+                    g.refresh_tether_gpio(true);
+                    let now_ms = g.mono_ms();
+                    if g.motion.is_enabled()
+                        && let Some(err) = g.power.motion_block_reason_at(now_ms)
+                    {
+                        return make_snapshot_reply(&g, false, 409, false, Some(err));
+                    }
+                    let dreq = DriveRequest {
+                        v_mps,
+                        omega_rps,
+                        lease_ms,
+                        allow_reverse,
+                    };
+                    match g.motion.set_drive_with_soft_wall(now_ms, dreq, soft_wall) {
+                        Ok(out) => {
+                            g.pending_replan = None;
+                            g.apply_motion_outputs(now_ms, out);
+                            make_snapshot_reply(&g, true, 200, false, None)
+                        }
+                        Err((code, msg)) => make_snapshot_reply(&g, false, code, false, Some(msg)),
+                    }
+                }
+                Err(_) => TeleopReply {
+                    seq: pkt.seq,
+                    ok: false,
+                    code: 500,
+                    applied_v_mps: 0.0,
+                    applied_omega_rps: 0.0,
+                    reflex_scale: 1.0,
+                    forward_clearance_m: None,
+                    reflex_veto: false,
+                    mode: "error".to_owned(),
+                    waking: false,
+                    error: Some("hub lock poisoned".to_owned()),
+                },
+            }
+        }
+        TeleopOp::Gimbal {
+            pan_deg,
+            tilt_deg,
+            center,
+        } => {
+            let motion_enabled = hub.lock().is_ok_and(|g| g.motion.is_enabled());
+            if motion_enabled && wake_from_standby_if_needed(standby, hub, "teleop_gimbal") {
+                return TeleopReply {
+                    seq: pkt.seq,
+                    ok: false,
+                    code: 503,
+                    applied_v_mps: 0.0,
+                    applied_omega_rps: 0.0,
+                    reflex_scale: 0.0,
+                    forward_clearance_m: None,
+                    reflex_veto: false,
+                    mode: "standby".to_owned(),
+                    waking: true,
+                    error: Some("rover waking from low-power standby; retry in ~3s".to_owned()),
+                };
+            }
+            match hub.lock() {
+                Ok(mut g) => {
+                    let greq = if center {
+                        GimbalRequest {
+                            pan_deg: 0.0,
+                            tilt_deg: 0.0,
+                            speed: default_http_gimbal_speed(),
+                            acc: default_http_gimbal_acc(),
+                        }
+                    } else {
+                        GimbalRequest {
+                            pan_deg,
+                            tilt_deg,
+                            speed: default_http_gimbal_speed(),
+                            acc: default_http_gimbal_acc(),
+                        }
+                    };
+                    match g.motion.set_gimbal(greq) {
+                        Ok((_, cmd, estimated_settle_ms)) => {
+                            let now_ms = g.mono_ms();
+                            g.gimbal_quiet_after_ms = g.gimbal_quiet_after_ms.max(
+                                now_ms
+                                    .saturating_add(estimated_settle_ms)
+                                    .saturating_add(250),
+                            );
+                            g.queue_uart_line(cmd);
+                            make_snapshot_reply(&g, true, 200, false, None)
+                        }
+                        Err((code, msg)) => make_snapshot_reply(&g, false, code, false, Some(msg)),
+                    }
+                }
+                Err(_) => TeleopReply {
+                    seq: pkt.seq,
+                    ok: false,
+                    code: 500,
+                    applied_v_mps: 0.0,
+                    applied_omega_rps: 0.0,
+                    reflex_scale: 1.0,
+                    forward_clearance_m: None,
+                    reflex_veto: false,
+                    mode: "error".to_owned(),
+                    waking: false,
+                    error: Some("hub lock poisoned".to_owned()),
+                },
+            }
+        }
+    }
+}
+
 fn serve_http(
     listener: TcpListener,
     hub: Arc<Mutex<HubState>>,
@@ -3287,6 +3594,8 @@ struct DriveHttpBody {
     lease_ms: u64,
     #[serde(default)]
     allow_reverse: bool,
+    #[serde(default)]
+    soft_wall: bool,
 }
 
 fn default_http_lease_ms() -> u64 {
@@ -4337,16 +4646,25 @@ fn handle_http_conn(
                                     lease_ms: req.lease_ms,
                                     allow_reverse: req.allow_reverse,
                                 };
-                                match g.motion.set_drive(now_ms, dreq) {
+                                match g
+                                    .motion
+                                    .set_drive_with_soft_wall(now_ms, dreq, req.soft_wall)
+                                {
                                     Ok(out) => {
                                         g.pending_replan = None;
                                         g.apply_motion_outputs(now_ms, out);
                                         let status = g.motion.status(now_ms);
+                                        let (applied_v, applied_w, reflex_scale) =
+                                            g.motion.drive_feedback();
                                         (
                                             200u16,
-                                            serde_json::to_vec(
-                                                &json!({ "ok": true, "status": status }),
-                                            )
+                                            serde_json::to_vec(&json!({
+                                                "ok": true,
+                                                "applied_v_mps": applied_v,
+                                                "applied_omega_rps": applied_w,
+                                                "reflex_scale": reflex_scale,
+                                                "status": status,
+                                            }))
                                             .unwrap_or_default(),
                                         )
                                     }
@@ -8348,5 +8666,162 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(std::fs::read_to_string(&p1).unwrap(), "0\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn udp_teleop_drives_with_soft_wall_drops_stale_seq_and_wakes_standby() {
+        let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_l.local_addr().unwrap();
+        let http_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_l.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let cfg = DaemonConfig {
+            listen_addr: tcp_addr.to_string(),
+            http_addr: Some(http_addr.to_string()),
+            teleop_addr: Some("127.0.0.1:0".to_owned()),
+            lidar_dev: String::new(),
+            uart_dev: None,
+            camera_dev: None,
+            replay_bytes: Some(synthetic_ld19()),
+            status_interval_secs: 0,
+            enable_motion: true,
+            ..DaemonConfig::default()
+        };
+        let handle = thread::spawn(move || {
+            run_daemon_with_listeners(cfg, tcp_l, Some(http_l), stop_bg).unwrap();
+        });
+
+        thread::sleep(Duration::from_millis(140));
+        let health_raw = http_get(http_addr, "/health");
+        let health: Value =
+            serde_json::from_str(health_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let teleop_port = health["teleop_port"].as_u64().unwrap() as u16;
+        let teleop_addr = format!("127.0.0.1:{teleop_port}");
+
+        let cli = UdpSocket::bind("127.0.0.1:0").unwrap();
+        cli.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let send_recv = |pkt: &TeleopPacket| -> Option<TeleopReply> {
+            let wire = serde_json::to_vec(pkt).unwrap();
+            cli.send_to(&wire, &teleop_addr).unwrap();
+            let mut rbuf = [0u8; 1024];
+            let (n, _) = cli.recv_from(&mut rbuf).ok()?;
+            serde_json::from_slice(&rbuf[..n]).ok()
+        };
+
+        // 1. Ping succeeds passively and reports clearance.
+        let ping = send_recv(&TeleopPacket {
+            session_id: 77,
+            seq: 1,
+            op: TeleopOp::Ping,
+        })
+        .expect("UDP ping reply");
+        assert!(ping.ok);
+        assert_eq!(ping.code, 200);
+        assert!(ping.forward_clearance_m.is_some());
+
+        // 2. Drive while tether unknown is blocked with 409.
+        let blocked = send_recv(&TeleopPacket {
+            session_id: 77,
+            seq: 2,
+            op: TeleopOp::Drive {
+                v_mps: 0.14,
+                omega_rps: 0.0,
+                lease_ms: 180,
+                allow_reverse: false,
+                soft_wall: true,
+            },
+        })
+        .expect("UDP tether-blocked reply");
+        assert!(!blocked.ok);
+        assert_eq!(blocked.code, 409);
+
+        // 3. Unplug tether -> Drive succeeds over UDP with reflex_scale == 1.0!
+        assert!(
+            http_post(http_addr, "/tether", r#"{"state":"disconnected"}"#)
+                .starts_with("HTTP/1.1 200 OK")
+        );
+        let drv = send_recv(&TeleopPacket {
+            session_id: 77,
+            seq: 3,
+            op: TeleopOp::Drive {
+                v_mps: 0.14,
+                omega_rps: 0.35,
+                lease_ms: 180,
+                allow_reverse: false,
+                soft_wall: true,
+            },
+        })
+        .expect("UDP drive reply");
+        assert!(drv.ok);
+        assert_eq!(drv.code, 200);
+        assert_eq!(drv.mode, "drive");
+        assert!((drv.applied_v_mps - 0.14).abs() < 1e-6);
+        assert!((drv.reflex_scale - 1.0).abs() < 1e-6);
+
+        // 4. Stale / out-of-order seq (<= 3) is silently dropped.
+        cli.set_read_timeout(Some(Duration::from_millis(80)))
+            .unwrap();
+        let stale = send_recv(&TeleopPacket {
+            session_id: 77,
+            seq: 2,
+            op: TeleopOp::Drive {
+                v_mps: 0.05,
+                omega_rps: 0.0,
+                lease_ms: 180,
+                allow_reverse: false,
+                soft_wall: true,
+            },
+        });
+        assert!(stale.is_none(), "stale seq should be ignored");
+        cli.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+
+        // 5. Gimbal + Stop work over UDP.
+        let gim = send_recv(&TeleopPacket {
+            session_id: 77,
+            seq: 4,
+            op: TeleopOp::Gimbal {
+                pan_deg: 20.0,
+                tilt_deg: 5.0,
+                center: false,
+            },
+        })
+        .expect("UDP gimbal reply");
+        assert!(gim.ok);
+
+        let stp = send_recv(&TeleopPacket {
+            session_id: 77,
+            seq: 5,
+            op: TeleopOp::Stop,
+        })
+        .expect("UDP stop reply");
+        assert!(stp.ok);
+        assert_eq!(stp.mode, "idle");
+
+        // 6. Standby -> UDP Drive auto-wakes and returns 503 waking=true.
+        assert!(
+            http_post(http_addr, "/standby", r#"{"enabled":true}"#).starts_with("HTTP/1.1 200 OK")
+        );
+        let wake = send_recv(&TeleopPacket {
+            session_id: 77,
+            seq: 6,
+            op: TeleopOp::Drive {
+                v_mps: 0.10,
+                omega_rps: 0.0,
+                lease_ms: 180,
+                allow_reverse: false,
+                soft_wall: true,
+            },
+        })
+        .expect("UDP wake reply");
+        assert!(!wake.ok);
+        assert_eq!(wake.code, 503);
+        assert!(wake.waking);
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
     }
 }
