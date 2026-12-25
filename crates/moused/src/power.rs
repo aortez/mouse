@@ -1445,12 +1445,15 @@ impl PowerTracker {
             cur_ocv >= plat.ocv_v - REPLUG_PLATEAU_TOL_V - V_EPS
         } else if has_cur && base_has_cur {
             // When `plat` was recorded under current loss (or recovery < 300 ms), `plat.ema_v`
-            // is a strict zero-current lower bound on the departed charging OCV. Pairing that
-            // conservative lower bound with the >= +75 mV compensated OCV rise requirement below
-            // prevents rapid replug from slipping past during unresolved overflow recovery.
+            // is a conservative fallback rather than a measured charging OCV. Pairing that
+            // fallback (or a substantial >= +150 mV dual raw+OCV rise when the departed plateau
+            // was wholly unmeasured) with the >= +75 mV OCV rise requirement below prevents rapid
+            // replug from slipping past during unresolved overflow recovery.
             let extra_load_ir = ((cur_ocv - cur_v) - (bocv - bv)).max(0.0);
             cur_v + extra_load_ir >= plat.ema_v - REPLUG_PLATEAU_TOL_V - V_EPS
                 || cur_ocv >= plat.ema_v - V_EPS
+                || (cur_v - bv >= CORROBORATE_OCV_V - V_EPS
+                    && cur_ocv - bocv >= CORROBORATE_OCV_V - V_EPS)
         } else {
             cur_v >= plat.ema_v - REPLUG_PLATEAU_TOL_V - V_EPS
         };
@@ -1598,20 +1601,31 @@ impl PowerTracker {
                     brief_current_loss || live_v >= corr_v - REPLUG_PLATEAU_TOL_V - V_EPS
                 }
             });
-            // Uncorroborated provisional suspicion (e.g. seeded during INA219 overflow) must
-            // release immediately once a fresh synchronized frame disproves attachment, while
-            // staying non-promotingly active if synchronized OCV still shows >= +75 mV replug
-            // rise within `PRIOR_PLATEAU_WINDOW_MS` (e.g. a genuine replug settling just shy
-            // of the plateau threshold).
+            let prior_recent = self
+                .prior_charge_plateau
+                .is_some_and(|p| now_ms.saturating_sub(p.mono_ms) <= PRIOR_PLATEAU_WINDOW_MS);
+            // Preserve an uncorroborated synchronized provisional suspicion across unresolved
+            // current loss (e.g. a load step pulling raw voltage down while INA219 is still
+            // overflowed) so recovered current must corroborate or disprove it.
+            if !inst_has_cur
+                && s.corroborated.is_none()
+                && s.base_has_cur
+                && s.from_plateau
+                && prior_recent
+            {
+                return Some(s);
+            }
+            // Uncorroborated provisional suspicion must release immediately once a fresh
+            // synchronized frame disproves attachment (e.g. pure-IR load decrease), while
+            // staying non-promotingly active if synchronized OCV still shows >= +40 mV rise
+            // (hysteresis below the +75 mV arming threshold) within `PRIOR_PLATEAU_WINDOW_MS`.
             let provisional_disproved = s.corroborated.is_none()
                 && inst_has_cur
                 && !(inst_full_jump || inst_plateau_return);
             if provisional_disproved
                 && s.base_has_cur
-                && self
-                    .prior_charge_plateau
-                    .is_some_and(|p| now_ms.saturating_sub(p.mono_ms) <= PRIOR_PLATEAU_WINDOW_MS)
-                && inst_ocv - s.base_ocv >= REPLUG_RETURN_RISE_OCV_V - V_EPS
+                && prior_recent
+                && inst_ocv - s.base_ocv >= 0.04 - V_EPS
             {
                 return Some(s);
             }
@@ -1639,6 +1653,10 @@ impl PowerTracker {
                 });
             }
         }
+
+        // Prefer qualifying fully-synchronized baselines over older mixed/unmeasured windows so
+        // an isolated earlier overflow does not hide a subsequent synchronized battery baseline.
+        let mut fallback_unmeasured: Option<SuspectedAttach> = None;
 
         // Check retained pre-outage and pre-motion settled baselines so charger attachment across
         // chained outages or right after sustained driving/settling still vetoes on frame 1.
@@ -1709,23 +1727,28 @@ impl PowerTracker {
                 } else {
                     eff_has_cur.then_some((cur_v, cur_ocv))
                 };
-                return Some(SuspectedAttach {
+                let candidate = SuspectedAttach {
                     base_v: base.ema_v,
                     base_ocv: base.ocv_v,
                     base_has_cur: base.has_bus_current,
                     p2_mono_ms: base.p2_mono_ms,
                     from_plateau: plateau_return,
                     corroborated,
-                });
+                };
+                if candidate.base_has_cur {
+                    return Some(candidate);
+                }
+                fallback_unmeasured.get_or_insert(candidate);
             }
         }
 
         let hist_len = self.idle_history.len();
         if hist_len < SUSTAINED_BASELINE_SAMPLES {
-            return None;
+            return fallback_unmeasured;
         }
-        // Prefer the oldest qualifying baseline inside [0, 30 s] so its p2_ms ages past 4 s
-        // promptly for confirmation without resetting on every new tick.
+        // Prefer the oldest qualifying synchronized baseline inside [0, 30 s] so its p2_ms ages
+        // past 4 s promptly for confirmation without resetting on every new tick, falling back
+        // to an older mixed/unmeasured window only if no synchronized window qualifies.
         for i in 0..=hist_len - SUSTAINED_BASELINE_SAMPLES {
             let p0 = self.idle_history[i];
             let p1 = self.idle_history[i + 1];
@@ -1816,17 +1839,21 @@ impl PowerTracker {
                 } else {
                     has_cur.then_some((cur_v, cur_ocv))
                 };
-                return Some(SuspectedAttach {
+                let candidate = SuspectedAttach {
                     base_v: bv,
                     base_ocv: bocv,
                     base_has_cur: all_cur,
                     p2_mono_ms: p2.mono_ms,
                     from_plateau: return_ok,
                     corroborated,
-                });
+                };
+                if candidate.base_has_cur {
+                    return Some(candidate);
+                }
+                fallback_unmeasured.get_or_insert(candidate);
             }
         }
-        None
+        fallback_unmeasured
     }
 
     fn has_credible_attach_jump_at(&self, now_ms: u64) -> bool {
@@ -2758,6 +2785,11 @@ impl PowerTracker {
                     let needs_update = !prev_plat.has_bus_current
                         || self.idle_ocv_v < prev_plat.ocv_v - V_EPS
                         || (stale_after_loss && self.idle_ocv_v <= prev_plat.ocv_v + V_EPS);
+                    let lower_than_prev = if prev_plat.has_bus_current {
+                        inst_ocv < prev_plat.ocv_v - 0.015 - V_EPS
+                    } else {
+                        inst_ocv - REPLUG_PLATEAU_TOL_V < prev_plat.ema_v - V_EPS
+                    };
                     if has_cur_now
                         && flat
                         && needs_update
@@ -2779,8 +2811,7 @@ impl PowerTracker {
                                 mono_ms,
                             });
                         }
-                    } else if prev_plat.has_bus_current
-                        && inst_ocv < prev_plat.ocv_v - 0.015 - V_EPS
+                    } else if lower_than_prev
                         && (in_float_band
                             || (self.standby_wake.is_none()
                                 && inst_ocv >= self.float_charge_min_ocv_v() - V_EPS))
@@ -10183,11 +10214,15 @@ mod tests {
             }
             assert!((tr.latest_charging_plateau.unwrap().ocv_v - 12.2375).abs() < 0.001);
         }
+    }
 
+    #[test]
+    fn recovered_overflow_preserves_provisional_replug_settling_and_commit_guards() {
+        let unix0 = 1_798_165_876u64;
         // Followup-9 B1 (provisional suspicion retained while recovering charger settles with
-        // >= +75 mV OCV rise), B2 (1- or 2-frame valid current after overflow still lowers stale
-        // replug cap), B3 (sustained 5–60 s overflow cannot commit raw plateau-return or slope
-        // ChargerAttached without corroboration on current-equipped trackers), and S1 boundaries:
+        // >= +40 mV OCV hysteresis), B2 (1- or 2-frame valid current after overflow still lowers
+        // stale replug cap), B3 (sustained 5–60 s overflow cannot commit raw plateau-return or
+        // slope ChargerAttached without corroboration on current-equipped trackers), and S1:
         for (case, click, miss_ms, hold_ms) in [
             ("same", 74_000u64, 250u64, 250u64),
             ("same", 74_000, 250, 50),
@@ -10460,6 +10495,348 @@ mod tests {
             });
             assert!(!tr.latest_charging_plateau.unwrap().has_bus_current);
             assert_eq!(tr.stale_replug_ocv_cap_v, Some(prev));
+        }
+
+        // Followup-10 B1 (mid-overflow voltage sag keeps provisional suspicion alive through
+        // unresolved current loss), B2 (synchronized baseline preferred over older mixed-current
+        // window), B3 (stale cap lowers against currentless predecessor + 150 mV dual raw/OCV
+        // rise fallback when loaded charging interval was wholly currentless), and B4 (40 mV
+        // settling hysteresis below 75 mV arming threshold without delaying pure-IR release):
+        for (kind, ret, miss, prior_loss, change) in [
+            ("sag", 75_000u64, 11_000u64, false, 6_000u64),
+            ("sagmanual", 74_000, 11_000, false, 6_000),
+            ("sag", 75_000, 36_000, false, 31_000),
+            ("sagripple", 75_000, 11_000, false, 6_000),
+            ("sagir", 75_000, 11_000, false, 6_000),
+            ("sagoff", 75_000, 11_000, false, 6_000),
+            ("mixed", 103_000, 250, true, 75_000),
+            ("mixedadded", 103_000, 250, true, 75_000),
+            ("mixedlight", 103_000, 250, true, 75_000),
+            ("mixedir", 103_000, 250, true, 75_000),
+            ("cap", 75_000, 0, true, 500),
+            ("cap", 75_000, 0, true, 50),
+            ("capmanual", 74_000, 0, true, 500),
+            ("capquick", 75_000, 0, true, 500),
+            ("capperiod", 75_000, 0, true, 30_000),
+            ("capraw", 75_000, 0, true, 500),
+            ("cap110", 75_000, 0, true, 500),
+            ("capoff", 75_000, 0, true, 500),
+        ] {
+            let mut tr = PowerTracker::new(None);
+            let click = if kind.ends_with("manual") {
+                73_000
+            } else if kind.starts_with("mixed") {
+                79_000
+            } else {
+                74_000
+            };
+            let off = kind.ends_with("off");
+            let ir = kind.ends_with("ir");
+            let tail = 70_000 - change.min(70_000);
+            let mut unlocked = 0usize;
+            let mut clear = 0usize;
+            let mut attached = None;
+            for t in (0u64..=ret + miss + 10_000).step_by(50) {
+                let (v, ma, ovf) = match t {
+                    _ if kind.starts_with("cap") && t < tail - 2_000 => (1242, 350, false),
+                    _ if kind.starts_with("cap") && t < tail => {
+                        (if kind == "capraw" { 1230 } else { 1226 }, 350, prior_loss)
+                    }
+                    _ if kind.starts_with("cap") && t < 70_000 => (
+                        if kind == "capraw" { 1214 } else { 1206 },
+                        if kind == "capraw" { 350 } else { 710 },
+                        match kind {
+                            "capperiod" => (t - tail).is_multiple_of(150),
+                            "capquick" => t < 69_900,
+                            _ => false,
+                        },
+                    ),
+                    _ if kind == "capraw" => (if t < ret { 1196 } else { 1214 }, 350, false),
+                    _ if kind == "cap110" => (if t < ret { 1195 } else { 1206 }, 710, false),
+                    _ if kind.starts_with("cap") => {
+                        (if t < ret || off { 1188 } else { 1206 }, 710, false)
+                    }
+                    _ if t < 60_000 => (1242, 350, false),
+                    _ if t < 65_000 => (1215, 350, false),
+                    _ if t < 70_000 => (
+                        if kind == "sagir" { 1206 } else { 1215 },
+                        if kind == "sagir" { 710 } else { 350 },
+                        false,
+                    ),
+                    _ if kind.starts_with("sag") && (t < ret || off) => match kind {
+                        "sagir" => (1195, 710, false),
+                        "sagripple" => (1207, 350, false),
+                        _ => (1203, 350, false),
+                    },
+                    _ if kind.starts_with("sag") && t < ret + change => {
+                        (if ir { 1204 } else { 1215 }, 350, true)
+                    }
+                    _ if kind.starts_with("sag") => match kind {
+                        "sagripple" => (1214, 390, t < ret + miss),
+                        "sagir" => (1200, 510, t < ret + miss),
+                        _ => (1206, 710, t < ret + miss),
+                    },
+                    _ if t < ret || off => match kind {
+                        "mixedir" => (1195, 710, t == change),
+                        "mixedlight" => (1192, 510, t == change),
+                        _ => (1203, 350, t == change),
+                    },
+                    _ if kind == "mixedir" => (1204, 350, t < ret + miss),
+                    _ if t < ret + miss => (1215, 350, true),
+                    _ if t < ret + miss + 250 => match kind {
+                        "mixedlight" => (1207, 510, false),
+                        "mixedadded" => (1206, 550, false),
+                        _ => (1211, 510, false),
+                    },
+                    _ => (1215, 350, false),
+                };
+                let v = v as f64 / 100.0;
+                let a = (!ovf).then_some(ma as f64 / 1000.0);
+                tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
+                if kind.starts_with("cap") && t >= tail && t < 70_000 {
+                    assert!(
+                        tr.snapshot().state.is_on_charger()
+                            && tr.motion_block_reason_at(t).is_some()
+                            && tr.operator_disconnect_block_reason_at(t).is_some(),
+                        "f10_{kind}: premature detach at t={t}ms"
+                    );
+                }
+                if t == click {
+                    assert!(tr.operator_disconnect_block_reason_at(t).is_none());
+                    tr.set_tether_state(TetherState::Disconnected, "operator", t, unix0 + t / 1000);
+                    assert!(tr.motion_block_reason_at(t).is_none());
+                }
+                if t >= ret {
+                    let m = tr.motion_block_reason_at(t).is_none();
+                    let c = tr.operator_disconnect_block_reason_at(t).is_none();
+                    if m {
+                        unlocked += 1;
+                    }
+                    if c {
+                        clear += 1;
+                    }
+                    if tr.snapshot().state.is_on_charger() {
+                        attached.get_or_insert(t);
+                    }
+                    if off || (ir && t >= ret + miss) {
+                        assert!(m && c, "f10_{kind}: battery-only lock at t={t}ms");
+                    }
+                }
+            }
+            if off || ir {
+                assert!(attached.is_none(), "f10_{kind}: false attach {attached:?}");
+            } else {
+                assert_eq!((unlocked, clear), (0, 0), "f10_{kind}_{miss}_{change}");
+                assert_eq!(tr.snapshot().tether_state, TetherState::Connected);
+            }
+        }
+
+        // Followup-10 B4 settling hysteresis (60/70/74 mV OCV with 250 ms & 5000 ms overflow)
+        // and B3 wholly-currentless loaded float (150 mV dual raw+OCV rise fallback):
+        for (case, load_ma, miss_ms) in [
+            ("s70", 510i32, 250u64),
+            ("s74", 526, 250),
+            ("s60", 470, 250),
+            ("s70hold", 510, 5_000),
+            ("ir", 350, 250),
+            ("no_current", 0, 500),
+            ("high_currentless", 0, 500),
+            ("high_corrected", 0, 500),
+            ("noreturn", 0, 500),
+        ] {
+            let mut tr = PowerTracker::new(None);
+            let ret = 80_000u64;
+            let mut drive = 0usize;
+            let mut confirm = 0usize;
+            for t in (0u64..=90_000).step_by(50) {
+                let (v, ma, ovf) = match t {
+                    _ if !case.starts_with('s') && case != "ir" => match t {
+                        _ if t < 67_500 => (1242, 350, false),
+                        _ if t < 69_500 => (1226, 350, case != "no_current"),
+                        _ if t < 70_000 => (1206, 710, case != "high_corrected" || t < 69_950),
+                        _ if t < ret || case == "noreturn" => (1188, 710, false),
+                        _ => (1206, 710, false),
+                    },
+                    _ if t < 60_000 => (1242, 350, false),
+                    _ if t < 70_000 => (1215, 350, false),
+                    _ if t < ret => (1195, 710, false),
+                    _ if case == "ir" => (1204, 350, t < ret + miss_ms),
+                    _ if t < ret + miss_ms => (1215, 350, true),
+                    _ if t < ret + miss_ms + 250 => (1207, load_ma, false),
+                    _ => (1215, 350, false),
+                };
+                let v = v as f64 / 100.0;
+                let a = (!ovf).then_some(ma as f64 / 1000.0);
+                tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
+                if t == 79_000 {
+                    assert!(tr.operator_disconnect_block_reason_at(t).is_none());
+                    tr.set_tether_state(TetherState::Disconnected, "operator", t, unix0 + 79);
+                    assert!(tr.motion_block_reason_at(t).is_none());
+                }
+                if t >= ret {
+                    let allowed = tr.motion_block_reason_at(t).is_none();
+                    let clear = tr.operator_disconnect_block_reason_at(t).is_none();
+                    if allowed {
+                        drive += 1;
+                    }
+                    if clear {
+                        confirm += 1;
+                    }
+                    if case == "noreturn" || (case == "ir" && t >= ret + miss_ms) {
+                        assert!(allowed && clear, "f10_extra_{case}: blocked at t={t}ms");
+                    }
+                }
+            }
+            if case != "noreturn" && case != "ir" {
+                assert_eq!((drive, confirm), (0, 0), "f10_extra_{case}");
+                assert_eq!(tr.snapshot().tether_state, TetherState::Connected);
+            } else {
+                assert!(!tr.snapshot().state.is_on_charger(), "f10_extra_{case}");
+            }
+        }
+
+        // Direct S1 boundary assertions for retention expiry/epsilon/threshold/non-promotion,
+        // sparse 2-sample measured plateau gate, legacy currentless commit, corroborated-then-
+        // missing commit, independent synced slope after settling, single-pair non-fresh gating,
+        // and non-provisional slope attach:
+        let settled_probe = |rise: f64, base_has_cur: bool, age: u64| -> Option<SuspectedAttach> {
+            let mut tr = PowerTracker::new(None);
+            tr.observe_with_bus(
+                0,
+                unix0,
+                12.03 + rise,
+                true,
+                Some(0.35),
+                Some((12.03 + rise) * 0.35),
+            );
+            tr.prior_charge_plateau = Some(ChargePlateau {
+                ema_v: 12.15,
+                ocv_v: 12.2375,
+                mono_ms: 0,
+                has_bus_current: true,
+            });
+            tr.attach_suspected_baseline = Some(SuspectedAttach {
+                base_v: 12.03,
+                base_ocv: 12.1175,
+                base_has_cur,
+                p2_mono_ms: 1_000,
+                from_plateau: true,
+                corroborated: None,
+            });
+            tr.find_credible_attach_baseline(age)
+        };
+        assert!(settled_probe(0.08, true, 600_000).is_some());
+        assert!(settled_probe(0.08, true, 600_001).is_none());
+        assert!(settled_probe(0.08, false, 5_000).is_none());
+        assert!(
+            settled_probe(0.08, true, 5_000)
+                .unwrap()
+                .corroborated
+                .is_none()
+        );
+        assert!(settled_probe(0.03995, true, 5_000).is_some());
+        assert!(settled_probe(0.035, true, 5_000).is_none());
+        // Mid-overflow sag retention expires cleanly past PRIOR_PLATEAU_WINDOW_MS:
+        {
+            let mut tr = PowerTracker::new(None);
+            tr.observe_with_bus(0, unix0, 12.06, true, None, None);
+            tr.prior_charge_plateau = Some(ChargePlateau {
+                ema_v: 12.15,
+                ocv_v: 12.2375,
+                mono_ms: 0,
+                has_bus_current: true,
+            });
+            tr.attach_suspected_baseline = Some(SuspectedAttach {
+                base_v: 12.03,
+                base_ocv: 12.1175,
+                base_has_cur: true,
+                p2_mono_ms: 1_000,
+                from_plateau: true,
+                corroborated: None,
+            });
+            assert!(tr.find_credible_attach_baseline(600_000).is_some());
+            assert!(tr.find_credible_attach_baseline(600_001).is_none());
+        }
+        // Sparse 2-sample valid current (>= 300 ms span, streak < 3) must not promote measured
+        // replacement before `has_fresh_bus_current()`:
+        {
+            let mut tr = PowerTracker::new(None);
+            for t in (0u64..69_000).step_by(50) {
+                let (v, a) = if t < 67_000 {
+                    (12.42, Some(0.35))
+                } else {
+                    (12.26, None)
+                };
+                tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
+            }
+            for t in [69_000u64, 69_400] {
+                tr.observe_with_bus(
+                    t,
+                    unix0 + t / 1000,
+                    12.26,
+                    true,
+                    Some(0.35),
+                    Some(12.26 * 0.35),
+                );
+                assert!(!tr.has_fresh_bus_current());
+                assert!(!tr.latest_charging_plateau.unwrap().has_bus_current);
+            }
+        }
+        let run_commit_probe = |kind: &str| -> PowerTracker {
+            let mut tr = PowerTracker::new(None);
+            let stop = match kind {
+                "settle" => 129_000u64,
+                "pair" => 86_000,
+                _ => 85_000,
+            };
+            for t in (0u64..=stop).step_by(50) {
+                let (v, a) = match t {
+                    _ if kind == "pair" && t < 62_500 => (12.42, Some(0.35)),
+                    _ if kind == "pair" && t < 63_500 => (12.15, Some(0.35)),
+                    _ if kind == "pair" && t < 65_000 => (12.15, Some(0.51)),
+                    _ if t < 60_000 => (12.42, Some(0.35)),
+                    _ if t < 65_000 => (12.15, Some(0.35)),
+                    _ if kind == "pair" && t < 70_000 => (12.06, Some(0.71)),
+                    _ if t < 70_000 => (12.15, Some(0.35)),
+                    _ if kind == "pair" && t < 75_000 => (11.95, Some(0.71)),
+                    _ if t < 75_000 => (12.03, Some(0.35)),
+                    _ if kind == "pair" => (12.04, (t == 86_000).then_some(0.66)),
+                    _ if kind == "corr" && t == 75_000 => (12.15, Some(0.35)),
+                    _ if kind == "settle" && t >= 75_500 => (12.11, Some(0.35)),
+                    _ => (12.15, None),
+                };
+                let eff_a = if kind == "legacy" { None } else { a };
+                tr.observe_with_bus(t, unix0 + t / 1000, v, true, eff_a, eff_a.map(|x| x * v));
+                if t == 74_000 {
+                    assert!(tr.operator_disconnect_block_reason_at(t).is_none());
+                    tr.set_tether_state(TetherState::Disconnected, "operator", t, unix0 + 74);
+                    assert!(tr.motion_block_reason_at(t).is_none());
+                }
+            }
+            tr
+        };
+        assert!(run_commit_probe("legacy").snapshot().state.is_on_charger());
+        assert!(run_commit_probe("corr").snapshot().state.is_on_charger());
+        assert!(run_commit_probe("settle").snapshot().state.is_on_charger());
+        {
+            let tr = run_commit_probe("pair");
+            assert!(tr.last_frame_current_a.is_some() && !tr.has_fresh_bus_current());
+            assert!(
+                tr.attach_suspected_baseline
+                    .is_some_and(|s| s.corroborated.is_none())
+            );
+            assert!(!tr.has_pending_attach());
+        }
+        // Non-provisional slope attach with missing current still commits when no provisional
+        // suspicion is active:
+        {
+            let mut tr = PowerTracker::new(None);
+            for t in (0u64..=60_000).step_by(50) {
+                let v = 11.30 + t as f64 * 0.08 / 60_000.0;
+                let a = (t < 30_000).then_some(0.35);
+                tr.observe_with_bus(t, unix0 + t / 1000, v, true, a, a.map(|x| x * v));
+            }
+            assert!(tr.snapshot().state.is_on_charger());
         }
     }
 }
