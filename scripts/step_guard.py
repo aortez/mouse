@@ -827,6 +827,10 @@ def _run_live(args):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", action="store_true")
+    parser.add_argument(
+        "--sensor-rig", required=True, choices=["original"],
+        help="Legacy front LD19 only. Use the persistent moused API for the centered rig.",
+    )
     parser.add_argument("--worker", type=pathlib.Path, required=True)
     parser.add_argument("--move", required=True)
     parser.add_argument("--enable-motors", action="store_true")

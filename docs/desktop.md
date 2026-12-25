@@ -54,19 +54,12 @@ and install at `~/.local/bin/moused`) or locally in `--replay FILE.bin` mock mod
   to write a self-contained replayable recording (`work/session-*.ndjson`)
   preserving pose changes, integration decisions, calibration history,
   telemetry timing, and raw scans.
-- For `ssh://` rover targets with `~/.local/bin/mouse-motion` and
-  `~/.local/bin/step_guard.py` installed, checking **Arm single-step moves**
-  reveals bounded Pi-supervised step buttons (**Pivot ±45° / ±90°**,
-  **Step 10 / 15 / 20 cm**, **Step -> A**, **Auto-Step (3 / 5 / 8)** multi-step
-  frontier exploration, plus an immediate **STOP / Release** button and
-  `Space`/`Esc` abort). Each step runs through `StepSupervisor` (smooth ramps,
-  gyro-closed-loop pivots, yaw-stabilized `0.16 m/s` forward steps, `125 ms`
-  deadman lease, `300 ms` ESP32 watchdog, live 10 Hz LiDAR Reflex), auto-aligns
-  the post-step scan onto the map, records it into the `.ndjson` session (and
-  forwards the full timestamped trace into **Motion Lab**), and reconnects
-  read-only streaming once the single step or Auto-Step tour ends. `Auto-Step`
-  requires `target_reached`, verified stationary rest (`5` quiet reports), and
-  accepted scan alignment before queuing another move.
+- **Arm motion** is available only after Desktop connects to a motion-enabled
+  `moused` API. An SSH connection may still carry sensor data. Desktop never
+  launches a serial motor worker over SSH. Steps, Auto-Step and Stop use the
+  Pi supervisor. Each Auto-Step continuation requires the previous target,
+  verified rest, a post-step scan and a valid alignment when a map exists.
+  **Space** and **Esc** stop the tour. Reconnecting clears arming.
 
 ## Live perception
 

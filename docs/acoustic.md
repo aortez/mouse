@@ -205,13 +205,13 @@ resolved channel across all trials.
 `moused` supports live USB audio capture and real-time Hann STFT feature
 extraction on the Pi using the exact same preallocated extractor
 (`mouse_brain::acoustic::AcousticExtractor`) as the offline `mouse gym sensors
---acoustic` importer. `deploy/moused.service` enables `--acoustic-device
-hw:CARD=Camera,DEV=0` by default on Mouse (standalone `moused` invocations keep
-it off unless `--acoustic-device DEV` is passed; `--acoustic-device none`
-disables it explicitly):
+--acoustic` importer. The centered deployment profile selects the chassis
+microphones (`hw:CARD=Device,DEV=0`). Original selects the UVC microphone
+(`hw:CARD=Camera,DEV=0`). Standalone invocations keep audio off unless
+`--acoustic-device DEV` is passed. Example with the original rig:
 
 ```sh
-moused --daemon --enable-motion \
+moused --daemon --sensor-rig original \
   --listen 0.0.0.0:7420 --http 0.0.0.0:7421 \
   --acoustic-device hw:CARD=Camera,DEV=0 \
   --acoustic-rate 48000 --acoustic-channels 2 \

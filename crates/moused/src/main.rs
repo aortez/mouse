@@ -37,7 +37,7 @@ Options:
   --listen ADDR:PORT           Listen for NDJSON TCP clients (default: 127.0.0.1:7420)
   --http ADDR:PORT             Enable HTTP status/metrics/snapshot server (implies --daemon)
   --teleop ADDR:PORT           Enable low-latency UDP teleop socket (e.g. 0.0.0.0:7422, implies --daemon)
-  --sensor-rig NAME            Paired LD19/ToF mounting: original (default) or centered
+  --sensor-rig NAME            Paired LD19/ToF mounting: original or centered (required for live motion)
   --lidar DEV                  LD19 serial device (default: /dev/ttyUSB0)
   --uart DEV                   ESP32 UART device or 'none' (default: /dev/ttyAMA0)
   --tof auto|BY-ID|none        Fixed Pico 8x8 depth reader (daemon only, default none)
@@ -176,6 +176,9 @@ fn main() -> ExitCode {
                 }
                 "--lidar" => lidar = val()?.to_owned(),
                 "--sensor-rig" => {
+                    if rig.is_some() {
+                        return Err("pass --sensor-rig exactly once".into());
+                    }
                     rig = Some(
                         mouse_sim::rig::SensorRig::named(val()?)
                             .ok_or("--sensor-rig requires original or centered")?,
@@ -293,6 +296,21 @@ fn main() -> ExitCode {
                     );
                 }
                 other => return Err(format!("unknown option {other}")),
+            }
+        }
+        // Live motion must never inherit the legacy geometry from an untagged capture.
+        if replay.is_none() && enable_motion && rig.is_none() {
+            return Err(
+                "--enable-motion requires an explicit --sensor-rig original or centered".into(),
+            );
+        }
+        if let Some(expected) = std::env::var_os("MOUSE_EXPECTED_SENSOR_RIG") {
+            let expected = expected
+                .to_str()
+                .and_then(mouse_sim::rig::SensorRig::named)
+                .ok_or("invalid MOUSE_EXPECTED_SENSOR_RIG")?;
+            if rig != Some(expected) {
+                return Err("--sensor-rig disagrees with MOUSE_EXPECTED_SENSOR_RIG, check service overrides".into());
             }
         }
         if acoustic_device.is_some() {

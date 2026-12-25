@@ -112,10 +112,10 @@ cargo run --release --locked -p mouse-desktop -- --mode motion-lab
 
 ## Persistent rover daemon (`moused.service`)
 
-[moused](docs/moused.md) runs continuously on the Pi 5 as a read-only sensor
-hub, 3S battery/charger event monitor, Prometheus `/metrics` exporter, and
-on-demand `/snapshot.jpg` server (`deploy/moused.service`,
-`scripts/deploy-moused.sh`).
+[moused](docs/moused.md#deploy--rollback) owns sensors, the status API and
+supervised motion. Choose the physical setup explicitly when deploying.
+Preview the centered LiDAR and CSI camera unit without contacting a rover
+with `scripts/deploy-moused.sh --print-unit --profile centered`.
 
 ## Measure a parked rover
 

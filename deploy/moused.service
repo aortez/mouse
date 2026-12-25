@@ -9,6 +9,8 @@ Type=simple
 User=__MOUSE_USER__
 WorkingDirectory=__MOUSE_HOME__
 Environment=MOUSE_LOG=info
+# Preserve this cross-check even when a local drop-in replaces ExecStart.
+Environment=MOUSE_EXPECTED_SENSOR_RIG=__MOUSE_RIG__
 # Grant plugdev write access to Pi 5 root-hub USB port disable switches so moused can gate USB VBUS in low-power standby without running as root.
 ExecStartPre=+/bin/sh -c 'chgrp -f plugdev /sys/bus/usb/devices/*-0:1.0/usb*-port*/disable 2>/dev/null || true; chmod -f 660 /sys/bus/usb/devices/*-0:1.0/usb*-port*/disable 2>/dev/null || true'
 ExecStart=__MOUSE_HOME__/.local/bin/moused \
@@ -19,8 +21,10 @@ ExecStart=__MOUSE_HOME__/.local/bin/moused \
   --teleop 0.0.0.0:7422 \
   --lidar /dev/mouse-lidar \
   --uart /dev/ttyAMA0 \
-  --camera /dev/mouse-camera \
-  --acoustic-device hw:CARD=Camera,DEV=0 \
+  --sensor-rig __MOUSE_RIG__ \
+  --tof __MOUSE_TOF__ \
+  --camera __MOUSE_CAMERA__ \
+  --acoustic-device hw:CARD=__MOUSE_MIC__,DEV=0 \
   --idle-standby-secs 300 \
   --status-interval-secs 900 \
   --power-log __MOUSE_HOME__/.local/state/mouse/power.jsonl \

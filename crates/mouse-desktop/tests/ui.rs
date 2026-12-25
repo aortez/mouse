@@ -473,6 +473,15 @@ fn live_rover_step_controls_require_explicit_arming_and_plan_bounded_steps() {
 
     let mut live = LiveRoverState::new(3.5, 0.05, Some("ssh://rover-host".into()));
     assert!(live.is_ssh_target());
+    assert!(!live.can_control_motion());
+    live.step_armed = true;
+    assert!(live.start_supervised_step("forward:0.15").is_err());
+    assert!(!live.is_stepping());
+    // Even a stale positive probe cannot replace a disconnected client.
+    live.stage2_motion_enabled = true;
+    assert!(live.start_supervised_step("pivot:45").is_err());
+    live.disconnect();
+    assert!(!live.can_control_motion());
     assert!(!live.step_armed);
     assert!(
         live.start_supervised_step("pivot:45").is_err(),
