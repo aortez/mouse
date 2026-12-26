@@ -6118,6 +6118,7 @@ fn handle_http_conn(
             };
             let _ = stream.set_nodelay(true);
             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            configure_mjpeg_stream_socket(&stream);
             let hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=mouseframe\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
             if stream.write_all(hdr.as_bytes()).is_err() || head_only {
                 let _ = stream.flush();
@@ -6138,6 +6139,7 @@ fn handle_http_conn(
                 return;
             }
             let mut last_sent = Instant::now();
+            let mut backpressure_since: Option<Instant> = None;
             while !stop.load(Ordering::Relaxed) && !standby.is_standby() {
                 let Ok((seq, jpeg)) =
                     camera.wait_next_frame(last_seq, Duration::from_millis(2_500), stop)
@@ -6150,6 +6152,14 @@ fn handle_http_conn(
                 {
                     continue;
                 }
+                if tcp_outq_bytes(&stream).is_some_and(|q| q > STREAM_MAX_OUTQ_BYTES) {
+                    let since = *backpressure_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= STREAM_STALL_TIMEOUT {
+                        break;
+                    }
+                    continue;
+                }
+                backpressure_since = None;
                 if write_part(&mut stream, seq, &jpeg).is_err() {
                     break;
                 }
@@ -6201,6 +6211,54 @@ const CAMERA_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const CAMERA_FRESH_WINDOW: Duration = Duration::from_millis(1500);
 const CAMERA_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_MJPEG_BUF_BYTES: usize = 512 * 1024;
+/// Cap kernel TCP send-buffer auto-tuning on `/stream.mjpg` sockets so stale
+/// MJPEG frames never pile up across megabytes of `Send-Q` under slow peers.
+#[cfg(unix)]
+const STREAM_SO_SNDBUF_BYTES: libc::c_int = 96 * 1024;
+/// Drop new MJPEG frames while more than ~1.5 frames remain unsent/unacked in
+/// the kernel TCP send queue so live video stays within a couple of frames.
+const STREAM_MAX_OUTQ_BYTES: usize = 48 * 1024;
+/// Disconnect a `/stream.mjpg` peer whose TX queue stays backed up continuously
+/// for this long so dead half-open clients still release `rpicam-vid`.
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn configure_mjpeg_stream_socket(stream: &TcpStream) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let sndbuf = STREAM_SO_SNDBUF_BYTES;
+        // SAFETY: Valid open socket fd and properly aligned `c_int` buffer size.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const sndbuf).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = stream;
+}
+
+/// Unsent + unacknowledged bytes currently queued in the socket's kernel TX
+/// buffer (`TIOCOUTQ` on Linux).
+fn tcp_outq_bytes(stream: &TcpStream) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut queued: libc::c_int = 0;
+        // SAFETY: Valid open TCP socket fd and writable `c_int` out-param.
+        let rc = unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &mut queued) };
+        (rc == 0 && queued >= 0).then_some(queued as usize)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+        None
+    }
+}
 
 #[derive(Default)]
 struct CameraState {
@@ -6486,7 +6544,7 @@ fn run_camera_command(
     };
 
     let mut buf = Vec::with_capacity(64 * 1024);
-    let mut chunk = [0u8; 8192];
+    let mut chunk = [0u8; 32 * 1024];
     let mut err_msg: Option<String> = None;
 
     let mut last_frame = Instant::now();
@@ -10016,6 +10074,147 @@ mod tests {
         let mut extract_buf = raw.clone();
         let frames = extract_jpeg_frames(&mut extract_buf);
         assert_eq!(frames, vec![f1, f2]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn http_stream_mjpg_drops_intermediate_frames_under_backpressure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub = Arc::new(Mutex::new(HubState::new(
+            "replay".to_owned(),
+            Instant::now(),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            false,
+            None,
+        )));
+        let standby = hub.lock().unwrap().standby.clone();
+        let camera = Arc::new(CameraStream::new(Some("synthetic".to_owned())));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let make_frame = |tag: u8| {
+            let mut f = vec![tag; 32 * 1024];
+            f[0] = 0xff;
+            f[1] = 0xd8;
+            f[2] = 0xff;
+            f[3] = 0xe0;
+            let len = f.len();
+            f[len - 2] = 0xff;
+            f[len - 1] = 0xd9;
+            f
+        };
+        camera.push_synthetic_frame(make_frame(1));
+
+        let hub_srv = Arc::clone(&hub);
+        let cam_srv = Arc::clone(&camera);
+        let sb_srv = Arc::clone(&standby);
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_http_conn(stream, &hub_srv, &cam_srv, &sb_srv, &stop_srv);
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        // Keep the peer receive window small so pausing reads backs up the server TX queue,
+        // while staying large enough to reopen promptly once reading resumes.
+        {
+            use std::os::fd::AsRawFd;
+            let rcvbuf: libc::c_int = 32 * 1024;
+            // SAFETY: Valid open socket fd and properly aligned `c_int` buffer size.
+            unsafe {
+                libc::setsockopt(
+                    client.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&raw const rcvbuf).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+        let _ = client.set_read_timeout(Some(Duration::from_secs(3)));
+        write!(
+            client,
+            "GET /stream.mjpg HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        .unwrap();
+        // Wait for the HTTP response to start, then hold off reading while 24 frames arrive.
+        let mut first_byte = [0u8; 1];
+        client.read_exact(&mut first_byte).unwrap();
+
+        let cam_push = Arc::clone(&camera);
+        let resume_read = Arc::new(AtomicBool::new(false));
+        let resume_read_bg = Arc::clone(&resume_read);
+        let got_fresh = Arc::new(AtomicBool::new(false));
+        let got_fresh_bg = Arc::clone(&got_fresh);
+        let pusher = thread::spawn(move || {
+            for idx in 2u8..=25u8 {
+                thread::sleep(Duration::from_millis(12));
+                cam_push.push_synthetic_frame(make_frame(idx));
+            }
+            // Let the client resume draining, then keep publishing fresh frames until
+            // one post-drain sequence arrives (loopback tiny-RCVBUF persist probes can
+            // take ~200 ms before the sender resumes flushing).
+            resume_read_bg.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut next_tag = 26u8;
+            while !got_fresh_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(30));
+                cam_push.push_synthetic_frame(make_frame(next_tag));
+                next_tag = next_tag.wrapping_add(1);
+            }
+            cam_push.force_stop();
+        });
+
+        while !resume_read.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut raw = Vec::from(first_byte);
+        let mut buf = [0u8; 8192];
+        let mut seqs = Vec::new();
+        let mut scan_pos = 0usize;
+        while let Ok(n) = client.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&raw[scan_pos..]);
+            for line in text.lines() {
+                if let Some(val) = line.strip_prefix("X-Frame-Seq: ")
+                    && let Ok(seq) = val.trim().parse::<u64>()
+                {
+                    seqs.push(seq);
+                    if seq >= 26 {
+                        got_fresh.store(true, Ordering::Release);
+                    }
+                }
+            }
+            if let Some(last_nl) = raw.iter().rposition(|&b| b == b'\n') {
+                scan_pos = last_nl + 1;
+            }
+        }
+
+        pusher.join().unwrap();
+        srv.join().unwrap();
+
+        assert!(
+            seqs.len() < 12,
+            "expected backpressure to drop intermediate frames, got {} frames: {seqs:?}",
+            seqs.len()
+        );
+        assert_eq!(
+            seqs.first().copied(),
+            Some(1),
+            "expected initial frame 1, got {seqs:?}"
+        );
+        assert!(
+            seqs.last().copied().unwrap_or(0) >= 26,
+            "expected a fresh post-drain frame (>= 26), got {seqs:?}"
+        );
     }
 
     #[test]

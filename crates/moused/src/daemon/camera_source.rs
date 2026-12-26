@@ -25,6 +25,10 @@ pub(super) fn command(dev: &str) -> Command {
             "mjpeg",
             "--quality",
             "80",
+            "--buffer-count",
+            "3",
+            "--denoise",
+            "cdn_off",
             "--flush",
             "--verbose",
             "0",
@@ -120,6 +124,8 @@ mod tests {
         for pair in [
             ["--timeout", "0"],
             ["--codec", "mjpeg"],
+            ["--buffer-count", "3"],
+            ["--denoise", "cdn_off"],
             ["--output", "-"],
             ["--framerate", "30"],
         ] {

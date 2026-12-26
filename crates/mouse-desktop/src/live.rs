@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1093,6 +1093,78 @@ struct CameraSlot {
     error: Option<String>,
 }
 
+/// Single-slot latest-frame mailbox decoupling the MJPEG socket reader from
+/// CPU-bound JPEG decoding so the TCP receive buffer always drains immediately
+/// and older undecoded frames are dropped instead of building multi-second lag.
+#[derive(Default)]
+struct RawJpegSlot {
+    pending: Option<(u64, Vec<u8>)>,
+    recycle: Option<Vec<u8>>,
+    stop: bool,
+}
+
+struct RawJpegMailbox {
+    inner: Mutex<RawJpegSlot>,
+    cvar: Condvar,
+}
+
+impl RawJpegMailbox {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(RawJpegSlot::default()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    /// Publish the newest raw JPEG frame, overwriting any unconsumed older frame
+    /// and returning a recycled byte buffer (if available) to avoid per-frame
+    /// heap churn.
+    fn publish(&self, seq: u64, jpeg: Vec<u8>) -> Vec<u8> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let replaced = guard.pending.replace((seq, jpeg)).map(|(_, old)| old);
+        let recycle = replaced
+            .or_else(|| guard.recycle.take())
+            .unwrap_or_else(|| Vec::with_capacity(64 * 1024));
+        self.cvar.notify_one();
+        recycle
+    }
+
+    fn clear_pending(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, old)) = guard.pending.take() {
+            guard.recycle = Some(old);
+        }
+    }
+
+    fn take_blocking(&self) -> Option<(u64, Vec<u8>)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if guard.stop {
+                return None;
+            }
+            if let Some(frame) = guard.pending.take() {
+                return Some(frame);
+            }
+            guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn return_buffer(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.recycle.is_none() {
+            guard.recycle = Some(buf);
+        }
+    }
+
+    fn stop(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stop = true;
+        guard.pending = None;
+        self.cvar.notify_all();
+    }
+}
+
 enum MjpegStreamExit {
     Restart,
     NotSupported,
@@ -1186,7 +1258,7 @@ fn stream_mjpeg_once(
     stop: &AtomicBool,
     enabled: &AtomicBool,
     target_fps: &AtomicU32,
-    slot: &Mutex<CameraSlot>,
+    raw_mailbox: &RawJpegMailbox,
     last_seq: &mut Option<u64>,
 ) -> MjpegStreamExit {
     let sock = match http_addr
@@ -1338,23 +1410,10 @@ fn stream_mjpeg_once(
         ) {
             return exit;
         }
-        if let Ok(img) = image::load_from_memory_with_format(&jpeg_buf, image::ImageFormat::Jpeg) {
-            let rgba_img = img.to_rgba8();
-            let width = rgba_img.width() as usize;
-            let height = rgba_img.height() as usize;
-            let seq = seq_opt.unwrap_or_else(|| last_seq.unwrap_or(0) + 1);
-            *last_seq = Some(seq);
-            if let Ok(mut guard) = slot.lock() {
-                guard.frame = Some(LiveCameraFrame {
-                    seq,
-                    width,
-                    height,
-                    rgba: rgba_img.into_raw(),
-                    received_at: Instant::now(),
-                });
-                guard.error = None;
-            }
-        }
+        let seq = seq_opt.unwrap_or_else(|| last_seq.unwrap_or(0) + 1);
+        *last_seq = Some(seq);
+        let next_buf = raw_mailbox.publish(seq, std::mem::take(&mut jpeg_buf));
+        jpeg_buf = next_buf;
     }
 }
 
@@ -1363,7 +1422,9 @@ struct CameraWorker {
     enabled: Arc<AtomicBool>,
     target_fps: Arc<AtomicU32>,
     slot: Arc<Mutex<CameraSlot>>,
-    _handle: JoinHandle<()>,
+    raw_mailbox: Arc<RawJpegMailbox>,
+    _reader_handle: JoinHandle<()>,
+    _decoder_handle: JoinHandle<()>,
 }
 
 impl CameraWorker {
@@ -1376,7 +1437,33 @@ impl CameraWorker {
         let target_fps_bg = Arc::clone(&target_fps);
         let slot = Arc::new(Mutex::new(CameraSlot::default()));
         let slot_bg = Arc::clone(&slot);
-        let handle = thread::spawn(move || {
+        let slot_dec = Arc::clone(&slot);
+        let raw_mailbox = Arc::new(RawJpegMailbox::new());
+        let raw_reader = Arc::clone(&raw_mailbox);
+        let raw_decoder = Arc::clone(&raw_mailbox);
+        let decoder_handle = thread::spawn(move || {
+            while let Some((seq, jpeg)) = raw_decoder.take_blocking() {
+                if let Ok(img) =
+                    image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+                {
+                    let rgba_img = img.to_rgba8();
+                    let width = rgba_img.width() as usize;
+                    let height = rgba_img.height() as usize;
+                    if let Ok(mut guard) = slot_dec.lock() {
+                        guard.frame = Some(LiveCameraFrame {
+                            seq,
+                            width,
+                            height,
+                            rgba: rgba_img.into_raw(),
+                            received_at: Instant::now(),
+                        });
+                        guard.error = None;
+                    }
+                }
+                raw_decoder.return_buffer(jpeg);
+            }
+        });
+        let reader_handle = thread::spawn(move || {
             let mut last_seq: Option<u64> = None;
             let mut had_error = false;
             let mut stream_supported = true;
@@ -1387,6 +1474,7 @@ impl CameraWorker {
             };
             while !stop_bg.load(Ordering::Relaxed) {
                 if !enabled_bg.load(Ordering::Relaxed) {
+                    raw_reader.clear_pending();
                     thread::sleep(Duration::from_millis(80));
                     continue;
                 }
@@ -1398,7 +1486,7 @@ impl CameraWorker {
                         &stop_bg,
                         &enabled_bg,
                         &target_fps_bg,
-                        &slot_bg,
+                        &raw_reader,
                         &mut last_seq,
                     ) {
                         MjpegStreamExit::Restart => {
@@ -1441,25 +1529,9 @@ impl CameraWorker {
                             thread::sleep(Duration::from_millis(250));
                             continue;
                         }
-                        if let Ok(img) =
-                            image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
-                        {
-                            let rgba_img = img.to_rgba8();
-                            let width = rgba_img.width() as usize;
-                            let height = rgba_img.height() as usize;
-                            let seq = seq_opt.unwrap_or_else(|| last_seq.unwrap_or(0) + 1);
-                            last_seq = Some(seq);
-                            if let Ok(mut guard) = slot_bg.lock() {
-                                guard.frame = Some(LiveCameraFrame {
-                                    seq,
-                                    width,
-                                    height,
-                                    rgba: rgba_img.into_raw(),
-                                    received_at: Instant::now(),
-                                });
-                                guard.error = None;
-                            }
-                        }
+                        let seq = seq_opt.unwrap_or_else(|| last_seq.unwrap_or(0) + 1);
+                        last_seq = Some(seq);
+                        let _ = raw_reader.publish(seq, bytes);
                     }
                     Ok((code, _, _)) => {
                         if !had_error {
@@ -1489,7 +1561,9 @@ impl CameraWorker {
             enabled,
             target_fps,
             slot,
-            _handle: handle,
+            raw_mailbox,
+            _reader_handle: reader_handle,
+            _decoder_handle: decoder_handle,
         }
     }
 }
@@ -1497,6 +1571,7 @@ impl CameraWorker {
 impl Drop for CameraWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.raw_mailbox.stop();
     }
 }
 
@@ -6173,6 +6248,60 @@ mod tests {
         drop(worker);
         let _ = srv.join();
         assert_eq!(seen, vec![1, 2]);
+    }
+
+    #[test]
+    fn raw_jpeg_mailbox_drops_superseded_frames_and_reaches_latest_on_burst() {
+        let mailbox = RawJpegMailbox::new();
+        let b1 = mailbox.publish(1, vec![1; 1024]);
+        let b2 = mailbox.publish(2, vec![2; 2048]);
+        assert_eq!(b2.len(), 1024, "superseded buffer should be recycled");
+        let _ = b1;
+        let _ = mailbox.publish(3, vec![3; 512]);
+        let (seq, data) = mailbox.take_blocking().expect("latest frame");
+        assert_eq!(seq, 3);
+        assert_eq!(data.len(), 512);
+        mailbox.return_buffer(data);
+        mailbox.stop();
+        assert!(mailbox.take_blocking().is_none());
+
+        // End-to-end burst over loopback: verify reader drains without wedging and latest seq lands.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let jpg = tiny_test_jpeg([120, 200, 90]);
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = s.read(&mut req_buf);
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=mouseframe\r\nConnection: close\r\n\r\n";
+            let _ = s.write_all(hdr.as_bytes());
+            for seq in 1u64..=25u64 {
+                let part = format!(
+                    "--mouseframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Frame-Seq: {seq}\r\n\r\n",
+                    jpg.len()
+                );
+                let _ = s.write_all(part.as_bytes());
+                let _ = s.write_all(&jpg);
+                let _ = s.write_all(b"\r\n");
+            }
+            let _ = s.flush();
+            thread::sleep(Duration::from_millis(200));
+        });
+
+        let worker = CameraWorker::spawn(addr.to_string(), true, 30);
+        let mut latest_seq = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && latest_seq < 25 {
+            if let Ok(mut g) = worker.slot.lock()
+                && let Some(f) = g.frame.take()
+            {
+                latest_seq = f.seq;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(worker);
+        let _ = srv.join();
+        assert_eq!(latest_seq, 25);
     }
 
     #[test]
