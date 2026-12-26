@@ -2353,11 +2353,18 @@ pub struct LiveRoverState {
     extent_m: f64,
     cell_m: f64,
     stream_source: String,
+    recording_active: bool,
+    recording_started_at: Option<Instant>,
+    recording_frozen_elapsed_s: f64,
+    recording_scans: u64,
+    recording_telemetry: u64,
+    recording_banner: Option<(bool, String)>,
     session_events: Vec<SessionEvent>,
     last_stream_mono_ms: u64,
     last_tel_received_at: Option<Instant>,
     last_scan_received_at: Option<Instant>,
     last_stationary_fuse_at: Option<Instant>,
+    last_stationary_pose: Pose,
     stationary_scans_fused: u32,
     last_landmarks_poll: Option<Instant>,
     last_recorded_pose: Pose,
@@ -2451,11 +2458,18 @@ impl LiveRoverState {
             extent_m,
             cell_m,
             stream_source: "live".to_owned(),
+            recording_active: false,
+            recording_started_at: None,
+            recording_frozen_elapsed_s: 0.0,
+            recording_scans: 0,
+            recording_telemetry: 0,
+            recording_banner: None,
             session_events: Vec::new(),
             last_stream_mono_ms: 0,
             last_tel_received_at: None,
             last_scan_received_at: None,
             last_stationary_fuse_at: None,
+            last_stationary_pose: Pose::default(),
             stationary_scans_fused: 0,
             last_landmarks_poll: None,
             last_recorded_pose: Pose::default(),
@@ -3207,7 +3221,101 @@ impl LiveRoverState {
     }
 
     pub fn has_session_data(&self) -> bool {
-        self.scans_received > 0
+        self.session_events.len() > 1
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording_active
+    }
+
+    pub fn recording_elapsed_s(&self) -> f64 {
+        if self.recording_active {
+            self.recording_started_at
+                .map_or(0.0, |t| t.elapsed().as_secs_f64())
+        } else {
+            self.recording_frozen_elapsed_s
+        }
+    }
+
+    pub fn recording_scans(&self) -> u64 {
+        self.recording_scans
+    }
+
+    pub fn recording_telemetry(&self) -> u64 {
+        self.recording_telemetry
+    }
+
+    pub fn recording_banner(&self) -> Option<(bool, &str)> {
+        self.recording_banner
+            .as_ref()
+            .map(|(err, msg)| (*err, msg.as_str()))
+    }
+
+    pub fn dismiss_recording_banner(&mut self) {
+        self.recording_banner = None;
+    }
+
+    /// Begin recording a fresh `.ndjson` clip of live scans, telemetry, and control events.
+    pub fn start_recording(&mut self) {
+        self.session_events.clear();
+        self.last_recorded_mount = None;
+        self.recording_active = true;
+        self.recording_started_at = Some(Instant::now());
+        self.recording_frozen_elapsed_s = 0.0;
+        self.recording_scans = 0;
+        self.recording_telemetry = 0;
+        self.recording_banner = None;
+    }
+
+    /// Stop recording and discard any buffered events without writing a file.
+    pub fn discard_recording(&mut self) {
+        self.recording_active = false;
+        self.recording_started_at = None;
+        self.recording_frozen_elapsed_s = 0.0;
+        self.recording_scans = 0;
+        self.recording_telemetry = 0;
+        self.session_events.clear();
+        self.last_recorded_mount = None;
+        self.recording_banner = Some((false, "Recording discarded".into()));
+    }
+
+    /// Stop recording, write the buffered clip to `dir/session-<ts>.ndjson`, and free the buffer
+    /// on success (preserving the buffer on error so the user can retry).
+    pub fn stop_and_save_recording(&mut self, dir: &Path) -> Result<PathBuf, String> {
+        let elapsed_s = self.recording_elapsed_s();
+        self.recording_active = false;
+        self.recording_started_at = None;
+        self.recording_frozen_elapsed_s = elapsed_s;
+        if !self.has_session_data() {
+            let msg = "No scans or telemetry recorded yet".to_owned();
+            self.recording_banner = Some((true, msg.clone()));
+            self.saved_notice = Some(msg.clone());
+            return Err(msg);
+        }
+        let path = match self.save_session(dir) {
+            Ok(p) => p,
+            Err(err) => {
+                self.recording_banner = Some((true, format!("Save error: {err}")));
+                self.saved_notice = Some(format!("Save error: {err}"));
+                return Err(err);
+            }
+        };
+        let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+        let size_str = format_byte_size(bytes);
+        let dur_str = format_recording_duration(elapsed_s);
+        let banner = format!(
+            "Saved {size_str} ({dur_str} · {} scans) -> {}",
+            self.recording_scans,
+            path.display()
+        );
+        self.recording_banner = Some((false, banner.clone()));
+        self.saved_notice = Some(banner);
+        self.session_events.clear();
+        self.last_recorded_mount = None;
+        self.recording_scans = 0;
+        self.recording_telemetry = 0;
+        self.recording_frozen_elapsed_s = 0.0;
+        Ok(path)
     }
 
     pub fn session_event_count(&self) -> usize {
@@ -3307,9 +3415,10 @@ impl LiveRoverState {
             || self.is_stepping()
             || self.is_live_driving()
             || self.is_gliding();
-        if active || self.pose() != self.last_recorded_pose {
+        if active || self.pose() != self.last_stationary_pose {
             self.stationary_scans_fused = 0;
             self.last_stationary_fuse_at = None;
+            self.last_stationary_pose = self.pose();
         }
         let needs_seed = self.integrate_map && self.stationary_scans_fused < STATIONARY_SEED_SCANS;
         let due = self
@@ -3393,7 +3502,7 @@ impl LiveRoverState {
 
     /// Record any calibration change immediately so history is preserved even before the next scan.
     pub fn record_calibration(&mut self, mount: &Mount) {
-        if self.session_events.is_empty() {
+        if !self.recording_active || self.session_events.is_empty() {
             return;
         }
         if self.last_recorded_mount.as_ref() != Some(mount) {
@@ -3406,7 +3515,7 @@ impl LiveRoverState {
     }
 
     fn ensure_session_meta(&mut self, mount: &Mount) {
-        if !self.session_events.is_empty() {
+        if !self.recording_active || !self.session_events.is_empty() {
             return;
         }
         self.session_events.push(SessionEvent::Meta {
@@ -3427,7 +3536,7 @@ impl LiveRoverState {
     /// Flush any operator pose, integration-toggle, or calibration edits into the session log
     /// before applying subsequent sensor observations.
     fn sync_session_controls(&mut self, mount: &Mount) {
-        if self.session_events.is_empty() {
+        if !self.recording_active || self.session_events.is_empty() {
             return;
         }
         if self.last_recorded_mount.as_ref() != Some(mount) {
@@ -3551,6 +3660,11 @@ impl LiveRoverState {
         self.roam = None;
         self.host_health = None;
         self.motion_diag = LiveMotionDiagnostics::default();
+        if self.recording_active {
+            self.recording_frozen_elapsed_s = self.recording_elapsed_s();
+            self.recording_active = false;
+            self.recording_started_at = None;
+        }
         if matches!(
             self.status,
             LiveStatus::Connecting | LiveStatus::Streaming(_)
@@ -3619,7 +3733,7 @@ impl LiveRoverState {
         self.series.clear();
         self.stationary_scans_fused = 0;
         self.last_stationary_fuse_at = None;
-        if !self.session_events.is_empty() {
+        if self.recording_active && !self.session_events.is_empty() {
             self.session_events.push(SessionEvent::ClearMap {
                 mono_ms: self.last_stream_mono_ms,
             });
@@ -3627,6 +3741,12 @@ impl LiveRoverState {
     }
 
     pub fn clear_recording(&mut self) {
+        self.recording_active = false;
+        self.recording_started_at = None;
+        self.recording_frozen_elapsed_s = 0.0;
+        self.recording_scans = 0;
+        self.recording_telemetry = 0;
+        self.recording_banner = None;
         self.session_events.clear();
         self.last_stream_mono_ms = self.point().decision_ms();
         self.last_recorded_mount = None;
@@ -3644,10 +3764,14 @@ impl LiveRoverState {
         let path = dir.join(format!("session-{ts}.ndjson"));
         let record = self.session_record();
         record.save(&path)?;
+        let scans = if self.recording_scans > 0 {
+            self.recording_scans
+        } else {
+            self.scans_received
+        };
         let msg = format!(
-            "Saved {} events ({} scans) to {}",
+            "Saved {} events ({scans} scans) to {}",
             record.events.len(),
-            self.scans_received,
             path.display()
         );
         self.saved_notice = Some(msg);
@@ -4104,19 +4228,24 @@ impl LiveRoverState {
                     if !self.live_slam_enabled && self.pose() != prior {
                         self.perception.correct_pose(prior).expect("known pose");
                     }
-                    self.session_events
-                        .push(SessionEvent::Telemetry(SessionTelemetry {
-                            mono_ms: tel.mono_ms,
-                            v_volts: tel.v_volts,
-                            pan_deg: tel.pan_deg,
-                            tilt_deg: tel.tilt_deg,
-                            odl_cm: tel.odl_cm,
-                            odr_cm: tel.odr_cm,
-                            l_mps: tel.l_mps,
-                            r_mps: tel.r_mps,
-                            gz_raw: tel.gz_raw,
-                            raw_esp32,
-                        }));
+                    if self.recording_active {
+                        self.ensure_session_meta(mount);
+                        self.sync_session_controls(mount);
+                        self.session_events
+                            .push(SessionEvent::Telemetry(SessionTelemetry {
+                                mono_ms: tel.mono_ms,
+                                v_volts: tel.v_volts,
+                                pan_deg: tel.pan_deg,
+                                tilt_deg: tel.tilt_deg,
+                                odl_cm: tel.odl_cm,
+                                odr_cm: tel.odr_cm,
+                                l_mps: tel.l_mps,
+                                r_mps: tel.r_mps,
+                                gz_raw: tel.gz_raw,
+                                raw_esp32,
+                            }));
+                        self.recording_telemetry = self.recording_telemetry.saturating_add(1);
+                    }
                 }
                 WorkerMsg::Scan {
                     rig,
@@ -4174,12 +4303,15 @@ impl LiveRoverState {
                         && total_scans > SCAN_BACKLOG_COALESCE_THRESHOLD
                         && Some(msg_idx) != last_scan_idx;
                     if skip_backlog_scan {
-                        let saved_integrate = self.integrate_map;
-                        self.integrate_map = false;
-                        self.sync_session_controls(mount);
-                        self.integrate_map = saved_integrate;
-                        self.session_events
-                            .push(SessionRecord::scan_event(seq, mono_ms, crc_errors, &raw));
+                        if self.recording_active {
+                            let saved_integrate = self.integrate_map;
+                            self.integrate_map = false;
+                            self.sync_session_controls(mount);
+                            self.integrate_map = saved_integrate;
+                            self.session_events
+                                .push(SessionRecord::scan_event(seq, mono_ms, crc_errors, &raw));
+                            self.recording_scans = self.recording_scans.saturating_add(1);
+                        }
                         continue;
                     }
 
@@ -4208,6 +4340,7 @@ impl LiveRoverState {
                     self.last_lidar_clearance = Some(evaluate_ld19_scan_on(&raw, rig).0);
                     if count_idle {
                         self.last_stationary_fuse_at = Some(Instant::now());
+                        self.last_stationary_pose = self.pose();
                         if fused_update.is_some() {
                             self.stationary_scans_fused =
                                 self.stationary_scans_fused.saturating_add(1);
@@ -4216,12 +4349,15 @@ impl LiveRoverState {
 
                     // Record exact pose, mount, and actual fusion decision BEFORE the scan event
                     // so replaying the saved `.ndjson` reproduces the live map bit-for-bit.
-                    let saved_integrate = self.integrate_map;
-                    self.integrate_map = fused_update.is_some();
-                    self.sync_session_controls(mount);
-                    self.integrate_map = saved_integrate;
-                    self.session_events
-                        .push(SessionRecord::scan_event(seq, mono_ms, crc_errors, &raw));
+                    if self.recording_active {
+                        let saved_integrate = self.integrate_map;
+                        self.integrate_map = fused_update.is_some();
+                        self.sync_session_controls(mount);
+                        self.integrate_map = saved_integrate;
+                        self.session_events
+                            .push(SessionRecord::scan_event(seq, mono_ms, crc_errors, &raw));
+                        self.recording_scans = self.recording_scans.saturating_add(1);
+                    }
 
                     if let Some(last_scan) = fused_update {
                         self.record_integration(seq, mono_ms, last_scan);
@@ -4501,10 +4637,14 @@ impl LiveRoverState {
             // when rest and (if prior map exists) scan alignment are verified.
             let can_fuse = done.settled_at_rest && (!align_required || align_accepted);
             self.integrate_map = can_fuse;
-            self.ensure_session_meta(mount);
-            self.sync_session_controls(mount);
+            if self.recording_active {
+                self.ensure_session_meta(mount);
+                self.sync_session_controls(mount);
+            }
             self.last_stream_mono_ms += 100;
-            if let Some(tel) = self.telemetry {
+            if self.recording_active
+                && let Some(tel) = self.telemetry
+            {
                 self.session_events
                     .push(SessionEvent::Telemetry(SessionTelemetry {
                         mono_ms: self.last_stream_mono_ms,
@@ -4518,15 +4658,19 @@ impl LiveRoverState {
                         gz_raw: tel.gz_raw,
                         raw_esp32: None,
                     }));
+                self.recording_telemetry = self.recording_telemetry.saturating_add(1);
             }
             if let Some(raw) = post_raw {
                 self.scans_received += 1;
-                self.session_events.push(SessionRecord::scan_event(
-                    self.scans_received,
-                    self.last_stream_mono_ms,
-                    0,
-                    &raw,
-                ));
+                if self.recording_active {
+                    self.session_events.push(SessionRecord::scan_event(
+                        self.scans_received,
+                        self.last_stream_mono_ms,
+                        0,
+                        &raw,
+                    ));
+                    self.recording_scans = self.recording_scans.saturating_add(1);
+                }
             }
             let post = self.perception.next_sequence(LIDAR).and_then(|seq| {
                 self.receive_scan(
@@ -4907,6 +5051,26 @@ fn run_ssh_worker(
     }
 }
 
+pub fn format_recording_duration(secs: f64) -> String {
+    let s = secs.max(0.0);
+    if s < 60.0 {
+        format!("{s:.1}s")
+    } else {
+        let total = s.floor() as u64;
+        format!("{}m{:02}s", total / 60, total % 60)
+    }
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4982,6 +5146,7 @@ mod tests {
     fn centered_scans_drive_display_clearance_and_saved_calibration() {
         let mut live = LiveRoverState::default();
         let tx = attach_mock_worker(&mut live);
+        live.start_recording();
         let rig = SensorRig::Centered;
         let event = StreamEvent::Scan {
             rig,
@@ -5024,6 +5189,7 @@ mod tests {
     fn pi_sweeps_survive_backlog_pause_epoch_change_and_restart() {
         let mut live = LiveRoverState::default();
         let tx = attach_mock_worker(&mut live);
+        live.start_recording();
         let mount = Mount::mouse();
         let raw_hex = moused::hex_encode(&ring_bytes());
         let send = |seq: u64, boot, epoch, x, integrated| {
@@ -6240,5 +6406,111 @@ mod tests {
         drop(live);
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn explicit_start_stop_recording_gates_buffer_writes_meta_first_and_clears_after_save() {
+        let mut live = LiveRoverState::default();
+        let tx = attach_mock_worker(&mut live);
+        let mount = Mount::mouse();
+        let raw_hex = moused::hex_encode(&ring_bytes());
+
+        // 1. Not recording by default: incoming telemetry & scans do not accumulate events.
+        assert!(!live.is_recording());
+        let tel_ev = StreamEvent::Telemetry {
+            mono_ms: 100,
+            v_volts: 11.70,
+            pan_deg: None,
+            tilt_deg: None,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: None,
+        };
+        let scan_ev = StreamEvent::Scan {
+            rig: SensorRig::Original,
+            seq: 1,
+            mono_ms: 150,
+            crc_errors: 0,
+            raw_hex: raw_hex.clone(),
+            perception: None,
+        };
+        process_ndjson_line(&serde_json::to_string(&tel_ev).unwrap(), &tx);
+        process_ndjson_line(&serde_json::to_string(&scan_ev).unwrap(), &tx);
+        live.poll(&mount);
+        assert_eq!(live.session_event_count(), 0);
+        assert!(!live.has_session_data());
+
+        // 2. Start recording: telemetry arriving BEFORE scan must still emit Meta first!
+        live.start_recording();
+        assert!(live.is_recording());
+        let tel_ev2 = StreamEvent::Telemetry {
+            mono_ms: 200,
+            v_volts: 11.68,
+            pan_deg: None,
+            tilt_deg: None,
+            odl_cm: 1.0,
+            odr_cm: 1.0,
+            el_ticks: Some(10),
+            er_ticks: Some(10),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: None,
+        };
+        let scan_ev2 = StreamEvent::Scan {
+            rig: SensorRig::Original,
+            seq: 2,
+            mono_ms: 250,
+            crc_errors: 0,
+            raw_hex: raw_hex.clone(),
+            perception: None,
+        };
+        process_ndjson_line(&serde_json::to_string(&tel_ev2).unwrap(), &tx);
+        process_ndjson_line(&serde_json::to_string(&scan_ev2).unwrap(), &tx);
+        live.poll(&mount);
+        assert_eq!(live.recording_scans(), 1);
+        assert_eq!(live.recording_telemetry(), 1);
+        assert!(live.session_record().meta().is_ok());
+
+        // 3. Stop & save writes a replayable `.ndjson`, sets inline banner, and clears buffer.
+        let tmp = std::env::temp_dir().join(format!("mouse-rec-ux-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let saved = live.stop_and_save_recording(&tmp).unwrap();
+        assert!(!live.is_recording());
+        assert!(!live.has_session_data());
+        assert_eq!(live.recording_scans(), 0);
+        let (is_err, banner) = live.recording_banner().expect("inline saved banner");
+        assert!(!is_err && banner.contains("Saved ") && banner.contains("1 scans"));
+        let loaded = SessionRecord::load(&saved).unwrap();
+        assert!(loaded.meta().is_ok());
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 4. Disconnecting mid-recording stops recording while preserving the clip to save/discard.
+        live.start_recording();
+        let scan_ev3 = StreamEvent::Scan {
+            rig: SensorRig::Original,
+            seq: 3,
+            mono_ms: 350,
+            crc_errors: 0,
+            raw_hex,
+            perception: None,
+        };
+        process_ndjson_line(&serde_json::to_string(&scan_ev3).unwrap(), &tx);
+        live.poll(&mount);
+        assert_eq!(live.recording_scans(), 1);
+        live.disconnect();
+        assert!(!live.is_recording());
+        assert!(live.has_session_data());
+        live.discard_recording();
+        assert!(!live.has_session_data());
+        assert_eq!(
+            live.recording_banner(),
+            Some((false, "Recording discarded"))
+        );
     }
 }

@@ -290,15 +290,28 @@ fn live_session_ndjson_round_trip_reproduces_exact_map_recommendations_and_contr
         .with_size([1280.0, 960.0])
         .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
 
-    // Phase 1: integrate at least 2 scans at initial pose (0, 0, 0°) and default Mount::mouse().
+    // Start explicit clip recording through the actual UI button and reset the map so the
+    // recorded clip matches the live occupancy grid bit-for-bit from scan 1.
+    harness.step();
+    assert!(
+        !harness.state().live_state().is_recording(),
+        "recording should stay off until operator clicks Record"
+    );
+    harness.get_by_label("● Record").click();
+    harness.step();
+    assert!(harness.state().live_state().is_recording());
+    harness.get_by_label("Clear map").click();
+    harness.step();
+
+    // Phase 1: integrate at least 2 recorded scans at initial pose (0, 0, 0°) and Mount::mouse().
     for _ in 0..40 {
         std::thread::sleep(std::time::Duration::from_millis(35));
         harness.step();
-        if harness.state().live_state().scans_received >= 2 {
+        if harness.state().live_state().recording_scans() >= 2 {
             break;
         }
     }
-    let scans_after_p1 = harness.state().live_state().scans_received;
+    let scans_after_p1 = harness.state().live_state().recording_scans();
     assert!(scans_after_p1 >= 2);
 
     // Phase 2: pause map integration, verify scans keep arriving without changing grid epoch!
@@ -307,11 +320,11 @@ fn live_session_ndjson_round_trip_reproduces_exact_map_recommendations_and_contr
     for _ in 0..40 {
         std::thread::sleep(std::time::Duration::from_millis(35));
         harness.step();
-        if harness.state().live_state().scans_received >= scans_after_p1 + 2 {
+        if harness.state().live_state().recording_scans() >= scans_after_p1 + 2 {
             break;
         }
     }
-    let scans_after_pause = harness.state().live_state().scans_received;
+    let scans_after_pause = harness.state().live_state().recording_scans();
     assert!(scans_after_pause >= scans_after_p1 + 2);
     assert_eq!(
         harness.state().active_grid().epoch(),
@@ -340,15 +353,17 @@ fn live_session_ndjson_round_trip_reproduces_exact_map_recommendations_and_contr
     for _ in 0..40 {
         std::thread::sleep(std::time::Duration::from_millis(35));
         harness.step();
-        if harness.state().live_state().scans_received >= scans_after_pause + 2 {
+        if harness.state().live_state().recording_scans() >= scans_after_pause + 2 {
             break;
         }
     }
-    assert!(harness.state().live_state().scans_received >= scans_after_pause + 2);
+    assert!(harness.state().live_state().recording_scans() >= scans_after_pause + 2);
 
-    // Disconnect cleanly and stop the stream before snapshotting & saving.
+    // Disconnect cleanly mid-recording -> stops recording while preserving buffered clip to save!
     harness.get_by_label("Disconnect").click();
     harness.step();
+    assert!(!harness.state().live_state().is_recording());
+    assert!(harness.state().live_state().has_session_data());
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = server.join();
 

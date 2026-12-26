@@ -2255,27 +2255,115 @@ impl MouseApp {
                 self.candidates_key = None;
                 self.refresh_candidates();
             }
-            if ui
-                .add_enabled(
-                    self.live.has_session_data(),
-                    egui::Button::new("Save session .ndjson"),
-                )
-                .clicked()
-            {
-                match self.live.save_session(std::path::Path::new("work")) {
-                    Ok(path) => {
+            if self.live.is_recording() {
+                let dur = crate::live::format_recording_duration(self.live.recording_elapsed_s());
+                let scans = self.live.recording_scans();
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("■ Stop & Save ({dur} · {scans} scans)"))
+                                .color(Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(Color32::from_rgb(185, 52, 52)),
+                    )
+                    .on_hover_text(
+                        "Stop recording and save this clip to work/session-<timestamp>.ndjson",
+                    )
+                    .clicked()
+                {
+                    let events = self.live.session_event_count();
+                    let rec_scans = self.live.recording_scans();
+                    if let Ok(path) = self.live.stop_and_save_recording(std::path::Path::new("work"))
+                    {
                         self.logger.record(
                             "live_session_saved",
                             json!({
                                 "path": path.display().to_string(),
-                                "events": self.live.session_event_count(),
-                                "scans": self.live.scans_received,
+                                "events": events,
+                                "scans": rec_scans,
                             }),
                         );
                     }
-                    Err(err) => {
-                        self.live.saved_notice = Some(format!("Save error: {err}"));
+                }
+                if ui
+                    .button("Discard")
+                    .on_hover_text("Stop recording and discard buffered events without saving")
+                    .clicked()
+                {
+                    self.live.discard_recording();
+                }
+            } else if self.live.has_session_data() {
+                let scans = self.live.recording_scans();
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("Save clip ({scans} scans)"))
+                                .color(Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(Color32::from_rgb(44, 126, 94)),
+                    )
+                    .on_hover_text("Save buffered recording clip to work/session-<timestamp>.ndjson")
+                    .clicked()
+                {
+                    let events = self.live.session_event_count();
+                    if let Ok(path) = self.live.stop_and_save_recording(std::path::Path::new("work"))
+                    {
+                        self.logger.record(
+                            "live_session_saved",
+                            json!({
+                                "path": path.display().to_string(),
+                                "events": events,
+                                "scans": scans,
+                            }),
+                        );
                     }
+                }
+                if ui
+                    .button("Discard")
+                    .on_hover_text("Discard buffered clip without saving")
+                    .clicked()
+                {
+                    self.live.discard_recording();
+                }
+            } else if ui
+                .add_enabled(
+                    self.live.is_connected(),
+                    egui::Button::new(
+                        RichText::new("● Record").color(Color32::from_rgb(245, 118, 118)),
+                    ),
+                )
+                .on_hover_text(
+                    "Start recording a fresh .ndjson clip of live LiDAR scans, telemetry, and poses",
+                )
+                .clicked()
+            {
+                self.live.start_recording();
+            }
+            if let Some((is_err, msg)) = self.live.recording_banner().map(|(e, s)| (e, s.to_owned()))
+            {
+                let color = if is_err {
+                    Color32::from_rgb(245, 118, 118)
+                } else if msg.starts_with("Saved ") {
+                    Color32::from_rgb(112, 224, 148)
+                } else {
+                    Color32::from_rgb(160, 174, 190)
+                };
+                let prefix = if is_err {
+                    "!"
+                } else if msg.starts_with("Saved ") {
+                    "✓"
+                } else {
+                    "·"
+                };
+                ui.label(
+                    RichText::new(format!("{prefix} {msg}"))
+                        .font(FontId::monospace(11.0))
+                        .color(color),
+                );
+                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                    self.live.dismiss_recording_banner();
                 }
             }
         });
