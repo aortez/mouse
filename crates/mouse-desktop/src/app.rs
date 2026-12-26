@@ -1384,7 +1384,8 @@ impl MouseApp {
             }
         }
 
-        if !zen && self.chat_dock.open {
+        let chat_drawer_shown = !zen && self.chat_dock.open;
+        if chat_drawer_shown {
             let live_http_url = self
                 .live
                 .stage2_http_addr()
@@ -1402,6 +1403,9 @@ impl MouseApp {
                 .show_inside(ui, |ui| {
                     self.chat_dock.show(ui, live_http_url.as_deref());
                 });
+            if !self.chat_dock.open {
+                ctx.request_repaint();
+            }
         }
 
         if zen {
@@ -1562,10 +1566,14 @@ impl MouseApp {
                     .inner_margin(Margin::same(if zen { 0 } else { 12 })),
             )
             .show_inside(ui, |ui| {
+                let central_origin = ui.available_rect_before_wrap().min;
                 if self.mode == WorkbenchMode::MotionLab {
                     self.motion_lab.render_viewport(ui);
+                    if !zen && !chat_drawer_shown {
+                        self.render_floating_chat_launcher(&ctx, central_origin);
+                    }
                 } else {
-                    self.render_viewport(&ctx, ui);
+                    self.render_viewport(&ctx, ui, chat_drawer_shown);
                 }
             });
 
@@ -1787,30 +1795,54 @@ impl MouseApp {
         });
     }
 
+    fn render_chat_launcher_button(&mut self, ui: &mut Ui) {
+        let connected = self.chat_dock.is_connected();
+        let (label, fg, fill, border, tip) = if connected {
+            (
+                "Chat ●",
+                Color32::from_rgb(71, 240, 166),
+                Color32::from_rgba_unmultiplied(16, 46, 38, 220),
+                Color32::from_rgba_unmultiplied(71, 240, 166, 150),
+                "Open left-side Operator Chat drawer (model hold active — click Disconnect chat inside the drawer to release)",
+            )
+        } else {
+            (
+                "Chat",
+                Color32::from_rgb(184, 224, 232),
+                Color32::from_rgba_unmultiplied(16, 29, 41, 210),
+                Color32::from_rgba_unmultiplied(64, 96, 118, 175),
+                "Open left-side Operator Chat drawer (idle until Connect)",
+            )
+        };
+        let btn = egui::Button::new(
+            RichText::new(label)
+                .font(FontId::monospace(10.5_f32))
+                .strong()
+                .color(fg),
+        )
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(5))
+        .small();
+        if ui.add(btn).on_hover_text(tip).clicked() {
+            self.chat_dock.open = true;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn render_floating_chat_launcher(&mut self, ctx: &Context, origin: Pos2) {
+        egui::Area::new(egui::Id::new("chat_dock_launcher"))
+            .fixed_pos(origin)
+            .movable(false)
+            .fade_in(false)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                self.render_chat_launcher_button(ui);
+            });
+    }
+
     fn render_top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            let chat_connected = self.chat_dock.is_connected();
-            let chat_label = if chat_connected {
-                RichText::new("Chat ●")
-                    .color(Color32::from_rgb(71, 240, 166))
-                    .strong()
-            } else {
-                RichText::new("Chat")
-            };
-            let chat_tip = if chat_connected {
-                "Toggle left-side Operator Chat drawer (model hold active — click Disconnect inside the drawer to release)"
-            } else {
-                "Toggle left-side Operator Chat drawer (idle until Connect)"
-            };
-            if ui
-                .selectable_label(self.chat_dock.open, chat_label)
-                .on_hover_text(chat_tip)
-                .clicked()
-            {
-                self.chat_dock.open = !self.chat_dock.open;
-            }
-            ui.separator();
-
             ui.label(
                 RichText::new("MOUSE")
                     .font(FontId::monospace(13.0))
@@ -4742,7 +4774,7 @@ impl MouseApp {
         }
     }
 
-    fn render_viewport(&mut self, ctx: &Context, ui: &mut Ui) {
+    fn render_viewport(&mut self, ctx: &Context, ui: &mut Ui, chat_drawer_shown: bool) {
         let effective_view = if matches!(
             self.mode,
             WorkbenchMode::Playground | WorkbenchMode::Live | WorkbenchMode::Recorded
@@ -4752,8 +4784,13 @@ impl MouseApp {
             ViewportMode::Map
         };
         let zen = self.zen_active();
-        if effective_view != ViewportMode::Map && !zen {
+        let show_viewport_bar = effective_view != ViewportMode::Map && !zen;
+        if show_viewport_bar {
             ui.horizontal_wrapped(|ui| {
+                if !chat_drawer_shown {
+                    self.render_chat_launcher_button(ui);
+                    ui.separator();
+                }
                 if self.mode == WorkbenchMode::Live {
                     ui.label(
                         RichText::new("FPV:")
@@ -4883,6 +4920,9 @@ impl MouseApp {
                     self.render_map_in_rect(ctx, ui, map_rect);
                 }
             }
+        }
+        if !zen && !show_viewport_bar && !chat_drawer_shown {
+            self.render_floating_chat_launcher(ctx, avail.min);
         }
         if zen {
             let bar_w = 230.0_f32;

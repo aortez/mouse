@@ -1596,9 +1596,10 @@ fn operator_chat_drawer_opens_on_left_starts_demo_hides_and_disconnects() {
     assert!(!harness.state().chat_open());
     assert!(!harness.state().chat_connected());
 
-    // Open the left-side Operator Chat drawer from the top bar.
+    // Open the left-side Operator Chat drawer from the top-left viewport launcher widget.
     harness.get_by_label("Chat").click();
-    harness.run();
+    harness.step();
+    harness.step();
     assert!(harness.state().chat_open());
     assert!(!harness.state().chat_connected());
     harness.get_by_label("Connect");
@@ -1614,9 +1615,11 @@ fn operator_chat_drawer_opens_on_left_starts_demo_hides_and_disconnects() {
     // Hiding the drawer keeps the active chat session/hold alive and shows the live indicator.
     harness.get_by_label("Hide").click();
     harness.step();
+    harness.step();
     assert!(!harness.state().chat_open());
     assert!(harness.state().chat_connected());
     harness.get_by_label("Chat ●").click();
+    harness.step();
     harness.step();
     assert!(harness.state().chat_open());
     harness.get_by_label("New chat");
@@ -1627,6 +1630,19 @@ fn operator_chat_drawer_opens_on_left_starts_demo_hides_and_disconnects() {
     assert!(harness.state().chat_open());
     assert!(!harness.state().chat_connected());
     harness.get_by_label("Connect");
+
+    // Verify the viewport launcher also works in Split view without colliding with FPV controls.
+    harness.get_by_label("Hide").click();
+    harness.step();
+    harness.step();
+    harness.get_by_label("Live Playground").click();
+    harness.step();
+    harness.get_by_label("Split").click();
+    harness.step();
+    harness.get_by_label("Chat").click();
+    harness.step();
+    harness.step();
+    assert!(harness.state().chat_open());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

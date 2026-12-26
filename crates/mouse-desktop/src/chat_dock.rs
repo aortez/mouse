@@ -306,7 +306,7 @@ impl ChatDock {
 
         egui::Frame::new()
             .fill(self.theme.bg_card)
-            .stroke(Stroke::new(1.0, self.theme.border_subtle))
+            .stroke(Stroke::new(1.0_f32, self.theme.border_subtle))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
