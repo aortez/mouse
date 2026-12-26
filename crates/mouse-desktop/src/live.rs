@@ -3614,6 +3614,41 @@ impl LiveRoverState {
         )
     }
 
+    /// Convert a desktop 2D map coordinate `(x_m, y_m)` into Pi world coordinates
+    /// (the exact inverse of [`Self::pi_world_to_desktop_xy`]).
+    pub fn desktop_xy_to_pi_world(&self, x_m: f64, y_m: f64) -> (f64, f64) {
+        if self.pi_frame.is_some() {
+            return (x_m, y_m);
+        }
+        let Some(pi) = self.pi_pose else {
+            return (x_m, y_m);
+        };
+        let d = self.pose();
+        let dwx = x_m - d.x_m;
+        let dwy = y_m - d.y_m;
+        let (sin_d, cos_d) = d.heading_deg.to_radians().sin_cos();
+        let dx_fwd = dwx * sin_d + dwy * cos_d;
+        let dy_right = dwx * cos_d - dwy * sin_d;
+
+        let (sin_p, cos_p) = pi.heading_deg.to_radians().sin_cos();
+        (
+            pi.x_m + dx_fwd * sin_p + dy_right * cos_p,
+            pi.y_m + dx_fwd * cos_p - dy_right * sin_p,
+        )
+    }
+
+    /// Heading delta (degrees clockwise) to rotate a Pi-world bearing/heading into
+    /// the desktop map frame.
+    pub fn pi_to_desktop_heading_offset_deg(&self) -> f64 {
+        if self.pi_frame.is_some() {
+            return 0.0;
+        }
+        let Some(pi) = self.pi_pose else {
+            return 0.0;
+        };
+        self.pose().heading_deg - pi.heading_deg
+    }
+
     /// Project a Pi-side landmark into desktop map world coordinates by converting
     /// through Mouse's rover-local frame so landmarks align accurately even when the
     /// desktop connected mid-session or cleared its local map.
@@ -5452,6 +5487,13 @@ mod tests {
         let (dx, dy) = live.landmark_desktop_xy(&lm);
         assert!(dx.abs() < 1e-6, "expected x ~ 0, got {dx}");
         assert!((dy - 0.40).abs() < 1e-6, "expected y ~ 0.40, got {dy}");
+        let (rt_x, rt_y) = live.desktop_xy_to_pi_world(dx, dy);
+        assert!(
+            (rt_x - lm.x_m).abs() < 1e-6 && (rt_y - lm.y_m).abs() < 1e-6,
+            "expected round-trip ({}, {}), got ({rt_x}, {rt_y})",
+            lm.x_m,
+            lm.y_m
+        );
         let (brg, range) = live.landmark_relative_polar(&lm);
         assert!(brg.abs() < 1e-4, "expected bearing ~ 0°, got {brg}");
         assert!((range - 0.40).abs() < 1e-6);

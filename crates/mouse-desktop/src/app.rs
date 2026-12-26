@@ -31,7 +31,7 @@ use moused::teleop::{
 };
 use serde_json::json;
 
-use crate::chat_dock::{self, ChatDock, ChatDockConfig};
+use crate::chat_dock::{self, ChatDock, ChatDockConfig, ChatMapPin};
 use crate::fpv::{
     self, FpvCameraGeometry, FpvOverlayState, LiveFpvSource, SensorCameraView, SensorLandmark,
     SensorTofView, SensorWorldScene,
@@ -179,6 +179,17 @@ struct GridTextureKey {
     show_changes: bool,
 }
 
+#[derive(Clone, Debug)]
+struct MapContextPick {
+    screen_pos: Pos2,
+    desktop_xy: (f64, f64),
+    pi_xy: (f64, f64),
+    bearing_deg: f64,
+    range_m: f64,
+    is_live: bool,
+    landmark_name: Option<String>,
+}
+
 pub struct MouseApp {
     mode: WorkbenchMode,
     viewport_mode: ViewportMode,
@@ -214,6 +225,7 @@ pub struct MouseApp {
     inspector_layout: InspectorLayout,
     layout_path: Option<PathBuf>,
     chat_dock: ChatDock,
+    map_context_pick: Option<MapContextPick>,
 
     policy: ExplorePolicy,
     selected_candidate: usize,
@@ -375,6 +387,7 @@ impl MouseApp {
             inspector_layout,
             layout_path: config.layout_path,
             chat_dock: ChatDock::new(config.chat),
+            map_context_pick: None,
             policy: ExplorePolicy::Geometry,
             selected_candidate: 0,
             cached_candidates: Vec::new(),
@@ -427,6 +440,38 @@ impl MouseApp {
 
     pub fn chat_connected(&self) -> bool {
         self.chat_dock.is_connected()
+    }
+
+    pub fn chat_map_pin(&self) -> Option<&ChatMapPin> {
+        self.chat_dock.map_pin()
+    }
+
+    pub fn chat_pending_prompt(&self) -> Option<&str> {
+        self.chat_dock.pending_prompt()
+    }
+
+    #[doc(hidden)]
+    pub fn apply_chat_event_for_test(&mut self, event: playtime_chat_ui::ChatEvent) {
+        self.chat_dock.apply_panel_event(event);
+    }
+
+    fn format_map_target_phrase(
+        pi_xy: (f64, f64),
+        bearing_deg: f64,
+        range_m: f64,
+        is_live: bool,
+    ) -> String {
+        let frame = if is_live { "world" } else { "map" };
+        format!(
+            "{frame} (x_m={:+.2}, y_m={:+.2}) ({range_m:.2} m away, bearing {bearing_deg:+.0}°)",
+            pi_xy.0, pi_xy.1
+        )
+    }
+
+    fn send_map_pick_to_chat(&mut self, ctx: &Context, prompt: String, pin: Option<ChatMapPin>) {
+        self.chat_dock.queue_prompt_from_map(prompt, pin);
+        self.map_context_pick = None;
+        ctx.request_repaint();
     }
 
     pub fn set_viewport_mode(&mut self, mode: ViewportMode) {
@@ -1797,9 +1842,18 @@ impl MouseApp {
 
     fn render_chat_launcher_button(&mut self, ui: &mut Ui) {
         let connected = self.chat_dock.is_connected();
-        let (label, fg, fill, border, tip) = if connected {
+        let live_status = self.chat_dock.live_status().map(str::to_owned);
+        let (label, fg, fill, border, tip) = if let Some(st) = live_status {
             (
-                "Chat ●",
+                format!("Chat ● {st}"),
+                Color32::from_rgb(105, 227, 206),
+                Color32::from_rgba_unmultiplied(14, 42, 54, 232),
+                Color32::from_rgba_unmultiplied(105, 227, 206, 175),
+                "Operator Chat is actively running — click to open the drawer",
+            )
+        } else if connected {
+            (
+                "Chat ●".to_owned(),
                 Color32::from_rgb(71, 240, 166),
                 Color32::from_rgba_unmultiplied(16, 46, 38, 220),
                 Color32::from_rgba_unmultiplied(71, 240, 166, 150),
@@ -1807,11 +1861,11 @@ impl MouseApp {
             )
         } else {
             (
-                "Chat",
+                "Chat".to_owned(),
                 Color32::from_rgb(184, 224, 232),
                 Color32::from_rgba_unmultiplied(16, 29, 41, 210),
                 Color32::from_rgba_unmultiplied(64, 96, 118, 175),
-                "Open left-side Operator Chat drawer (idle until Connect)",
+                "Open left-side Operator Chat drawer (idle until Connect; Shift+Click or right-click 2D map to reference a point)",
             )
         };
         let btn = egui::Button::new(
@@ -4047,9 +4101,19 @@ impl MouseApp {
         }
     }
 
-    fn render_card_pi_landmarks(&self, ui: &mut Ui) {
-        for lm in &self.live.landmarks {
-            let (brg, range) = self.live.landmark_relative_polar(lm);
+    fn render_card_pi_landmarks(&mut self, ui: &mut Ui) {
+        let landmarks: Vec<_> = self
+            .live
+            .landmarks
+            .iter()
+            .map(|lm| {
+                let (brg, range) = self.live.landmark_relative_polar(lm);
+                let desktop_xy = self.live.landmark_desktop_xy(lm);
+                (lm.clone(), brg, range, desktop_xy)
+            })
+            .collect();
+        let mut ask_action: Option<(String, ChatMapPin)> = None;
+        for (lm, brg, range, desktop_xy) in landmarks {
             let (badge, col) = if lm.low_obstacle {
                 ("! LOW", Color32::from_rgb(255, 112, 112))
             } else {
@@ -4067,6 +4131,23 @@ impl MouseApp {
                         .font(FontId::monospace(10.5))
                         .color(Color32::from_rgb(156, 176, 194)),
                 );
+                if ui
+                    .small_button("Ask")
+                    .on_hover_text("Open Operator Chat with this landmark pre-filled")
+                    .clicked()
+                {
+                    ask_action = Some((
+                        format!(
+                            "Inspect or navigate to landmark \"{}\" (world x_m={:+.2}, y_m={:+.2}, {range:.2} m away at {brg:+.0}°).",
+                            lm.name, lm.x_m, lm.y_m
+                        ),
+                        ChatMapPin {
+                            label: format!("Chat: {}", lm.name),
+                            desktop_xy,
+                            pi_xy: (lm.x_m, lm.y_m),
+                        },
+                    ));
+                }
             });
             if !lm.note.is_empty() {
                 ui.label(
@@ -4075,6 +4156,10 @@ impl MouseApp {
                         .color(Color32::from_rgb(132, 152, 170)),
                 );
             }
+        }
+        if let Some((prompt, pin)) = ask_action {
+            let ctx = ui.ctx().clone();
+            self.send_map_pick_to_chat(&ctx, prompt, Some(pin));
         }
     }
 
@@ -4210,6 +4295,10 @@ impl MouseApp {
                 ),
             );
         }
+        ui.checkbox(
+            self.chat_dock.show_overlays_mut(),
+            "Chat routes, surveys & pins",
+        );
         if !matches!(self.mode, WorkbenchMode::Recorded | WorkbenchMode::Live) {
             ui.checkbox(&mut self.show_truth, "True world walls & boxes");
         }
@@ -4706,7 +4795,7 @@ impl MouseApp {
                     raw_mm: t.raw_mm,
                     cell_kinds: t.cell_kinds,
                 });
-            let landmarks: Vec<SensorLandmark> = self
+            let mut landmarks: Vec<SensorLandmark> = self
                 .live
                 .landmarks
                 .iter()
@@ -4721,6 +4810,53 @@ impl MouseApp {
                     }
                 })
                 .collect();
+            if self.chat_dock.show_overlays() {
+                if let Some(pin) = self.chat_dock.map_pin() {
+                    landmarks.push(SensorLandmark {
+                        name: pin.label.clone(),
+                        x_m: pin.desktop_xy.0,
+                        y_m: pin.desktop_xy.1,
+                        radius_m: 0.08,
+                        low_obstacle: false,
+                    });
+                }
+                let chat_ov = self.chat_dock.spatial_overlays();
+                if let Some(route) = &chat_ov.latest_route
+                    && let Some(&[gx, gy]) = route.world_waypoints.last()
+                {
+                    let (dx, dy) = self.live.pi_world_to_desktop_xy(gx, gy);
+                    landmarks.push(SensorLandmark {
+                        name: format!("Chat: {}", route.label),
+                        x_m: dx,
+                        y_m: dy,
+                        radius_m: 0.10,
+                        low_obstacle: false,
+                    });
+                }
+                if let Some(survey) = &chat_ov.latest_survey {
+                    let (sx, sy) = self
+                        .live
+                        .pi_world_to_desktop_xy(survey.start_x_m, survey.start_y_m);
+                    let h_off = self.live.pi_to_desktop_heading_offset_deg();
+                    for stop in &survey.stops {
+                        if stop.low_hazard {
+                            let r = stop
+                                .nearest_low_m
+                                .or(stop.forward_clearance_m)
+                                .unwrap_or(0.35)
+                                .clamp(0.15, 2.0);
+                            let (sin_h, cos_h) = (stop.heading_deg + h_off).to_radians().sin_cos();
+                            landmarks.push(SensorLandmark {
+                                name: format!("Survey #{} LOW", stop.index),
+                                x_m: sx + r * sin_h,
+                                y_m: sy + r * cos_h,
+                                radius_m: 0.09,
+                                low_obstacle: true,
+                            });
+                        }
+                    }
+                }
+            }
             let scene = SensorWorldScene {
                 grid: self.live.grid(),
                 mount: &mount,
@@ -5063,8 +5199,81 @@ impl MouseApp {
         };
         let px_per_m = map_rect.width() / world_w as f32;
 
-        // Interactive box dragging or view panning.
-        if self.mode == WorkbenchMode::Playground {
+        let shift_held = ui.input(|i| i.modifiers.shift);
+        if response.secondary_clicked()
+            && let Some(ptr) = response.interact_pointer_pos()
+            && map_rect.contains(ptr)
+        {
+            let (wx, wy) = to_world(ptr);
+            let is_live = self.mode == WorkbenchMode::Live;
+            let pi_xy = if is_live {
+                self.live.desktop_xy_to_pi_world(wx, wy)
+            } else {
+                (wx, wy)
+            };
+            let cur_pose = self.active_pose();
+            let dwx = wx - cur_pose.x_m;
+            let dwy = wy - cur_pose.y_m;
+            let range_m = dwx.hypot(dwy);
+            let world_deg = dwx.atan2(dwy).to_degrees();
+            let bearing_deg = mouse_sim::comparison::bearing_deg(world_deg, cur_pose.heading_deg);
+            let landmark_name = if is_live && self.show_landmarks {
+                self.live
+                    .landmarks
+                    .iter()
+                    .filter_map(|lm| {
+                        let (lx, ly) = self.live.landmark_desktop_xy(lm);
+                        let lpt = to_screen(lx, ly);
+                        let hit_r = (lm.radius_m as f32 * px_per_m + 6.0_f32).max(18.0_f32);
+                        let d = lpt.distance(ptr);
+                        (d <= hit_r).then(|| (d, lm.name.clone()))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, name)| name)
+            } else {
+                None
+            };
+            self.map_context_pick = Some(MapContextPick {
+                screen_pos: ptr,
+                desktop_xy: (wx, wy),
+                pi_xy,
+                bearing_deg,
+                range_m,
+                is_live,
+                landmark_name,
+            });
+        } else if shift_held
+            && response.clicked_by(egui::PointerButton::Primary)
+            && let Some(ptr) = response.interact_pointer_pos()
+            && map_rect.contains(ptr)
+        {
+            let (wx, wy) = to_world(ptr);
+            let is_live = self.mode == WorkbenchMode::Live;
+            let pi_xy = if is_live {
+                self.live.desktop_xy_to_pi_world(wx, wy)
+            } else {
+                (wx, wy)
+            };
+            let cur_pose = self.active_pose();
+            let dwx = wx - cur_pose.x_m;
+            let dwy = wy - cur_pose.y_m;
+            let range_m = dwx.hypot(dwy);
+            let world_deg = dwx.atan2(dwy).to_degrees();
+            let bearing_deg = mouse_sim::comparison::bearing_deg(world_deg, cur_pose.heading_deg);
+            let phrase = Self::format_map_target_phrase(pi_xy, bearing_deg, range_m, is_live);
+            self.send_map_pick_to_chat(
+                ctx,
+                format!("Inspect {phrase} and tell me whether it is safe to go there."),
+                Some(ChatMapPin {
+                    label: format!("Chat pin ({:+.2}, {:+.2})", pi_xy.0, pi_xy.1),
+                    desktop_xy: (wx, wy),
+                    pi_xy,
+                }),
+            );
+        } else if self.mode == WorkbenchMode::Playground {
+            if response.clicked_by(egui::PointerButton::Primary) {
+                self.map_context_pick = None;
+            }
             if response.drag_started_by(egui::PointerButton::Primary)
                 && let Some(ptr) = response.interact_pointer_pos()
             {
@@ -5113,7 +5322,10 @@ impl MouseApp {
                 }
             }
         } else if response.dragged() {
+            self.map_context_pick = None;
             self.pan_px += response.drag_delta();
+        } else if response.clicked_by(egui::PointerButton::Primary) {
+            self.map_context_pick = None;
         }
 
         let painter = ui.painter_at(avail);
@@ -5426,6 +5638,163 @@ impl MouseApp {
             }
         }
 
+        if self.chat_dock.show_overlays() {
+            let chat_ov = self.chat_dock.spatial_overlays();
+            let project_chat_xy = |x_m: f64, y_m: f64| -> (f64, f64) {
+                if self.mode == WorkbenchMode::Live {
+                    self.live.pi_world_to_desktop_xy(x_m, y_m)
+                } else {
+                    (x_m, y_m)
+                }
+            };
+            let heading_off = if self.mode == WorkbenchMode::Live {
+                self.live.pi_to_desktop_heading_offset_deg()
+            } else {
+                0.0
+            };
+
+            // 1. Latest `survey_from_here` 6-spoke clearance & low-ToF hazard ring.
+            if let Some(survey) = &chat_ov.latest_survey {
+                let (sx, sy) = project_chat_xy(survey.start_x_m, survey.start_y_m);
+                let center_pt = to_screen(sx, sy);
+                if map_rect.expand(48.0_f32).contains(center_pt) {
+                    painter.circle_stroke(
+                        center_pt,
+                        7.0_f32,
+                        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(105, 227, 206, 175)),
+                    );
+                    for stop in &survey.stops {
+                        let r_m = stop
+                            .nearest_low_m
+                            .filter(|_| stop.low_hazard)
+                            .or(stop.forward_clearance_m)
+                            .unwrap_or(0.55)
+                            .clamp(0.18, 2.2);
+                        let (sin_h, cos_h) =
+                            (stop.heading_deg + heading_off).to_radians().sin_cos();
+                        let tip_pt = to_screen(sx + r_m * sin_h, sy + r_m * cos_h);
+                        let col = if stop.low_hazard {
+                            Color32::from_rgb(248, 178, 56)
+                        } else {
+                            Color32::from_rgba_unmultiplied(105, 227, 206, 170)
+                        };
+                        painter.line_segment(
+                            [center_pt, tip_pt],
+                            Stroke::new(if stop.low_hazard { 2.0_f32 } else { 1.3_f32 }, col),
+                        );
+                        painter.circle_filled(
+                            tip_pt,
+                            if stop.low_hazard { 4.2_f32 } else { 2.6_f32 },
+                            col,
+                        );
+                        if stop.low_hazard {
+                            let low_txt = match stop.nearest_low_m {
+                                Some(d) => format!("S#{} LOW {d:.2}m", stop.index),
+                                None => format!("S#{} LOW", stop.index),
+                            };
+                            painter.text(
+                                pos2(tip_pt.x + 5.0_f32, tip_pt.y - 6.0_f32),
+                                egui::Align2::LEFT_CENTER,
+                                low_txt,
+                                FontId::monospace(9.5_f32),
+                                col,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 2. Latest Chat planned/previewed route (`goto`, `orbit_landmark`, etc.).
+            if let Some(route) = &chat_ov.latest_route
+                && !route.world_waypoints.is_empty()
+            {
+                let route_col = if route.dry_run {
+                    Color32::from_rgb(188, 148, 255)
+                } else {
+                    Color32::from_rgb(142, 198, 255)
+                };
+                let mut prev = to_screen(pose.x_m, pose.y_m);
+                for &[wx, wy] in &route.world_waypoints {
+                    let (dx, dy) = project_chat_xy(wx, wy);
+                    let pt = to_screen(dx, dy);
+                    draw_dashed_segment(
+                        &painter,
+                        prev,
+                        pt,
+                        7.0_f32,
+                        4.0_f32,
+                        Stroke::new(2.0_f32, route_col),
+                    );
+                    painter.circle_filled(pt, 3.0_f32, route_col);
+                    prev = pt;
+                }
+                painter.circle_stroke(prev, 8.0_f32, Stroke::new(1.8_f32, route_col));
+                let badge = format!("Chat: {}", route.label);
+                let galley = painter.layout_no_wrap(badge, FontId::monospace(10.0_f32), route_col);
+                let text_pos = pos2(prev.x + 11.0_f32, prev.y - galley.size().y * 0.5_f32);
+                let pill = Rect::from_min_size(
+                    text_pos - vec2(4.0_f32, 2.0_f32),
+                    galley.size() + vec2(8.0_f32, 4.0_f32),
+                );
+                painter.rect_filled(
+                    pill,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(12, 18, 28, 220),
+                );
+                painter.rect_stroke(
+                    pill,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0_f32, route_col.gamma_multiply(0.55_f32)),
+                    StrokeKind::Outside,
+                );
+                painter.galley(text_pos, galley, route_col);
+            }
+
+            // 3. Operator-clicked `ChatMapPin` crosshair.
+            if let Some(pin) = self.chat_dock.map_pin() {
+                let pt = to_screen(pin.desktop_xy.0, pin.desktop_xy.1);
+                if map_rect.expand(24.0_f32).contains(pt) {
+                    let pin_col = Color32::from_rgb(196, 154, 255);
+                    painter.circle_filled(
+                        pt,
+                        10.0_f32,
+                        Color32::from_rgba_unmultiplied(196, 154, 255, 34),
+                    );
+                    painter.circle_stroke(pt, 10.0_f32, Stroke::new(1.8_f32, pin_col));
+                    painter.line_segment(
+                        [pos2(pt.x - 14.0_f32, pt.y), pos2(pt.x + 14.0_f32, pt.y)],
+                        Stroke::new(1.3_f32, pin_col),
+                    );
+                    painter.line_segment(
+                        [pos2(pt.x, pt.y - 14.0_f32), pos2(pt.x, pt.y + 14.0_f32)],
+                        Stroke::new(1.3_f32, pin_col),
+                    );
+                    let galley = painter.layout_no_wrap(
+                        pin.label.clone(),
+                        FontId::monospace(10.0_f32),
+                        pin_col,
+                    );
+                    let text_pos = pos2(pt.x + 14.0_f32, pt.y - galley.size().y * 0.5_f32);
+                    let pill = Rect::from_min_size(
+                        text_pos - vec2(4.0_f32, 2.0_f32),
+                        galley.size() + vec2(8.0_f32, 4.0_f32),
+                    );
+                    painter.rect_filled(
+                        pill,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(12, 18, 28, 220),
+                    );
+                    painter.rect_stroke(
+                        pill,
+                        CornerRadius::same(4),
+                        Stroke::new(1.0_f32, pin_col.gamma_multiply(0.55_f32)),
+                        StrokeKind::Outside,
+                    );
+                    painter.galley(text_pos, galley, pin_col);
+                }
+            }
+        }
+
         draw_rover(
             &painter,
             to_screen(pose.x_m, pose.y_m),
@@ -5478,6 +5847,136 @@ impl MouseApp {
                     Color32::from_rgb(220, 233, 245),
                 );
             }
+        }
+
+        self.render_map_context_menu(ctx);
+    }
+
+    fn render_map_context_menu(&mut self, ctx: &Context) {
+        let Some(pick) = self.map_context_pick.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.map_context_pick = None;
+            return;
+        }
+        let phrase = Self::format_map_target_phrase(
+            pick.pi_xy,
+            pick.bearing_deg,
+            pick.range_m,
+            pick.is_live,
+        );
+        let pin = ChatMapPin {
+            label: pick.landmark_name.as_ref().map_or_else(
+                || format!("Chat pin ({:+.2}, {:+.2})", pick.pi_xy.0, pick.pi_xy.1),
+                |n| format!("Chat: {n}"),
+            ),
+            desktop_xy: pick.desktop_xy,
+            pi_xy: pick.pi_xy,
+        };
+        let mut chosen: Option<(String, Option<ChatMapPin>)> = None;
+        let mut clear_pin = false;
+        let mut close_menu = false;
+
+        egui::Area::new(egui::Id::new("map_chat_context_menu"))
+            .fixed_pos(pick.screen_pos + vec2(4.0_f32, 4.0_f32))
+            .order(egui::Order::Foreground)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(13, 22, 32))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(76, 112, 138)))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(230.0_f32);
+                        let hdr = format!(
+                            "{} ({:+.2}, {:+.2}) · {:.2}m @ {:+.0}°",
+                            if pick.is_live { "PI WORLD" } else { "MAP" },
+                            pick.pi_xy.0,
+                            pick.pi_xy.1,
+                            pick.range_m,
+                            pick.bearing_deg
+                        );
+                        ui.label(
+                            RichText::new(hdr)
+                                .font(FontId::monospace(10.0_f32))
+                                .color(Color32::from_rgb(142, 172, 194)),
+                        );
+                        ui.separator();
+                        if let Some(lm_name) = &pick.landmark_name {
+                            if ui
+                                .button(format!("★ Chat: Go to \"{lm_name}\""))
+                                .clicked()
+                            {
+                                chosen = Some((
+                                    format!(
+                                        "Navigate to landmark \"{lm_name}\" using goto and report when settled."
+                                    ),
+                                    Some(pin.clone()),
+                                ));
+                            }
+                            if ui
+                                .button(format!("★ Chat: Orbit \"{lm_name}\""))
+                                .clicked()
+                            {
+                                chosen = Some((
+                                    format!(
+                                        "Inspect around landmark \"{lm_name}\" using orbit_landmark if clearance allows."
+                                    ),
+                                    Some(pin.clone()),
+                                ));
+                            }
+                            ui.separator();
+                        }
+                        if ui.button("Chat: Go to this spot").clicked() {
+                            chosen = Some((
+                                format!(
+                                    "Go to {phrase} using goto (preview with dry_run first if unsure)."
+                                ),
+                                Some(pin.clone()),
+                            ));
+                        }
+                        if ui.button("Chat: Inspect & pin this spot").clicked() {
+                            chosen = Some((
+                                format!(
+                                    "Inspect the area near {phrase}, describe what you see, and pin any notable landmark or low obstacle."
+                                ),
+                                Some(pin.clone()),
+                            ));
+                        }
+                        if ui.button("Chat: Insert coordinates").clicked() {
+                            chosen = Some((
+                                format!("(x_m={:+.2}, y_m={:+.2})", pick.pi_xy.0, pick.pi_xy.1),
+                                Some(pin.clone()),
+                            ));
+                        }
+                        if ui.button("Chat: Run 360° survey from here").clicked() {
+                            chosen = Some((
+                                "Run a 360° survey from here (survey_from_here) and summarize any low obstacles or landmarks.".to_owned(),
+                                None,
+                            ));
+                        }
+                        if self.chat_dock.map_pin().is_some() {
+                            ui.separator();
+                            if ui.button("Clear chat pin").clicked() {
+                                clear_pin = true;
+                            }
+                        }
+                        if ui.small_button("Cancel").clicked() {
+                            close_menu = true;
+                        }
+                    });
+            });
+
+        if let Some((prompt, maybe_pin)) = chosen {
+            self.send_map_pick_to_chat(ctx, prompt, maybe_pin);
+        } else if clear_pin {
+            self.chat_dock.set_map_pin(None);
+            self.map_context_pick = None;
+            ctx.request_repaint();
+        } else if close_menu {
+            self.map_context_pick = None;
         }
     }
 
@@ -5598,6 +6097,29 @@ fn draw_wedge(painter: &Painter, origin: Pos2, start_deg: f64, end_deg: f64, rad
         Color32::from_rgba_unmultiplied(236, 151, 214, 28),
         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(236, 151, 214, 95)),
     ));
+}
+
+fn draw_dashed_segment(
+    painter: &Painter,
+    from: Pos2,
+    to: Pos2,
+    dash_px: f32,
+    gap_px: f32,
+    stroke: Stroke,
+) {
+    let delta = to - from;
+    let total = delta.length();
+    if total <= 0.5_f32 {
+        return;
+    }
+    let dir = delta / total;
+    let step = (dash_px + gap_px).max(1.0_f32);
+    let mut dist = 0.0_f32;
+    while dist < total {
+        let end = (dist + dash_px).min(total);
+        painter.line_segment([from + dir * dist, from + dir * end], stroke);
+        dist += step;
+    }
 }
 
 fn draw_rover(

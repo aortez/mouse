@@ -2536,7 +2536,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "playtime-chat-ui"
 version = "0.1.0"
-source = "git+https://github.com/aortez/playtime.git?rev=165f586b11bb51fbd0f9b54aabeb4d0d6826150a#165f586b11bb51fbd0f9b54aabeb4d0d6826150a"
+source = "git+https://github.com/aortez/playtime.git?rev=6b922f68a51b2cdad9f8042a6a7821e1c5a2346e#6b922f68a51b2cdad9f8042a6a7821e1c5a2346e"
 dependencies = [
  "egui",
  "image",
