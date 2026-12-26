@@ -1074,7 +1074,7 @@ impl HubState {
 
         let raw_v = 0.5 * (out.left_mps + out.right_mps);
         let (v_mps, allow_reverse) = if out.escaping && raw_v < -1e-4 {
-            (raw_v.clamp(-0.08, 0.0), true)
+            (raw_v.clamp(-0.09, 0.0), true)
         } else {
             (raw_v.clamp(0.0, speed_cap), false)
         };
@@ -1090,7 +1090,22 @@ impl HubState {
             allow_reverse,
         };
         match self.motion.set_drive_with_soft_wall(now_ms, dreq, true) {
-            Ok(sup_out) => self.apply_motion_outputs(now_ms, sup_out),
+            Ok(sup_out) => {
+                self.apply_motion_outputs(now_ms, sup_out);
+                // Guard against sub-breakaway wheel commands (e.g. soft-wall zeroing `v` while
+                // leaving a tiny `omega` that would stall the ESP32 PID on carpet): zero wheels
+                // cleanly and prompt `RoamController` to pivot decisively on the next tick.
+                let (eff_v, eff_w, scale) = self.motion.drive_feedback();
+                let max_wheel_mps =
+                    eff_v.abs() + 0.5 * eff_w.abs() * mouse_sim::patrol::TRACK_WIDTH_M;
+                if v_mps > 0.01 && scale < 1.0 && max_wheel_mps > 1e-4 && max_wheel_mps < 0.065 {
+                    let stop_out = self.motion.stop(now_ms, StopReason::ObstacleVeto);
+                    self.apply_motion_outputs(now_ms, stop_out);
+                    if let Some(r) = self.active_roam.as_mut() {
+                        r.controller.notify_blocked();
+                    }
+                }
+            }
             Err((_, msg)) => {
                 let lower = msg.to_ascii_lowercase();
                 let sr = if lower.contains("battery") {
