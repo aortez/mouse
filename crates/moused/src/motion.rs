@@ -3601,12 +3601,165 @@ pub struct OledStatus<'a> {
     pub standby: bool,
 }
 
+pub const OLED_LINE_CHARS: usize = 20;
+
+/// Sanitize text for the 0.91" SSD1306 4x20 ASCII OLED (printable ASCII, <= 20 chars).
+pub fn sanitize_oled_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(OLED_LINE_CHARS));
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '\t' | '\r' | '\n' => ' ',
+            c if c.is_ascii_graphic() || c == ' ' => c,
+            _ => continue,
+        };
+        if out.len() >= OLED_LINE_CHARS {
+            break;
+        }
+        out.push(mapped);
+    }
+    out.trim_end().to_owned()
+}
+
+/// Word-wrap arbitrary text into up to `max_lines` sanitized 20-char OLED lines.
+pub fn wrap_oled_text(text: &str, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for raw_para in text.split('\n') {
+        if out.len() >= max_lines {
+            break;
+        }
+        let cleaned: String = raw_para
+            .chars()
+            .map(|c| if c == '\t' { ' ' } else { c })
+            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            if !out.is_empty() {
+                out.push(String::new());
+            }
+            continue;
+        }
+        let mut cur = String::new();
+        for word in trimmed.split_whitespace() {
+            if cur.is_empty() {
+                if word.len() <= OLED_LINE_CHARS {
+                    cur.push_str(word);
+                } else {
+                    let mut rest = word;
+                    while !rest.is_empty() && out.len() < max_lines {
+                        let take = rest.len().min(OLED_LINE_CHARS);
+                        out.push(rest[..take].to_owned());
+                        rest = &rest[take..];
+                    }
+                }
+            } else if cur.len() + 1 + word.len() <= OLED_LINE_CHARS {
+                cur.push(' ');
+                cur.push_str(word);
+            } else {
+                out.push(std::mem::take(&mut cur));
+                if out.len() >= max_lines {
+                    break;
+                }
+                if word.len() <= OLED_LINE_CHARS {
+                    cur.push_str(word);
+                } else {
+                    let take = word.len().min(OLED_LINE_CHARS);
+                    cur.push_str(&word[..take]);
+                }
+            }
+        }
+        if !cur.is_empty() && out.len() < max_lines {
+            out.push(cur);
+        }
+    }
+    out.truncate(max_lines);
+    out
+}
+
+/// Two-line tiny pixel-style ASCII mouse frames for built-in OLED moods.
+pub fn oled_mood_frames(mood: &str) -> Option<&'static [[&'static str; 2]]> {
+    const IDLE: &[[&str; 2]] = &[
+        ["   (\\__/)  ~<", "   (o.o )"],
+        ["   (\\__/)  ~>", "   (-.- )"],
+        ["   (\\__/)  ~~", "   (o.o ) ?"],
+    ];
+    const CURIOUS: &[[&str; 2]] = &[
+        ["   (\\__/)  ?", "   (O.O ) ~<"],
+        ["   (\\__/)  ?", "   (o.O ) ~>"],
+    ];
+    const HAPPY: &[[&str; 2]] = &[
+        ["   (\\__/)  !", "   (^.^ ) ~<"],
+        ["   (\\__/)  *", "   (^v^ ) ~>"],
+    ];
+    const SCURRY: &[[&str; 2]] = &[
+        ["  ~(\\__/)>>", "   (>.< )"],
+        [" ~~(\\__/)>>>", "   (o.o )"],
+    ];
+    const SLEEP: &[[&str; 2]] = &[
+        ["   (\\__/) zZ", "   (-.- )"],
+        ["   (\\__/) Zz", "   (-.- )"],
+    ];
+    const ALERT: &[[&str; 2]] = &[
+        ["   (\\__/) !!", "   (o_o )"],
+        ["   (\\__/) !!", "   (O_O )"],
+    ];
+    match mood {
+        "mouse" | "idle" => Some(IDLE),
+        "curious" | "look" => Some(CURIOUS),
+        "happy" => Some(HAPPY),
+        "scurry" | "drive" => Some(SCURRY),
+        "sleep" | "nap" => Some(SLEEP),
+        "alert" | "hazard" => Some(ALERT),
+        _ => None,
+    }
+}
+
+/// Compact 1-line battery + tether/charge header (<= 20 chars) kept at Line 0 when
+/// `show_header` is enabled so battery & safety state remain visible at a glance.
+pub fn oled_compact_header(status: &OledStatus<'_>) -> String {
+    let tag = if status.power_state == "full" {
+        "FULL"
+    } else if status.power_state == "charging" {
+        "CHG"
+    } else {
+        match status.tether_state {
+            "disconnected" => "ARMED",
+            "connected" => "CORD-IN",
+            _ => "TETHER?",
+        }
+    };
+    let raw = match (status.v_volts, status.soc_pct) {
+        (Some(v), Some(soc)) => format!("{soc:>3.0}% {v:.1}V {tag}"),
+        (Some(v), None) => format!("{v:.2}V {tag}"),
+        _ => format!("MOUSE {tag}"),
+    };
+    sanitize_oled_line(&raw)
+}
+
+/// Encode 4 OLED text lines into ESP32 `T=3` UART JSON commands.
+pub fn encode_oled_uart_lines(lines: &[String; 4]) -> Vec<String> {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(idx, text)| {
+            let clipped = sanitize_oled_line(text);
+            json!({"T": 3, "lineNum": idx, "Text": clipped}).to_string() + "\n"
+        })
+        .collect()
+}
+
+/// Encode an ESP32 `T=132` 12V PWM LED control command (`IO4` chassis, `IO5` head).
+pub fn encode_led_uart_line(io4: u8, io5: u8) -> String {
+    json!({"T": 132, "IO4": io4, "IO5": io5}).to_string() + "\n"
+}
+
 impl MotionSupervisor {
-    /// Format compact 4-line OLED status (`T=3`) — only intended when `is_idle()` or during
-    /// urgent critical-battery shutdown warnings.
-    pub fn format_oled_lines(status: &OledStatus<'_>) -> Vec<String> {
-        let lines = if status.battery_level == "critical" || status.critical_shutdown_in_s.is_some()
-        {
+    /// Format the classic 4-line status/safety screen as plain strings.
+    pub fn format_oled_status_array(status: &OledStatus<'_>) -> [String; 4] {
+        if status.battery_level == "critical" || status.critical_shutdown_in_s.is_some() {
             let l0 = "!! CRITICAL BATT !!".to_owned();
             let l1 = match (status.v_volts, status.soc_pct) {
                 (Some(v), Some(soc)) => format!("{v:.2}V ({soc:.0}%)"),
@@ -3686,16 +3839,52 @@ impl MotionSupervisor {
                 format!("{fw_tag} READY")
             };
             [l0, l1, l2, l3]
-        };
+        }
+    }
 
-        lines
-            .into_iter()
-            .enumerate()
-            .map(|(idx, text)| {
-                let clipped: String = text.chars().take(20).collect();
-                json!({"T": 3, "lineNum": idx, "Text": clipped}).to_string() + "\n"
-            })
-            .collect()
+    /// Format compact 4-line OLED status (`T=3`) — only intended when `is_idle()` or during
+    /// urgent critical-battery shutdown warnings.
+    pub fn format_oled_lines(status: &OledStatus<'_>) -> Vec<String> {
+        encode_oled_uart_lines(&Self::format_oled_status_array(status))
+    }
+
+    /// Format a 4-line live activity screen with a compact battery header and animated mouse mood.
+    pub fn format_oled_activity(
+        status: &OledStatus<'_>,
+        activity: &str,
+        mood: &str,
+        frame: u64,
+    ) -> [String; 4] {
+        let frames = oled_mood_frames(mood).unwrap_or_else(|| oled_mood_frames("mouse").unwrap());
+        let art = frames[(frame as usize) % frames.len()];
+        [
+            oled_compact_header(status),
+            sanitize_oled_line(activity),
+            art[0].to_owned(),
+            art[1].to_owned(),
+        ]
+    }
+
+    /// Format the playful awake-idle screen with occasional blinking / tail-twitch mouse animation.
+    pub fn format_oled_idle_mouse(status: &OledStatus<'_>, frame: u64) -> [String; 4] {
+        let label = if status.battery_level == "low" {
+            "LOW BATTERY!"
+        } else {
+            "MOUSE READY"
+        };
+        Self::format_oled_activity(status, label, "mouse", frame)
+    }
+
+    /// Format the low-power standby screen with a sleeping pixel-mouse face.
+    pub fn format_oled_standby_mouse(status: &OledStatus<'_>, frame: u64) -> [String; 4] {
+        let frames = oled_mood_frames("sleep").unwrap();
+        let art = frames[(frame as usize) % frames.len()];
+        [
+            "MOUSE STANDBY".to_owned(),
+            oled_compact_header(status),
+            art[0].to_owned(),
+            art[1].to_owned(),
+        ]
     }
 }
 

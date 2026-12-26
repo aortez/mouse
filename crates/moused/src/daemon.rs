@@ -50,7 +50,9 @@ use crate::log::{self, LogLevel, RateLimitedCounter};
 use crate::motion::{
     CMD_PERIOD_MS, DEFAULT_DRIVE_LEASE_MS, DriveRequest, GimbalRequest, MAX_LIDAR_AGE_MS,
     MotionSupervisor, OledStatus, PathQueueEdit, PathQueueMode, PathWaypointFrame, StepMove,
-    StepPose, StopReason, SupervisorOutputs, TelemetryInput, WorldPoseSample,
+    StepPose, StopReason, SupervisorOutputs, TelemetryInput, WorldPoseSample, encode_led_uart_line,
+    encode_oled_uart_lines, oled_compact_header, oled_mood_frames, sanitize_oled_line,
+    wrap_oled_text,
 };
 #[cfg(unix)]
 use crate::motion::{ESP32_INIT_COMMANDS, ESP32_RESTORE_WATCHDOG_CMD, ESP32_ZERO_CMD};
@@ -447,6 +449,26 @@ impl DaemonConfig {
     }
 }
 
+#[derive(Clone, Debug)]
+struct OledOverride {
+    lines: [String; 4],
+    mood: Option<String>,
+    text_line: Option<String>,
+    show_header: bool,
+    expires_at: Option<Instant>,
+    source: String,
+}
+
+impl OledOverride {
+    fn is_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|exp| now >= exp)
+    }
+
+    fn is_priority_override(&self) -> bool {
+        self.source != "activity"
+    }
+}
+
 struct HubState {
     hardware: Arc<Value>,
     source: String,
@@ -481,6 +503,11 @@ struct HubState {
     last_gpio_poll: Instant,
     on_safe_shutdown: Option<SafeShutdownHook>,
     last_oled_refresh: Instant,
+    oled_override: Option<OledOverride>,
+    oled_last_lines: [String; 4],
+    oled_frame: u64,
+    led_io4: u8,
+    led_io5: u8,
     last_power_broadcast_ms: Option<u64>,
     last_telemetry: Option<StreamEvent>,
     esp32_diag: Option<Esp32Diag>,
@@ -613,6 +640,11 @@ impl HubState {
             last_gpio_poll: started_at,
             on_safe_shutdown: None,
             last_oled_refresh: started_at - OLED_REFRESH_INTERVAL,
+            oled_override: None,
+            oled_last_lines: [String::new(), String::new(), String::new(), String::new()],
+            oled_frame: 0,
+            led_io4: 0,
+            led_io5: 0,
             last_power_broadcast_ms: None,
             last_telemetry: None,
             esp32_diag: None,
@@ -848,6 +880,7 @@ impl HubState {
             let out = self.motion.stop(now_ms, sr);
             self.apply_motion_outputs(now_ms, out);
         }
+        self.force_refresh_oled();
     }
 
     fn start_roam(&mut self, now_ms: u64, cfg: RoamConfig) -> (u16, Value) {
@@ -961,6 +994,7 @@ impl HubState {
                     }),
                 });
                 self.apply_motion_outputs(now_ms, sup_out);
+                self.force_refresh_oled();
                 log::info(
                     "roam",
                     &format!(
@@ -1414,11 +1448,37 @@ impl HubState {
         }
     }
 
-    fn force_refresh_oled(&mut self) {
-        if !self.motion.is_enabled() {
-            return;
+    fn expire_oled_override(&mut self, now: Instant) {
+        if self
+            .oled_override
+            .as_ref()
+            .is_some_and(|ov| ov.is_expired(now))
+        {
+            self.oled_override = None;
         }
-        self.last_oled_refresh = Instant::now();
+    }
+
+    fn current_activity_label(&self) -> Option<String> {
+        if let Some(roam) = &self.active_roam {
+            let mode = match roam.mode {
+                RoamMode::Cruise => "CRUISING",
+                RoamMode::Explore => "EXPLORING",
+            };
+            return Some(format!("{mode} {:.0}s", roam.duration_s));
+        }
+        if !self.motion.is_idle() {
+            let snap = self.motion.status(self.mono_ms());
+            if let Some(mv) = snap.active_move.as_deref() {
+                return Some(format!("STEP {mv}"));
+            }
+            return Some("DRIVING...".to_owned());
+        }
+        None
+    }
+
+    fn render_oled_array(&mut self) -> [String; 4] {
+        let now = Instant::now();
+        self.expire_oled_override(now);
         let p = self.power.snapshot();
         // OLED only displays IPv4 + Wi-Fi RSSI; never block the serial/motion loop on `vcgencmd`.
         let host = self.host.try_lock().ok().and_then(|mut h| h.sample_fast());
@@ -1439,8 +1499,83 @@ impl HubState {
             critical_shutdown_in_s: p.critical_shutdown_in_s,
             standby: self.standby.is_standby(),
         };
-        for line in MotionSupervisor::format_oled_lines(&status) {
-            self.queue_uart_line(line);
+
+        // Priority 0: critical battery / safe shutdown ALWAYS overrides everything.
+        if status.battery_level == "critical" || status.critical_shutdown_in_s.is_some() {
+            return MotionSupervisor::format_oled_status_array(&status);
+        }
+
+        // Priority 1: explicit operator / LLM / activity OLED override.
+        if let Some(ov) = &self.oled_override {
+            if let Some(mood) = ov.mood.as_deref()
+                && let Some(frames) = oled_mood_frames(mood)
+            {
+                let art = frames[(self.oled_frame as usize) % frames.len()];
+                if ov.show_header {
+                    let msg = ov.text_line.as_deref().unwrap_or("");
+                    return [
+                        oled_compact_header(&status),
+                        sanitize_oled_line(msg),
+                        art[0].to_owned(),
+                        art[1].to_owned(),
+                    ];
+                }
+                return [
+                    sanitize_oled_line(&ov.lines[0]),
+                    sanitize_oled_line(&ov.lines[1]),
+                    art[0].to_owned(),
+                    art[1].to_owned(),
+                ];
+            }
+            if ov.show_header {
+                return [
+                    oled_compact_header(&status),
+                    sanitize_oled_line(&ov.lines[1]),
+                    sanitize_oled_line(&ov.lines[2]),
+                    sanitize_oled_line(&ov.lines[3]),
+                ];
+            }
+            return [
+                sanitize_oled_line(&ov.lines[0]),
+                sanitize_oled_line(&ov.lines[1]),
+                sanitize_oled_line(&ov.lines[2]),
+                sanitize_oled_line(&ov.lines[3]),
+            ];
+        }
+
+        // Priority 2: active roam or motion step displays current activity + scurrying mouse.
+        if let Some(activity) = self.current_activity_label() {
+            return MotionSupervisor::format_oled_activity(
+                &status,
+                &activity,
+                "scurry",
+                self.oled_frame,
+            );
+        }
+
+        // Priority 3: standby mode displays sleeping mouse + battery.
+        if status.standby {
+            return MotionSupervisor::format_oled_standby_mouse(&status, self.oled_frame);
+        }
+
+        // Priority 4: awake & idle cycles the playful blinking mouse, showing classic IP/status
+        // every 4th idle tick (~40 s) so network details stay easy to read on the robot.
+        if self.oled_frame % 4 == 3 {
+            MotionSupervisor::format_oled_status_array(&status)
+        } else {
+            MotionSupervisor::format_oled_idle_mouse(&status, self.oled_frame)
+        }
+    }
+
+    fn force_refresh_oled(&mut self) {
+        if !self.motion.is_enabled() {
+            return;
+        }
+        self.last_oled_refresh = Instant::now();
+        let lines = self.render_oled_array();
+        self.oled_last_lines = lines.clone();
+        for uart_line in encode_oled_uart_lines(&lines) {
+            self.queue_uart_line(uart_line);
         }
     }
 
@@ -1451,7 +1586,201 @@ impl HubState {
         if self.last_oled_refresh.elapsed() < OLED_REFRESH_INTERVAL {
             return;
         }
+        self.oled_frame = self.oled_frame.wrapping_add(1);
         self.force_refresh_oled();
+    }
+
+    fn oled_status_json(&mut self) -> Value {
+        let now = Instant::now();
+        self.expire_oled_override(now);
+        let (override_active, mood, source, show_header, expires_in_s) = match &self.oled_override {
+            Some(ov) => (
+                true,
+                ov.mood.clone(),
+                Some(ov.source.clone()),
+                ov.show_header,
+                ov.expires_at.map(|exp| {
+                    (exp.saturating_duration_since(now).as_secs_f64() * 10.0).round() / 10.0
+                }),
+            ),
+            None => (false, None, None, true, None),
+        };
+        json!({
+            "ok": true,
+            "lines": self.oled_last_lines,
+            "override_active": override_active,
+            "mood": mood,
+            "source": source,
+            "show_header": show_header,
+            "expires_in_s": expires_in_s,
+            "led_io4": self.led_io4,
+            "led_io5": self.led_io5,
+        })
+    }
+
+    fn apply_oled_request(&mut self, req: OledHttpBody) -> (u16, Value) {
+        if !self.motion.is_enabled() {
+            return (
+                403,
+                json!({"error": "OLED control requires --enable-motion"}),
+            );
+        }
+        let now = Instant::now();
+        self.expire_oled_override(now);
+
+        let clear = req.clear.unwrap_or(false)
+            || req
+                .mood
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("clear"));
+        if clear {
+            self.oled_override = None;
+            self.force_refresh_oled();
+            let mut resp = self.oled_status_json();
+            resp["cleared"] = json!(true);
+            return (200, resp);
+        }
+
+        let source = req
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("operator")
+            .to_owned();
+        if source == "activity"
+            && self
+                .oled_override
+                .as_ref()
+                .is_some_and(OledOverride::is_priority_override)
+        {
+            let mut resp = self.oled_status_json();
+            resp["preserved_override"] = json!(true);
+            return (200, resp);
+        }
+
+        let mood = match req.mood.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(m) => {
+                let lower = m.to_ascii_lowercase();
+                if oled_mood_frames(&lower).is_none() {
+                    return (
+                        400,
+                        json!({"error": "mood must be one of: mouse, curious, happy, scurry, sleep, alert, clear"}),
+                    );
+                }
+                Some(lower)
+            }
+            None => None,
+        };
+
+        let ttl_s = match req.ttl_s {
+            None => Some(90.0_f64),
+            Some(v) if !v.is_finite() || !(0.0..=3600.0).contains(&v) => {
+                return (
+                    400,
+                    json!({"error": "ttl_s must be between 0 (persistent) and 3600 seconds"}),
+                );
+            }
+            Some(0.0) => None,
+            Some(v) => Some(v),
+        };
+        let expires_at = ttl_s.map(|s| now + Duration::from_secs_f64(s));
+        let show_header = req.show_header.unwrap_or(true);
+
+        if req.lines.is_none() && req.text.is_none() && mood.is_none() {
+            return (
+                400,
+                json!({"error": "provide at least one of lines, text, mood, or clear=true"}),
+            );
+        }
+
+        let mut lines = [String::new(), String::new(), String::new(), String::new()];
+        let mut text_line: Option<String> = None;
+        let mut use_mood_art = mood.clone();
+
+        if let Some(raw_lines) = req.lines {
+            if raw_lines.is_empty() || raw_lines.len() > 4 {
+                return (400, json!({"error": "lines must contain 1..=4 strings"}));
+            }
+            if show_header {
+                for (i, line) in raw_lines.iter().take(3).enumerate() {
+                    lines[i + 1] = sanitize_oled_line(line);
+                }
+                if raw_lines.len() == 1 && use_mood_art.is_some() {
+                    text_line = Some(lines[1].clone());
+                } else {
+                    use_mood_art = None;
+                }
+            } else {
+                for (i, line) in raw_lines.iter().take(4).enumerate() {
+                    lines[i] = sanitize_oled_line(line);
+                }
+                if raw_lines.len() > 2 {
+                    use_mood_art = None;
+                }
+            }
+        } else if let Some(text) = req.text {
+            if use_mood_art.is_some() {
+                if show_header {
+                    let wrapped = wrap_oled_text(&text, 1);
+                    text_line = Some(wrapped.into_iter().next().unwrap_or_default());
+                } else {
+                    let wrapped = wrap_oled_text(&text, 2);
+                    for (i, w) in wrapped.into_iter().enumerate() {
+                        lines[i] = w;
+                    }
+                }
+            } else if show_header {
+                for (i, w) in wrap_oled_text(&text, 3).into_iter().enumerate() {
+                    lines[i + 1] = w;
+                }
+            } else {
+                for (i, w) in wrap_oled_text(&text, 4).into_iter().enumerate() {
+                    lines[i] = w;
+                }
+            }
+        }
+
+        self.oled_override = Some(OledOverride {
+            lines,
+            mood: use_mood_art,
+            text_line,
+            show_header,
+            expires_at,
+            source,
+        });
+        self.force_refresh_oled();
+        (200, self.oled_status_json())
+    }
+
+    fn apply_led_request(&mut self, req: LedHttpBody) -> (u16, Value) {
+        if !self.motion.is_enabled() {
+            return (
+                403,
+                json!({"error": "LED control requires --enable-motion"}),
+            );
+        }
+        if req.io4.is_none() && req.io5.is_none() {
+            return (
+                400,
+                json!({"error": "provide at least one of io4 (chassis 0..=255) or io5 (head 0..=255)"}),
+            );
+        }
+        if let Some(v) = req.io4 {
+            self.led_io4 = v;
+        }
+        if let Some(v) = req.io5 {
+            self.led_io5 = v;
+        }
+        self.queue_uart_line(encode_led_uart_line(self.led_io4, self.led_io5));
+        (
+            200,
+            json!({
+                "ok": true,
+                "io4": self.led_io4,
+                "io5": self.led_io5,
+            }),
+        )
     }
 
     fn sync_world_to_motion(&mut self) {
@@ -2058,6 +2387,16 @@ impl HubState {
             "last_telemetry": self.last_telemetry,
             "sensor_rig": self.world.rig,
             "hardware": self.hardware.as_ref(),
+            "oled": {
+                "lines": self.oled_last_lines,
+                "override_active": self.oled_override.as_ref().is_some_and(|ov| !ov.is_expired(Instant::now())),
+                "mood": self.oled_override.as_ref().and_then(|ov| ov.mood.clone()),
+                "source": self.oled_override.as_ref().map(|ov| ov.source.clone()),
+            },
+            "leds": {
+                "io4": self.led_io4,
+                "io5": self.led_io5,
+            },
         });
         if let Some(ref ac) = self.acoustic {
             out["acoustic"] = json!(ac.snapshot(now_ms));
@@ -4444,6 +4783,25 @@ struct StandbyHttpBody {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OledHttpBody {
+    lines: Option<Vec<String>>,
+    text: Option<String>,
+    mood: Option<String>,
+    show_header: Option<bool>,
+    ttl_s: Option<f64>,
+    clear: Option<bool>,
+    source: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LedHttpBody {
+    io4: Option<u8>,
+    io5: Option<u8>,
+}
+
+#[derive(Deserialize)]
 struct GimbalHttpBody {
     #[serde(default)]
     center: bool,
@@ -4998,6 +5356,56 @@ fn handle_http_conn(
                 let _ = write_http(
                     &mut stream,
                     http_status_text(200),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
+            "/oled" => {
+                let parsed: Result<OledHttpBody, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) => match hub.lock() {
+                        Ok(mut g) => {
+                            let (c, v) = g.apply_oled_request(req);
+                            (c, serde_json::to_vec(&v).unwrap_or_default())
+                        }
+                        Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                    },
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
+            "/led" => {
+                let parsed: Result<LedHttpBody, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) => match hub.lock() {
+                        Ok(mut g) => {
+                            let (c, v) = g.apply_led_request(req);
+                            (c, serde_json::to_vec(&v).unwrap_or_default())
+                        }
+                        Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                    },
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
                     "application/json",
                     &body,
                     false,
@@ -5830,6 +6238,13 @@ fn handle_http_conn(
             let body = hub
                 .lock()
                 .map(|g| serde_json::to_vec(&g.health_json()).unwrap_or_default())
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
+        }
+        "/oled" => {
+            let body = hub
+                .lock()
+                .map(|mut g| serde_json::to_vec_pretty(&g.oled_status_json()).unwrap_or_default())
                 .unwrap_or_else(|_| b"{}".to_vec());
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
         }
@@ -10563,6 +10978,112 @@ mod tests {
             Some("stuck_blocked"),
             "expected stuck_blocked, got {:?}",
             end_roam.last_stop_reason
+        );
+    }
+
+    #[test]
+    fn oled_override_activity_priority_critical_safety_and_led_http() {
+        let call_http = |hub: &Arc<Mutex<HubState>>, method: &str, path: &str, body: &str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hub_bg = Arc::clone(hub);
+            let standby = hub.lock().unwrap().standby.clone();
+            let camera = Arc::new(CameraStream::new(None));
+            let stop = Arc::new(AtomicBool::new(false));
+            let srv = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                handle_http_conn(stream, &hub_bg, &camera, &standby, &stop);
+            });
+            let resp = if method == "POST" {
+                http_post(addr, path, body)
+            } else {
+                http_get(addr, path)
+            };
+            srv.join().unwrap();
+            resp
+        };
+        let (uart_tx, uart_rx) = mpsc::sync_channel::<String>(64);
+        let hub = Arc::new(Mutex::new(HubState::new(
+            "test".into(),
+            Instant::now(),
+            None,
+            None,
+            60,
+            None,
+            false,
+            None,
+            true,
+            Some(uart_tx),
+        )));
+
+        // 1. POST /oled with text + mood writes 4 T=3 UART lines and updates GET /oled.
+        let r1 = call_http(
+            &hub,
+            "POST",
+            "/oled",
+            r#"{"text":"Found Totoro!","mood":"happy","source":"llm","ttl_s":60}"#,
+        );
+        assert!(r1.starts_with("HTTP/1.1 200 OK"), "{r1}");
+        let v1: Value = serde_json::from_str(r1.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(v1["override_active"], true);
+        assert_eq!(v1["mood"], "happy");
+        assert_eq!(v1["lines"][1], "Found Totoro!");
+        assert!(v1["lines"][2].as_str().unwrap().contains("(\\__/)"));
+        let uart1: Vec<String> = uart_rx.try_iter().collect();
+        assert_eq!(uart1.len(), 4);
+        assert!(uart1[1].contains("Found Totoro!"));
+
+        // 2. Lower-priority activity push does NOT clobber an active LLM override.
+        let r2 = call_http(
+            &hub,
+            "POST",
+            "/oled",
+            r#"{"text":"Looking...","mood":"curious","source":"activity","ttl_s":20}"#,
+        );
+        assert!(r2.starts_with("HTTP/1.1 200 OK"), "{r2}");
+        let v2: Value = serde_json::from_str(r2.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(v2["preserved_override"], true);
+        assert_eq!(v2["lines"][1], "Found Totoro!");
+
+        // 3. Critical battery ALWAYS overrides custom OLED screens.
+        {
+            let mut g = hub.lock().unwrap();
+            for i in 0..8u64 {
+                g.power.observe(i * 1000, 1_700_000_000 + i, 9.75, false);
+            }
+            g.force_refresh_oled();
+            assert!(
+                g.oled_last_lines[0].contains("CRITICAL BATT"),
+                "{:?}",
+                g.oled_last_lines
+            );
+        }
+        let _ = uart_rx.try_iter().count();
+
+        // 4. Clear override + POST /led updates IO4/IO5 and queues T=132 UART command.
+        let r3 = call_http(&hub, "POST", "/oled", r#"{"clear":true}"#);
+        assert!(r3.starts_with("HTTP/1.1 200 OK"), "{r3}");
+        let v3: Value = serde_json::from_str(r3.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(v3["override_active"], false);
+        let _ = uart_rx.try_iter().count();
+
+        let r4 = call_http(&hub, "POST", "/led", r#"{"io4":120,"io5":200}"#);
+        assert!(r4.starts_with("HTTP/1.1 200 OK"), "{r4}");
+        let led_pkt = uart_rx.try_recv().expect("expected T=132 LED packet");
+        assert!(
+            led_pkt.contains("\"T\":132")
+                && led_pkt.contains("\"IO4\":120")
+                && led_pkt.contains("\"IO5\":200"),
+            "{led_pkt}"
+        );
+
+        // Partial LED update preserves the other channel.
+        let r5 = call_http(&hub, "POST", "/led", r#"{"io5":0}"#);
+        assert!(r5.starts_with("HTTP/1.1 200 OK"), "{r5}");
+        let led_pkt2 = uart_rx.try_recv().expect("expected second T=132 packet");
+        assert!(
+            led_pkt2.contains("\"IO4\":120") && led_pkt2.contains("\"IO5\":0"),
+            "{led_pkt2}"
         );
     }
 }
