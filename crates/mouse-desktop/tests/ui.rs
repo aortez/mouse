@@ -732,7 +732,7 @@ fn inspector_cards_fold_reorder_move_across_columns_persist_and_reset() {
             .is_card_collapsed(InspectorCard::Calibration)
     );
 
-    // 2. Reorder within Primary column (skipping hidden LiveCamera/VlmAdvisor in Patrol mode).
+    // 2. Reorder within Primary column (skipping hidden LiveCamera in Patrol mode).
     harness
         .get_by_label("Move Next-best viewpoints (A / B / C) up")
         .click();
@@ -1569,4 +1569,64 @@ fn live_drive_around_button_starts_and_stops_onboard_roam() {
     stop.store(true, Ordering::Relaxed);
     let _ = http_srv.join();
     let _ = tcp_srv.join();
+}
+
+#[test]
+fn operator_chat_drawer_opens_on_left_starts_demo_hides_and_disconnects() {
+    use mouse_desktop::chat_dock::ChatDockConfig;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("mouse-desktop-chat-dock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let app = MouseApp::new(DesktopConfig {
+        chat: ChatDockConfig {
+            state_dir: Some(tmp_dir.clone()),
+            ..ChatDockConfig::default()
+        },
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+
+    let mut harness = Harness::builder()
+        .with_size([1600.0, 960.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+
+    // Starts closed and idle (zero GPU hold on startup).
+    assert!(!harness.state().chat_open());
+    assert!(!harness.state().chat_connected());
+
+    // Open the left-side Operator Chat drawer from the top bar.
+    harness.get_by_label("Chat").click();
+    harness.run();
+    assert!(harness.state().chat_open());
+    assert!(!harness.state().chat_connected());
+    harness.get_by_label("Connect");
+
+    // Start offline Demo mode inside the drawer.
+    harness.get_by_label("Demo").click();
+    harness.step();
+    harness.step();
+    assert!(harness.state().chat_connected());
+    harness.get_by_label("New chat");
+    harness.get_by_label("Disconnect chat");
+
+    // Hiding the drawer keeps the active chat session/hold alive and shows the live indicator.
+    harness.get_by_label("Hide").click();
+    harness.step();
+    assert!(!harness.state().chat_open());
+    assert!(harness.state().chat_connected());
+    harness.get_by_label("Chat ●").click();
+    harness.step();
+    assert!(harness.state().chat_open());
+    harness.get_by_label("New chat");
+
+    // Disconnecting drops the runner immediately and returns to the idle setup card.
+    harness.get_by_label("Disconnect chat").click();
+    harness.run();
+    assert!(harness.state().chat_open());
+    assert!(!harness.state().chat_connected());
+    harness.get_by_label("Connect");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

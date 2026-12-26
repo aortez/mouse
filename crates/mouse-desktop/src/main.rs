@@ -25,8 +25,13 @@ Options:
                                  Playground room layout (default: two-boxes)
   --controller scripted|learned  Playground nav controller (default: scripted)
   --connect HOST:PORT|ssh://HOST Connect directly to a live or replay moused stream
-  --vlm-url URL                  OpenAI-compatible VLM server URL (env: MOUSE_VLM_URL)
-  --vlm-model ID                 VLM model identifier (env: MOUSE_VLM_MODEL, else auto)
+  --chat-profile NAME            Managed Playtime profile for docked Operator Chat (env: MOUSE_CHAT_PROFILE)
+  --chat-endpoint URL            Direct verified inference endpoint URL (env: MOUSE_CHAT_ENDPOINT)
+  --chat-model-lock FILE         Reviewed model lock file for --chat-endpoint (env: MOUSE_CHAT_MODEL_LOCK)
+  --chat-launcher PATH           Path to Playtime run-strata.py launcher (env: MOUSE_CHAT_LAUNCHER)
+  --chat-bin PATH                Path to playtime-chat binary (env: PLAYTIME_CHAT_BIN)
+  --chat-demo                    Start the docked Operator Chat drawer in offline demo mode
+  --chat-open                    Open the docked Operator Chat drawer on startup (still lazy)
   --session FILE.ndjson          Replay a saved first-class live session recording
   --station [LABEL=]FILE[@X,Y,D] Append a raw LD19 capture at chassis pose (m, m, clockwise deg)
   --trace FILE.json              Open one or more step_guard.py recordings in Motion Lab
@@ -125,6 +130,21 @@ fn main() -> ExitCode {
         mount: Mount::mouse(),
         ..DesktopConfig::default()
     };
+    config.chat.profile = std::env::var("MOUSE_CHAT_PROFILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    config.chat.endpoint = std::env::var("MOUSE_CHAT_ENDPOINT")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    config.chat.model_lock = std::env::var_os("MOUSE_CHAT_MODEL_LOCK")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    config.chat.launcher = std::env::var_os("MOUSE_CHAT_LAUNCHER")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    config.chat.playtime_chat_bin = std::env::var_os("PLAYTIME_CHAT_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let mut log_dir = PathBuf::from("work/desktop-logs");
     let mut explicit_layout_path: Option<PathBuf> = None;
     let mut size = [1280.0_f32, 820.0_f32];
@@ -174,8 +194,13 @@ fn main() -> ExitCode {
                     };
                 }
                 "--connect" => config.connect_target = Some(val()?.to_owned()),
-                "--vlm-url" => config.vlm_url = Some(val()?.to_owned()),
-                "--vlm-model" => config.vlm_model = Some(val()?.to_owned()),
+                "--chat-profile" => config.chat.profile = Some(val()?.to_owned()),
+                "--chat-endpoint" => config.chat.endpoint = Some(val()?.to_owned()),
+                "--chat-model-lock" => config.chat.model_lock = Some(PathBuf::from(val()?)),
+                "--chat-launcher" => config.chat.launcher = Some(PathBuf::from(val()?)),
+                "--chat-bin" => config.chat.playtime_chat_bin = Some(PathBuf::from(val()?)),
+                "--chat-demo" => config.chat.demo = true,
+                "--chat-open" => config.chat.open_on_start = true,
                 "--session" => config.session_path = Some(PathBuf::from(val()?)),
                 "--station" => config.recordings.push(parse_station(val()?)?),
                 "--trace" => config.trace_paths.push(PathBuf::from(val()?)),

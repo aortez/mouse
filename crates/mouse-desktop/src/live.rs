@@ -27,13 +27,6 @@ use mouse_sim::{
     scan_match::{ScanMatchResult, SearchWindow, match_scan_to_grid},
     tracking::{ArcCommand, ArcFollower},
 };
-use mouse_vlm::{
-    VlmAdvisorRequest, VlmCandidateSummary, VlmDecision, VlmFrame,
-    client::{
-        DEFAULT_PANORAMA_VIEWS, VlmEndpoint, capture_gimbal_panorama, fetch_rover_snapshot,
-        fetch_rover_vitals, list_models, post_rover_chat, request_advice,
-    },
-};
 use moused::{
     ScanEstimate, StreamEvent,
     effectiveness::{EffectivenessAction, EffectivenessEvent},
@@ -2239,11 +2232,6 @@ struct ActiveGlide {
     cooldown_until: Option<Instant>,
 }
 
-enum VlmBgMsg {
-    Models(Result<Vec<String>, String>),
-    Decision(Result<(String, VlmDecision), String>),
-}
-
 /// Gate deciding whether a supervised multi-step `Auto-Step` tour may safely queue another move.
 /// Requires nominal completion (`target_reached`), verified stationary rest, a post-step scan,
 /// and (whenever a prior map exists) an accepted scan-to-map pose alignment.
@@ -2403,16 +2391,6 @@ pub struct LiveRoverState {
     pub stage2_motion_enabled: bool,
     pub gimbal_pan_deg: f32,
     pub gimbal_tilt_deg: f32,
-    /// OpenAI-compatible VLM vision & exploration advisor state.
-    pub vlm_url: String,
-    pub vlm_model: String,
-    pub vlm_mission: String,
-    pub vlm_busy: bool,
-    pub vlm_status: Option<String>,
-    pub vlm_models: Vec<String>,
-    pub vlm_decision: Option<VlmDecision>,
-    pub vlm_history: Vec<(String, VlmDecision)>,
-    pub vlm_pending_logs: Vec<(String, VlmDecision)>,
     /// Full step JSON reports captured during live supervised steps (for Motion Lab).
     pub captured_step_reports: Vec<(String, String)>,
     active_glide: Option<ActiveGlide>,
@@ -2421,7 +2399,6 @@ pub struct LiveRoverState {
     terrain_poll_enabled: bool,
     terrain_fast_poll: bool,
     last_cam_frame_at: Option<Instant>,
-    vlm_rx: Option<Receiver<VlmBgMsg>>,
     auto_steps_remaining: usize,
     auto_step_policy: ExplorePolicy,
     auto_step_cooldown_until: Option<Instant>,
@@ -2510,15 +2487,6 @@ impl LiveRoverState {
             stage2_motion_enabled: false,
             gimbal_pan_deg: 0.0,
             gimbal_tilt_deg: 0.0,
-            vlm_url: std::env::var("MOUSE_VLM_URL").unwrap_or_default(),
-            vlm_model: std::env::var("MOUSE_VLM_MODEL").unwrap_or_default(),
-            vlm_mission: "Explore the room and look for doorways or open floor.".to_owned(),
-            vlm_busy: false,
-            vlm_status: None,
-            vlm_models: Vec::new(),
-            vlm_decision: None,
-            vlm_history: Vec::new(),
-            vlm_pending_logs: Vec::new(),
             captured_step_reports: Vec::new(),
             active_glide: None,
             camera_worker: None,
@@ -2526,7 +2494,6 @@ impl LiveRoverState {
             terrain_poll_enabled: true,
             terrain_fast_poll: false,
             last_cam_frame_at: None,
-            vlm_rx: None,
             auto_steps_remaining: 0,
             auto_step_policy: ExplorePolicy::Geometry,
             auto_step_cooldown_until: None,
@@ -2564,129 +2531,6 @@ impl LiveRoverState {
 
     pub fn set_http_control_addr_override(&mut self, addr: Option<String>) {
         self.stage2_http_override = addr;
-    }
-
-    pub fn configure_vlm(&mut self, url: Option<String>, model: Option<String>) {
-        if let Some(u) = url {
-            self.vlm_url = u;
-        }
-        if let Some(m) = model {
-            self.vlm_model = m;
-        }
-    }
-
-    pub fn probe_vlm_models(&mut self) {
-        let base_url = self.vlm_url.trim().to_owned();
-        if base_url.is_empty() {
-            self.vlm_status = Some("Enter a VLM URL first (e.g. http://127.0.0.1:8080)".into());
-            return;
-        }
-        if self.vlm_busy {
-            return;
-        }
-        let endpoint = VlmEndpoint {
-            base_url,
-            model: None,
-            api_key: std::env::var("MOUSE_VLM_API_KEY").ok(),
-            session_id: std::env::var("MOUSE_VLM_SESSION_ID").ok(),
-        };
-        let (tx, rx) = mpsc::channel();
-        self.vlm_rx = Some(rx);
-        self.vlm_busy = true;
-        self.vlm_status = Some("Querying /v1/models...".into());
-        thread::spawn(move || {
-            let _ = tx.send(VlmBgMsg::Models(list_models(&endpoint)));
-        });
-    }
-
-    /// Ask the configured VLM advisor about the current view (1 frame) or a 3-view
-    /// gimbal panorama (`-60° / 0° / +60°`, then recenter) at the current frozen map revision.
-    pub fn ask_vlm(&mut self, panorama: bool, candidates: &[CandidateView]) {
-        if self.vlm_busy {
-            return;
-        }
-        let base_url = self.vlm_url.trim().to_owned();
-        if base_url.is_empty() {
-            self.vlm_status = Some("Set VLM URL first (or pass --vlm-url)".into());
-            return;
-        }
-        let Some(rover_http) = self.stage2_http_addr().map(ToOwned::to_owned) else {
-            self.vlm_status = Some("Connect to Mouse before asking the VLM".into());
-            return;
-        };
-        if panorama && !self.stage2_motion_enabled {
-            self.vlm_status =
-                Some("Panorama sweep requires Stage 2 moused (--enable-motion)".into());
-            return;
-        }
-
-        let endpoint = VlmEndpoint {
-            base_url,
-            model: (!self.vlm_model.trim().is_empty()).then(|| self.vlm_model.trim().to_owned()),
-            api_key: std::env::var("MOUSE_VLM_API_KEY").ok(),
-            session_id: std::env::var("MOUSE_VLM_SESSION_ID").ok(),
-        };
-        let cell_m = self.grid().cell_m();
-        let pose = self.pose();
-        let cand_summaries: Vec<VlmCandidateSummary> = candidates
-            .iter()
-            .take(5)
-            .map(|c| VlmCandidateSummary::from_candidate(pose, c, cell_m))
-            .collect();
-        let map_revision = self.scans_received;
-        let mission = self.vlm_mission.clone();
-        let clearance = self
-            .last_lidar_clearance
-            .and_then(|c| c.forward_clearance_m);
-        let cur_pan = f64::from(self.gimbal_pan_deg);
-        let cur_tilt = f64::from(self.gimbal_tilt_deg);
-
-        let (tx, rx) = mpsc::channel();
-        self.vlm_rx = Some(rx);
-        self.vlm_busy = true;
-        self.vlm_status = Some(if panorama {
-            "Sweeping gimbal (-60° / 0° / +60°) & querying VLM...".into()
-        } else {
-            "Capturing frame & querying VLM...".into()
-        });
-
-        thread::spawn(move || {
-            let res = (|| -> Result<(String, VlmDecision), String> {
-                let vitals = fetch_rover_vitals(&rover_http);
-                let frames = if panorama {
-                    capture_gimbal_panorama(&rover_http, &DEFAULT_PANORAMA_VIEWS)?
-                } else {
-                    let (_, bytes) = fetch_rover_snapshot(&rover_http)?;
-                    vec![VlmFrame {
-                        label: "current".to_owned(),
-                        pan_deg: cur_pan,
-                        tilt_deg: cur_tilt,
-                        jpeg_bytes: bytes,
-                    }]
-                };
-                let mission_for_log = mission.clone();
-                let vitals_for_log = vitals.clone();
-                let req = VlmAdvisorRequest {
-                    map_revision,
-                    mission,
-                    pose,
-                    forward_clearance_m: clearance,
-                    vitals,
-                    candidates: cand_summaries,
-                    frames,
-                };
-                let dec = request_advice(&endpoint, &req)?;
-                let _ = post_rover_chat(
-                    &rover_http,
-                    "desktop",
-                    &mission_for_log,
-                    vitals_for_log.as_ref(),
-                    &dec,
-                );
-                Ok((mission_for_log, dec))
-            })();
-            let _ = tx.send(VlmBgMsg::Decision(res));
-        });
     }
 
     pub fn stage2_http_addr(&self) -> Option<&str> {
@@ -4028,51 +3872,6 @@ impl LiveRoverState {
             while let Ok(st) = udp.rx.try_recv() {
                 updated = true;
                 self.teleop_status = st;
-            }
-        }
-
-        // Drain async VLM advisor or model-discovery reply without blocking the UI thread.
-        if let Some(msg) = self.vlm_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            updated = true;
-            self.vlm_busy = false;
-            self.vlm_rx = None;
-            match msg {
-                VlmBgMsg::Models(Ok(models)) => {
-                    if self.vlm_model.trim().is_empty()
-                        && let Some(first) = models.first()
-                    {
-                        self.vlm_model = first.clone();
-                    }
-                    self.vlm_status = Some(format!("Found {} model(s)", models.len()));
-                    self.vlm_models = models;
-                }
-                VlmBgMsg::Models(Err(err)) => {
-                    self.vlm_status = Some(format!("VLM detect error: {err}"));
-                }
-                VlmBgMsg::Decision(Ok((mission, dec))) => {
-                    if self.vlm_model.trim().is_empty() {
-                        self.vlm_model = dec.model.clone();
-                    }
-                    let pick_note = dec
-                        .chosen_candidate
-                        .as_deref()
-                        .map_or_else(String::new, |id| format!(" · recommends {id}"));
-                    self.vlm_status = Some(format!(
-                        "{} ({} ms, {:.0}%{pick_note})",
-                        dec.model,
-                        dec.latency_ms,
-                        dec.confidence * 100.0
-                    ));
-                    self.vlm_history.push((mission.clone(), dec.clone()));
-                    if self.vlm_history.len() > 20 {
-                        self.vlm_history.remove(0);
-                    }
-                    self.vlm_pending_logs.push((mission, dec.clone()));
-                    self.vlm_decision = Some(dec);
-                }
-                VlmBgMsg::Decision(Err(err)) => {
-                    self.vlm_status = Some(format!("VLM error: {err}"));
-                }
             }
         }
 

@@ -31,6 +31,7 @@ use moused::teleop::{
 };
 use serde_json::json;
 
+use crate::chat_dock::{self, ChatDock, ChatDockConfig};
 use crate::fpv::{
     self, FpvCameraGeometry, FpvOverlayState, LiveFpvSource, SensorCameraView, SensorLandmark,
     SensorTofView, SensorWorldScene,
@@ -96,8 +97,7 @@ pub struct DesktopConfig {
     pub recordings: Vec<RecordingInput>,
     pub trace_paths: Vec<PathBuf>,
     pub connect_target: Option<String>,
-    pub vlm_url: Option<String>,
-    pub vlm_model: Option<String>,
+    pub chat: ChatDockConfig,
     pub initial_step: Option<usize>,
     pub autoplay: bool,
     pub cell_m: f64,
@@ -124,8 +124,7 @@ impl Default for DesktopConfig {
             recordings: Vec::new(),
             trace_paths: Vec::new(),
             connect_target: None,
-            vlm_url: None,
-            vlm_model: None,
+            chat: ChatDockConfig::default(),
             initial_step: None,
             autoplay: false,
             cell_m: DEFAULT_CELL_M,
@@ -214,6 +213,7 @@ pub struct MouseApp {
 
     inspector_layout: InspectorLayout,
     layout_path: Option<PathBuf>,
+    chat_dock: ChatDock,
 
     policy: ExplorePolicy,
     selected_candidate: usize,
@@ -290,7 +290,6 @@ impl MouseApp {
         let motion_lab = MotionLabState::new(&config.trace_paths)?;
         let auto_connect = config.connect_target.is_some();
         let mut live = LiveRoverState::new(rec_extent, config.cell_m, config.connect_target);
-        live.configure_vlm(config.vlm_url, config.vlm_model);
         if auto_connect {
             live.connect();
         }
@@ -375,6 +374,7 @@ impl MouseApp {
             show_landmarks: true,
             inspector_layout,
             layout_path: config.layout_path,
+            chat_dock: ChatDock::new(config.chat),
             policy: ExplorePolicy::Geometry,
             selected_candidate: 0,
             cached_candidates: Vec::new(),
@@ -419,6 +419,14 @@ impl MouseApp {
 
     pub fn viewport_mode(&self) -> ViewportMode {
         self.viewport_mode
+    }
+
+    pub fn chat_open(&self) -> bool {
+        self.chat_dock.open
+    }
+
+    pub fn chat_connected(&self) -> bool {
+        self.chat_dock.is_connected()
     }
 
     pub fn set_viewport_mode(&mut self, mode: ViewportMode) {
@@ -683,22 +691,6 @@ impl MouseApp {
             for (label, report_json) in self.live.captured_step_reports.drain(..) {
                 self.motion_lab.ingest_live_report(label, &report_json);
             }
-            for (mission, dec) in self.live.vlm_pending_logs.drain(..) {
-                self.logger.record(
-                    "vlm_chat",
-                    json!({
-                        "mission": mission,
-                        "model": dec.model,
-                        "answer": dec.answer,
-                        "scene_summary": dec.scene_summary,
-                        "landmarks": dec.landmarks,
-                        "suggested_bearing_deg": dec.suggested_bearing_deg,
-                        "reason": dec.reason,
-                        "confidence": dec.confidence,
-                        "latency_ms": dec.latency_ms,
-                    }),
-                );
-            }
             if self.mode == WorkbenchMode::Live {
                 self.refresh_candidates();
             }
@@ -749,8 +741,11 @@ impl MouseApp {
             || live_fpv_streaming
         {
             ctx.request_repaint_after(Duration::from_millis(33));
-        } else if self.live.is_connected() || self.live.vlm_busy {
+        } else if self.live.is_connected() || self.chat_dock.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(66));
+        }
+        if !self.chat_dock.open || self.zen_active() {
+            self.chat_dock.poll_background(ctx);
         }
         let cam_rot = self.inspector_layout.camera_rotation_deg;
         if (self.live.camera_frame_gen != self.live_camera_texture_gen
@@ -1279,13 +1274,17 @@ impl MouseApp {
         }
 
         // Keyboard transport shortcuts in timeline modes.
-        let (toggle_play, step_prev, step_next) = ctx.input(|i| {
-            (
-                i.key_pressed(Key::Space),
-                i.key_pressed(Key::ArrowLeft),
-                i.key_pressed(Key::ArrowRight),
-            )
-        });
+        let (toggle_play, step_prev, step_next) = if ctx.egui_wants_keyboard_input() {
+            (false, false, false)
+        } else {
+            ctx.input(|i| {
+                (
+                    i.key_pressed(Key::Space),
+                    i.key_pressed(Key::ArrowLeft),
+                    i.key_pressed(Key::ArrowRight),
+                )
+            })
+        };
         if toggle_play {
             self.playing = !self.playing;
         }
@@ -1383,6 +1382,26 @@ impl MouseApp {
                     )
                     .show_inside(ui, |ui| self.render_cockpit_hud(ui));
             }
+        }
+
+        if !zen && self.chat_dock.open {
+            let live_http_url = self
+                .live
+                .stage2_http_addr()
+                .map(chat_dock::normalize_http_url);
+            egui::Panel::left("operator_chat_drawer")
+                .resizable(true)
+                .default_size(460.0)
+                .size_range(380.0..=780.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(13, 22, 32))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
+                )
+                .show_inside(ui, |ui| {
+                    self.chat_dock.show(ui, live_http_url.as_deref());
+                });
         }
 
         if zen {
@@ -1770,6 +1789,28 @@ impl MouseApp {
 
     fn render_top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
+            let chat_connected = self.chat_dock.is_connected();
+            let chat_label = if chat_connected {
+                RichText::new("Chat ●")
+                    .color(Color32::from_rgb(71, 240, 166))
+                    .strong()
+            } else {
+                RichText::new("Chat")
+            };
+            let chat_tip = if chat_connected {
+                "Toggle left-side Operator Chat drawer (model hold active — click Disconnect inside the drawer to release)"
+            } else {
+                "Toggle left-side Operator Chat drawer (idle until Connect)"
+            };
+            if ui
+                .selectable_label(self.chat_dock.open, chat_label)
+                .on_hover_text(chat_tip)
+                .clicked()
+            {
+                self.chat_dock.open = !self.chat_dock.open;
+            }
+            ui.separator();
+
             ui.label(
                 RichText::new("MOUSE")
                     .font(FontId::monospace(13.0))
@@ -2759,7 +2800,7 @@ impl MouseApp {
 
     fn card_is_visible(&self, card: InspectorCard) -> bool {
         match card {
-            InspectorCard::LiveCamera | InspectorCard::VlmAdvisor | InspectorCard::FrontTerrain => {
+            InspectorCard::LiveCamera | InspectorCard::FrontTerrain => {
                 self.mode == WorkbenchMode::Live && self.live.stage2_http_addr().is_some()
             }
             InspectorCard::LiveAcoustic => {
@@ -2986,8 +3027,6 @@ impl MouseApp {
                             .strong()
                             .color(col),
                     );
-                } else if card == InspectorCard::VlmAdvisor && self.live.vlm_busy {
-                    ui.spinner();
                 }
                 left
             },
@@ -3056,7 +3095,6 @@ impl MouseApp {
             InspectorCard::LiveCamera => self.render_card_live_camera(ui),
             InspectorCard::LiveAcoustic => self.render_card_live_acoustic(ui),
             InspectorCard::FrontTerrain => self.render_card_front_terrain(ui),
-            InspectorCard::VlmAdvisor => self.render_card_vlm_advisor(ui),
             InspectorCard::PiLandmarks => self.render_card_pi_landmarks(ui),
             InspectorCard::MapMetrics => self.render_card_map_metrics(ui, snap),
             InspectorCard::Viewpoints => self.render_card_viewpoints(ui),
@@ -3974,179 +4012,6 @@ impl MouseApp {
                     .font(FontId::monospace(10.5))
                     .color(Color32::from_rgb(122, 140, 156)),
             );
-        }
-    }
-
-    fn render_card_vlm_advisor(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.live.vlm_url)
-                    .hint_text("http://127.0.0.1:8080")
-                    .desired_width((ui.available_width() - 68.0).max(120.0_f32)),
-            );
-            if ui
-                .add_enabled(!self.live.vlm_busy, egui::Button::new("Detect"))
-                .on_hover_text("Query GET /v1/models on the VLM endpoint")
-                .clicked()
-            {
-                self.live.probe_vlm_models();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.live.vlm_model)
-                    .hint_text("model ID (auto if blank)")
-                    .desired_width(ui.available_width().max(120.0_f32)),
-            );
-        });
-        if !self.live.vlm_models.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                for m in self.live.vlm_models.clone() {
-                    let active = self.live.vlm_model == m;
-                    let short = m.chars().take(28).collect::<String>();
-                    if ui.selectable_label(active, short).clicked() {
-                        self.live.vlm_model = m;
-                    }
-                }
-            });
-        }
-        ui.add(
-            egui::TextEdit::singleline(&mut self.live.vlm_mission)
-                .hint_text("Mission goal...")
-                .desired_width(ui.available_width().max(120.0_f32)),
-        );
-        ui.horizontal_wrapped(|ui| {
-            let can_ask = !self.live.vlm_busy && !self.live.vlm_url.trim().is_empty();
-            if ui
-                .add_enabled(can_ask, egui::Button::new("Ask View"))
-                .on_hover_text("Send current camera view + candidate viewpoints to the VLM")
-                .clicked()
-            {
-                let cands = self.cached_candidates.clone();
-                self.live.ask_vlm(false, &cands);
-            }
-            if ui
-                .add_enabled(
-                    can_ask && self.live.stage2_motion_enabled,
-                    egui::Button::new("Panorama Sweep"),
-                )
-                .on_hover_text(
-                    "Pan gimbal (-60°, 0°, +60°), recenter, and ask VLM across all 3 views",
-                )
-                .clicked()
-            {
-                let cands = self.cached_candidates.clone();
-                self.live.ask_vlm(true, &cands);
-            }
-        });
-        if let Some(st) = &self.live.vlm_status {
-            ui.label(
-                RichText::new(st)
-                    .font(FontId::monospace(10.5))
-                    .color(Color32::from_rgb(142, 162, 180)),
-            );
-        }
-        if let Some(dec) = self.live.vlm_decision.clone() {
-            ui.separator();
-            let stale = dec.map_revision != self.live.scans_received;
-            if stale {
-                ui.label(
-                    RichText::new(format!(
-                        "Map updated since advice (rev {} -> {})",
-                        dec.map_revision, self.live.scans_received
-                    ))
-                    .font(FontId::monospace(10.0))
-                    .color(Color32::from_rgb(255, 187, 105)),
-                );
-            }
-            if let Some(ans) = &dec.answer {
-                ui.label(
-                    RichText::new(ans)
-                        .size(12.0_f32)
-                        .strong()
-                        .color(Color32::from_rgb(122, 245, 206)),
-                );
-            }
-            ui.label(
-                RichText::new(&dec.scene_summary)
-                    .size(11.5_f32)
-                    .color(Color32::from_rgb(218, 232, 242)),
-            );
-            if !dec.landmarks.is_empty() {
-                ui.label(
-                    RichText::new(format!("Seen: {}", dec.landmarks.join(" · ")))
-                        .font(FontId::monospace(10.5))
-                        .color(Color32::from_rgb(105, 227, 206)),
-                );
-            }
-            if !dec.reason.is_empty() {
-                ui.label(
-                    RichText::new(&dec.reason)
-                        .size(11.0_f32)
-                        .color(Color32::from_rgb(156, 176, 194)),
-                );
-            }
-            if self.live.vlm_history.len() > 1 {
-                ui.add_space(4.0_f32);
-                egui::CollapsingHeader::new(format!(
-                    "Recent VLM turns ({})",
-                    self.live.vlm_history.len()
-                ))
-                .default_open(false)
-                .show(ui, |ui| {
-                    for (q, d) in self.live.vlm_history.iter().rev().skip(1).take(6) {
-                        ui.label(
-                            RichText::new(format!("Q: {q}"))
-                                .font(FontId::monospace(10.0))
-                                .color(Color32::from_rgb(162, 182, 199)),
-                        );
-                        let a = d.answer.as_deref().unwrap_or(&d.scene_summary);
-                        ui.label(
-                            RichText::new(format!("A: {a}"))
-                                .size(10.5_f32)
-                                .color(Color32::from_rgb(198, 218, 232)),
-                        );
-                        ui.separator();
-                    }
-                });
-            }
-            if let Some(ref pick_id) = dec.chosen_candidate
-                && let Some((idx, cand)) = self
-                    .cached_candidates
-                    .iter()
-                    .enumerate()
-                    .find(|(_, c)| c.id.to_string().eq_ignore_ascii_case(pick_id))
-                    .map(|(i, c)| (i, c.clone()))
-            {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(format!("Select {pick_id}")).clicked() {
-                        self.selected_candidate = idx;
-                    }
-                    let can_glide = self.live.stage2_motion_enabled
-                        && self.live.step_armed
-                        && !self.live.is_stepping()
-                        && !self.live.is_gliding()
-                        && !self.live.is_roaming()
-                        && !cand.path.is_empty();
-                    if ui
-                        .add_enabled(
-                            can_glide,
-                            egui::Button::new(
-                                RichText::new(format!("Glide -> {pick_id}"))
-                                    .color(Color32::from_rgb(18, 28, 34))
-                                    .strong(),
-                            )
-                            .fill(Color32::from_rgb(92, 224, 198)),
-                        )
-                        .clicked()
-                    {
-                        self.selected_candidate = idx;
-                        if let Err(err) = self.live.start_glide_to_candidate(&cand) {
-                            self.live.saved_notice = Some(format!("Glide error: {err}"));
-                        }
-                    }
-                });
-            }
         }
     }
 
