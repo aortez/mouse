@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 const WORLD_HALF_EXTENT_M: f64 = 4.0;
 const WORLD_HISTORY_LEN: usize = 256;
-const MAX_TRAIL_POINTS: usize = 200;
+pub const MAX_TRAIL_POINTS: usize = 500;
 const MAX_LANDMARKS: usize = 128;
 const VIRTUAL_RING_POINTS: usize = 12;
 pub const MIN_LANDMARK_RADIUS_M: f64 = 0.025;
@@ -275,6 +275,10 @@ impl Navigation {
 
     pub fn map_revision(&self) -> u64 {
         u64::from(self.point().map_revision())
+    }
+
+    pub fn trail_len(&self) -> usize {
+        self.trail.len()
     }
 
     pub fn landmarks(&self) -> &[Landmark] {
@@ -822,6 +826,9 @@ impl Navigation {
             "known_free_m2": ((counts.free as f64 * cell_area) * 1000.0).round() / 1000.0,
             "known_occupied_m2": ((counts.occupied as f64 * cell_area) * 1000.0).round() / 1000.0,
             "frontier_cells": frontier_cells,
+            "trail_points": self.trail.len(),
+            "trail_capacity": MAX_TRAIL_POINTS,
+            "trail_saved_to_disk": false,
             "trail": self.trail,
             "landmarks": self.landmarks,
             "grid": grid_obj,
@@ -1353,5 +1360,11 @@ mod tests {
         // Map reset invalidates the fix until the new map frame produces an accepted match.
         world.reset_map(true);
         assert!(world.last_lidar_fix().is_none());
+
+        let map = world.map_json(false);
+        assert_eq!(map["trail_points"], 1);
+        assert_eq!(map["trail_capacity"], MAX_TRAIL_POINTS);
+        assert_eq!(map["trail_saved_to_disk"], false);
+        assert_eq!(world.trail_len(), 1);
     }
 }

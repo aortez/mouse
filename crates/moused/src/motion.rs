@@ -1178,6 +1178,71 @@ pub struct CompletedStep {
     pub post_scan_hex: Option<String>,
 }
 
+pub const MAX_RECENT_STEPS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StepPose {
+    pub x_m: f64,
+    pub y_m: f64,
+    pub heading_deg: f64,
+}
+
+impl StepPose {
+    pub fn rounded(x_m: f64, y_m: f64, heading_deg: f64) -> Self {
+        Self {
+            x_m: (x_m * 1000.0).round() / 1000.0,
+            y_m: (y_m * 1000.0).round() / 1000.0,
+            heading_deg: (heading_deg * 10.0).round() / 10.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StepHistoryEntry {
+    pub step_id: u64,
+    pub move_spec: String,
+    pub stop_reason: StopReason,
+    pub settled_at_rest: bool,
+    pub duration_ms: u64,
+    pub travel_cm: f64,
+    pub gyro_deg: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_heading_error_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub nudge_ticks: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub path_splices: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub veto_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by_step_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_pose: Option<StepPose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_pose: Option<StepPose>,
+}
+
+impl StepHistoryEntry {
+    pub fn from_completed(step: &CompletedStep) -> Self {
+        Self {
+            step_id: step.step_id,
+            move_spec: step.move_spec.clone(),
+            stop_reason: step.stop_reason,
+            settled_at_rest: step.settled_at_rest,
+            duration_ms: step.duration_ms,
+            travel_cm: step.travel_cm,
+            gyro_deg: step.gyro_deg,
+            final_heading_error_deg: step.final_heading_error_deg,
+            nudge_ticks: step.nudge_ticks,
+            path_splices: step.path_splices,
+            veto_detail: step.veto_detail.clone(),
+            replaced_by_step_id: step.replaced_by_step_id,
+            start_pose: None,
+            end_pose: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MotionStatus {
     pub motion_enabled: bool,
@@ -1220,6 +1285,8 @@ pub struct MotionStatus {
     pub recent_effectiveness_events: Vec<EffectivenessEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_step: Option<CompletedStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_steps: Vec<StepHistoryEntry>,
 }
 
 /// Output actions emitted by `MotionSupervisor` for the single UART writer thread.
@@ -1569,6 +1636,7 @@ pub struct MotionSupervisor {
     recent_effectiveness_events: VecDeque<EffectivenessEvent>,
     effectiveness_counts: BTreeMap<(EffectivenessFaultKind, EffectivenessAction), u64>,
     last_step: Option<CompletedStep>,
+    recent_steps: VecDeque<StepHistoryEntry>,
     last_trace: Option<Value>,
 }
 
@@ -1604,6 +1672,7 @@ impl MotionSupervisor {
             recent_effectiveness_events: VecDeque::new(),
             effectiveness_counts: BTreeMap::new(),
             last_step: None,
+            recent_steps: VecDeque::new(),
             last_trace: None,
         }
     }
@@ -1648,6 +1717,33 @@ impl MotionSupervisor {
         if let Some(step) = self.last_step.as_mut() {
             step.replaced_by_step_id = Some(next_step_id);
             step.replaced_by_move = Some(next_move.to_owned());
+            let completed_id = step.step_id;
+            if let Some(entry) = self
+                .recent_steps
+                .iter_mut()
+                .rev()
+                .find(|e| e.step_id == completed_id)
+            {
+                entry.replaced_by_step_id = Some(next_step_id);
+            }
+        }
+    }
+
+    /// Attach world-frame start/end poses from `Navigation` onto a completed step's history entry.
+    pub fn annotate_step_poses(
+        &mut self,
+        step_id: u64,
+        start_pose: Option<StepPose>,
+        end_pose: Option<StepPose>,
+    ) {
+        if let Some(entry) = self
+            .recent_steps
+            .iter_mut()
+            .rev()
+            .find(|e| e.step_id == step_id)
+        {
+            entry.start_pose = start_pose;
+            entry.end_pose = end_pose;
         }
     }
 
@@ -1827,6 +1923,7 @@ impl MotionSupervisor {
             active_effectiveness_events: self.effectiveness.active_events(),
             recent_effectiveness_events: self.recent_effectiveness_events.iter().cloned().collect(),
             last_step: self.last_step.clone(),
+            recent_steps: self.recent_steps.iter().cloned().collect(),
         }
     }
 
@@ -4377,6 +4474,11 @@ impl MotionSupervisor {
             "post_scan_hex": post_scan_hex,
             "events": st.trace_events,
         }));
+        if self.recent_steps.len() >= MAX_RECENT_STEPS {
+            self.recent_steps.pop_front();
+        }
+        self.recent_steps
+            .push_back(StepHistoryEntry::from_completed(&completed));
         self.last_step = Some(completed.clone());
         out.completed_step = Some(completed);
     }
@@ -8243,5 +8345,74 @@ mod tests {
         assert_eq!(v_esc, 0.0);
         assert!((w_esc - 1.0).abs() < 1e-6);
         assert_eq!(scale_esc, 0.0);
+    }
+
+    #[test]
+    fn recent_steps_ring_buffer_tracks_ordered_history_poses_and_replan_links() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(2000);
+        let mut t = 0u64;
+        for i in 1..=(MAX_RECENT_STEPS + 4) {
+            t += 20;
+            sup.observe_lidar(t, &clear);
+            sup.observe_telemetry(TelemetryInput {
+                mono_ms: t,
+                v_volts: 11.8,
+                l_mps: 0.0,
+                r_mps: 0.0,
+                odl_cm: 0.0,
+                odr_cm: 0.0,
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                gz_raw: 0,
+                raw_line: None,
+            });
+            let (id, _) = sup
+                .start_step(t, StepMove::Pivot { angle_deg: 30.0 })
+                .expect("step should start");
+            assert_eq!(id, i as u64);
+            t += 40;
+            let mut completed = sup.operator_stop(t).completed_step;
+            while completed.is_none() {
+                t += 50;
+                let out_t = sup.observe_telemetry(TelemetryInput {
+                    mono_ms: t,
+                    v_volts: 11.8,
+                    l_mps: 0.0,
+                    r_mps: 0.0,
+                    odl_cm: 0.0,
+                    odr_cm: 0.0,
+                    el_ticks: Some(0),
+                    er_ticks: Some(0),
+                    gz_raw: 0,
+                    raw_line: None,
+                });
+                let out_k = sup.tick(t);
+                completed = out_t.completed_step.or(out_k.completed_step);
+            }
+            sup.annotate_step_poses(
+                id,
+                Some(StepPose::rounded(0.0, 0.0, ((i - 1) as f64) * 10.0)),
+                Some(StepPose::rounded(0.0, 0.0, (i as f64) * 10.0)),
+            );
+        }
+        sup.mark_last_step_replaced(999, "path:replan");
+
+        let status = sup.status(t + 10);
+        assert_eq!(status.recent_steps.len(), MAX_RECENT_STEPS);
+        assert_eq!(status.recent_steps.first().unwrap().step_id, 5);
+        let last = status.recent_steps.last().unwrap();
+        assert_eq!(last.step_id, (MAX_RECENT_STEPS + 4) as u64);
+        assert_eq!(last.move_spec, "pivot:30");
+        assert_eq!(last.replaced_by_step_id, Some(999));
+        assert_eq!(
+            last.end_pose.unwrap().heading_deg,
+            ((MAX_RECENT_STEPS + 4) as f64) * 10.0
+        );
+        let serialized = serde_json::to_string(&status.recent_steps).unwrap();
+        assert!(
+            !serialized.contains("pre_scan_hex"),
+            "step history must stay compact without raw scan dumps"
+        );
     }
 }

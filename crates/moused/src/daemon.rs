@@ -50,7 +50,7 @@ use crate::log::{self, LogLevel, RateLimitedCounter};
 use crate::motion::{
     CMD_PERIOD_MS, DEFAULT_DRIVE_LEASE_MS, DriveRequest, GimbalRequest, MAX_LIDAR_AGE_MS,
     MotionSupervisor, OledStatus, PathQueueEdit, PathQueueMode, PathWaypointFrame, StepMove,
-    StopReason, SupervisorOutputs, TelemetryInput, WorldPoseSample,
+    StepPose, StopReason, SupervisorOutputs, TelemetryInput, WorldPoseSample,
 };
 #[cfg(unix)]
 use crate::motion::{ESP32_INIT_COMMANDS, ESP32_RESTORE_WATCHDOG_CMD, ESP32_ZERO_CMD};
@@ -60,7 +60,7 @@ use crate::power::{
 };
 use crate::standby::{StandbyCoordinator, UsbPortPowerControl};
 use crate::teleop::{MAX_TELEOP_PACKET_BYTES, TeleopOp, TeleopPacket, TeleopReply};
-use crate::world::{LandmarkUpsert, Navigation};
+use crate::world::{LandmarkUpsert, MAX_TRAIL_POINTS, Navigation, PoseDto};
 use crate::{PROTOCOL_VERSION, RevolutionFramer, StreamEvent, hex_decode, hex_encode};
 #[cfg(unix)]
 use crate::{ReadOnlySerial, ReadWriteSerial, parse_esp32_telemetry};
@@ -469,6 +469,7 @@ struct HubState {
     world: Navigation,
     terrain: Option<Terrain>,
     pending_replan: Option<PendingReplan>,
+    active_step_start_pose: Option<(u64, StepPose)>,
     active_roam: Option<ActiveRoam>,
     last_roam: Option<RoamSummary>,
     next_roam_id: u64,
@@ -600,6 +601,7 @@ impl HubState {
             world,
             terrain: None,
             pending_replan: None,
+            active_step_start_pose: None,
             active_roam: None,
             last_roam: None,
             next_roam_id: 1,
@@ -1139,6 +1141,12 @@ impl HubState {
         }
     }
 
+    fn record_step_start_pose(&mut self, step_id: u64) {
+        let p = self.world.pose();
+        self.active_step_start_pose =
+            Some((step_id, StepPose::rounded(p.x_m, p.y_m, p.heading_deg)));
+    }
+
     fn apply_motion_outputs(&mut self, mono_ms: u64, out: SupervisorOutputs) {
         for line in out.uart_lines {
             self.queue_uart_line(line);
@@ -1166,6 +1174,14 @@ impl HubState {
             self.broadcast_event(&stream_ev);
         }
         if let Some(mut step) = out.completed_step {
+            let start_pose = self
+                .active_step_start_pose
+                .take()
+                .and_then(|(id, pose)| (id == step.step_id).then_some(pose));
+            let wp = self.world.pose();
+            let end_pose = Some(StepPose::rounded(wp.x_m, wp.y_m, wp.heading_deg));
+            self.motion
+                .annotate_step_poses(step.step_id, start_pose, end_pose);
             let slam_suffix = if step.slam_corrections > 0 {
                 format!(" slam_fixes={}", step.slam_corrections)
             } else {
@@ -1236,6 +1252,7 @@ impl HubState {
                             let spec = route.move_spec.clone();
                             match self.motion.start_step(mono_ms, route.step_move) {
                                 Ok((next_id, next_out)) => {
+                                    self.record_step_start_pose(next_id);
                                     step.replaced_by_step_id = Some(next_id);
                                     step.replaced_by_move = Some(spec.clone());
                                     self.motion.mark_last_step_replaced(next_id, &spec);
@@ -2027,6 +2044,13 @@ impl HubState {
             "servo_errors_total": self.servo_errors_total,
             "standby": standby,
             "motion": motion,
+            "world": {
+                "revision": self.world.map_revision(),
+                "pose": PoseDto::from(self.world.pose()),
+                "trail_points": self.world.trail_len(),
+                "trail_capacity": MAX_TRAIL_POINTS,
+                "trail_saved_to_disk": false,
+            },
             "power": p,
             "host": host,
             "esp32": self.esp32_diag,
@@ -4557,6 +4581,7 @@ fn start_step_http_with_lease(
                 let spec = mv.spec_string();
                 match g.motion.start_step_with_lease(now_ms, mv, lease_ms) {
                     Ok((step_id, out)) => {
+                        g.record_step_start_pose(step_id);
                         g.pending_replan = None;
                         g.apply_motion_outputs(now_ms, out);
                         let status = g.motion.status(now_ms);
@@ -4706,6 +4731,7 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
                     let spec = mv.spec_string();
                     match g.motion.start_step_with_lease(now_ms, mv, req.lease_ms) {
                         Ok((step_id, out)) => {
+                            g.record_step_start_pose(step_id);
                             g.pending_replan = None;
                             g.apply_motion_outputs(now_ms, out);
                             let status = g.motion.status(now_ms);
@@ -5295,6 +5321,7 @@ fn handle_http_conn(
                                         let goal_world = route.goal_world;
                                         match g.motion.start_step(now_ms, route.step_move.clone()) {
                                             Ok((step_id, out)) => {
+                                                g.record_step_start_pose(step_id);
                                                 g.pending_replan = if req.replan_on_veto {
                                                     replan_target.map(|target| PendingReplan {
                                                         step_id,
@@ -5414,6 +5441,7 @@ fn handle_http_conn(
                                         let spec = route.move_spec.clone();
                                         match g.motion.start_step(now_ms, route.step_move.clone()) {
                                             Ok((step_id, out)) => {
+                                                g.record_step_start_pose(step_id);
                                                 g.pending_replan = None;
                                                 g.apply_motion_outputs(now_ms, out);
                                                 let status = g.motion.status(now_ms);
