@@ -3203,7 +3203,7 @@ impl MotionSupervisor {
                     omega_clamped,
                 );
                 let mut v_scaled = v_clamped * reflex_scale;
-                if v_scaled < 0.015
+                if v_scaled < 0.050
                     || check_arc_clearance_with_floor(
                         scan,
                         &self.virtual_obstacles,

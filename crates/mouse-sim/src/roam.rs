@@ -34,9 +34,12 @@ const ESCAPE_STALL_S: f64 = 2.0;
 const DRIVE_STALL_S: f64 = 2.5;
 /// Hard cap (seconds) on continuous escape/recovery time without `PROGRESS_DIST_M` translation.
 const ESCAPE_MAX_TOTAL_S: f64 = 10.0;
+/// Minimum forward cruising speed (m/s) for candidate arcs so Mouse stays above carpet
+/// static-friction breakaway rather than crawling into ESP32 PID stall thresholds.
+const MIN_CRUISE_SPEED_MPS: f64 = 0.09;
 /// Bounded cautious straight back-off duration (s) and speed (m/s) when rear LiDAR is clear.
-const BACKOFF_DURATION_S: f64 = 0.70;
-const BACKOFF_SPEED_MPS: f64 = 0.08;
+const BACKOFF_DURATION_S: f64 = 0.65;
+const BACKOFF_SPEED_MPS: f64 = 0.09;
 /// Rear LiDAR clearance thresholds (m) required to start and continue cautious back-off.
 const BACKOFF_START_REAR_CLR_M: f64 = 0.32;
 const BACKOFF_KEEP_REAR_CLR_M: f64 = 0.26;
@@ -600,13 +603,15 @@ impl RoamController {
             .map(|e| (e.to_radians() * 1.8).clamp(-max_w, max_w))
             .unwrap_or(0.0);
 
-        let clr_speed_scale = ((front_clr - 0.22) / 0.30).clamp(0.28, 1.0);
+        let clr_speed_scale = ((front_clr - 0.22) / 0.30).clamp(0.45, 1.0);
+        let min_v = MIN_CRUISE_SPEED_MPS.min(max_v);
         let sample_times = [0.22_f64, 0.45, 0.72, 1.00];
 
         let mut best: Option<(f64, f64, f64)> = None;
         for &omega in &candidates {
             let turn_frac = (omega.abs() / max_w.max(1e-3)).min(1.0);
-            let v = max_v * (1.0 - 0.50 * turn_frac).clamp(0.32, 1.0) * clr_speed_scale;
+            let v =
+                (max_v * (1.0 - 0.45 * turn_frac).clamp(0.45, 1.0) * clr_speed_scale).max(min_v);
 
             let mut min_clr = f64::INFINITY;
             let mut novelty_sum = 0.0_f64;
