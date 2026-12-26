@@ -23,6 +23,7 @@ use mouse_sim::{
     ld19::{self, Sample},
     occupancy::{DEFAULT_CELL_M, IntegrateStats, Mount, OccupancyGrid, Pose},
     rig::SensorRig,
+    roam::RoamMode,
     scan_match::{ScanMatchResult, SearchWindow, match_scan_to_grid},
     tracking::{ArcCommand, ArcFollower},
 };
@@ -214,6 +215,22 @@ pub struct LiveStandbyStatus {
     pub last_reason: Option<String>,
 }
 
+/// Onboard autonomous roaming (`POST /roam`) status parsed from `/status` and `/roam`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveRoamStatus {
+    pub active: bool,
+    pub id: Option<u64>,
+    pub mode: String,
+    pub elapsed_s: f64,
+    pub duration_s: Option<f64>,
+    pub distance_m: f64,
+    pub max_distance_m: Option<f64>,
+    pub speed_mps: f64,
+    pub escaping: bool,
+    pub target_xy: Option<(f64, f64)>,
+    pub last_stop_reason: Option<String>,
+}
+
 impl LiveStandbyStatus {
     pub fn is_standby(&self) -> bool {
         self.mode == "standby"
@@ -377,6 +394,11 @@ enum Stage2Cmd {
         soft_wall: bool,
         issued_at: Instant,
     },
+    StartRoam {
+        mode: &'static str,
+        duration_s: f64,
+        speed_mps: f64,
+    },
     Stop,
     Gimbal {
         pan_deg: f64,
@@ -406,6 +428,8 @@ enum Stage2Reply {
         move_spec: String,
         error: String,
     },
+    RoamUpdated(LiveRoamStatus),
+    RoamRejected(String),
     Notice(String),
     LastTrace {
         label: String,
@@ -620,6 +644,42 @@ impl Stage2Client {
                                 .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
                                 .unwrap_or_else(|| format!("HTTP {code}"));
                             let _ = rep_tx.send(Stage2Reply::Notice(format!("Drive veto: {err}")));
+                        }
+                    }
+                    Stage2Cmd::StartRoam {
+                        mode,
+                        duration_s,
+                        speed_mps,
+                    } => {
+                        let body = serde_json::json!({
+                            "mode": mode,
+                            "duration_s": duration_s,
+                            "speed_mps": speed_mps,
+                        })
+                        .to_string();
+                        match stage2_http_request(&addr_bg, "POST", "/roam", Some(&body)) {
+                            Ok((200 | 202, resp)) => {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp)
+                                    && let Some(st) = v.get("roam").and_then(parse_roam_status)
+                                {
+                                    let _ = rep_tx.send(Stage2Reply::RoamUpdated(st));
+                                } else {
+                                    let _ = rep_tx.send(Stage2Reply::Notice(format!(
+                                        "Onboard roam ({mode} · {duration_s:.0}s) started"
+                                    )));
+                                }
+                                let _ = rep_tx.send(Stage2Reply::RefreshDiagnostics);
+                            }
+                            Ok((code, resp)) => {
+                                let err = serde_json::from_str::<serde_json::Value>(&resp)
+                                    .ok()
+                                    .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
+                                    .unwrap_or_else(|| format!("HTTP {code}"));
+                                let _ = rep_tx.send(Stage2Reply::RoamRejected(err));
+                            }
+                            Err(err) => {
+                                let _ = rep_tx.send(Stage2Reply::RoamRejected(err));
+                            }
                         }
                     }
                     Stage2Cmd::Stop => {
@@ -1444,6 +1504,7 @@ struct StatusDiag {
     host: LiveHostHealth,
     sensor_rig: Option<SensorRig>,
     standby: Option<LiveStandbyStatus>,
+    roam: Option<LiveRoamStatus>,
     teleop_port: Option<u16>,
     acoustic: Option<LiveAcousticHealth>,
     motion_policy: Option<String>,
@@ -1469,6 +1530,7 @@ struct DiagnosticsWorker {
     stop: Arc<AtomicBool>,
     poll_terrain: Arc<AtomicBool>,
     fast_terrain: Arc<AtomicBool>,
+    fast_status: Arc<AtomicBool>,
     refresh_now: Arc<AtomicBool>,
     rx: Receiver<DiagMsg>,
     _handle: JoinHandle<()>,
@@ -1477,6 +1539,7 @@ struct DiagnosticsWorker {
 const LIVE_TERRAIN_POLL_PERIOD: Duration = Duration::from_millis(500);
 const LIVE_TERRAIN_FAST_POLL_PERIOD: Duration = Duration::from_millis(150);
 const LIVE_STATUS_POLL_PERIOD: Duration = Duration::from_millis(1_500);
+const LIVE_STATUS_FAST_POLL_PERIOD: Duration = Duration::from_millis(300);
 const LIVE_ACOUSTIC_HISTORY_LEN: usize = 180;
 
 impl DiagnosticsWorker {
@@ -1487,6 +1550,8 @@ impl DiagnosticsWorker {
         let poll_terrain_bg = Arc::clone(&poll_terrain);
         let fast_terrain = Arc::new(AtomicBool::new(initial_fast_terrain));
         let fast_terrain_bg = Arc::clone(&fast_terrain);
+        let fast_status = Arc::new(AtomicBool::new(false));
+        let fast_status_bg = Arc::clone(&fast_status);
         let refresh_now = Arc::new(AtomicBool::new(true));
         let refresh_now_bg = Arc::clone(&refresh_now);
         let (tx, rx) = mpsc::sync_channel::<DiagMsg>(8);
@@ -1494,13 +1559,19 @@ impl DiagnosticsWorker {
         let handle = thread::spawn(move || {
             let mut last_terrain = Instant::now() - LIVE_TERRAIN_POLL_PERIOD;
             let mut last_status = Instant::now() - LIVE_STATUS_POLL_PERIOD;
+            let mut last_devices = Instant::now() - LIVE_STATUS_POLL_PERIOD;
             let mut terrain_404_until: Option<Instant> = None;
 
             while !stop_bg.load(Ordering::Relaxed) {
                 let forced = refresh_now_bg.swap(false, Ordering::Relaxed);
                 let now = Instant::now();
+                let status_period = if fast_status_bg.load(Ordering::Relaxed) {
+                    LIVE_STATUS_FAST_POLL_PERIOD
+                } else {
+                    LIVE_STATUS_POLL_PERIOD
+                };
 
-                if forced || now.saturating_duration_since(last_status) >= LIVE_STATUS_POLL_PERIOD {
+                if forced || now.saturating_duration_since(last_status) >= status_period {
                     last_status = now;
                     if let Ok((200, body)) = stage2_http_request(&http_addr, "GET", "/status", None)
                         && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
@@ -1510,6 +1581,10 @@ impl DiagnosticsWorker {
                     if stop_bg.load(Ordering::Relaxed) {
                         break;
                     }
+                }
+                if forced || now.saturating_duration_since(last_devices) >= LIVE_STATUS_POLL_PERIOD
+                {
+                    last_devices = now;
                     if let Ok((200, body)) =
                         stage2_http_request(&http_addr, "GET", "/devices", None)
                         && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
@@ -1572,7 +1647,9 @@ impl DiagnosticsWorker {
                 }
 
                 // Sleep in short slices so stop, forced refresh, or fast ToF polling wakes promptly.
-                let slices = if fast_terrain_bg.load(Ordering::Relaxed) {
+                let slices = if fast_terrain_bg.load(Ordering::Relaxed)
+                    || fast_status_bg.load(Ordering::Relaxed)
+                {
                     4
                 } else {
                     10
@@ -1590,6 +1667,7 @@ impl DiagnosticsWorker {
             stop,
             poll_terrain,
             fast_terrain,
+            fast_status,
             refresh_now,
             rx,
             _handle: handle,
@@ -1659,6 +1737,52 @@ fn parse_motor_stall(v: &serde_json::Value) -> Option<LiveMotorStall> {
             .get("recoveries_right")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0) as u32,
+    })
+}
+
+fn parse_roam_status(v: &serde_json::Value) -> Option<LiveRoamStatus> {
+    let obj = v.as_object()?;
+    let target_xy = obj
+        .get("target_xy")
+        .and_then(serde_json::Value::as_array)
+        .filter(|arr| arr.len() == 2)
+        .and_then(|arr| Some((arr[0].as_f64()?, arr[1].as_f64()?)));
+    Some(LiveRoamStatus {
+        active: obj
+            .get("active")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        id: obj.get("id").and_then(serde_json::Value::as_u64),
+        mode: obj
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("cruise")
+            .to_owned(),
+        elapsed_s: obj
+            .get("elapsed_s")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0),
+        duration_s: obj.get("duration_s").and_then(serde_json::Value::as_f64),
+        distance_m: obj
+            .get("distance_m")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0),
+        max_distance_m: obj
+            .get("max_distance_m")
+            .and_then(serde_json::Value::as_f64),
+        speed_mps: obj
+            .get("speed_mps")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0),
+        escaping: obj
+            .get("escaping")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        target_xy,
+        last_stop_reason: obj
+            .get("last_stop_reason")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
     })
 }
 
@@ -1775,6 +1899,10 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
             }
         }
     }
+    let roam = motion_v
+        .get("roam")
+        .filter(|x| x.is_object())
+        .and_then(parse_roam_status);
     let acoustic = v
         .get("acoustic")
         .filter(|x| x.is_object())
@@ -1796,6 +1924,7 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         host,
         sensor_rig,
         standby,
+        roam,
         teleop_port,
         acoustic,
         motion_policy,
@@ -2185,6 +2314,9 @@ pub struct LiveRoverState {
     pub acoustic: LiveAcousticState,
     pub terrain: Option<LiveTerrainState>,
     pub standby: Option<LiveStandbyStatus>,
+    pub roam: Option<LiveRoamStatus>,
+    pub roam_mode: RoamMode,
+    pub roam_duration_s: u32,
     pub teleop_status: LiveTeleopStatus,
     pub host_health: Option<LiveHostHealth>,
     pub motion_diag: LiveMotionDiagnostics,
@@ -2283,6 +2415,9 @@ impl LiveRoverState {
             acoustic: LiveAcousticState::default(),
             terrain: None,
             standby: None,
+            roam: None,
+            roam_mode: RoamMode::Cruise,
+            roam_duration_s: 30,
             teleop_status: LiveTeleopStatus::default(),
             host_health: None,
             motion_diag: LiveMotionDiagnostics::default(),
@@ -2496,6 +2631,73 @@ impl LiveRoverState {
         self.active_glide.is_some()
     }
 
+    pub fn is_roaming(&self) -> bool {
+        self.roam.as_ref().is_some_and(|r| r.active)
+    }
+
+    pub fn active_roam_label(&self) -> Option<String> {
+        let r = self.roam.as_ref().filter(|r| r.active)?;
+        let esc = if r.escaping { " · esc" } else { "" };
+        if let Some(dur) = r.duration_s {
+            Some(format!(
+                "Roam {}{esc} · {:.0}/{:.0}s · {:.2}m",
+                r.mode, r.elapsed_s, dur, r.distance_m
+            ))
+        } else {
+            Some(format!(
+                "Roam {}{esc} · {:.0}s · {:.2}m",
+                r.mode, r.elapsed_s, r.distance_m
+            ))
+        }
+    }
+
+    pub fn start_roam(&mut self, mode: RoamMode, duration_s: f64) -> Result<(), String> {
+        if !self.stage2_motion_enabled {
+            return Err("Drive Around requires Stage 2 moused (--enable-motion)".into());
+        }
+        if !self.step_armed {
+            return Err("arm motion controls before starting Drive Around".into());
+        }
+        if self.is_stepping() || self.is_auto_stepping() || self.is_gliding() || self.is_roaming() {
+            return Err("motion is already active".into());
+        }
+        let client = self
+            .stage2_client
+            .as_ref()
+            .ok_or_else(|| "motion client unavailable".to_owned())?;
+        let mode_str = match mode {
+            RoamMode::Cruise => "cruise",
+            RoamMode::Explore => "explore",
+        };
+        let duration_s = duration_s.clamp(3.0, 180.0);
+        let speed_mps = 0.16;
+        let _ = client.tx.send(Stage2Cmd::StartRoam {
+            mode: mode_str,
+            duration_s,
+            speed_mps,
+        });
+        self.stop_manual_drive();
+        self.live_slam_enabled = true;
+        self.integrate_map = true;
+        self.roam = Some(LiveRoamStatus {
+            active: true,
+            id: None,
+            mode: mode_str.to_owned(),
+            elapsed_s: 0.0,
+            duration_s: Some(duration_s),
+            distance_m: 0.0,
+            max_distance_m: None,
+            speed_mps,
+            escaping: false,
+            target_xy: None,
+            last_stop_reason: None,
+        });
+        self.saved_notice = Some(format!(
+            "Starting onboard Drive Around ({mode_str} · {duration_s:.0}s)..."
+        ));
+        Ok(())
+    }
+
     pub fn active_glide_label(&self) -> Option<&str> {
         self.active_glide.as_ref().map(|g| g.label.as_str())
     }
@@ -2523,6 +2725,12 @@ impl LiveRoverState {
         self.last_drive_cmd = (0.0, 0.0);
         self.last_drive_sent = None;
         let had_glide = self.active_glide.take().is_some();
+        let had_roam = self.roam.as_ref().is_some_and(|r| r.active);
+        if let Some(r) = &mut self.roam {
+            r.active = false;
+            r.escaping = false;
+            r.target_xy = None;
+        }
         if let Some(udp) = &self.teleop_udp {
             let _ = udp.tx.send(TeleopClientCmd::Stop);
         }
@@ -2531,7 +2739,7 @@ impl LiveRoverState {
         }
         let had_stage2_step = self.stage2_active_step.is_some();
         self.cancel_auto_steps();
-        if had_glide || had_stage2_step || self.stage2_motion_enabled {
+        if had_glide || had_roam || had_stage2_step || self.stage2_motion_enabled {
             self.saved_notice = Some("STOP sent to Mouse".into());
         }
     }
@@ -2545,7 +2753,7 @@ impl LiveRoverState {
         if !self.step_armed {
             return Err("arm motion controls before starting smooth glide".into());
         }
-        if self.is_stepping() || self.is_auto_stepping() || self.is_gliding() {
+        if self.is_stepping() || self.is_auto_stepping() || self.is_gliding() || self.is_roaming() {
             return Err("motion is already active".into());
         }
         if cand.path.is_empty() {
@@ -2585,7 +2793,7 @@ impl LiveRoverState {
         if !self.step_armed {
             return Err("arm motion controls before starting Smooth Explore".into());
         }
-        if self.is_stepping() || self.is_auto_stepping() || self.is_gliding() {
+        if self.is_stepping() || self.is_auto_stepping() || self.is_gliding() || self.is_roaming() {
             return Err("motion is already active".into());
         }
         if count == 0 {
@@ -2694,6 +2902,14 @@ impl LiveRoverState {
                 });
             }
             self.live_drive_active = true;
+            if let Some(r) = &mut self.roam
+                && r.active
+            {
+                r.active = false;
+                r.escaping = false;
+                r.target_xy = None;
+                self.request_diagnostics_refresh();
+            }
             if !self.live_slam_enabled {
                 self.integrate_map = false;
             }
@@ -2877,8 +3093,8 @@ impl LiveRoverState {
         if !self.step_armed {
             return Err("arm motion controls before starting Auto-Step".into());
         }
-        if self.is_stepping() || self.auto_steps_remaining > 0 {
-            return Err("a supervised step is already running".into());
+        if self.is_stepping() || self.auto_steps_remaining > 0 || self.is_roaming() {
+            return Err("motion is already active".into());
         }
         if !self.can_control_motion() {
             return Err("Auto-Step requires a motion-enabled moused connection".into());
@@ -2916,8 +3132,8 @@ impl LiveRoverState {
         if !self.step_armed {
             return Err("arm motion controls before using Click-to-Go".into());
         }
-        if self.is_stepping() {
-            return Err("a supervised step is already running".into());
+        if self.is_stepping() || self.is_roaming() {
+            return Err("motion is already active".into());
         }
         let dw_x = wx - self.pose().x_m;
         let dw_y = wy - self.pose().y_m;
@@ -2958,8 +3174,8 @@ impl LiveRoverState {
         if !self.step_armed {
             return Err("arm motion controls before executing a step".into());
         }
-        if self.is_stepping() {
-            return Err("a supervised step is already running".into());
+        if self.is_stepping() || self.is_roaming() {
+            return Err("motion is already active".into());
         }
         if !self.can_control_motion() {
             return Err("steps require a motion-enabled moused connection".into());
@@ -3031,6 +3247,7 @@ impl LiveRoverState {
             if self.is_gliding()
                 || self.is_stepping()
                 || self.is_live_driving()
+                || self.is_roaming()
                 || self.auto_steps_remaining > 0
             {
                 self.emergency_stop();
@@ -3288,6 +3505,7 @@ impl LiveRoverState {
         self.acoustic = LiveAcousticState::default();
         self.terrain = None;
         self.standby = None;
+        self.roam = None;
         self.teleop_status = LiveTeleopStatus::default();
         self.host_health = None;
         self.motion_diag = LiveMotionDiagnostics::default();
@@ -3330,6 +3548,7 @@ impl LiveRoverState {
         self.acoustic = LiveAcousticState::default();
         self.terrain = None;
         self.standby = None;
+        self.roam = None;
         self.host_health = None;
         self.motion_diag = LiveMotionDiagnostics::default();
         if matches!(
@@ -3340,18 +3559,17 @@ impl LiveRoverState {
         }
     }
 
-    /// Project a Pi-side landmark into desktop map world coordinates by converting
-    /// through Mouse's rover-local frame so landmarks align accurately even when the
-    /// desktop connected mid-session or cleared its local map.
-    pub fn landmark_desktop_xy(&self, lm: &LiveLandmark) -> (f64, f64) {
+    /// Project a Pi-side map point into desktop map coordinates by converting
+    /// through Mouse's rover-local frame when desktop is running a local map frame.
+    pub fn pi_world_to_desktop_xy(&self, x_m: f64, y_m: f64) -> (f64, f64) {
         if self.pi_frame.is_some() {
-            return (lm.x_m, lm.y_m);
+            return (x_m, y_m);
         }
         let Some(pi) = self.pi_pose else {
-            return (lm.x_m, lm.y_m);
+            return (x_m, y_m);
         };
-        let dwx = lm.x_m - pi.x_m;
-        let dwy = lm.y_m - pi.y_m;
+        let dwx = x_m - pi.x_m;
+        let dwy = y_m - pi.y_m;
         let (sin_p, cos_p) = pi.heading_deg.to_radians().sin_cos();
         let dx_fwd = dwx * sin_p + dwy * cos_p;
         let dy_right = dwx * cos_p - dwy * sin_p;
@@ -3361,6 +3579,19 @@ impl LiveRoverState {
             self.pose().x_m + dx_fwd * sin_d + dy_right * cos_d,
             self.pose().y_m + dx_fwd * cos_d - dy_right * sin_d,
         )
+    }
+
+    /// Project a Pi-side landmark into desktop map world coordinates by converting
+    /// through Mouse's rover-local frame so landmarks align accurately even when the
+    /// desktop connected mid-session or cleared its local map.
+    pub fn landmark_desktop_xy(&self, lm: &LiveLandmark) -> (f64, f64) {
+        self.pi_world_to_desktop_xy(lm.x_m, lm.y_m)
+    }
+
+    /// Active onboard roam rolling lookahead target projected into desktop map coordinates.
+    pub fn roam_target_desktop_xy(&self) -> Option<(f64, f64)> {
+        let (tx, ty) = self.roam.as_ref().filter(|r| r.active)?.target_xy?;
+        Some(self.pi_world_to_desktop_xy(tx, ty))
     }
 
     /// Relative `(bearing_deg clockwise, range_m)` from Mouse to a Pi-side landmark.
@@ -3488,6 +3719,7 @@ impl LiveRoverState {
                 .store(self.terrain_poll_enabled, Ordering::Relaxed);
             diag.fast_terrain
                 .store(self.terrain_fast_poll, Ordering::Relaxed);
+            diag.fast_status.store(self.is_roaming(), Ordering::Relaxed);
             while let Ok(msg) = diag.rx.try_recv() {
                 diag_msgs.push(msg);
             }
@@ -3504,6 +3736,7 @@ impl LiveRoverState {
                             host,
                             sensor_rig,
                             standby,
+                            roam,
                             teleop_port,
                             acoustic,
                             motion_policy,
@@ -3517,6 +3750,19 @@ impl LiveRoverState {
                         }
                         if standby.is_some() {
                             self.standby = standby;
+                        }
+                        if let Some(next_roam) = roam {
+                            let was_active = self.roam.as_ref().is_some_and(|r| r.active);
+                            if was_active
+                                && !next_roam.active
+                                && let Some(ref reason) = next_roam.last_stop_reason
+                            {
+                                self.saved_notice = Some(format!(
+                                    "Roam finished ({reason} · {:.2} m in {:.1} s)",
+                                    next_roam.distance_m, next_roam.elapsed_s
+                                ));
+                            }
+                            self.roam = Some(next_roam);
                         }
                         if let Some(port) = teleop_port
                             && let Some(client) = &self.stage2_client
@@ -3675,6 +3921,31 @@ impl LiveRoverState {
                         self.auto_step_cooldown_until = None;
                     }
                     self.saved_notice = Some(format!("Step `{move_spec}` rejected: {error}"));
+                }
+                Stage2Reply::RoamUpdated(st) => {
+                    if !st.active
+                        && let Some(ref reason) = st.last_stop_reason
+                    {
+                        self.saved_notice = Some(format!(
+                            "Roam finished ({reason} · {:.2} m in {:.1} s)",
+                            st.distance_m, st.elapsed_s
+                        ));
+                    } else if st.active {
+                        self.saved_notice = Some(format!(
+                            "Onboard Drive Around active ({} · {:.0}s)",
+                            st.mode,
+                            st.duration_s.unwrap_or(30.0)
+                        ));
+                    }
+                    self.roam = Some(st);
+                }
+                Stage2Reply::RoamRejected(error) => {
+                    if let Some(r) = &mut self.roam {
+                        r.active = false;
+                        r.escaping = false;
+                        r.target_xy = None;
+                    }
+                    self.saved_notice = Some(format!("Drive Around rejected: {error}"));
                 }
                 Stage2Reply::Notice(msg) => {
                     self.saved_notice = Some(msg);
@@ -5829,5 +6100,145 @@ mod tests {
         live.send_gimbal(30.0, 15.0);
         assert_eq!(live.gimbal_pan_deg, 0.0);
         assert_eq!(live.gimbal_tilt_deg, 0.0);
+    }
+
+    #[test]
+    fn start_roam_posts_to_moused_parses_status_and_cancels_on_emergency_stop() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let seen_roam_post = Arc::new(Mutex::new(None::<String>));
+        let seen_roam_post_bg = Arc::clone(&seen_roam_post);
+        let seen_stop = Arc::new(AtomicBool::new(false));
+        let seen_stop_bg = Arc::clone(&seen_stop);
+        let _ = listener.set_nonblocking(true);
+
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut req_buf = [0u8; 2048];
+                let n = s.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                let (code, resp_json) = if req.starts_with("GET /motion") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "motion_enabled": true,
+                            "gimbal": {"pan_deg": 0.0, "tilt_deg": 0.0},
+                            "roam": {"active": false, "elapsed_s": 0.0, "distance_m": 0.0, "speed_mps": 0.0, "escaping": false}
+                        })
+                        .to_string(),
+                    )
+                } else if req.starts_with("POST /roam") {
+                    *seen_roam_post_bg.lock().unwrap() = Some(body.to_owned());
+                    (
+                        "202 Accepted",
+                        serde_json::json!({
+                            "ok": true,
+                            "roam_id": 1,
+                            "roam": {
+                                "active": true,
+                                "id": 1,
+                                "mode": "cruise",
+                                "elapsed_s": 0.5,
+                                "duration_s": 30.0,
+                                "distance_m": 0.12,
+                                "speed_mps": 0.16,
+                                "escaping": false,
+                                "target_xy": [0.45, 0.80]
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else if req.starts_with("POST /stop") {
+                    seen_stop_bg.store(true, Ordering::Relaxed);
+                    ("200 OK", serde_json::json!({"ok": true}).to_string())
+                } else {
+                    ("200 OK", serde_json::json!({"ok": true}).to_string())
+                };
+                let reply = format!(
+                    "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                    resp_json.len()
+                );
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(6.0, DEFAULT_CELL_M, None);
+        live.stage2_client = Some(Stage2Client::spawn(addr.to_string()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !live.stage2_motion_enabled {
+            live.poll(&mount);
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(live.stage2_motion_enabled);
+        // Must require armed controls before starting roam.
+        assert!(live.start_roam(RoamMode::Cruise, 30.0).is_err());
+
+        live.step_armed = true;
+        live.start_roam(RoamMode::Cruise, 30.0).unwrap();
+        assert!(live.is_roaming());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && live.roam_target_desktop_xy().is_none() {
+            live.poll(&mount);
+            thread::sleep(Duration::from_millis(15));
+        }
+        let posted = seen_roam_post
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("POST /roam body");
+        let posted_v: serde_json::Value = serde_json::from_str(&posted).unwrap();
+        assert_eq!(posted_v["mode"], "cruise");
+        assert_eq!(posted_v["duration_s"], 30.0);
+        assert_eq!(live.roam_target_desktop_xy(), Some((0.45, 0.80)));
+
+        // Status diag parser also extracts motion.roam cleanly.
+        match parse_status_diag(&serde_json::json!({
+            "host": {},
+            "esp32": {},
+            "motion": {
+                "roam": {
+                    "active": true,
+                    "id": 1,
+                    "mode": "explore",
+                    "elapsed_s": 4.2,
+                    "duration_s": 60.0,
+                    "distance_m": 0.65,
+                    "speed_mps": 0.16,
+                    "escaping": true,
+                    "target_xy": [-0.30, 0.90]
+                }
+            }
+        })) {
+            DiagMsg::Status(st) => {
+                let r = st.roam.expect("parsed roam status");
+                assert!(r.active);
+                assert_eq!(r.mode, "explore");
+                assert!(r.escaping);
+                assert_eq!(r.target_xy, Some((-0.30, 0.90)));
+            }
+            _ => panic!("expected DiagMsg::Status"),
+        }
+
+        live.emergency_stop();
+        assert!(!live.is_roaming());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !seen_stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(seen_stop.load(Ordering::Relaxed));
+
+        drop(live);
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
     }
 }

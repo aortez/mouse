@@ -745,6 +745,7 @@ impl MouseApp {
             || self.live.is_auto_stepping()
             || self.live.is_live_driving()
             || self.live.is_gliding()
+            || self.live.is_roaming()
             || live_fpv_streaming
         {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -2284,7 +2285,9 @@ impl MouseApp {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 // Always-visible global immediate STOP button.
-                let stop_label = if let Some(glide) = self.live.active_glide_label() {
+                let stop_label = if let Some(roam_lbl) = self.live.active_roam_label() {
+                    format!("STOP ({roam_lbl})")
+                } else if let Some(glide) = self.live.active_glide_label() {
                     format!("STOP ({glide})")
                 } else if self.live.is_auto_stepping() {
                     format!(
@@ -2340,9 +2343,18 @@ impl MouseApp {
                         .on_hover_text(reverse_tip);
                 }
 
+                if let Some(roam_lbl) = self.live.active_roam_label() {
+                    ui.label(
+                        RichText::new(format!("● {roam_lbl} (manual stick or Space cancels)"))
+                            .font(FontId::monospace(11.5))
+                            .color(Color32::from_rgb(71, 240, 166)),
+                    );
+                }
+
                 if !self.live.is_stepping()
                     && !self.live.is_auto_stepping()
                     && !self.live.is_gliding()
+                    && !self.live.is_roaming()
                 {
                     let can_step = self.live.step_armed && !self.live.is_stepping();
                     let mut requested: Option<String> = None;
@@ -2402,6 +2414,74 @@ impl MouseApp {
                                 .clicked()
                         {
                             requested = Some(spec);
+                        }
+                    }
+                    if self.live.stage2_motion_enabled {
+                        ui.separator();
+                        for (mode, label) in [
+                            (mouse_sim::roam::RoamMode::Cruise, "Cruise"),
+                            (mouse_sim::roam::RoamMode::Explore, "Explore"),
+                        ] {
+                            if ui
+                                .selectable_label(self.live.roam_mode == mode, label)
+                                .on_hover_text(match mode {
+                                    mouse_sim::roam::RoamMode::Cruise => {
+                                        "Continuous onboard cruising with visit-recency flow"
+                                    }
+                                    mouse_sim::roam::RoamMode::Explore => {
+                                        "Onboard continuous frontier exploration (stops when mapped)"
+                                    }
+                                })
+                                .clicked()
+                            {
+                                self.live.roam_mode = mode;
+                            }
+                        }
+                        for dur_s in [15u32, 30, 60] {
+                            if ui
+                                .selectable_label(
+                                    self.live.roam_duration_s == dur_s,
+                                    format!("{dur_s}s"),
+                                )
+                                .on_hover_text("Bounded onboard roam duration limit")
+                                .clicked()
+                            {
+                                self.live.roam_duration_s = dur_s;
+                            }
+                        }
+                        let roam_btn_label = format!("Drive Around ({}s)", self.live.roam_duration_s);
+                        if ui
+                            .add_enabled(
+                                can_step,
+                                egui::Button::new(
+                                    RichText::new(roam_btn_label)
+                                        .color(Color32::from_rgb(16, 26, 30))
+                                        .strong(),
+                                )
+                                .fill(Color32::from_rgb(71, 240, 166)),
+                            )
+                            .on_hover_text(
+                                "Start onboard autonomous roaming (POST /roam) routed through Pi-local soft-wall Reflex, tether, battery, stall & effectiveness gates (manual stick/WASD or Space cancels immediately)",
+                            )
+                            .clicked()
+                        {
+                            let mode = self.live.roam_mode;
+                            let dur = f64::from(self.live.roam_duration_s);
+                            match self.live.start_roam(mode, dur) {
+                                Ok(()) => {
+                                    self.logger.record(
+                                        "live_roam_start",
+                                        json!({
+                                            "mode": mode.label().to_ascii_lowercase(),
+                                            "duration_s": dur,
+                                        }),
+                                    );
+                                }
+                                Err(err) => {
+                                    self.live.saved_notice =
+                                        Some(format!("Drive Around error: {err}"));
+                                }
+                            }
                         }
                     }
                     ui.separator();
@@ -3958,6 +4038,7 @@ impl MouseApp {
                         && self.live.step_armed
                         && !self.live.is_stepping()
                         && !self.live.is_gliding()
+                        && !self.live.is_roaming()
                         && !cand.path.is_empty();
                     if ui
                         .add_enabled(
@@ -4388,12 +4469,23 @@ impl MouseApp {
     fn build_fpv_overlay(&self) -> FpvOverlayState {
         if self.mode == WorkbenchMode::Live {
             let ts = &self.live.teleop_status;
-            let (v_mps, omega_rps, reflex_scale) = if ts.udp_active {
+            let roaming = self.live.is_roaming();
+            let manual_active = self.live.is_live_driving()
+                || self.cockpit_cmd.v_mps.abs() > 1e-4
+                || self.cockpit_cmd.omega_rps.abs() > 1e-4;
+            let (v_mps, omega_rps, reflex_scale) = if roaming && !manual_active {
+                let v = self
+                    .live
+                    .telemetry
+                    .map_or(0.0, |t| 0.5 * (t.l_mps + t.r_mps));
+                let w = self.live.yaw_rate_dps().to_radians();
+                (v, w, 1.0)
+            } else if ts.udp_active {
                 (ts.applied_v_mps, ts.applied_omega_rps, ts.reflex_scale)
             } else {
                 (self.cockpit_cmd.v_mps, self.cockpit_cmd.omega_rps, 1.0)
             };
-            let drive_lockout = if !self.live.stage2_motion_enabled {
+            let drive_lockout = if !self.live.stage2_motion_enabled || roaming {
                 None
             } else if self
                 .live
@@ -4408,6 +4500,15 @@ impl MouseApp {
                 Some("IN PARK — shift to G1–G3")
             } else {
                 None
+            };
+            let clutch_label = if roaming && !manual_active {
+                if self.live.roam.as_ref().is_some_and(|r| r.escaping) {
+                    "ESCAPE"
+                } else {
+                    "ROAM"
+                }
+            } else {
+                self.cockpit_cmd.clutch_role.label()
             };
             let sensor_3d = self.live_fpv_source == LiveFpvSource::Sensors3d;
             let (gimbal_pan_deg, gimbal_tilt_deg) = if sensor_3d {
@@ -4450,7 +4551,7 @@ impl MouseApp {
                     .rotated_deg(self.inspector_layout.camera_rotation_deg),
                 camera_view,
                 gear_label: self.cockpit_gear.label(),
-                clutch_label: self.cockpit_cmd.clutch_role.label(),
+                clutch_label,
                 mode_badge,
                 fps: (!sensor_3d && self.live.camera_fps > 0.1).then_some(self.live.camera_fps),
                 drive_lockout,
@@ -5205,6 +5306,23 @@ impl MouseApp {
                     self.dispatch_playground_candidate(clicked_idx);
                 }
             }
+        }
+
+        if self.mode == WorkbenchMode::Live
+            && let Some((tx, ty)) = self.live.roam_target_desktop_xy()
+        {
+            let tgt_pt = to_screen(tx, ty);
+            let rover_pt = to_screen(pose.x_m, pose.y_m);
+            painter.line_segment(
+                [rover_pt, tgt_pt],
+                Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(71, 240, 166, 155)),
+            );
+            painter.circle_stroke(
+                tgt_pt,
+                6.5_f32,
+                Stroke::new(1.8_f32, Color32::from_rgb(71, 240, 166)),
+            );
+            painter.circle_filled(tgt_pt, 2.5_f32, Color32::from_rgb(71, 240, 166));
         }
 
         if self.mode == WorkbenchMode::Live

@@ -2,8 +2,8 @@
 //! opt-in Stage 2 supervised motion/gimbal control (`--enable-motion`), live Pi-side
 //! 2D SLAM map / landmark / viewpoint endpoints, and built-in HTTP endpoints (`/health`,
 //! `/status`, `/events`, `/logs`, `/chat`, `/metrics`, `/snapshot.jpg`, `/stream.mjpg`,
-//! `/standby`, `/wake`, `/motion`, `/step`, `/waypoint`, `/path`, `/drive`, `/stop`,
-//! `/gimbal`, `/tether`, `/lidar/sectors`, `/perception`, `/terrain`, `/map`,
+//! `/standby`, `/wake`, `/motion`, `/step`, `/waypoint`, `/path`, `/drive`, `/roam`,
+//! `/stop`, `/gimbal`, `/tether`, `/lidar/sectors`, `/perception`, `/terrain`, `/map`,
 //! `/map/reset`, `/viewpoints`, `/landmarks`).
 
 mod camera_source;
@@ -26,7 +26,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mouse_sim::{comparison, frontier::ExplorePolicy, ld19, rig::CameraMount};
+use mouse_sim::{
+    comparison,
+    frontier::ExplorePolicy,
+    ld19,
+    polar::{POLAR_MAX_RANGE_M, POLAR_SECTORS, PolarObservation},
+    rig::CameraMount,
+    roam::{RoamConfig, RoamController, RoamMode},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -41,9 +48,9 @@ use crate::effectiveness::EffectivenessPolicy;
 use crate::host::HostMetricsTracker;
 use crate::log::{self, LogLevel, RateLimitedCounter};
 use crate::motion::{
-    DEFAULT_DRIVE_LEASE_MS, DriveRequest, GimbalRequest, MotionSupervisor, OledStatus,
-    PathQueueEdit, PathQueueMode, PathWaypointFrame, StepMove, StopReason, SupervisorOutputs,
-    TelemetryInput, WorldPoseSample,
+    CMD_PERIOD_MS, DEFAULT_DRIVE_LEASE_MS, DriveRequest, GimbalRequest, MAX_LIDAR_AGE_MS,
+    MotionSupervisor, OledStatus, PathQueueEdit, PathQueueMode, PathWaypointFrame, StepMove,
+    StopReason, SupervisorOutputs, TelemetryInput, WorldPoseSample,
 };
 #[cfg(unix)]
 use crate::motion::{ESP32_INIT_COMMANDS, ESP32_RESTORE_WATCHDOG_CMD, ESP32_ZERO_CMD};
@@ -72,6 +79,23 @@ const MAX_RETAINED_POWER_HISTORY: usize = 200;
 const CHAT_LOG_MAX_BYTES: u64 = 512 * 1024;
 const CHAT_LOG_BACKUPS: usize = 4;
 pub const DEFAULT_STATUS_INTERVAL_SECS: u64 = 900;
+const ROAM_DEFAULT_DURATION_S: f64 = 30.0;
+const ROAM_MIN_DURATION_S: f64 = 3.0;
+const ROAM_MAX_DURATION_S: f64 = 180.0;
+const ROAM_DEFAULT_SPEED_MPS: f64 = 0.16;
+const ROAM_MIN_SPEED_MPS: f64 = 0.08;
+const ROAM_MAX_SPEED_MPS: f64 = 0.20;
+const ROAM_DEFAULT_OMEGA_RPS: f64 = 1.20;
+const ROAM_MIN_OMEGA_RPS: f64 = 0.40;
+const ROAM_MAX_OMEGA_RPS: f64 = 1.60;
+const ROAM_MIN_DISTANCE_M: f64 = 0.20;
+const ROAM_MAX_DISTANCE_M: f64 = 25.0;
+const ROAM_MIN_HOME_RADIUS_M: f64 = 0.40;
+const ROAM_MAX_HOME_RADIUS_M: f64 = 8.0;
+const ROAM_DEFAULT_RECENCY_S: f64 = 32.0;
+const ROAM_MIN_RECENCY_S: f64 = 4.0;
+const ROAM_MAX_RECENCY_S: f64 = 180.0;
+const ROAM_DRIVE_LEASE_MS: u64 = 250;
 
 pub struct DaemonConfig {
     pub listen_addr: String,
@@ -298,6 +322,94 @@ struct PendingReplan {
     remaining_attempts: u8,
 }
 
+fn roam_mode_str(mode: RoamMode) -> &'static str {
+    match mode {
+        RoamMode::Cruise => "cruise",
+        RoamMode::Explore => "explore",
+    }
+}
+
+struct ActiveRoam {
+    id: u64,
+    controller: RoamController,
+    mode: RoamMode,
+    started_ms: u64,
+    last_tick_ms: u64,
+    duration_s: f64,
+    max_distance_m: Option<f64>,
+    home_radius_m: Option<f64>,
+    speed_mps: f64,
+    max_omega_rps: f64,
+    escaping: bool,
+    target_xy: Option<[f64; 2]>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct RoamSummary {
+    id: u64,
+    mode: &'static str,
+    elapsed_s: f64,
+    duration_s: f64,
+    distance_m: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_distance_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home_radius_m: Option<f64>,
+    speed_mps: f64,
+    stop_reason: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct RoamStatus {
+    active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<&'static str>,
+    elapsed_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_s: Option<f64>,
+    distance_m: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_distance_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home_radius_m: Option<f64>,
+    speed_mps: f64,
+    escaping: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_xy: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_stop_reason: Option<String>,
+}
+
+/// Fold virtual keep-out landmarks (already in chassis body frame `+x_right, +y_fwd`)
+/// into a `PolarObservation` so `RoamController` proactively curves around below-LiDAR
+/// obstacles in addition to `MotionSupervisor`'s hard Reflex check.
+fn fold_virtual_obstacles_into_polar(polar: &mut PolarObservation, points: &[(f32, f32)]) {
+    let width_deg = 360.0 / POLAR_SECTORS as f64;
+    for &(bx, by) in points {
+        let sx = f64::from(bx);
+        let sy = f64::from(by) - f64::from(polar.scanner_forward_m);
+        let r = sx.hypot(sy) as f32;
+        if !r.is_finite() || r <= 0.02 || r >= POLAR_MAX_RANGE_M {
+            continue;
+        }
+        let b = sx.atan2(sy).to_degrees();
+        let shifted = (b + 0.5 * width_deg).rem_euclid(360.0);
+        let idx = ((shifted / width_deg).floor() as usize).min(POLAR_SECTORS - 1);
+        let bin = &mut polar.bins[idx];
+        if bin.masked {
+            continue;
+        }
+        if bin.range_m.is_none_or(|cur| r < cur) {
+            bin.range_m = Some(r);
+            bin.missing = false;
+            let prox = (1.0 - (r - 0.05) / (POLAR_MAX_RANGE_M - 0.05)).clamp(0.0, 1.0);
+            bin.proximity = bin.proximity.max(prox);
+        }
+    }
+}
+
 /// The configured hardware is constant during a run. Device health, sample
 /// freshness and whether gravity is trusted belong to the live observations.
 impl DaemonConfig {
@@ -357,6 +469,9 @@ struct HubState {
     world: Navigation,
     terrain: Option<Terrain>,
     pending_replan: Option<PendingReplan>,
+    active_roam: Option<ActiveRoam>,
+    last_roam: Option<RoamSummary>,
+    next_roam_id: u64,
     uart_tx: Option<SyncSender<String>>,
     #[cfg(unix)]
     uart_wake: Option<UartWakeTx>,
@@ -485,6 +600,9 @@ impl HubState {
             world,
             terrain: None,
             pending_replan: None,
+            active_roam: None,
+            last_roam: None,
+            next_roam_id: 1,
             uart_tx,
             #[cfg(unix)]
             uart_wake: None,
@@ -606,7 +724,384 @@ impl HubState {
     }
 
     fn is_busy(&self, camera_active: bool) -> bool {
-        !self.clients.is_empty() || !self.motion.is_idle() || camera_active
+        !self.clients.is_empty()
+            || !self.motion.is_idle()
+            || self.active_roam.is_some()
+            || camera_active
+    }
+
+    fn roam_status(&self, now_ms: u64) -> RoamStatus {
+        if let Some(r) = &self.active_roam {
+            let elapsed_s =
+                ((now_ms.saturating_sub(r.started_ms) as f64 / 1000.0) * 100.0).round() / 100.0;
+            let distance_m = (r.controller.distance_m() * 1000.0).round() / 1000.0;
+            RoamStatus {
+                active: true,
+                id: Some(r.id),
+                mode: Some(roam_mode_str(r.mode)),
+                elapsed_s,
+                duration_s: Some(r.duration_s),
+                distance_m,
+                max_distance_m: r.max_distance_m,
+                home_radius_m: r.home_radius_m,
+                speed_mps: r.speed_mps,
+                escaping: r.escaping,
+                target_xy: r.target_xy,
+                last_stop_reason: None,
+            }
+        } else if let Some(last) = &self.last_roam {
+            RoamStatus {
+                active: false,
+                id: Some(last.id),
+                mode: Some(last.mode),
+                elapsed_s: last.elapsed_s,
+                duration_s: Some(last.duration_s),
+                distance_m: last.distance_m,
+                max_distance_m: last.max_distance_m,
+                home_radius_m: last.home_radius_m,
+                speed_mps: last.speed_mps,
+                escaping: false,
+                target_xy: None,
+                last_stop_reason: Some(last.stop_reason.clone()),
+            }
+        } else {
+            RoamStatus {
+                active: false,
+                id: None,
+                mode: None,
+                elapsed_s: 0.0,
+                duration_s: None,
+                distance_m: 0.0,
+                max_distance_m: None,
+                home_radius_m: None,
+                speed_mps: 0.0,
+                escaping: false,
+                target_xy: None,
+                last_stop_reason: None,
+            }
+        }
+    }
+
+    fn motion_status_json(&self, now_ms: u64) -> Value {
+        let mut val = serde_json::to_value(self.motion.status(now_ms)).unwrap_or_default();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("roam".into(), json!(self.roam_status(now_ms)));
+        }
+        val
+    }
+
+    fn observe_roam_polar(&self, now_ms: u64) -> Result<PolarObservation, String> {
+        let current = self.world.point();
+        let snap = current
+            .at(now_ms.max(current.decision_ms()))
+            .map_err(|e| format!("perception clock error: {e}"))?;
+        let mut polar = snap
+            .observe(mouse_brain::PolarV1 {
+                goal_xy_m: None,
+                max_age_ms: MAX_LIDAR_AGE_MS,
+            })
+            .map_err(|e| format!("LiDAR scan unavailable or stale: {e}"))?;
+        let virtual_pts = self.world.low_obstacle_body_points();
+        if !virtual_pts.is_empty() {
+            fold_virtual_obstacles_into_polar(&mut polar, &virtual_pts);
+        }
+        Ok(polar)
+    }
+
+    fn finish_roam(
+        &mut self,
+        now_ms: u64,
+        reason: impl Into<String>,
+        stop_wheels: Option<StopReason>,
+    ) {
+        let Some(r) = self.active_roam.take() else {
+            return;
+        };
+        let reason = reason.into();
+        let elapsed_s =
+            ((now_ms.saturating_sub(r.started_ms) as f64 / 1000.0) * 100.0).round() / 100.0;
+        let distance_m = (r.controller.distance_m() * 1000.0).round() / 1000.0;
+        let mode_str = roam_mode_str(r.mode);
+        log::info(
+            "roam",
+            &format!(
+                "roam #{} ({mode_str}) finished reason={reason} elapsed={elapsed_s:.1}s dist={distance_m:.2}m",
+                r.id
+            ),
+        );
+        self.last_roam = Some(RoamSummary {
+            id: r.id,
+            mode: mode_str,
+            elapsed_s,
+            duration_s: r.duration_s,
+            distance_m,
+            max_distance_m: r.max_distance_m,
+            home_radius_m: r.home_radius_m,
+            speed_mps: r.speed_mps,
+            stop_reason: reason,
+        });
+        if let Some(sr) = stop_wheels
+            && !self.motion.is_idle()
+        {
+            let out = self.motion.stop(now_ms, sr);
+            self.apply_motion_outputs(now_ms, out);
+        }
+    }
+
+    fn start_roam(&mut self, now_ms: u64, cfg: RoamConfig) -> (u16, Value) {
+        if !self.motion.is_enabled() {
+            return (
+                403,
+                json!({"error": "motion disabled (start moused with --enable-motion)"}),
+            );
+        }
+        self.refresh_tether_gpio(true);
+        self.enforce_tether_motion_veto(now_ms);
+        let p = self.power.snapshot();
+        if let Some(err) = self.power.motion_block_reason_at(now_ms) {
+            return (
+                409,
+                json!({
+                    "error": err,
+                    "tether_state": p.tether_state,
+                    "charging_estimate": p.state,
+                }),
+            );
+        }
+        if self.active_roam.is_some() {
+            return (
+                409,
+                json!({
+                    "error": "roam already active; call POST /stop first",
+                    "roam": self.roam_status(now_ms),
+                }),
+            );
+        }
+        if !self.motion.is_idle() {
+            return (
+                409,
+                json!({"error": "motion already active; call POST /stop first"}),
+            );
+        }
+
+        let polar = match self.observe_roam_polar(now_ms) {
+            Ok(p) => p,
+            Err(msg) => return (503, json!({"error": msg})),
+        };
+
+        let mut controller = RoamController::new(cfg);
+        let pose = self.world.pose();
+        let time_s = now_ms as f64 / 1000.0;
+        let out = {
+            let grid = self.world.planning_grid();
+            controller.step(pose, &polar, &grid, time_s, CMD_PERIOD_MS as f64 / 1000.0)
+        };
+
+        let duration_s = cfg.max_duration_s.unwrap_or(ROAM_DEFAULT_DURATION_S);
+        if out.done {
+            let id = self.next_roam_id;
+            self.next_roam_id += 1;
+            let stop_reason = if cfg.mode == RoamMode::Explore {
+                "frontiers_complete"
+            } else {
+                "budget_complete"
+            };
+            self.last_roam = Some(RoamSummary {
+                id,
+                mode: roam_mode_str(cfg.mode),
+                elapsed_s: 0.0,
+                duration_s,
+                distance_m: 0.0,
+                max_distance_m: cfg.max_distance_m,
+                home_radius_m: cfg.home_radius_m,
+                speed_mps: cfg.max_speed_mps,
+                stop_reason: stop_reason.to_owned(),
+            });
+            return (
+                200,
+                json!({
+                    "ok": true,
+                    "roam_id": id,
+                    "roam": self.roam_status(now_ms),
+                    "status": self.motion_status_json(now_ms),
+                }),
+            );
+        }
+
+        let v_mps = (0.5 * (out.left_mps + out.right_mps)).clamp(0.0, cfg.max_speed_mps);
+        let omega_rps = ((out.left_mps - out.right_mps) / mouse_sim::patrol::TRACK_WIDTH_M)
+            .clamp(-cfg.max_omega_rps, cfg.max_omega_rps);
+        let dreq = DriveRequest {
+            v_mps,
+            omega_rps,
+            lease_ms: ROAM_DRIVE_LEASE_MS,
+            allow_reverse: false,
+        };
+        match self.motion.set_drive_with_soft_wall(now_ms, dreq, true) {
+            Ok(sup_out) => {
+                let id = self.next_roam_id;
+                self.next_roam_id += 1;
+                self.pending_replan = None;
+                self.active_roam = Some(ActiveRoam {
+                    id,
+                    controller,
+                    mode: cfg.mode,
+                    started_ms: now_ms,
+                    last_tick_ms: now_ms,
+                    duration_s,
+                    max_distance_m: cfg.max_distance_m,
+                    home_radius_m: cfg.home_radius_m,
+                    speed_mps: cfg.max_speed_mps,
+                    max_omega_rps: cfg.max_omega_rps,
+                    escaping: out.escaping,
+                    target_xy: out.target_xy.map(|(x, y)| {
+                        [(x * 1000.0).round() / 1000.0, (y * 1000.0).round() / 1000.0]
+                    }),
+                });
+                self.apply_motion_outputs(now_ms, sup_out);
+                log::info(
+                    "roam",
+                    &format!(
+                        "roam #{id} ({}) started duration={duration_s:.1}s speed={:.2}m/s omega={:.2}rad/s max_dist={:?} home_r={:?}",
+                        roam_mode_str(cfg.mode),
+                        cfg.max_speed_mps,
+                        cfg.max_omega_rps,
+                        cfg.max_distance_m,
+                        cfg.home_radius_m,
+                    ),
+                );
+                (
+                    202,
+                    json!({
+                        "ok": true,
+                        "roam_id": id,
+                        "roam": self.roam_status(now_ms),
+                        "status": self.motion_status_json(now_ms),
+                    }),
+                )
+            }
+            Err((code, msg)) => (code, json!({"error": msg})),
+        }
+    }
+
+    fn tick_roam(&mut self, now_ms: u64) {
+        let Some((started_ms, last_tick_ms, duration_s)) = self
+            .active_roam
+            .as_ref()
+            .map(|r| (r.started_ms, r.last_tick_ms, r.duration_s))
+        else {
+            return;
+        };
+
+        if !self.motion.is_enabled() {
+            self.finish_roam(now_ms, "motion_disabled", None);
+            return;
+        }
+        if self.standby.is_standby() {
+            self.finish_roam(now_ms, "standby", Some(StopReason::OperatorStop));
+            return;
+        }
+        if self.power.motion_block_reason_at(now_ms).is_some() {
+            self.finish_roam(now_ms, "tether_blocked", Some(StopReason::TetherBlocked));
+            return;
+        }
+        let st = self.motion.status(now_ms);
+        if st.motor_stall.is_some() {
+            self.finish_roam(now_ms, "motor_stall", Some(StopReason::MotorStall));
+            return;
+        }
+        if st.motion_fault.is_some() {
+            self.finish_roam(now_ms, "motion_fault", Some(StopReason::MotionFault));
+            return;
+        }
+        if matches!(st.mode, "step" | "settling") {
+            self.finish_roam(now_ms, "preempted_by_step", None);
+            return;
+        }
+        if now_ms.saturating_sub(started_ms) as f64 / 1000.0 >= duration_s {
+            self.finish_roam(now_ms, "duration_complete", Some(StopReason::DurationLimit));
+            return;
+        }
+
+        let dt_ms = now_ms.saturating_sub(last_tick_ms);
+        if dt_ms < CMD_PERIOD_MS {
+            return;
+        }
+        let dt_s = (dt_ms as f64 / 1000.0).clamp(0.01, 0.25);
+
+        let polar = match self.observe_roam_polar(now_ms) {
+            Ok(p) => p,
+            Err(_) => {
+                self.finish_roam(now_ms, "stale_lidar", Some(StopReason::StaleLidar));
+                return;
+            }
+        };
+
+        let pose = self.world.pose();
+        let time_s = now_ms as f64 / 1000.0;
+        let (out, speed_cap, omega_cap, mode, max_dist, dist_now) = {
+            let grid = self.world.planning_grid();
+            let r = self.active_roam.as_mut().expect("checked active_roam");
+            r.last_tick_ms = now_ms;
+            let out = r.controller.step(pose, &polar, &grid, time_s, dt_s);
+            r.escaping = out.escaping;
+            r.target_xy = out
+                .target_xy
+                .map(|(x, y)| [(x * 1000.0).round() / 1000.0, (y * 1000.0).round() / 1000.0]);
+            (
+                out,
+                r.speed_mps,
+                r.max_omega_rps,
+                r.mode,
+                r.max_distance_m,
+                r.controller.distance_m(),
+            )
+        };
+
+        if out.done {
+            let (reason, stop_sr) = if max_dist.is_some_and(|lim| dist_now >= lim) {
+                ("distance_complete", StopReason::TargetReached)
+            } else if mode == RoamMode::Explore {
+                ("frontiers_complete", StopReason::TargetReached)
+            } else {
+                ("duration_complete", StopReason::DurationLimit)
+            };
+            self.finish_roam(now_ms, reason, Some(stop_sr));
+            return;
+        }
+
+        let v_mps = (0.5 * (out.left_mps + out.right_mps)).clamp(0.0, speed_cap);
+        let omega_rps = ((out.left_mps - out.right_mps) / mouse_sim::patrol::TRACK_WIDTH_M)
+            .clamp(-omega_cap, omega_cap);
+        if v_mps.abs() < 1e-4 && omega_rps.abs() < 1e-4 {
+            return;
+        }
+        let dreq = DriveRequest {
+            v_mps,
+            omega_rps,
+            lease_ms: ROAM_DRIVE_LEASE_MS,
+            allow_reverse: false,
+        };
+        match self.motion.set_drive_with_soft_wall(now_ms, dreq, true) {
+            Ok(sup_out) => self.apply_motion_outputs(now_ms, sup_out),
+            Err((_, msg)) => {
+                let lower = msg.to_ascii_lowercase();
+                let sr = if lower.contains("battery") {
+                    StopReason::LowBattery
+                } else if lower.contains("telemetry") {
+                    StopReason::StaleTelemetry
+                } else if lower.contains("lidar") && lower.contains("stale") {
+                    StopReason::StaleLidar
+                } else if lower.contains("stall") {
+                    StopReason::MotorStall
+                } else if lower.contains("fault") {
+                    StopReason::MotionFault
+                } else {
+                    StopReason::ObstacleVeto
+                };
+                self.finish_roam(now_ms, msg, Some(sr));
+            }
+        }
     }
 
     fn queue_uart_line(&self, line: String) {
@@ -634,6 +1129,7 @@ impl HubState {
             log::log(lvl, "motion", &ev.detail);
             if ev.action == crate::effectiveness::EffectivenessAction::ProtectiveStop {
                 self.pending_replan = None;
+                self.finish_roam(mono_ms, "motion_fault", None);
             }
             let stream_ev = StreamEvent::Effectiveness { mono_ms, event: ev };
             self.broadcast_event(&stream_ev);
@@ -748,11 +1244,14 @@ impl HubState {
     }
 
     fn enforce_tether_motion_veto(&mut self, now_ms: u64) {
-        if !self.motion.is_enabled() || !self.motion.is_actively_driving() {
+        if !self.motion.is_enabled()
+            || (!self.motion.is_actively_driving() && self.active_roam.is_none())
+        {
             return;
         }
         if let Some(reason) = self.power.motion_block_reason_at(now_ms) {
             self.pending_replan = None;
+            self.finish_roam(now_ms, "tether_blocked", None);
             let stop_out = self.motion.stop(now_ms, StopReason::TetherBlocked);
             self.apply_motion_outputs(now_ms, stop_out);
             log::warn("motion", &format!("halted active motion: {reason}"));
@@ -800,6 +1299,7 @@ impl HubState {
     fn tick_motion(&mut self) {
         self.refresh_tether_gpio(false);
         let now_ms = self.mono_ms();
+        self.tick_roam(now_ms);
         let out = self.motion.tick(now_ms);
         self.apply_motion_outputs(now_ms, out);
     }
@@ -829,6 +1329,7 @@ impl HubState {
         if let Some(ev) = self.power.poll_safe_shutdown(now_ms, unix_s) {
             log::error("power", &format!("{}: {}", ev.kind.as_str(), ev.detail));
             self.record_power_history(ev.clone());
+            self.finish_roam(now_ms, "low_battery", None);
             let stop_out = self.motion.stop(now_ms, StopReason::LowBattery);
             self.apply_motion_outputs(now_ms, stop_out);
             self.force_refresh_oled();
@@ -895,7 +1396,7 @@ impl HubState {
     }
 
     fn maybe_refresh_oled(&mut self) {
-        if !self.motion.is_enabled() || !self.motion.is_idle() {
+        if !self.motion.is_enabled() || !self.motion.is_idle() || self.active_roam.is_some() {
             return;
         }
         if self.last_oled_refresh.elapsed() < OLED_REFRESH_INTERVAL {
@@ -1041,6 +1542,7 @@ impl HubState {
 
                 if esp32_reset {
                     self.pending_replan = None;
+                    self.finish_roam(*mono_ms, "esp32_reset", None);
                     let out = self.motion.abort_for_esp32_reset(*mono_ms);
                     motion_out = Some((*mono_ms, out));
                 } else {
@@ -1414,6 +1916,7 @@ impl HubState {
             "telemetry_age_ms": tel_age_ms,
             "motion_enabled": motion.motion_enabled,
             "motion_mode": motion.mode,
+            "roam_active": self.active_roam.is_some(),
             "battery_volts": (p.samples > 0).then_some((p.v_volts * 100.0).round() / 100.0),
             "battery_soc_pct": (p.samples > 0).then_some(p.soc_pct),
             "battery_remaining_minutes": (p.samples > 0).then_some(p.remaining_minutes).flatten(),
@@ -1472,7 +1975,7 @@ impl HubState {
         let standby = self.standby.snapshot(self.is_busy(camera_active));
         let uptime_s = self.started_at.elapsed().as_secs_f64();
         let now_ms = self.mono_ms();
-        let motion = self.motion.status(now_ms);
+        let motion = self.motion_status_json(now_ms);
         let recent_events: Vec<PowerEvent> =
             self.power.events().into_iter().rev().take(20).collect();
         let mut out = json!({
@@ -3398,6 +3901,7 @@ fn handle_teleop_packet(
                 g.pending_replan = None;
                 let req_us = g.mono_us();
                 let now_ms = req_us / 1_000;
+                g.finish_roam(now_ms, "operator_stop", None);
                 let out = g.motion.operator_stop_at_us(now_ms, req_us);
                 g.apply_motion_outputs(now_ms, out);
                 make_snapshot_reply(&g, true, 200, false, None)
@@ -3457,6 +3961,7 @@ fn handle_teleop_packet(
                     match g.motion.set_drive_with_soft_wall(now_ms, dreq, soft_wall) {
                         Ok(out) => {
                             g.pending_replan = None;
+                            g.finish_roam(now_ms, "preempted_by_teleop", None);
                             g.apply_motion_outputs(now_ms, out);
                             make_snapshot_reply(&g, true, 200, false, None)
                         }
@@ -3678,6 +4183,88 @@ struct OrbitHttpBody {
     dry_run: bool,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RoamHttpBody {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    duration_s: Option<f64>,
+    #[serde(default)]
+    max_distance_m: Option<f64>,
+    #[serde(default)]
+    speed_mps: Option<f64>,
+    #[serde(default)]
+    max_omega_rps: Option<f64>,
+    #[serde(default)]
+    home_radius_m: Option<f64>,
+    #[serde(default)]
+    recency_horizon_s: Option<f64>,
+}
+
+fn parse_roam_http_body(req: &RoamHttpBody) -> Result<RoamConfig, String> {
+    let mode = match req.mode.as_deref().map(str::trim) {
+        None | Some("") | Some("cruise") | Some("Cruise") => RoamMode::Cruise,
+        Some("explore") | Some("Explore") => RoamMode::Explore,
+        Some(other) => {
+            return Err(format!(
+                "invalid roam mode '{other}' (expected 'cruise' or 'explore')"
+            ));
+        }
+    };
+    let duration_s = match req.duration_s {
+        Some(v) if !v.is_finite() || v <= 0.0 => {
+            return Err("duration_s must be finite and > 0".to_owned());
+        }
+        Some(v) => v.clamp(ROAM_MIN_DURATION_S, ROAM_MAX_DURATION_S),
+        None => ROAM_DEFAULT_DURATION_S,
+    };
+    let max_distance_m = match req.max_distance_m {
+        Some(v) if !v.is_finite() || v <= 0.0 => {
+            return Err("max_distance_m must be finite and > 0".to_owned());
+        }
+        Some(v) => Some(v.clamp(ROAM_MIN_DISTANCE_M, ROAM_MAX_DISTANCE_M)),
+        None => None,
+    };
+    let max_speed_mps = match req.speed_mps {
+        Some(v) if !v.is_finite() || v <= 0.0 => {
+            return Err("speed_mps must be finite and > 0".to_owned());
+        }
+        Some(v) => v.clamp(ROAM_MIN_SPEED_MPS, ROAM_MAX_SPEED_MPS),
+        None => ROAM_DEFAULT_SPEED_MPS,
+    };
+    let max_omega_rps = match req.max_omega_rps {
+        Some(v) if !v.is_finite() || v <= 0.0 => {
+            return Err("max_omega_rps must be finite and > 0".to_owned());
+        }
+        Some(v) => v.clamp(ROAM_MIN_OMEGA_RPS, ROAM_MAX_OMEGA_RPS),
+        None => ROAM_DEFAULT_OMEGA_RPS,
+    };
+    let home_radius_m = match req.home_radius_m {
+        Some(v) if !v.is_finite() || v <= 0.0 => {
+            return Err("home_radius_m must be finite and > 0".to_owned());
+        }
+        Some(v) => Some(v.clamp(ROAM_MIN_HOME_RADIUS_M, ROAM_MAX_HOME_RADIUS_M)),
+        None => None,
+    };
+    let recency_horizon_s = match req.recency_horizon_s {
+        Some(v) if !v.is_finite() || v <= 0.0 => {
+            return Err("recency_horizon_s must be finite and > 0".to_owned());
+        }
+        Some(v) => v.clamp(ROAM_MIN_RECENCY_S, ROAM_MAX_RECENCY_S),
+        None => ROAM_DEFAULT_RECENCY_S,
+    };
+    Ok(RoamConfig {
+        mode,
+        max_speed_mps,
+        max_omega_rps,
+        recency_horizon_s,
+        max_duration_s: Some(duration_s),
+        max_distance_m,
+        home_radius_m,
+    })
+}
+
 #[derive(Deserialize)]
 struct DriveHttpBody {
     #[serde(default)]
@@ -3834,6 +4421,13 @@ fn start_step_http_with_lease(
                     .to_string()
                     .into_bytes(),
                 )
+            } else if g.active_roam.is_some() {
+                (
+                    409u16,
+                    json!({"error": "roam is active; call POST /stop first"})
+                        .to_string()
+                        .into_bytes(),
+                )
             } else {
                 let spec = mv.spec_string();
                 match g.motion.start_step_with_lease(now_ms, mv, lease_ms) {
@@ -3974,6 +4568,14 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
                             })
                             .to_string()
                             .into_bytes(),
+                        );
+                    }
+                    if g.active_roam.is_some() {
+                        return (
+                            409u16,
+                            json!({"error": "roam is active; call POST /stop first"})
+                                .to_string()
+                                .into_bytes(),
                         );
                     }
                     let spec = mv.spec_string();
@@ -4132,6 +4734,7 @@ fn handle_http_conn(
                 | "/goto"
                 | "/orbit"
                 | "/drive"
+                | "/roam"
                 | "/gimbal"
         ) {
             let motion_enabled = hub.lock().is_ok_and(|g| {
@@ -4154,7 +4757,9 @@ fn handle_http_conn(
                             .into_bytes(),
                     ),
                     Ok(req) if req.enabled => {
-                        let motion_busy = hub.lock().is_ok_and(|g| !g.motion.is_idle());
+                        let motion_busy = hub
+                            .lock()
+                            .is_ok_and(|g| !g.motion.is_idle() || g.active_roam.is_some());
                         if motion_busy {
                             (
                                 409u16,
@@ -4253,9 +4858,10 @@ fn handle_http_conn(
                         g.pending_replan = None;
                         let req_us = g.mono_us();
                         let now_ms = req_us / 1_000;
+                        g.finish_roam(now_ms, "operator_stop", None);
                         let out = g.motion.operator_stop_at_us(now_ms, req_us);
                         g.apply_motion_outputs(now_ms, out);
-                        let status = g.motion.status(now_ms);
+                        let status = g.motion_status_json(now_ms);
                         log::info("motion", "POST /stop -> immediate zero-stop");
                         (
                             200u16,
@@ -4549,6 +5155,16 @@ fn handle_http_conn(
                                             .to_string()
                                             .into_bytes(),
                                         )
+                                    } else if g.active_roam.is_some() {
+                                        (
+                                            409u16,
+                                            json!({
+                                                "error": "roam is active; call POST /stop first",
+                                                "plan": route,
+                                            })
+                                            .to_string()
+                                            .into_bytes(),
+                                        )
                                     } else {
                                         let spec = route.move_spec.clone();
                                         let goal_world = route.goal_world;
@@ -4659,6 +5275,16 @@ fn handle_http_conn(
                                             .to_string()
                                             .into_bytes(),
                                         )
+                                    } else if g.active_roam.is_some() {
+                                        (
+                                            409u16,
+                                            json!({
+                                                "error": "roam is active; call POST /stop first",
+                                                "plan": route,
+                                            })
+                                            .to_string()
+                                            .into_bytes(),
+                                        )
                                     } else {
                                         let spec = route.move_spec.clone();
                                         match g.motion.start_step(now_ms, route.step_move.clone()) {
@@ -4749,8 +5375,9 @@ fn handle_http_conn(
                                 {
                                     Ok(out) => {
                                         g.pending_replan = None;
+                                        g.finish_roam(now_ms, "preempted_by_drive", None);
                                         g.apply_motion_outputs(now_ms, out);
-                                        let status = g.motion.status(now_ms);
+                                        let status = g.motion_status_json(now_ms);
                                         let (applied_v, applied_w, reflex_scale) =
                                             g.motion.drive_feedback();
                                         (
@@ -4772,6 +5399,40 @@ fn handle_http_conn(
                             }
                         }
                         Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                    },
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
+            "/roam" => {
+                let parsed: Result<RoamHttpBody, _> =
+                    if req_body.is_empty() || req_body.iter().all(u8::is_ascii_whitespace) {
+                        Ok(RoamHttpBody::default())
+                    } else {
+                        serde_json::from_slice(&req_body)
+                    };
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) => match parse_roam_http_body(&req) {
+                        Err(msg) => (400u16, json!({"error": msg}).to_string().into_bytes()),
+                        Ok(cfg) => match hub.lock() {
+                            Ok(mut g) => {
+                                let now_ms = g.mono_ms();
+                                let (code, val) = g.start_roam(now_ms, cfg);
+                                (code, serde_json::to_vec(&val).unwrap_or_default())
+                            }
+                            Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                        },
                     },
                 };
                 let _ = write_http(
@@ -4924,6 +5585,7 @@ fn handle_http_conn(
                 let (code, body) = match hub.lock() {
                     Ok(mut g) => {
                         let reset_ms = g.mono_ms();
+                        g.finish_roam(reset_ms, "map_reset", Some(StopReason::OperatorStop));
                         g.world.reset_map_at(reset_ms, keep_landmarks);
                         g.sync_world_to_motion();
                         log::info(
@@ -5036,7 +5698,7 @@ fn handle_http_conn(
                     g.refresh_tether_gpio(true);
                     let now_ms = g.mono_ms();
                     let p = g.power.snapshot();
-                    let mut val = serde_json::to_value(g.motion.status(now_ms)).unwrap_or_default();
+                    let mut val = g.motion_status_json(now_ms);
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("tether_state".into(), json!(p.tether_state));
                         obj.insert("tether_source".into(), json!(p.tether_source));
@@ -6450,7 +7112,7 @@ mod tests {
         let chat_since = http_get(http_addr, "/chat?since=1");
         assert!(chat_since.contains("\"entries\": []"), "{chat_since}");
 
-        let logs_daemon = http_get(http_addr, "/logs?kind=daemon&limit=20");
+        let logs_daemon = http_get(http_addr, "/logs?kind=daemon&limit=100");
         assert!(logs_daemon.starts_with("HTTP/1.1 200 OK"), "{logs_daemon}");
         assert!(
             logs_daemon.contains("\"subsystem\": \"chat\""),
@@ -9223,5 +9885,253 @@ mod tests {
         let mut extract_buf = raw.clone();
         let frames = extract_jpeg_frames(&mut extract_buf);
         assert_eq!(frames, vec![f1, f2]);
+    }
+
+    #[test]
+    fn post_roam_enforces_preflight_cruises_through_reflex_and_cancels_cleanly() {
+        let make_hub = |enable_motion: bool| {
+            let (tx, rx) = mpsc::sync_channel::<String>(64);
+            let hub = Arc::new(Mutex::new(HubState::new(
+                "replay".to_owned(),
+                Instant::now(),
+                None,
+                None,
+                0,
+                None,
+                false,
+                None,
+                enable_motion,
+                Some(tx),
+            )));
+            (hub, rx)
+        };
+        let call_http = |hub: &Arc<Mutex<HubState>>, method: &str, path: &str, body: &str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hub_bg = Arc::clone(hub);
+            let standby = hub.lock().unwrap().standby.clone();
+            let camera = Arc::new(CameraStream::new(None));
+            let stop = Arc::new(AtomicBool::new(false));
+            let srv = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                handle_http_conn(stream, &hub_bg, &camera, &standby, &stop);
+            });
+            let resp = if method == "POST" {
+                http_post(addr, path, body)
+            } else {
+                http_get(addr, path)
+            };
+            srv.join().unwrap();
+            resp
+        };
+        let feed_clear_sensors = |hub: &Arc<Mutex<HubState>>, seq: u64, mono_ms: u64| {
+            let mut g = hub.lock().unwrap();
+            g.started_at = Instant::now() - Duration::from_millis(mono_ms);
+            g.observe_event(StreamEvent::Telemetry {
+                mono_ms,
+                v_volts: 11.40,
+                pan_deg: None,
+                tilt_deg: None,
+                odl_cm: 0.0,
+                odr_cm: 0.0,
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                l_mps: 0.0,
+                r_mps: 0.0,
+                gz_raw: 0,
+                raw_esp32: Some(
+                    "{\"T\":1001,\"L\":0.000,\"R\":0.000,\"odl\":0,\"odr\":0,\"el\":0,\"er\":0,\"gz\":0,\"v\":1140,\"ma\":450,\"fw\":7}\r\n"
+                        .to_owned(),
+                ),
+            });
+            g.observe_scan_raw(seq, mono_ms, 0, &crate::motion::tests_helper_clear_scan());
+        };
+
+        // 1. Disabled motion -> 403 Forbidden, zero UART writes.
+        let (hub_off, rx_off) = make_hub(false);
+        assert!(call_http(&hub_off, "POST", "/roam", "{}").starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(rx_off.try_recv().is_err());
+
+        // 2. Enabled motion: invalid inputs -> 400; tethered -> 409; missing LiDAR -> 503.
+        let (hub, rx) = make_hub(true);
+        assert!(
+            call_http(&hub, "POST", "/roam", r#"{"mode":"turbo"}"#)
+                .starts_with("HTTP/1.1 400 Bad Request")
+        );
+        assert!(
+            call_http(&hub, "POST", "/roam", r#"{"duration_s":-5}"#)
+                .starts_with("HTTP/1.1 400 Bad Request")
+        );
+        assert!(call_http(&hub, "POST", "/roam", "{}").starts_with("HTTP/1.1 409 Conflict"));
+        assert!(rx.try_recv().is_err());
+
+        // Mark tether disconnected (operator) without LiDAR -> 503 Service Unavailable.
+        assert!(
+            call_http(&hub, "POST", "/tether", r#"{"state":"disconnected"}"#)
+                .starts_with("HTTP/1.1 200 OK")
+        );
+        assert!(
+            call_http(&hub, "POST", "/roam", "{}").starts_with("HTTP/1.1 503 Service Unavailable")
+        );
+
+        // 3. Seed fresh clear telemetry + LiDAR -> POST /roam starts and drives wheels via Reflex.
+        feed_clear_sensors(&hub, 1, 1_000);
+        let start_resp = call_http(
+            &hub,
+            "POST",
+            "/roam",
+            r#"{"mode":"cruise","duration_s":3.0,"speed_mps":0.16}"#,
+        );
+        assert!(
+            start_resp.starts_with("HTTP/1.1 202 Accepted"),
+            "{start_resp}"
+        );
+        let start_json: Value =
+            serde_json::from_str(start_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(start_json["roam"]["active"], true);
+        assert_eq!(start_json["roam"]["mode"], "cruise");
+        assert_eq!(start_json["roam"]["duration_s"], 3.0);
+
+        let mut uart_cmds = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            uart_cmds.push(line);
+        }
+        assert!(
+            uart_cmds.iter().any(|l| l.contains("\"T\":1")),
+            "roam must emit T=1 wheel command through MotionSupervisor, got {uart_cmds:?}"
+        );
+
+        // Status, motion, and health report active roam; standby and competing step are blocked.
+        let health_raw = call_http(&hub, "GET", "/health", "");
+        let health: Value =
+            serde_json::from_str(health_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(health["roam_active"], true);
+
+        let status_raw = call_http(&hub, "GET", "/status", "");
+        let status: Value =
+            serde_json::from_str(status_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(status["motion"]["roam"]["active"], true);
+
+        assert!(
+            call_http(&hub, "POST", "/standby", r#"{"enabled":true}"#)
+                .starts_with("HTTP/1.1 409 Conflict")
+        );
+        assert!(
+            call_http(&hub, "POST", "/step", r#"{"move":"forward:0.15"}"#)
+                .starts_with("HTTP/1.1 409 Conflict")
+        );
+        assert!(call_http(&hub, "POST", "/roam", "{}").starts_with("HTTP/1.1 409 Conflict"));
+
+        // 4. Tick past the 3.0 s duration budget -> completes cleanly and stops wheels.
+        feed_clear_sensors(&hub, 2, 2_000);
+        hub.lock().unwrap().tick_motion();
+        assert!(hub.lock().unwrap().active_roam.is_some());
+        feed_clear_sensors(&hub, 3, 4_100);
+        hub.lock().unwrap().tick_motion();
+        assert!(hub.lock().unwrap().active_roam.is_none());
+        let motion_raw = call_http(&hub, "GET", "/motion", "");
+        let motion_val: Value =
+            serde_json::from_str(motion_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(motion_val["roam"]["active"], false);
+        assert_eq!(motion_val["roam"]["last_stop_reason"], "duration_complete");
+        let mut stop_lines = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            stop_lines.push(line);
+        }
+        assert!(
+            stop_lines
+                .iter()
+                .any(|l| l.contains("\"L\":0") && l.contains("\"R\":0")),
+            "duration completion must zero wheels, got {stop_lines:?}"
+        );
+
+        // 5. POST /stop cancels roam immediately.
+        feed_clear_sensors(&hub, 4, 4_200);
+        assert!(call_http(&hub, "POST", "/roam", "{}").starts_with("HTTP/1.1 202 Accepted"));
+        let stop_resp = call_http(&hub, "POST", "/stop", "{}");
+        assert!(stop_resp.starts_with("HTTP/1.1 200 OK"), "{stop_resp}");
+        let stop_val: Value =
+            serde_json::from_str(stop_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(stop_val["status"]["roam"]["active"], false);
+        assert_eq!(
+            stop_val["status"]["roam"]["last_stop_reason"],
+            "operator_stop"
+        );
+
+        // 6. Manual POST /drive and UDP TeleopOp::Drive immediately preempt roam.
+        feed_clear_sensors(&hub, 5, 4_300);
+        assert!(call_http(&hub, "POST", "/roam", "{}").starts_with("HTTP/1.1 202 Accepted"));
+        let drive_resp = call_http(
+            &hub,
+            "POST",
+            "/drive",
+            r#"{"v_mps":0.10,"omega_rps":0.0,"lease_ms":200,"soft_wall":true}"#,
+        );
+        assert!(drive_resp.starts_with("HTTP/1.1 200 OK"), "{drive_resp}");
+        let drive_val: Value =
+            serde_json::from_str(drive_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(drive_val["status"]["roam"]["active"], false);
+        assert_eq!(
+            drive_val["status"]["roam"]["last_stop_reason"],
+            "preempted_by_drive"
+        );
+        assert!(call_http(&hub, "POST", "/stop", "{}").starts_with("HTTP/1.1 200 OK"));
+
+        feed_clear_sensors(&hub, 6, 4_400);
+        assert!(call_http(&hub, "POST", "/roam", "{}").starts_with("HTTP/1.1 202 Accepted"));
+        let sb = hub.lock().unwrap().standby.clone();
+        let udp_rep = handle_teleop_packet(
+            &TeleopPacket {
+                session_id: 9,
+                seq: 1,
+                op: TeleopOp::Drive {
+                    v_mps: 0.10,
+                    omega_rps: 0.2,
+                    lease_ms: 180,
+                    allow_reverse: false,
+                    soft_wall: true,
+                },
+            },
+            &hub,
+            &sb,
+        );
+        assert!(udp_rep.ok);
+        assert_eq!(
+            hub.lock()
+                .unwrap()
+                .roam_status(4_400)
+                .last_stop_reason
+                .as_deref(),
+            Some("preempted_by_teleop")
+        );
+        assert!(call_http(&hub, "POST", "/stop", "{}").starts_with("HTTP/1.1 200 OK"));
+
+        // 7. POST /map/reset and tether attachment both cancel roam cleanly.
+        feed_clear_sensors(&hub, 7, 4_500);
+        assert!(call_http(&hub, "POST", "/roam", "{}").starts_with("HTTP/1.1 202 Accepted"));
+        assert!(call_http(&hub, "POST", "/map/reset", "{}").starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(
+            hub.lock()
+                .unwrap()
+                .roam_status(4_500)
+                .last_stop_reason
+                .as_deref(),
+            Some("map_reset")
+        );
+
+        feed_clear_sensors(&hub, 8, 4_600);
+        assert!(call_http(&hub, "POST", "/roam", "{}").starts_with("HTTP/1.1 202 Accepted"));
+        assert!(
+            call_http(&hub, "POST", "/tether", r#"{"state":"connected"}"#)
+                .starts_with("HTTP/1.1 200 OK")
+        );
+        assert_eq!(
+            hub.lock()
+                .unwrap()
+                .roam_status(4_600)
+                .last_stop_reason
+                .as_deref(),
+            Some("tether_blocked")
+        );
     }
 }

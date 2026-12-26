@@ -1358,3 +1358,200 @@ fn gui_switches_playground_between_map_split_and_3d_fpv() {
     uw_harness.step();
     assert!(!uw_harness.state().zen_cockpit());
 }
+
+#[test]
+fn live_drive_around_button_starts_and_stops_onboard_roam() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let http_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_addr = http_l.local_addr().unwrap();
+    let _ = http_l.set_nonblocking(true);
+    let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = tcp_l.local_addr().unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_http = Arc::clone(&stop);
+    let roam_active = Arc::new(AtomicBool::new(false));
+    let roam_active_bg = Arc::clone(&roam_active);
+
+    let http_srv = std::thread::spawn(move || {
+        while !stop_http.load(Ordering::Relaxed) {
+            let Ok((mut s, _)) = http_l.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = s.set_nonblocking(false);
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let active = roam_active_bg.load(Ordering::Relaxed);
+            let (code, body) = if req.starts_with("POST /roam") {
+                roam_active_bg.store(true, Ordering::Relaxed);
+                (
+                    "202 Accepted",
+                    serde_json::json!({
+                        "ok": true,
+                        "roam_id": 1,
+                        "roam": {
+                            "active": true,
+                            "id": 1,
+                            "mode": "cruise",
+                            "elapsed_s": 1.0,
+                            "duration_s": 30.0,
+                            "distance_m": 0.16,
+                            "speed_mps": 0.16,
+                            "escaping": false,
+                            "target_xy": [0.40, 0.70]
+                        }
+                    })
+                    .to_string(),
+                )
+            } else if req.starts_with("POST /stop") {
+                roam_active_bg.store(false, Ordering::Relaxed);
+                ("200 OK", serde_json::json!({"ok": true}).to_string())
+            } else if req.starts_with("GET /motion") {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "motion_enabled": true,
+                        "gimbal": {"pan_deg": 0.0, "tilt_deg": 0.0},
+                        "roam": {
+                            "active": active,
+                            "id": 1,
+                            "mode": "cruise",
+                            "elapsed_s": 1.0,
+                            "duration_s": 30.0,
+                            "distance_m": 0.16,
+                            "speed_mps": 0.16,
+                            "escaping": false
+                        }
+                    })
+                    .to_string(),
+                )
+            } else if req.starts_with("GET /status") {
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "sensor_rig": "centered",
+                        "host": {},
+                        "esp32": {},
+                        "motion": {
+                            "motion_enabled": true,
+                            "roam": {
+                                "active": active,
+                                "id": 1,
+                                "mode": "cruise",
+                                "elapsed_s": 1.0,
+                                "duration_s": 30.0,
+                                "distance_m": 0.16,
+                                "speed_mps": 0.16,
+                                "escaping": false,
+                                "target_xy": if active { serde_json::json!([0.40, 0.70]) } else { serde_json::Value::Null }
+                            }
+                        }
+                    })
+                    .to_string(),
+                )
+            } else {
+                ("200 OK", serde_json::json!({"ok": true}).to_string())
+            };
+            let reply = format!(
+                "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(reply.as_bytes());
+        }
+    });
+
+    let tcp_srv = std::thread::spawn(move || {
+        let Ok((mut s, _)) = tcp_l.accept() else {
+            return;
+        };
+        let hello = serde_json::to_string(&moused::StreamEvent::Hello {
+            version: 1,
+            source: "live".into(),
+        })
+        .unwrap();
+        let _ = writeln!(s, "{hello}");
+        let _ = s.flush();
+        std::thread::sleep(Duration::from_millis(800));
+    });
+
+    let mut app = MouseApp::new(DesktopConfig {
+        mode: WorkbenchMode::Live,
+        viewport_mode: ViewportMode::Split,
+        connect_target: Some(tcp_addr.to_string()),
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+    app.live_state_mut()
+        .set_http_control_addr_override(Some(http_addr.to_string()));
+    app.live_state_mut().connect();
+
+    let mut harness = Harness::builder()
+        .with_size([1600.0, 960.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+
+    for _ in 0..40 {
+        harness.step();
+        if harness.state().live_state().stage2_motion_enabled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(harness.state().live_state().stage2_motion_enabled);
+
+    harness.state_mut().live_state_mut().step_armed = true;
+    harness.step();
+
+    harness.get_by_label("Drive Around (30s)").click();
+    for _ in 0..25 {
+        harness.step();
+        if roam_active.load(Ordering::Relaxed)
+            && harness
+                .state()
+                .live_state()
+                .roam_target_desktop_xy()
+                .is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(harness.state().live_state().is_roaming());
+    assert!(roam_active.load(Ordering::Relaxed));
+
+    // Switch to Sensors 3D Chase view while roaming to verify live ROAM HUD & 2D target render.
+    harness.get_by_label("Sensors 3D").click();
+    harness.step();
+    harness.get_by_label("Chase").click();
+    harness.step();
+
+    // Stop via emergency_stop / red STOP button clears live roam and posts /stop.
+    let stop_lbl = format!(
+        "STOP ({})",
+        harness
+            .state()
+            .live_state()
+            .active_roam_label()
+            .expect("active roam label")
+    );
+    harness.get_by_label(stop_lbl.as_str()).click();
+    for _ in 0..25 {
+        harness.step();
+        if !roam_active.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!harness.state().live_state().is_roaming());
+    assert!(!roam_active.load(Ordering::Relaxed));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = http_srv.join();
+    let _ = tcp_srv.join();
+}
