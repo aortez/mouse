@@ -12,8 +12,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 mouse-motion = { path = "../mouse-motion" }
 mouse-brain.workspace = true
 mouse-sim.workspace = true
-mouse-vlm.workspace = true
 moused = { path = "../moused" }
+playtime-chat-ui = { git = "https://github.com/aortez/playtime.git", rev = "45218f296e574d9272ee08de6efe11b1e181f589", default-features = false }
 serde_json = "1"
 
 [dev-dependencies]

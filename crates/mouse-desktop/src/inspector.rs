@@ -40,7 +40,6 @@ pub enum InspectorCard {
     LiveCamera,
     LiveAcoustic,
     FrontTerrain,
-    VlmAdvisor,
     PiLandmarks,
     Viewpoints,
     MapMetrics,
@@ -52,10 +51,9 @@ pub enum InspectorCard {
 
 impl InspectorCard {
     /// Canonical list of every card in default order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 11] = [
         Self::RoverStatus,
         Self::LiveCamera,
-        Self::VlmAdvisor,
         Self::Viewpoints,
         Self::FrontTerrain,
         Self::LiveAcoustic,
@@ -73,7 +71,6 @@ impl InspectorCard {
             Self::LiveCamera => "live_camera",
             Self::LiveAcoustic => "live_acoustic",
             Self::FrontTerrain => "front_terrain",
-            Self::VlmAdvisor => "vlm_advisor",
             Self::PiLandmarks => "pi_landmarks",
             Self::Viewpoints => "viewpoints",
             Self::MapMetrics => "map_metrics",
@@ -90,7 +87,6 @@ impl InspectorCard {
             "live_camera" => Some(Self::LiveCamera),
             "live_acoustic" => Some(Self::LiveAcoustic),
             "front_terrain" => Some(Self::FrontTerrain),
-            "vlm_advisor" => Some(Self::VlmAdvisor),
             "pi_landmarks" => Some(Self::PiLandmarks),
             "viewpoints" => Some(Self::Viewpoints),
             "map_metrics" => Some(Self::MapMetrics),
@@ -108,7 +104,6 @@ impl InspectorCard {
             Self::LiveCamera => "Live Camera",
             Self::LiveAcoustic => "Live Acoustic",
             Self::FrontTerrain => "Front Terrain (8x8 ToF)",
-            Self::VlmAdvisor => "VLM Vision Advisor",
             Self::PiLandmarks => "Pi Landmarks",
             Self::Viewpoints => "Next-best viewpoints (A / B / C)",
             Self::MapMetrics => "Map metrics",
@@ -121,9 +116,7 @@ impl InspectorCard {
 
     pub const fn default_column(self) -> InspectorColumn {
         match self {
-            Self::RoverStatus | Self::LiveCamera | Self::VlmAdvisor | Self::Viewpoints => {
-                InspectorColumn::Primary
-            }
+            Self::RoverStatus | Self::LiveCamera | Self::Viewpoints => InspectorColumn::Primary,
             Self::FrontTerrain
             | Self::LiveAcoustic
             | Self::MapMetrics
@@ -156,7 +149,6 @@ impl Default for InspectorLayout {
             primary_cards: vec![
                 InspectorCard::RoverStatus,
                 InspectorCard::LiveCamera,
-                InspectorCard::VlmAdvisor,
                 InspectorCard::Viewpoints,
             ],
             secondary_cards: vec![
@@ -468,9 +460,8 @@ mod tests {
     #[test]
     fn move_up_and_down_skip_hidden_cards() {
         let mut layout = InspectorLayout::default();
-        // In Patrol mode, LiveCamera and VlmAdvisor are hidden between RoverStatus and Viewpoints.
-        let patrol_visible =
-            |c: InspectorCard| !matches!(c, InspectorCard::LiveCamera | InspectorCard::VlmAdvisor);
+        // In Patrol mode, LiveCamera is hidden between RoverStatus and Viewpoints.
+        let patrol_visible = |c: InspectorCard| !matches!(c, InspectorCard::LiveCamera);
 
         assert!(!layout.can_move_up(InspectorCard::RoverStatus, patrol_visible));
         assert!(layout.can_move_up(InspectorCard::Viewpoints, patrol_visible));
@@ -532,13 +523,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(loaded, layout);
 
-        // Partial/dirty JSON deduplicates and restores missing cards to default columns.
+        // Partial/dirty JSON deduplicates, drops retired keys (e.g. vlm_advisor),
+        // and restores missing cards to default columns.
         let dirty = json!({
             "version": 1,
             "secondary_column_open": true,
-            "primary_cards": ["layers", "layers", "not_a_card"],
+            "primary_cards": ["layers", "layers", "vlm_advisor", "not_a_card"],
             "secondary_cards": ["rover_status"],
-            "collapsed_cards": ["layers", "unknown"]
+            "collapsed_cards": ["layers", "vlm_advisor", "unknown"]
         });
         let sanitized = InspectorLayout::from_json_value(&dirty);
         assert_eq!(
