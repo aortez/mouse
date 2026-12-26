@@ -1059,7 +1059,9 @@ impl HubState {
         };
 
         if out.done {
-            let (reason, stop_sr) = if max_dist.is_some_and(|lim| dist_now >= lim) {
+            let (reason, stop_sr) = if out.stuck {
+                ("stuck_blocked", StopReason::ObstacleVeto)
+            } else if max_dist.is_some_and(|lim| dist_now >= lim) {
                 ("distance_complete", StopReason::TargetReached)
             } else if mode == RoamMode::Explore {
                 ("frontiers_complete", StopReason::TargetReached)
@@ -1070,7 +1072,12 @@ impl HubState {
             return;
         }
 
-        let v_mps = (0.5 * (out.left_mps + out.right_mps)).clamp(0.0, speed_cap);
+        let raw_v = 0.5 * (out.left_mps + out.right_mps);
+        let (v_mps, allow_reverse) = if out.escaping && raw_v < -1e-4 {
+            (raw_v.clamp(-0.08, 0.0), true)
+        } else {
+            (raw_v.clamp(0.0, speed_cap), false)
+        };
         let omega_rps = ((out.left_mps - out.right_mps) / mouse_sim::patrol::TRACK_WIDTH_M)
             .clamp(-omega_cap, omega_cap);
         if v_mps.abs() < 1e-4 && omega_rps.abs() < 1e-4 {
@@ -1080,7 +1087,7 @@ impl HubState {
             v_mps,
             omega_rps,
             lease_ms: ROAM_DRIVE_LEASE_MS,
-            allow_reverse: false,
+            allow_reverse,
         };
         match self.motion.set_drive_with_soft_wall(now_ms, dreq, true) {
             Ok(sup_out) => self.apply_motion_outputs(now_ms, sup_out),
@@ -1130,6 +1137,15 @@ impl HubState {
             if ev.action == crate::effectiveness::EffectivenessAction::ProtectiveStop {
                 self.pending_replan = None;
                 self.finish_roam(mono_ms, "motion_fault", None);
+            } else if matches!(
+                ev.kind,
+                crate::effectiveness::EffectivenessFaultKind::HighEffort
+                    | crate::effectiveness::EffectivenessFaultKind::WeakTurn
+                    | crate::effectiveness::EffectivenessFaultKind::LowTranslation
+                    | crate::effectiveness::EffectivenessFaultKind::NoEncoderProgress
+            ) && let Some(r) = self.active_roam.as_mut()
+            {
+                r.controller.notify_blocked();
             }
             let stream_ev = StreamEvent::Effectiveness { mono_ms, event: ev };
             self.broadcast_event(&stream_ev);
@@ -10132,6 +10148,79 @@ mod tests {
                 .last_stop_reason
                 .as_deref(),
             Some("tether_blocked")
+        );
+
+        // 8. Pinned roam with slipping wheels (SLAM pose stuck while encoders move so
+        //    effectiveness emits Observe rather than ProtectiveStop) self-aborts cleanly
+        //    with `stuck_blocked`.
+        assert!(
+            call_http(&hub, "POST", "/tether", r#"{"state":"disconnected"}"#)
+                .starts_with("HTTP/1.1 200 OK")
+        );
+        let mut t_ms = 5_000u64;
+        let mut seq = 9u64;
+        feed_clear_sensors(&hub, seq, t_ms);
+        assert!(
+            call_http(
+                &hub,
+                "POST",
+                "/roam",
+                r#"{"mode":"cruise","duration_s":30.0,"speed_mps":0.16}"#
+            )
+            .starts_with("HTTP/1.1 202 Accepted")
+        );
+        let mut el = 0i64;
+        let mut er = 0i64;
+        let mut odl = 0.0_f64;
+        let mut odr = 0.0_f64;
+        for _ in 0..80 {
+            t_ms += 100;
+            seq += 1;
+            let (cmd_l, cmd_r) = {
+                let g = hub.lock().unwrap();
+                let st = g.motion.status(t_ms);
+                (st.cmd_left_mps, st.cmd_right_mps)
+            };
+            let dl_m = cmd_l * 0.1;
+            let dr_m = cmd_r * 0.1;
+            odl += dl_m * 100.0;
+            odr += dr_m * 100.0;
+            el += (dl_m / 0.00012).round() as i64;
+            er += (dr_m / 0.00012).round() as i64;
+            let raw = format!(
+                "{{\"T\":1001,\"L\":{cmd_l:.3},\"R\":{cmd_r:.3},\"odl\":{odl:.1},\"odr\":{odr:.1},\"el\":{el},\"er\":{er},\"gz\":0,\"v\":1140,\"ma\":450,\"fw\":7}}\r\n"
+            );
+            {
+                let mut g = hub.lock().unwrap();
+                g.started_at = Instant::now() - Duration::from_millis(t_ms);
+                g.observe_event(StreamEvent::Telemetry {
+                    mono_ms: t_ms,
+                    v_volts: 11.40,
+                    pan_deg: None,
+                    tilt_deg: None,
+                    odl_cm: odl,
+                    odr_cm: odr,
+                    el_ticks: Some(el),
+                    er_ticks: Some(er),
+                    l_mps: cmd_l,
+                    r_mps: cmd_r,
+                    gz_raw: 0,
+                    raw_esp32: Some(raw),
+                });
+                g.observe_scan_raw(seq, t_ms, 0, &crate::motion::tests_helper_clear_scan());
+                g.tick_roam(t_ms);
+                if g.active_roam.is_none() {
+                    break;
+                }
+            }
+        }
+        let end_roam = hub.lock().unwrap().roam_status(t_ms);
+        assert!(!end_roam.active, "pinned roam must self-abort");
+        assert_eq!(
+            end_roam.last_stop_reason.as_deref(),
+            Some("stuck_blocked"),
+            "expected stuck_blocked, got {:?}",
+            end_roam.last_stop_reason
         );
     }
 }
