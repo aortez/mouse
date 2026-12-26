@@ -295,6 +295,7 @@ impl ChatDock {
                 sim_unplugged: false,
                 sim_fixed_camera: false,
                 initial_motion_mode: MotionMode::ReadOnly,
+                ..Default::default()
             },
             extra_args: Vec::new(),
             show_close_button: false,
@@ -342,6 +343,7 @@ impl ChatDock {
                     sim_unplugged: false,
                     sim_fixed_camera: false,
                     initial_motion_mode: MotionMode::ReadOnly,
+                    ..Default::default()
                 },
                 format!("Live: {url}"),
             ),
@@ -352,6 +354,7 @@ impl ChatDock {
                     sim_unplugged: false,
                     sim_fixed_camera: false,
                     initial_motion_mode: MotionMode::ReadOnly,
+                    ..Default::default()
                 },
                 "Simulated Mouse (sim)".to_owned(),
             ),
