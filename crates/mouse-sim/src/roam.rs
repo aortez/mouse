@@ -24,6 +24,28 @@ const SCANNER_FORWARD_OFFSET_M: f64 = 0.058;
 const TARGET_REFRESH_S: f64 = 0.45;
 /// Rolling lookahead distance along the safe BFS path (metres).
 const LOOKAHEAD_M: f64 = 0.58;
+/// Minimum translational displacement (metres) that counts as forward progress.
+const PROGRESS_DIST_M: f64 = 0.08;
+/// Minimum heading change (degrees) that counts as active turning progress.
+const ESCAPE_PROGRESS_DEG: f64 = 15.0;
+/// Seconds without angular or translational progress during escape before escalating recovery.
+const ESCAPE_STALL_S: f64 = 2.0;
+/// Seconds without translational or angular progress during forward driving before entering escape.
+const DRIVE_STALL_S: f64 = 2.5;
+/// Hard cap (seconds) on continuous escape/recovery time without `PROGRESS_DIST_M` translation.
+const ESCAPE_MAX_TOTAL_S: f64 = 10.0;
+/// Bounded cautious straight back-off duration (s) and speed (m/s) when rear LiDAR is clear.
+const BACKOFF_DURATION_S: f64 = 0.70;
+const BACKOFF_SPEED_MPS: f64 = 0.08;
+/// Rear LiDAR clearance thresholds (m) required to start and continue cautious back-off.
+const BACKOFF_START_REAR_CLR_M: f64 = 0.32;
+const BACKOFF_KEEP_REAR_CLR_M: f64 = 0.26;
+/// Minimum turn away (degrees) required after a snag-triggered recovery before resuming forward.
+const RECOVERY_MIN_TURN_DEG: f64 = 40.0;
+/// Grace period (s) after starting recovery before a repeat external block escalates immediately.
+const EXTERNAL_BLOCK_GRACE_S: f64 = 1.0;
+/// Maximum stuck-escape recovery attempts before self-aborting cleanly (`stuck = true`).
+const MAX_ESCAPE_RECOVERIES: u8 = 1;
 
 /// High-level autonomous roaming intent sharing one continuous steering core.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -85,10 +107,12 @@ pub struct RoamOutput {
     pub right_mps: f64,
     /// Current rolling world-frame lookahead target `(x_m, y_m)` along the safe corridor path.
     pub target_xy: Option<(f64, f64)>,
-    /// True while performing a committed in-place escape turn out of a dead-end corner.
+    /// True while performing a committed escape turn or cautious back-off out of a dead-end/snag.
     pub escaping: bool,
-    /// True when the mission budget is met or (in `Explore` mode) no reachable frontiers remain.
+    /// True when the mission budget is met, no reachable frontiers remain (`Explore`), or stuck.
     pub done: bool,
+    /// True when roaming self-aborted because recovery could not free the rover from a snag/block.
+    pub stuck: bool,
 }
 
 /// Stateful, deterministic continuous roaming controller.
@@ -106,6 +130,16 @@ pub struct RoamController {
     prev_v_mps: f64,
     prev_omega_rps: f64,
     escape_dir: Option<f64>,
+    escape_progress_pose: Option<Pose>,
+    escape_no_progress_s: f64,
+    escape_total_s: f64,
+    escape_recoveries: u8,
+    recovery_anchor_heading_deg: Option<f64>,
+    backoff_remaining_s: f64,
+    external_block_grace_s: f64,
+    external_blocked: bool,
+    drive_progress_pose: Option<Pose>,
+    drive_no_progress_s: f64,
     stuck_time_s: f64,
     last_progress_pose: Option<Pose>,
 }
@@ -130,9 +164,26 @@ impl RoamController {
             prev_v_mps: 0.0,
             prev_omega_rps: 0.0,
             escape_dir: None,
+            escape_progress_pose: None,
+            escape_no_progress_s: 0.0,
+            escape_total_s: 0.0,
+            escape_recoveries: 0,
+            recovery_anchor_heading_deg: None,
+            backoff_remaining_s: 0.0,
+            external_block_grace_s: 0.0,
+            external_blocked: false,
+            drive_progress_pose: None,
+            drive_no_progress_s: 0.0,
             stuck_time_s: 0.0,
             last_progress_pose: None,
         }
+    }
+
+    /// Notify the controller that an external motion-effectiveness check observed physical
+    /// resistance (e.g. high PWM with low wheel travel) so recovery or self-abort engages
+    /// promptly instead of grinding against an unseen obstacle.
+    pub fn notify_blocked(&mut self) {
+        self.external_blocked = true;
     }
 
     pub fn config(&self) -> RoamConfig {
@@ -198,14 +249,21 @@ impl RoamController {
         // Stamp visit-recency memory around Mouse's current bin.
         self.mark_visited(pose.x_m, pose.y_m, time_s);
 
-        // Track spatial stall to break out of rare local deadlocks cleanly.
+        // Track spatial translation progress to break out of local deadlocks and reset escape
+        // recovery counters once the rover has genuinely freed itself (>= PROGRESS_DIST_M).
         let lp = *self.last_progress_pose.get_or_insert(pose);
-        if (pose.x_m - lp.x_m).hypot(pose.y_m - lp.y_m) >= 0.08 {
+        if (pose.x_m - lp.x_m).hypot(pose.y_m - lp.y_m) >= PROGRESS_DIST_M {
             self.last_progress_pose = Some(pose);
             self.stuck_time_s = 0.0;
+            self.escape_total_s = 0.0;
+            self.escape_recoveries = 0;
         } else {
             self.stuck_time_s += dt;
         }
+
+        self.external_block_grace_s = (self.external_block_grace_s - dt).max(0.0);
+        let ext_blocked =
+            std::mem::take(&mut self.external_blocked) && self.external_block_grace_s <= 0.0;
 
         // Refresh global safe corridor target periodically, when close to current goal, or when stuck.
         let need_replan = self.cached_path.is_empty()
@@ -240,39 +298,151 @@ impl RoamController {
 
         let (front_clr, left_clr, right_clr, forward_blind) = sector_clearances(polar);
 
-        // Dead-end / tight-corner escape hysteresis so Mouse commits cleanly to one turn direction.
+        // Helper closure to abort cleanly when recovery attempts are exhausted.
+        let abort_stuck = |this: &mut Self| -> RoamOutput {
+            this.prev_v_mps = 0.0;
+            this.prev_omega_rps = 0.0;
+            this.escape_dir = None;
+            this.backoff_remaining_s = 0.0;
+            RoamOutput {
+                done: true,
+                stuck: true,
+                ..RoamOutput::default()
+            }
+        };
+
+        // Escalate into a bounded recovery (optional cautious straight back-off when rear LiDAR
+        // is unmasked & clear, followed by turning away from the snag in `next_dir`).
+        let begin_recovery = |this: &mut Self, next_dir: f64| -> bool {
+            if this.escape_recoveries >= MAX_ESCAPE_RECOVERIES {
+                return false;
+            }
+            this.escape_recoveries += 1;
+            this.escape_dir = Some(next_dir);
+            this.escape_progress_pose = Some(pose);
+            this.escape_no_progress_s = 0.0;
+            this.recovery_anchor_heading_deg = Some(pose.heading_deg);
+            this.drive_progress_pose = Some(pose);
+            this.drive_no_progress_s = 0.0;
+            this.external_block_grace_s = EXTERNAL_BLOCK_GRACE_S;
+            this.last_plan_time_s = f64::NEG_INFINITY;
+            if rear_clear_for_backoff(polar, BACKOFF_START_REAR_CLR_M) {
+                this.backoff_remaining_s = BACKOFF_DURATION_S;
+            } else {
+                this.backoff_remaining_s = 0.0;
+            }
+            true
+        };
+
+        // 1. Continue an active cautious straight back-off if rear LiDAR stays unmasked & clear.
+        if self.backoff_remaining_s > 0.0 {
+            self.escape_total_s += dt;
+            if self.escape_total_s >= ESCAPE_MAX_TOTAL_S {
+                return abort_stuck(self);
+            }
+            if ext_blocked {
+                // Backing up also met physical resistance; stop reversing and try the flipped pivot.
+                self.backoff_remaining_s = 0.0;
+                self.escape_progress_pose = Some(pose);
+                self.escape_no_progress_s = 0.0;
+                self.external_block_grace_s = EXTERNAL_BLOCK_GRACE_S;
+            } else if !rear_clear_for_backoff(polar, BACKOFF_KEEP_REAR_CLR_M) {
+                self.backoff_remaining_s = 0.0;
+                self.escape_progress_pose = Some(pose);
+                self.escape_no_progress_s = 0.0;
+            } else {
+                self.escape_progress_pose = Some(pose);
+                self.escape_no_progress_s = 0.0;
+                return self.step_backoff(dt, target_xy);
+            }
+        }
+
+        // 2. Dead-end / tight-corner escape hysteresis + stuck-pivot recovery & self-abort.
         let should_enter_escape = forward_blind
             || front_clr < 0.255
             || (front_clr < 0.34 && target_err_deg.is_some_and(|e| e.abs() > 105.0));
-        let can_exit_escape =
-            !forward_blind && front_clr >= 0.37 && target_err_deg.is_none_or(|e| e.abs() < 72.0);
+        let recovery_turn_done = self
+            .recovery_anchor_heading_deg
+            .is_none_or(|h0| bearing_deg(pose.heading_deg, h0).abs() >= RECOVERY_MIN_TURN_DEG);
+        let can_exit_escape = !forward_blind
+            && front_clr >= 0.37
+            && target_err_deg.is_none_or(|e| e.abs() < 72.0)
+            && recovery_turn_done;
 
-        if self.escape_dir.is_some() {
-            if can_exit_escape {
-                self.escape_dir = None;
+        if let Some(cur_dir) = self.escape_dir {
+            self.escape_total_s += dt;
+            if self.escape_total_s >= ESCAPE_MAX_TOTAL_S {
+                return abort_stuck(self);
             }
-        } else if should_enter_escape {
-            let preferred = match target_err_deg {
-                Some(e) if e.abs() > 12.0 => {
-                    let sign = e.signum();
-                    let side_clr = if sign > 0.0 { right_clr } else { left_clr };
-                    if side_clr >= 0.26 {
-                        sign
-                    } else if right_clr >= left_clr {
-                        1.0
-                    } else {
-                        -1.0
-                    }
+            let ep = *self.escape_progress_pose.get_or_insert(pose);
+            let turned_deg = bearing_deg(pose.heading_deg, ep.heading_deg).abs();
+            let moved_m = (pose.x_m - ep.x_m).hypot(pose.y_m - ep.y_m);
+            if turned_deg >= ESCAPE_PROGRESS_DEG || moved_m >= PROGRESS_DIST_M {
+                self.escape_progress_pose = Some(pose);
+                self.escape_no_progress_s = 0.0;
+            } else {
+                self.escape_no_progress_s += dt;
+            }
+
+            if can_exit_escape && !ext_blocked {
+                self.escape_dir = None;
+                self.escape_progress_pose = None;
+                self.escape_no_progress_s = 0.0;
+                self.recovery_anchor_heading_deg = None;
+                self.drive_progress_pose = Some(pose);
+                self.drive_no_progress_s = 0.0;
+            } else if self.escape_no_progress_s >= ESCAPE_STALL_S || ext_blocked {
+                if !begin_recovery(self, -cur_dir) {
+                    return abort_stuck(self);
                 }
-                _ => {
-                    if right_clr >= left_clr {
-                        1.0
-                    } else {
-                        -1.0
-                    }
+                if self.backoff_remaining_s > 0.0 {
+                    return self.step_backoff(dt, target_xy);
                 }
-            };
-            self.escape_dir = Some(preferred);
+            }
+        } else {
+            let dp = *self.drive_progress_pose.get_or_insert(pose);
+            let turned_deg = bearing_deg(pose.heading_deg, dp.heading_deg).abs();
+            let moved_m = (pose.x_m - dp.x_m).hypot(pose.y_m - dp.y_m);
+            if turned_deg >= ESCAPE_PROGRESS_DEG || moved_m >= PROGRESS_DIST_M {
+                self.drive_progress_pose = Some(pose);
+                self.drive_no_progress_s = 0.0;
+            } else {
+                self.drive_no_progress_s += dt;
+            }
+
+            if self.drive_no_progress_s >= DRIVE_STALL_S || ext_blocked {
+                let dir = if right_clr >= left_clr { 1.0 } else { -1.0 };
+                if !begin_recovery(self, dir) {
+                    return abort_stuck(self);
+                }
+                if self.backoff_remaining_s > 0.0 {
+                    return self.step_backoff(dt, target_xy);
+                }
+            } else if should_enter_escape {
+                let preferred = match target_err_deg {
+                    Some(e) if e.abs() > 12.0 => {
+                        let sign = e.signum();
+                        let side_clr = if sign > 0.0 { right_clr } else { left_clr };
+                        if side_clr >= 0.26 {
+                            sign
+                        } else if right_clr >= left_clr {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    }
+                    _ => {
+                        if right_clr >= left_clr {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    }
+                };
+                self.escape_dir = Some(preferred);
+                self.escape_progress_pose = Some(pose);
+                self.escape_no_progress_s = 0.0;
+            }
         }
 
         let (raw_v, raw_omega, escaping) = if let Some(dir) = self.escape_dir {
@@ -284,15 +454,22 @@ impl RoamController {
         } else {
             let dir = if right_clr >= left_clr { 1.0 } else { -1.0 };
             self.escape_dir = Some(dir);
+            self.escape_progress_pose = Some(pose);
+            self.escape_no_progress_s = 0.0;
             (0.0, dir * (self.config.max_omega_rps * 0.85), true)
         };
 
         // Smooth acceleration limiting for fluid, natural driving feel.
         let max_dv = 0.85 * dt;
         let max_dw = 4.2 * dt;
-        let v = if raw_v <= 1e-4 {
-            // Decelerate crisply into escape pivots to avoid nudging close walls.
-            (self.prev_v_mps - 2.2 * dt).max(0.0)
+        let v = if raw_v.abs() <= 1e-4 {
+            // Decelerate crisply to zero into escape pivots from either forward or back-off.
+            let step = 2.2 * dt;
+            if self.prev_v_mps > 0.0 {
+                (self.prev_v_mps - step).max(0.0)
+            } else {
+                (self.prev_v_mps + step).min(0.0)
+            }
         } else {
             self.prev_v_mps + (raw_v - self.prev_v_mps).clamp(-max_dv, max_dv)
         };
@@ -307,6 +484,30 @@ impl RoamController {
             target_xy,
             escaping,
             done: false,
+            stuck: false,
+        }
+    }
+
+    fn step_backoff(&mut self, dt: f64, target_xy: Option<(f64, f64)>) -> RoamOutput {
+        self.backoff_remaining_s = (self.backoff_remaining_s - dt).max(0.0);
+        let max_dv = if self.prev_v_mps > 0.0 {
+            2.2 * dt
+        } else {
+            0.85 * dt
+        };
+        let max_dw = 4.2 * dt;
+        let v = self.prev_v_mps + (-BACKOFF_SPEED_MPS - self.prev_v_mps).clamp(-max_dv, max_dv);
+        let omega = self.prev_omega_rps + (0.0 - self.prev_omega_rps).clamp(-max_dw, max_dw);
+        self.prev_v_mps = v;
+        self.prev_omega_rps = omega;
+        let half_diff = 0.5 * omega * TRACK_WIDTH_M;
+        RoamOutput {
+            left_mps: v + half_diff,
+            right_mps: v - half_diff,
+            target_xy,
+            escaping: true,
+            done: false,
+            stuck: false,
         }
     }
 
@@ -698,6 +899,24 @@ fn sector_clearances(polar: &PolarObservation) -> (f64, f64, f64, bool) {
     (front, left, right, forward_blind)
 }
 
+/// True only when every rear polar sector (`|bearing_deg| >= 145°`) is unmasked, non-missing,
+/// and has at least `min_clr_m` measured clearance (prevents blind backing on masked-rear rigs).
+fn rear_clear_for_backoff(polar: &PolarObservation, min_clr_m: f64) -> bool {
+    let mut saw_rear = false;
+    for bin in &polar.bins {
+        if bin.bearing_deg.abs() >= 145.0 {
+            saw_rear = true;
+            if bin.masked || bin.missing {
+                return false;
+            }
+            if !bin.range_m.is_some_and(|r| f64::from(r) >= min_clr_m) {
+                return false;
+            }
+        }
+    }
+    saw_rear
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -867,5 +1086,130 @@ mod tests {
         }
         let ft = finished_at.expect("duration budget should terminate roaming");
         assert!((ft - 3.0).abs() <= 0.05, "finished_at={ft}");
+    }
+
+    #[test]
+    fn stuck_escape_flips_direction_backs_off_only_when_rear_clear_and_aborts_when_pinned() {
+        let room = DynamicRoom::from_layout(RoomLayout::TwoBoxes);
+        let centered = crate::rig::SensorRig::Centered.lidar();
+        let masked_mount = Mount::mouse();
+        let pose = Pose {
+            x_m: 0.0,
+            y_m: 0.0,
+            heading_deg: 0.0,
+        };
+
+        // 1. Centered rig (unmasked clear rear): pinned pose while blocked in front enters
+        //    escape, attempts cautious straight back-off + flipped turn, and self-aborts
+        //    `stuck=true` within ~6 s instead of spinning forever.
+        let mut grid = OccupancyGrid::centered(2.0, 0.05);
+        let scan = room.simulate_scan(pose, &centered);
+        grid.integrate_scan(pose, &centered, &scan);
+        let mut polar = PolarObservation::from_scan(pose, &centered, &scan, None);
+        for bin in &mut polar.bins {
+            if bin.bearing_deg.abs() <= 35.0 {
+                bin.range_m = Some(0.18);
+            }
+        }
+
+        let mut roam = RoamController::new(RoamConfig::default());
+        let mut saw_backoff = false;
+        let mut first_omega_sign = 0.0_f64;
+        let mut saw_flipped_omega = false;
+        let mut stuck_at = None;
+        for tick in 0..400 {
+            let t = tick as f64 * 0.05;
+            let out = roam.step(pose, &polar, &grid, t, 0.05);
+            if out.done {
+                assert!(out.stuck, "pinned escape must report stuck=true");
+                assert_eq!(out.left_mps, 0.0);
+                assert_eq!(out.right_mps, 0.0);
+                stuck_at = Some(t);
+                break;
+            }
+            let v = 0.5 * (out.left_mps + out.right_mps);
+            let w = out.left_mps - out.right_mps;
+            if v < -0.02 {
+                saw_backoff = true;
+            } else if w.abs() > 0.05 {
+                if first_omega_sign == 0.0 {
+                    first_omega_sign = w.signum();
+                } else if w.signum() != first_omega_sign {
+                    saw_flipped_omega = true;
+                }
+            }
+        }
+        assert!(
+            saw_backoff,
+            "clear unmasked rear should attempt bounded back-off"
+        );
+        assert!(
+            saw_flipped_omega,
+            "pinned escape should flip turn direction"
+        );
+        let st = stuck_at.expect("pinned rover must self-abort instead of grinding indefinitely");
+        assert!(st <= 6.0, "expected self-abort within 6 s, took {st:.2} s");
+
+        // 2. Masked-rear rig: NEVER commands negative linear speed, still flips & self-aborts.
+        let masked_scan = room.simulate_scan(pose, &masked_mount);
+        let mut masked_polar = PolarObservation::from_scan(pose, &masked_mount, &masked_scan, None);
+        for bin in &mut masked_polar.bins {
+            if bin.bearing_deg.abs() <= 35.0 {
+                bin.range_m = Some(0.18);
+            }
+        }
+        let mut masked_roam = RoamController::new(RoamConfig::default());
+        let mut masked_stuck = false;
+        for tick in 0..400 {
+            let t = tick as f64 * 0.05;
+            let out = masked_roam.step(pose, &masked_polar, &grid, t, 0.05);
+            let v = 0.5 * (out.left_mps + out.right_mps);
+            assert!(
+                v >= -1e-6,
+                "masked rear rig must never reverse during escape recovery (v={v})"
+            );
+            if out.done {
+                assert!(out.stuck);
+                masked_stuck = true;
+                break;
+            }
+        }
+        assert!(
+            masked_stuck,
+            "masked-rear pinned rover must still self-abort"
+        );
+
+        // 3. External high-effort block while LiDAR ahead is clear (low chair-leg snag):
+        //    first notify_blocked triggers recovery immediately (back-off + away pivot);
+        //    second notify_blocked after grace self-aborts cleanly.
+        let clear_polar = PolarObservation::from_scan(pose, &centered, &scan, None);
+        let mut snag_roam = RoamController::new(RoamConfig::default());
+        let out0 = snag_roam.step(pose, &clear_polar, &grid, 0.0, 0.05);
+        assert!(!out0.escaping && !out0.done);
+        snag_roam.notify_blocked();
+        let out1 = snag_roam.step(pose, &clear_polar, &grid, 0.05, 0.05);
+        assert!(
+            out1.escaping && !out1.done,
+            "first high-effort block should initiate escape recovery"
+        );
+        assert!(
+            0.5 * (out1.left_mps + out1.right_mps) < -0.02,
+            "clear unmasked rear should start cautious back-off on high-effort snag"
+        );
+        // Advance past grace window without freeing the rover, then notify_blocked again -> abort.
+        let mut aborted = false;
+        for tick in 2..80 {
+            let t = tick as f64 * 0.05;
+            if tick == 45 {
+                snag_roam.notify_blocked();
+            }
+            let out = snag_roam.step(pose, &clear_polar, &grid, t, 0.05);
+            if out.done {
+                assert!(out.stuck);
+                aborted = true;
+                break;
+            }
+        }
+        assert!(aborted, "repeated high-effort block must self-abort");
     }
 }
