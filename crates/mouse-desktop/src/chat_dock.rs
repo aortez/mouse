@@ -11,10 +11,49 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, Stroke, Ui,
 };
 use playtime_chat_ui::{
-    ChatBackend, ChatCommand, ChatConfigView, ChatPanel, ChatPreset, ChatTheme, EndpointSource,
-    MotionMode, MouseRunnerConfig, PlaytimeRunner, RunnerConfig, default_state_dir,
-    derive_lock_label, resolve_launcher, resolve_playtime_chat_bin,
+    ChatBackend, ChatCommand, ChatConfigView, ChatEvent, ChatPanel, ChatPreset, ChatTheme,
+    EndpointSource, MotionMode, MouseRunnerConfig, MouseSpatialAnnotation, PlaytimeRunner,
+    ProposalStatus, RunnerConfig, SurveyStopAnnotation, default_state_dir, derive_lock_label,
+    resolve_launcher, resolve_playtime_chat_bin,
 };
+
+/// Operator-picked map reference dropped into the Chat composer via `Shift+Click`,
+/// right-click context menu, or a landmark `Ask` button.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatMapPin {
+    pub label: String,
+    /// Coordinate in desktop 2D map world frame (`x_m`, `y_m`).
+    pub desktop_xy: (f64, f64),
+    /// Coordinate in Pi world frame (`x_m`, `y_m`) for live chat prompts.
+    pub pi_xy: (f64, f64),
+}
+
+/// Latest `survey_from_here` ring extracted from the active chat session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatSurveyOverlay {
+    pub start_x_m: f64,
+    pub start_y_m: f64,
+    pub start_heading_deg: f64,
+    pub stops: Vec<SurveyStopAnnotation>,
+}
+
+/// Latest planned/previewed route (`goto`, `orbit_landmark`, `move_path`, etc.)
+/// extracted from the active chat session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatRouteOverlay {
+    pub label: String,
+    pub dry_run: bool,
+    pub world_waypoints: Vec<[f64; 2]>,
+}
+
+/// Spatial overlays derived from the active chat session for rendering on the
+/// desktop 2D map and 3D Sensor World.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatSpatialOverlays {
+    pub latest_survey: Option<ChatSurveyOverlay>,
+    pub latest_route: Option<ChatRouteOverlay>,
+    pub pending_proposal_label: Option<String>,
+}
 
 /// Startup configuration for the docked left-side Operator Chat drawer.
 #[derive(Clone, Debug, Default)]
@@ -71,6 +110,9 @@ pub struct ChatDock {
     runner: Option<PlaytimeRunner>,
     active_target_label: Option<String>,
     connect_error: Option<String>,
+    pending_prompt: Option<String>,
+    map_pin: Option<ChatMapPin>,
+    show_overlays: bool,
 }
 
 impl ChatDock {
@@ -90,6 +132,9 @@ impl ChatDock {
             runner: None,
             active_target_label: None,
             connect_error: None,
+            pending_prompt: None,
+            map_pin: None,
+            show_overlays: true,
         }
     }
 
@@ -101,6 +146,113 @@ impl ChatDock {
     /// True while a turn is actively streaming or a backend is connected and polling.
     pub fn is_busy(&self) -> bool {
         self.runner.is_some() && (self.panel.is_busy() || self.panel.selected_session().is_none())
+    }
+
+    /// Short live activity label (e.g. `thinking`, `tool:survey_from_here`) while a
+    /// turn is streaming, surfaced on the collapsed viewport `Chat` launcher pill.
+    pub fn live_status(&self) -> Option<&str> {
+        self.runner
+            .is_some()
+            .then(|| self.panel.live_status())
+            .flatten()
+    }
+
+    /// Current operator-picked map reference pin dropped into Chat (if any).
+    pub fn map_pin(&self) -> Option<&ChatMapPin> {
+        self.map_pin.as_ref()
+    }
+
+    /// Set or clear the operator-picked map reference pin.
+    pub fn set_map_pin(&mut self, pin: Option<ChatMapPin>) {
+        self.map_pin = pin;
+    }
+
+    /// Whether Chat spatial overlays (routes, survey rings, map pin) are shown on maps.
+    pub fn show_overlays(&self) -> bool {
+        self.show_overlays
+    }
+
+    /// Mutable access to the Chat overlay layer toggle for the Layers inspector card.
+    pub fn show_overlays_mut(&mut self) -> &mut bool {
+        &mut self.show_overlays
+    }
+
+    /// Open the left Chat drawer, optionally place a reference pin on the map, and
+    /// insert the prompt into the composer (or queue it until `Connect`/`Demo` if idle).
+    pub fn queue_prompt_from_map(&mut self, prompt: String, pin: Option<ChatMapPin>) {
+        self.open = true;
+        if let Some(p) = pin {
+            self.map_pin = Some(p);
+        }
+        if self.runner.is_some() {
+            self.panel.insert_prompt(&prompt);
+        } else {
+            self.pending_prompt = Some(prompt);
+        }
+    }
+
+    /// Pending prompt waiting for the user to click Connect or Demo (when queued while idle).
+    pub fn pending_prompt(&self) -> Option<&str> {
+        self.pending_prompt.as_deref()
+    }
+
+    /// Extract the most recent structured survey ring, planned route, and pending
+    /// proposal label from the active chat session's turns.
+    pub fn spatial_overlays(&self) -> ChatSpatialOverlays {
+        let mut out = ChatSpatialOverlays::default();
+        for turn in self.panel.turns().iter().rev() {
+            if out.pending_proposal_label.is_none()
+                && let Some(card) = turn
+                    .proposals
+                    .iter()
+                    .rev()
+                    .find(|c| c.status == ProposalStatus::Pending)
+            {
+                out.pending_proposal_label = Some(card.label.clone());
+            }
+            for tool in turn.tools.iter().rev() {
+                match tool.spatial.as_ref() {
+                    Some(MouseSpatialAnnotation::Survey {
+                        start_x_m,
+                        start_y_m,
+                        start_heading_deg,
+                        stops,
+                    }) if out.latest_survey.is_none() => {
+                        out.latest_survey = Some(ChatSurveyOverlay {
+                            start_x_m: *start_x_m,
+                            start_y_m: *start_y_m,
+                            start_heading_deg: *start_heading_deg,
+                            stops: stops.clone(),
+                        });
+                    }
+                    Some(MouseSpatialAnnotation::PlannedRoute {
+                        label,
+                        dry_run,
+                        world_waypoints,
+                    }) if out.latest_route.is_none() => {
+                        out.latest_route = Some(ChatRouteOverlay {
+                            label: label.clone(),
+                            dry_run: *dry_run,
+                            world_waypoints: world_waypoints.clone(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if out.latest_survey.is_some()
+                && out.latest_route.is_some()
+                && out.pending_proposal_label.is_some()
+            {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Forward a synthetic [`ChatEvent`] into the embedded panel (used by headless UI tests).
+    #[doc(hidden)]
+    pub fn apply_panel_event(&mut self, event: ChatEvent) {
+        self.panel.apply_event(event);
     }
 
     /// Start offline Demo mode if configured via `--chat-demo`.
@@ -148,6 +300,9 @@ impl ChatDock {
             show_close_button: false,
         };
         self.panel = ChatPanel::new(ChatConfigView::default()).with_theme(self.theme);
+        if let Some(prompt) = self.pending_prompt.take() {
+            self.panel.insert_prompt(&prompt);
+        }
         self.runner = Some(PlaytimeRunner::start(runner_cfg, Some(ctx.clone())));
         self.active_target_label = Some("Demo (offline preview)".to_owned());
     }
@@ -213,6 +368,9 @@ impl ChatDock {
             show_close_button: false,
         };
         self.panel = ChatPanel::new(ChatConfigView::default()).with_theme(self.theme);
+        if let Some(prompt) = self.pending_prompt.take() {
+            self.panel.insert_prompt(&prompt);
+        }
         self.runner = Some(PlaytimeRunner::start(runner_cfg, Some(ctx.clone())));
         self.active_target_label = Some(target_label);
     }
@@ -397,6 +555,39 @@ impl ChatDock {
                     }
                 });
 
+                if let Some(queued) = self.pending_prompt.clone() {
+                    ui.add_space(8.0);
+                    let mut clear_queued = false;
+                    egui::Frame::new()
+                        .fill(self.theme.bg_inset)
+                        .stroke(Stroke::new(1.0_f32, self.theme.teal.linear_multiply(0.5_f32)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Queued from map (connect to send)")
+                                        .size(10.5_f32)
+                                        .strong()
+                                        .color(self.theme.teal),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Clear").clicked() {
+                                        clear_queued = true;
+                                    }
+                                });
+                            });
+                            ui.label(
+                                RichText::new(queued)
+                                    .size(11.0_f32)
+                                    .color(self.theme.ink_primary),
+                            );
+                        });
+                    if clear_queued {
+                        self.pending_prompt = None;
+                    }
+                }
+
                 if let Some(err) = &self.connect_error {
                     ui.add_space(8.0);
                     ui.label(
@@ -444,5 +635,78 @@ mod tests {
         assert!(!dock.open);
         assert!(!dock.is_connected());
         assert!(!dock.is_busy());
+    }
+
+    #[test]
+    fn queue_prompt_from_map_opens_drawer_pins_and_extracts_spatial_overlays() {
+        use playtime_chat_ui::{ChatTurn, ToolStatus, ToolTrace, TurnStatus};
+
+        let mut dock = ChatDock::new(ChatDockConfig::default());
+        dock.queue_prompt_from_map(
+            "Go to (x_m=+0.40, y_m=+0.80)".to_owned(),
+            Some(ChatMapPin {
+                label: "Chat pin (+0.40, +0.80)".to_owned(),
+                desktop_xy: (0.40, 0.80),
+                pi_xy: (0.40, 0.80),
+            }),
+        );
+        assert!(dock.open);
+        assert_eq!(dock.pending_prompt(), Some("Go to (x_m=+0.40, y_m=+0.80)"));
+        assert_eq!(dock.map_pin().unwrap().desktop_xy, (0.40, 0.80));
+
+        dock.apply_panel_event(ChatEvent::HistoryLoaded {
+            session_id: "s1".to_owned(),
+            turns: vec![ChatTurn {
+                id: "t1".to_owned(),
+                prompt: "Survey and plan".to_owned(),
+                status: TurnStatus::Completed,
+                tools: vec![
+                    ToolTrace {
+                        index: 1,
+                        name: "survey_from_here".to_owned(),
+                        status: ToolStatus::Done,
+                        summary: Some("6/6 stops".to_owned()),
+                        detail: None,
+                        spatial: Some(MouseSpatialAnnotation::Survey {
+                            start_x_m: 0.1,
+                            start_y_m: 0.2,
+                            start_heading_deg: 0.0,
+                            stops: vec![SurveyStopAnnotation {
+                                index: 1,
+                                bearing_deg: 0.0,
+                                heading_deg: 0.0,
+                                forward_clearance_m: Some(0.72),
+                                low_hazard: true,
+                                nearest_low_m: Some(0.34),
+                            }],
+                        }),
+                    },
+                    ToolTrace {
+                        index: 2,
+                        name: "goto".to_owned(),
+                        status: ToolStatus::Done,
+                        summary: Some("ok".to_owned()),
+                        detail: None,
+                        spatial: Some(MouseSpatialAnnotation::PlannedRoute {
+                            label: "goto (preview)".to_owned(),
+                            dry_run: true,
+                            world_waypoints: vec![[0.1, 0.5], [0.4, 0.8]],
+                        }),
+                    },
+                ],
+                ..Default::default()
+            }],
+            context: None,
+            needs_recovery: false,
+            active_turn: None,
+        });
+
+        let ov = dock.spatial_overlays();
+        assert_eq!(ov.latest_survey.as_ref().unwrap().stops.len(), 1);
+        assert!(ov.latest_survey.as_ref().unwrap().stops[0].low_hazard);
+        assert_eq!(
+            ov.latest_route.as_ref().unwrap().world_waypoints,
+            vec![[0.1, 0.5], [0.4, 0.8]]
+        );
     }
 }

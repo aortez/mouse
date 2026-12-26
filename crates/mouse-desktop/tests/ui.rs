@@ -1646,3 +1646,138 @@ fn operator_chat_drawer_opens_on_left_starts_demo_hides_and_disconnects() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn chat_map_integration_queues_map_pick_and_renders_survey_and_route_overlays() {
+    use eframe::egui;
+    use mouse_desktop::chat_dock::ChatDockConfig;
+    use playtime_chat_ui::{
+        ChatEvent, ChatTurn, MouseSpatialAnnotation, SurveyStopAnnotation, ToolStatus, ToolTrace,
+        TurnStatus,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "mouse-desktop-chat-map-integration-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let app = MouseApp::new(DesktopConfig {
+        chat: ChatDockConfig {
+            state_dir: Some(tmp_dir.clone()),
+            ..ChatDockConfig::default()
+        },
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+
+    let mut harness = Harness::builder()
+        .with_size([1600.0, 960.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+
+    harness.get_by_label("Live Playground").click();
+    harness.step();
+
+    // Right-click on the 2D map viewport opens the Chat map context menu.
+    let map_pos = egui::pos2(520.0_f32, 480.0_f32);
+    harness.hover_at(map_pos);
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos: map_pos,
+        button: egui::PointerButton::Secondary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.event(egui::Event::PointerButton {
+        pos: map_pos,
+        button: egui::PointerButton::Secondary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+    harness.get_by_label("Chat: Go to this spot").click();
+    harness.step();
+    harness.step();
+
+    assert!(harness.state().chat_open());
+    assert!(harness.state().chat_map_pin().is_some());
+    assert!(
+        harness
+            .state()
+            .chat_pending_prompt()
+            .is_some_and(|p| p.contains("x_m=") && p.contains("y_m=")),
+        "expected map context menu to queue world coordinates into Chat"
+    );
+
+    // Connecting Demo flushes the queued prompt into the live composer and lets us
+    // verify Survey + PlannedRoute overlays render cleanly in both 2D Map and Split views.
+    harness.get_by_label("Demo").click();
+    harness.step();
+    harness.step();
+    assert!(harness.state().chat_connected());
+    assert!(harness.state().chat_pending_prompt().is_none());
+
+    harness
+        .state_mut()
+        .apply_chat_event_for_test(ChatEvent::HistoryLoaded {
+            session_id: "demo-spatial".to_owned(),
+            turns: vec![ChatTurn {
+                id: "t-spatial".to_owned(),
+                prompt: "Survey and plan route".to_owned(),
+                status: TurnStatus::Completed,
+                tools: vec![
+                    ToolTrace {
+                        index: 1,
+                        name: "survey_from_here".to_owned(),
+                        status: ToolStatus::Done,
+                        summary: Some("6/6 stops · 1 low hazard(s)".to_owned()),
+                        detail: None,
+                        spatial: Some(MouseSpatialAnnotation::Survey {
+                            start_x_m: 0.0,
+                            start_y_m: 0.0,
+                            start_heading_deg: 0.0,
+                            stops: vec![
+                                SurveyStopAnnotation {
+                                    index: 1,
+                                    bearing_deg: 0.0,
+                                    heading_deg: 0.0,
+                                    forward_clearance_m: Some(0.72),
+                                    low_hazard: true,
+                                    nearest_low_m: Some(0.34),
+                                },
+                                SurveyStopAnnotation {
+                                    index: 2,
+                                    bearing_deg: 60.0,
+                                    heading_deg: 60.0,
+                                    forward_clearance_m: Some(1.40),
+                                    low_hazard: false,
+                                    nearest_low_m: None,
+                                },
+                            ],
+                        }),
+                    },
+                    ToolTrace {
+                        index: 2,
+                        name: "goto".to_owned(),
+                        status: ToolStatus::Done,
+                        summary: Some("ok".to_owned()),
+                        detail: None,
+                        spatial: Some(MouseSpatialAnnotation::PlannedRoute {
+                            label: "goto (preview)".to_owned(),
+                            dry_run: true,
+                            world_waypoints: vec![[0.25, 0.35], [0.55, 0.70]],
+                        }),
+                    },
+                ],
+                ..Default::default()
+            }],
+            context: None,
+            needs_recovery: false,
+            active_turn: None,
+        });
+    harness.step();
+    harness.get_by_label("Split").click();
+    harness.step();
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
