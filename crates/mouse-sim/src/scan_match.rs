@@ -19,6 +19,25 @@ const MIN_MATCH_SCORE: f64 = 0.35;
 const INLIER_DIST_M: f64 = 0.085;
 const FREE_PENALTY: f64 = -0.18;
 const COARSE_TOP_K: usize = 8;
+const EXP_LUT_LEN: usize = 512;
+const EXP_LUT_SCALE_F32: f32 = ((EXP_LUT_LEN - 1) as f64 / MAX_DIST_FIELD_M) as f32;
+const MAX_DIST_EPS_F32: f32 = (MAX_DIST_FIELD_M - 1e-4) as f32;
+const INLIER_DIST_F32: f32 = INLIER_DIST_M as f32;
+
+/// Compact L1-resident lookup table for `exp(-d^2 * inv_two_sigma2)` over `[0, MAX_DIST_FIELD_M]`.
+struct ExpLut([f32; EXP_LUT_LEN]);
+
+impl ExpLut {
+    fn new(inv_two_sigma2: f64) -> Self {
+        let mut table = [0.0_f32; EXP_LUT_LEN];
+        let step = MAX_DIST_FIELD_M / (EXP_LUT_LEN - 1) as f64;
+        for (i, slot) in table.iter_mut().enumerate() {
+            let d = i as f64 * step;
+            *slot = (-d * d * inv_two_sigma2).exp() as f32;
+        }
+        Self(table)
+    }
+}
 
 /// Bounded search window around an initial chassis pose prior.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,7 +106,7 @@ pub struct ScanMatchResult {
 struct LikelihoodField {
     min_x_m: f64,
     min_y_m: f64,
-    cell_m: f64,
+    inv_cell_m: f64,
     cols: usize,
     rows: usize,
     /// Distance (metres) from each cell centre to nearest `CellState::Occupied` cell.
@@ -166,7 +185,7 @@ impl LikelihoodField {
         Self {
             min_x_m: grid.min_x_m(),
             min_y_m: grid.min_y_m(),
-            cell_m,
+            inv_cell_m: 1.0 / cell_m,
             cols,
             rows,
             dist_m,
@@ -175,61 +194,59 @@ impl LikelihoodField {
         }
     }
 
-    /// Bilinearly interpolated distance to nearest occupied cell plus free-space indicator.
-    fn sample_distance(&self, wx: f64, wy: f64) -> (f64, bool) {
-        let fx = (wx - self.min_x_m) / self.cell_m - 0.5;
-        let fy = (wy - self.min_y_m) / self.cell_m - 0.5;
-        if fx < 0.0
-            || fy < 0.0
-            || fx >= (self.cols.saturating_sub(1)) as f64
-            || fy >= (self.rows.saturating_sub(1)) as f64
-        {
-            return (MAX_DIST_FIELD_M, false);
-        }
-        let c0 = fx.floor() as usize;
-        let r0 = fy.floor() as usize;
-        let tx = fx - c0 as f64;
-        let ty = fy - r0 as f64;
-        let i00 = r0 * self.cols + c0;
-        let i10 = i00 + 1;
-        let i01 = i00 + self.cols;
-        let i11 = i01 + 1;
-
-        let d00 = f64::from(self.dist_m[i00]);
-        let d10 = f64::from(self.dist_m[i10]);
-        let d01 = f64::from(self.dist_m[i01]);
-        let d11 = f64::from(self.dist_m[i11]);
-        let d0 = d00 + (d10 - d00) * tx;
-        let d1 = d01 + (d11 - d01) * tx;
-        let d = d0 + (d1 - d0) * ty;
-
-        let nc = ((wx - self.min_x_m) / self.cell_m).floor() as usize;
-        let nr = ((wy - self.min_y_m) / self.cell_m).floor() as usize;
-        let free = nc < self.cols && nr < self.rows && self.is_free[nr * self.cols + nc];
-        (d, free)
-    }
-
-    fn eval_rotated(
+    /// Evaluate rotated points already scaled into grid-cell offsets `(rx * inv_cell_m, ry * inv_cell_m)`.
+    fn eval_rotated_grid(
         &self,
-        rotated: &[(f64, f64)],
+        rotated_grid: &[(f32, f32)],
         cx: f64,
         cy: f64,
-        inv_two_sigma2: f64,
+        lut: &ExpLut,
     ) -> (f64, usize) {
-        let mut sum = 0.0;
+        let cgx = ((cx - self.min_x_m) * self.inv_cell_m - 0.5) as f32;
+        let cgy = ((cy - self.min_y_m) * self.inv_cell_m - 0.5) as f32;
+        let max_gx = (self.cols.saturating_sub(1)) as f32;
+        let max_gy = (self.rows.saturating_sub(1)) as f32;
+        let cols = self.cols;
+        let rows = self.rows;
+        let dist_m = self.dist_m.as_slice();
+        let is_free = self.is_free.as_slice();
+        let free_pen = FREE_PENALTY as f32;
+
+        let mut sum = 0.0_f32;
         let mut inliers = 0usize;
-        for &(rx, ry) in rotated {
-            let (d, free) = self.sample_distance(cx + rx, cy + ry);
-            if d <= INLIER_DIST_M {
-                inliers += 1;
-            }
-            if d < MAX_DIST_FIELD_M - 1e-4 {
-                sum += (-d * d * inv_two_sigma2).exp();
-            } else if free {
-                sum += FREE_PENALTY;
+        for &(rx, ry) in rotated_grid {
+            let gx = cgx + rx;
+            let gy = cgy + ry;
+            if gx >= 0.0 && gy >= 0.0 && gx < max_gx && gy < max_gy {
+                let c0 = gx as usize;
+                let r0 = gy as usize;
+                let tx = gx - c0 as f32;
+                let ty = gy - r0 as f32;
+                let i00 = r0 * cols + c0;
+                let i01 = i00 + cols;
+                let d00 = dist_m[i00];
+                let d10 = dist_m[i00 + 1];
+                let d01 = dist_m[i01];
+                let d11 = dist_m[i01 + 1];
+                let d0 = d00 + (d10 - d00) * tx;
+                let d1 = d01 + (d11 - d01) * tx;
+                let d = d0 + (d1 - d0) * ty;
+                if d < MAX_DIST_EPS_F32 {
+                    if d <= INLIER_DIST_F32 {
+                        inliers += 1;
+                    }
+                    let idx = ((d * EXP_LUT_SCALE_F32) as usize).min(EXP_LUT_LEN - 1);
+                    sum += lut.0[idx];
+                } else {
+                    let nc = (gx + 0.5) as usize;
+                    let nr = (gy + 0.5) as usize;
+                    if nc < cols && nr < rows && is_free[nr * cols + nc] {
+                        sum += free_pen;
+                    }
+                }
             }
         }
-        (sum / rotated.len().max(1) as f64, inliers)
+        (f64::from(sum) / rotated_grid.len().max(1) as f64, inliers)
     }
 }
 
@@ -250,11 +267,21 @@ fn chassis_local_hits(mount: &Mount, samples: &[Sample]) -> Vec<(f64, f64)> {
     hits
 }
 
-fn rotate_hits(local_hits: &[(f64, f64)], heading_deg: f64, out: &mut Vec<(f64, f64)>) {
+fn rotate_hits_grid(
+    local_hits: &[(f64, f64)],
+    heading_deg: f64,
+    inv_cell_m: f64,
+    out: &mut Vec<(f32, f32)>,
+) {
     out.clear();
     let (sh, ch) = heading_deg.to_radians().sin_cos();
+    let sh_s = sh * inv_cell_m;
+    let ch_s = ch * inv_cell_m;
     for &(lx, ly) in local_hits {
-        out.push((lx * ch + ly * sh, -lx * sh + ly * ch));
+        out.push((
+            (lx * ch_s + ly * sh_s) as f32,
+            (-lx * sh_s + ly * ch_s) as f32,
+        ));
     }
 }
 
@@ -320,10 +347,12 @@ pub fn match_scan_to_grid(
         };
     }
 
-    // Subsample evenly during the coarse global scan for speed (~120 rays), then use all rays
-    // during medium and fine refinement.
+    // Subsample evenly during coarse (~120 rays) and medium (~160 rays) stages for real-time
+    // Pi 5 latency, then use 100% of valid rays during Stage 3 fine refinement.
     let stride = (valid_hits / 120).max(1);
     let coarse_hits: Vec<(f64, f64)> = local_hits.iter().step_by(stride).copied().collect();
+    let med_stride = (valid_hits / 160).max(1);
+    let med_hits: Vec<(f64, f64)> = local_hits.iter().step_by(med_stride).copied().collect();
 
     let xy_r = window.xy_radius_m.max(0.0);
     let yaw_r = window.yaw_radius_deg.clamp(0.0, 180.0);
@@ -333,8 +362,8 @@ pub fn match_scan_to_grid(
     let coarse_yaw_step = 3.0;
     let n_xy = (xy_r / coarse_xy_step).ceil() as isize;
     let n_yaw = (yaw_r / coarse_yaw_step).ceil() as isize;
-    let inv_coarse = 1.0 / (2.0 * 0.08 * 0.08);
-    let mut rotated = Vec::with_capacity(valid_hits);
+    let lut_coarse = ExpLut::new(1.0 / (2.0 * 0.08 * 0.08));
+    let mut rotated: Vec<(f32, f32)> = Vec::with_capacity(valid_hits);
 
     let mut top_peaks: Vec<(f64, Pose)> = Vec::with_capacity(COARSE_TOP_K + 1);
     for iy in -n_yaw..=n_yaw {
@@ -343,7 +372,7 @@ pub fn match_scan_to_grid(
             continue; // Avoid double-visiting ±180°.
         }
         let heading = normalize_deg(prior.heading_deg + d_yaw);
-        rotate_hits(&coarse_hits, heading, &mut rotated);
+        rotate_hits_grid(&coarse_hits, heading, field.inv_cell_m, &mut rotated);
 
         for ix in -n_xy..=n_xy {
             let dx = (ix as f64 * coarse_xy_step).clamp(-xy_r, xy_r);
@@ -357,7 +386,8 @@ pub fn match_scan_to_grid(
                     y_m: prior.y_m + dy,
                     heading_deg: heading,
                 };
-                let (raw_score, _) = field.eval_rotated(&rotated, cand.x_m, cand.y_m, inv_coarse);
+                let (raw_score, _) =
+                    field.eval_rotated_grid(&rotated, cand.x_m, cand.y_m, &lut_coarse);
                 let obj = raw_score - prior_penalty(cand, prior, window);
 
                 if top_peaks.len() < COARSE_TOP_K || obj > top_peaks.last().unwrap().0 {
@@ -382,8 +412,8 @@ pub fn match_scan_to_grid(
         top_peaks.push((f64::NEG_INFINITY, prior));
     }
 
-    // Stage 2: Medium refinement around each top coarse peak (0.5° yaw, 1.5 cm xy, all hits).
-    let inv_med = 1.0 / (2.0 * 0.045 * 0.045);
+    // Stage 2: Medium refinement around each top coarse peak (0.5° yaw, 1.5 cm xy, ~160 rays).
+    let lut_med = ExpLut::new(1.0 / (2.0 * 0.045 * 0.045));
     let mut best_med_obj = f64::NEG_INFINITY;
     let mut best_med = top_peaks[0].1;
 
@@ -393,7 +423,7 @@ pub fn match_scan_to_grid(
             if bearing_deg(heading, prior.heading_deg).abs() > yaw_r + 1.0 {
                 continue;
             }
-            rotate_hits(&local_hits, heading, &mut rotated);
+            rotate_hits_grid(&med_hits, heading, field.inv_cell_m, &mut rotated);
             for ix in -3_isize..=3 {
                 let x = seed_pose.x_m + ix as f64 * 0.015;
                 for iz in -3_isize..=3 {
@@ -406,7 +436,7 @@ pub fn match_scan_to_grid(
                         y_m: y,
                         heading_deg: heading,
                     };
-                    let (raw, _) = field.eval_rotated(&rotated, x, y, inv_med);
+                    let (raw, _) = field.eval_rotated_grid(&rotated, x, y, &lut_med);
                     let obj = raw - prior_penalty(cand, prior, window);
                     if obj > best_med_obj {
                         best_med_obj = obj;
@@ -417,8 +447,8 @@ pub fn match_scan_to_grid(
         }
     }
 
-    // Stage 3: Fine refinement (0.15° yaw, 5 mm xy, sigma = 4.2 cm to stay smooth across 5 cm cells).
-    let inv_fine = 1.0 / (2.0 * 0.042 * 0.042);
+    // Stage 3: Fine refinement (0.15° yaw, 5 mm xy, sigma = 4.2 cm, all valid rays).
+    let lut_fine = ExpLut::new(1.0 / (2.0 * 0.042 * 0.042));
     let mut best_obj = f64::NEG_INFINITY;
     let mut best_pose = best_med;
     let mut best_score = 0.0;
@@ -429,7 +459,7 @@ pub fn match_scan_to_grid(
         if bearing_deg(heading, prior.heading_deg).abs() > yaw_r + 0.5 {
             continue;
         }
-        rotate_hits(&local_hits, heading, &mut rotated);
+        rotate_hits_grid(&local_hits, heading, field.inv_cell_m, &mut rotated);
         for ix in -3_isize..=3 {
             let x = best_med.x_m + ix as f64 * 0.005;
             for iz in -3_isize..=3 {
@@ -442,7 +472,7 @@ pub fn match_scan_to_grid(
                     y_m: y,
                     heading_deg: heading,
                 };
-                let (raw, inliers) = field.eval_rotated(&rotated, x, y, inv_fine);
+                let (raw, inliers) = field.eval_rotated_grid(&rotated, x, y, &lut_fine);
                 let obj = raw - prior_penalty(cand, prior, window);
                 if obj > best_obj {
                     best_obj = obj;

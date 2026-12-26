@@ -45,7 +45,7 @@ use crate::acoustic::{
 };
 use crate::devices::{CameraHealth, DeviceEvalInput, DeviceHealthTracker, DevicesReport};
 use crate::effectiveness::EffectivenessPolicy;
-use crate::host::HostMetricsTracker;
+use crate::host::{HostMetricsTracker, HostSnapshot};
 use crate::log::{self, LogLevel, RateLimitedCounter};
 use crate::motion::{
     CMD_PERIOD_MS, DEFAULT_DRIVE_LEASE_MS, DriveRequest, GimbalRequest, MAX_LIDAR_AGE_MS,
@@ -458,7 +458,7 @@ struct HubState {
     chat_log_path: Option<PathBuf>,
     chat_history: VecDeque<ChatLogEntry>,
     next_chat_seq: u64,
-    host: HostMetricsTracker,
+    host: Arc<Mutex<HostMetricsTracker>>,
     devices: DeviceHealthTracker,
     standby: Arc<StandbyCoordinator>,
     teleop_port: Option<u16>,
@@ -589,7 +589,7 @@ impl HubState {
             chat_log_path: chat_log,
             chat_history,
             next_chat_seq,
-            host: HostMetricsTracker::new(),
+            host: Arc::new(Mutex::new(HostMetricsTracker::new())),
             devices,
             standby,
             teleop_port: None,
@@ -1388,7 +1388,8 @@ impl HubState {
         }
         self.last_oled_refresh = Instant::now();
         let p = self.power.snapshot();
-        let host = self.host.sample();
+        // OLED only displays IPv4 + Wi-Fi RSSI; never block the serial/motion loop on `vcgencmd`.
+        let host = self.host.try_lock().ok().and_then(|mut h| h.sample_fast());
         let status = OledStatus {
             v_volts: (p.samples > 0).then_some(p.v_volts),
             soc_pct: (p.samples > 0).then_some(p.soc_pct),
@@ -1840,11 +1841,10 @@ impl HubState {
         self.clients.retain(|c| c.id != id);
     }
 
-    fn format_status_line(&mut self) -> String {
+    fn format_status_line(&mut self, host: Option<HostSnapshot>) -> String {
         let up_s = self.started_at.elapsed().as_secs();
         let up_str = format_uptime_compact(up_s);
         let p = self.power.snapshot();
-        let host = self.host.sample();
 
         let d_scans = self.scans_total.saturating_sub(self.prev_status_scans);
         let d_tel = self.telemetry_total.saturating_sub(self.prev_status_tel);
@@ -1951,10 +1951,13 @@ impl HubState {
         out
     }
 
-    fn devices_report(&mut self, camera_health: CameraHealth) -> DevicesReport {
+    fn devices_report(
+        &mut self,
+        camera_health: CameraHealth,
+        host: Option<HostSnapshot>,
+    ) -> DevicesReport {
         let now_ms = self.mono_ms();
         let p = self.power.snapshot();
-        let host = self.host.sample();
         let motion = self.motion.status(now_ms);
         let last_tel_mono_ms = match &self.last_telemetry {
             Some(StreamEvent::Telemetry { mono_ms, .. }) => Some(*mono_ms),
@@ -1985,9 +1988,12 @@ impl HubState {
         })
     }
 
-    fn status_json(&mut self, camera_active: bool) -> serde_json::Value {
+    fn status_json(
+        &mut self,
+        camera_active: bool,
+        host: Option<HostSnapshot>,
+    ) -> serde_json::Value {
         let p = self.power.snapshot();
-        let host = self.host.sample();
         let standby = self.standby.snapshot(self.is_busy(camera_active));
         let uptime_s = self.started_at.elapsed().as_secs_f64();
         let now_ms = self.mono_ms();
@@ -2026,9 +2032,14 @@ impl HubState {
         out
     }
 
+    #[cfg(test)]
     fn metrics_text(&mut self) -> String {
+        let host = self.host.lock().ok().and_then(|mut h| h.sample());
+        self.metrics_text_with_host(host)
+    }
+
+    fn metrics_text_with_host(&mut self, host: Option<HostSnapshot>) -> String {
         let p = self.power.snapshot();
-        let host = self.host.sample();
         let uptime_s = self.started_at.elapsed().as_secs_f64();
         let mut out = String::with_capacity(4096);
         let _ = writeln!(out, "# HELP mouse_info Static daemon metadata.");
@@ -3154,8 +3165,9 @@ pub fn run_daemon_with_listeners(
                         && last_emit.elapsed() >= interval
                     {
                         last_emit = Instant::now();
+                        let host = sample_host_outside_lock(&hub_status);
                         if let Ok(mut guard) = hub_status.lock() {
-                            let summary = guard.format_status_line();
+                            let summary = guard.format_status_line(host);
                             log::info("status", &summary);
                         }
                     }
@@ -3226,9 +3238,10 @@ pub fn run_daemon_with_listeners(
     }
     camera.shutdown();
     standby.restore_on_shutdown();
+    let shutdown_host = sample_host_outside_lock(&hub);
     if let Ok(mut guard) = hub.lock() {
         guard.power.save_state();
-        let summary = guard.format_status_line();
+        let summary = guard.format_status_line(shutdown_host);
         log::info("boot", &format!("moused stopping ({summary})"));
     }
     if let Some(worker) = flight_worker {
@@ -3424,6 +3437,66 @@ impl UartPort {
             Self::ReadWrite(d) => d.write_all_bounded(line.as_bytes(), Duration::from_millis(40)),
         }
     }
+}
+
+/// Sample host metrics (including periodic `vcgencmd pmic_read_adc`) without holding `hub.lock()`.
+fn sample_host_outside_lock(hub: &Arc<Mutex<HubState>>) -> Option<HostSnapshot> {
+    let host_tracker = hub.lock().ok().map(|g| Arc::clone(&g.host))?;
+    host_tracker.lock().ok().and_then(|mut h| h.sample())
+}
+
+/// Non-blockingly drain all queued ESP32 UART lines, stamping each read with a fresh monotonic
+/// timestamp. Returns `true` if the UART descriptor returned a hard read error.
+#[cfg(unix)]
+fn drain_uart_rx(
+    uart: &Option<UartPort>,
+    scratch: &mut [u8],
+    uart_buf: &mut Vec<u8>,
+    uart_synced: &mut bool,
+    started_at: Instant,
+    hub: &Arc<Mutex<HubState>>,
+) -> bool {
+    let Some(dev) = uart.as_ref() else {
+        return false;
+    };
+    for _ in 0..4 {
+        match dev.read_chunk(scratch) {
+            Ok(n) if n > 0 => {
+                let mono_ms = started_at.elapsed().as_millis() as u64;
+                uart_buf.extend_from_slice(&scratch[..n]);
+                let mut events = Vec::new();
+                while let Some(pos) = uart_buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = uart_buf.drain(..=pos).collect();
+                    if !*uart_synced {
+                        *uart_synced = true;
+                        continue;
+                    }
+                    if let Ok(line) = std::str::from_utf8(&line_bytes)
+                        && let Some(ev) = parse_esp32_telemetry(line, mono_ms)
+                    {
+                        events.push(ev);
+                    }
+                }
+                if uart_buf.len() > 4096 {
+                    uart_buf.clear();
+                    *uart_synced = false;
+                }
+                if !events.is_empty()
+                    && let Ok(mut guard) = hub.lock()
+                {
+                    for ev in events {
+                        guard.observe_event(ev);
+                    }
+                }
+                if n < scratch.len() {
+                    break;
+                }
+            }
+            Ok(_) => break,
+            Err(_) => return true,
+        }
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -3673,7 +3746,6 @@ fn run_live_serial_feed(
         }
         // SAFETY: polling valid open FDs (or -1) with bounded timeout.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
-        let mono_ms = started_at.elapsed().as_millis() as u64;
 
         if rc > 0 && (pfds[2].revents & libc::POLLIN) != 0 {
             if let Some(wake) = uart_wake_rx {
@@ -3684,7 +3756,42 @@ fn run_live_serial_feed(
             }
         }
 
+        let mut ran_scan = false;
         if rc > 0 {
+            // Drain UART BEFORE LiDAR scan matching so ESP32 telemetry is stamped and delivered
+            // immediately without waiting behind scan-to-map localization.
+            if pfds[1].revents != 0 {
+                let mut drop_uart =
+                    (pfds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0;
+                if (pfds[1].revents & libc::POLLIN) != 0
+                    && drain_uart_rx(
+                        &uart,
+                        &mut scratch,
+                        &mut uart_buf,
+                        &mut uart_synced,
+                        started_at,
+                        hub,
+                    )
+                {
+                    drop_uart = true;
+                }
+                if drop_uart {
+                    log::warn(
+                        "serial",
+                        &format!(
+                            "uart {} disconnected, will retry",
+                            uart_dev.unwrap_or("unknown")
+                        ),
+                    );
+                    if let Ok(mut guard) = hub.lock() {
+                        guard
+                            .devices
+                            .record_uart_error("disconnected".to_owned(), true);
+                    }
+                    uart = None;
+                }
+            }
+
             if pfds[0].revents != 0 {
                 let mut drop_lidar =
                     (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0;
@@ -3693,10 +3800,17 @@ fn run_live_serial_feed(
                 {
                     match dev.read_chunk(&mut scratch) {
                         Ok(n) if n > 0 => {
+                            let scan_mono_ms = started_at.elapsed().as_millis() as u64;
                             for rev in framer.push_bytes(&scratch[..n]) {
                                 seq += 1;
+                                ran_scan = true;
                                 if let Ok(mut guard) = hub.lock() {
-                                    guard.observe_scan_raw(seq, mono_ms, framer.crc_errors, &rev);
+                                    guard.observe_scan_raw(
+                                        seq,
+                                        scan_mono_ms,
+                                        framer.crc_errors,
+                                        &rev,
+                                    );
                                 }
                             }
                         }
@@ -3727,54 +3841,34 @@ fn run_live_serial_feed(
                     }
                 }
             }
+        }
 
-            if pfds[1].revents != 0 {
-                let mut drop_uart =
-                    (pfds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0;
-                if let Some(dev) = &uart
-                    && (pfds[1].revents & libc::POLLIN) != 0
-                {
-                    match dev.read_chunk(&mut scratch) {
-                        Ok(n) if n > 0 => {
-                            uart_buf.extend_from_slice(&scratch[..n]);
-                            while let Some(pos) = uart_buf.iter().position(|&b| b == b'\n') {
-                                let line_bytes: Vec<u8> = uart_buf.drain(..=pos).collect();
-                                if !uart_synced {
-                                    uart_synced = true;
-                                    continue;
-                                }
-                                if let Ok(line) = std::str::from_utf8(&line_bytes)
-                                    && let Some(ev) = parse_esp32_telemetry(line, mono_ms)
-                                    && let Ok(mut guard) = hub.lock()
-                                {
-                                    guard.observe_event(ev);
-                                }
-                            }
-                            if uart_buf.len() > 4096 {
-                                uart_buf.clear();
-                                uart_synced = false;
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(_) => drop_uart = true,
-                    }
-                }
-                if drop_uart {
-                    log::warn(
-                        "serial",
-                        &format!(
-                            "uart {} disconnected, will retry",
-                            uart_dev.unwrap_or("unknown")
-                        ),
-                    );
-                    if let Ok(mut guard) = hub.lock() {
-                        guard
-                            .devices
-                            .record_uart_error("disconnected".to_owned(), true);
-                    }
-                    uart = None;
-                }
+        // If LiDAR localization ran on this iteration, do a quick non-blocking UART drain with a
+        // fresh timestamp BEFORE `tick_motion()` so packets that arrived during scan matching are
+        // visible before checking `MAX_TELEMETRY_AGE_MS`.
+        if ran_scan
+            && drain_uart_rx(
+                &uart,
+                &mut scratch,
+                &mut uart_buf,
+                &mut uart_synced,
+                started_at,
+                hub,
+            )
+        {
+            log::warn(
+                "serial",
+                &format!(
+                    "uart {} disconnected, will retry",
+                    uart_dev.unwrap_or("unknown")
+                ),
+            );
+            if let Ok(mut guard) = hub.lock() {
+                guard
+                    .devices
+                    .record_uart_error("disconnected".to_owned(), true);
             }
+            uart = None;
         }
 
         if let Ok(mut guard) = hub.lock() {
@@ -5698,11 +5792,14 @@ fn handle_http_conn(
         }
         "/status" | "/" => {
             let cam_active = camera.is_active();
+            // Sample host metrics (including periodic `vcgencmd pmic_read_adc`) outside `hub.lock()`
+            // so HTTP scrapes never stall UART telemetry or motion control.
+            let host = sample_host_outside_lock(hub);
             let body = hub
                 .lock()
                 .map(|mut g| {
                     g.refresh_tether_gpio(true);
-                    serde_json::to_vec_pretty(&g.status_json(cam_active)).unwrap_or_default()
+                    serde_json::to_vec_pretty(&g.status_json(cam_active, host)).unwrap_or_default()
                 })
                 .unwrap_or_else(|_| b"{}".to_vec());
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
@@ -5804,18 +5901,21 @@ fn handle_http_conn(
         }
         "/devices" => {
             let cam_health = camera.health();
+            let host = sample_host_outside_lock(hub);
             let body = hub
                 .lock()
                 .map(|mut g| {
-                    serde_json::to_vec_pretty(&g.devices_report(cam_health)).unwrap_or_default()
+                    serde_json::to_vec_pretty(&g.devices_report(cam_health, host))
+                        .unwrap_or_default()
                 })
                 .unwrap_or_else(|_| br#"{"ok":false,"healthy":false}"#.to_vec());
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
         }
         "/metrics" => {
+            let host = sample_host_outside_lock(hub);
             let body = hub
                 .lock()
-                .map(|mut g| g.metrics_text().into_bytes())
+                .map(|mut g| g.metrics_text_with_host(host).into_bytes())
                 .unwrap_or_default();
             let _ = write_http(
                 &mut stream,

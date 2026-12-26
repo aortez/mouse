@@ -231,6 +231,16 @@ impl HostMetricsTracker {
     }
 
     pub fn sample(&mut self) -> Option<HostSnapshot> {
+        self.sample_inner(true)
+    }
+
+    /// Lightweight `/proc` + `/sys` host sample that reuses any cached PMIC reading and never
+    /// spawns `vcgencmd` (safe to call from latency-sensitive paths).
+    pub fn sample_fast(&mut self) -> Option<HostSnapshot> {
+        self.sample_inner(false)
+    }
+
+    fn sample_inner(&mut self, allow_pmic_probe: bool) -> Option<HostSnapshot> {
         let now = Instant::now();
         let stat_text = fs::read_to_string("/proc/stat").ok()?;
         let mem_text = fs::read_to_string("/proc/meminfo").ok()?;
@@ -263,7 +273,13 @@ impl HostMetricsTracker {
             snap.cpu_max_freq_ratio = self.update_cpufreq_max_ratio(now, &tis);
         }
         snap.fan = read_hwmon_fan_stats();
-        snap.pmic_power = self.sample_pmic_cached(now);
+        snap.pmic_power = if allow_pmic_probe {
+            self.sample_pmic_cached(now)
+        } else {
+            self.last_pmic_sample
+                .as_ref()
+                .and_then(|(_, cached)| cached.clone())
+        };
         snap.ipv4 = detect_primary_ipv4();
         snap.disk = sample_disk_stats("/");
         snap.throttled = read_pi_throttled_flags();
