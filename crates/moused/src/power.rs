@@ -76,8 +76,13 @@ const STANDBY_ACTIVE_LOAD_MIN_A: f64 = DEFAULT_FLOAT_IDLE_A - 0.01;
 /// `DEFAULT_FLOAT_IDLE_A`.
 const ACTIVE_FLOAT_MIN_OCV_V: f64 = FLOAT_CHARGE_MIN_V + DEFAULT_FLOAT_IDLE_A * PACK_R_INT_OHM;
 /// Maximum pre-wake standby float voltage eligible for the standby-wake OCV relaxation
-/// (strictly below `CHARGER_HIGH_V = 12.35 V` so active CV charging never qualifies).
-const STANDBY_FLOAT_MAX_V: f64 = 12.30;
+/// (strictly below `CHARGER_HIGH_V = 12.35 V` so active CV charging never qualifies while
+/// accommodating real 3S standby float plateaus up to `12.33 V`).
+const STANDBY_FLOAT_MAX_V: f64 = 12.33;
+/// Minimum raw-voltage and OCV margin below `latest_float_plateau` required before a sustained
+/// active-awake discharge (`>= 180 s`, `>= 0.06 V` OCV drop) may bypass a quantized `12.12 V`
+/// float-band dwell (3x the 10 mV ADC step — blocks pure-IR camera sag and ±10 mV float ripple).
+const SUSTAINED_AWAKE_FLOAT_MARGIN_V: f64 = 0.03;
 /// Pre-wake lookback window (ms) over which standby idle history must stay flat and non-CV
 /// before capturing a standby-wake candidate (rejects waking midway through a 10–60 s CV taper).
 const STANDBY_PREWAKE_FLAT_WINDOW_MS: u64 = 10_000;
@@ -591,6 +596,9 @@ pub struct PowerTracker {
     /// Monotonic timestamp when `moused` entered the current low-power standby period, so a
     /// brief standby blip cannot borrow prior active-mode history to arm standby-wake relaxation.
     low_power_standby_since_ms: Option<u64>,
+    /// Monotonic timestamp since which the rover has been continuously awake under active bus
+    /// load (`>= STANDBY_ACTIVE_LOAD_MIN_A`) with unbroken fresh current telemetry.
+    active_awake_since_ms: Option<u64>,
     /// Two-phase standby-wake unplug tracker (`Pending` -> `Corroborated`) captured strictly on a
     /// settled `true -> false` standby wake transition with fresh synchronized current.
     standby_wake: Option<StandbyWakeState>,
@@ -742,6 +750,7 @@ impl PowerTracker {
             latest_float_plateau: None,
             low_power_standby: false,
             low_power_standby_since_ms: None,
+            active_awake_since_ms: None,
             standby_wake: None,
             latest_charging_plateau: None,
             last_settled_baseline: None,
@@ -1015,6 +1024,7 @@ impl PowerTracker {
         }
         self.low_power_standby = active;
         self.standby_wake = None;
+        self.active_awake_since_ms = None;
         if active {
             self.low_power_standby_since_ms = Some(mono_ms);
             return;
@@ -1389,6 +1399,80 @@ impl PowerTracker {
             ema_v: ref_v,
             ocv_v: ref_ocv,
         })
+    }
+
+    /// Returns `Some((t_ref, ocv_ref))` when the rover has been continuously awake under active
+    /// load (`>= 0.44 A`) and below `CHARGER_HIGH_V` (`12.35 V`) with unbroken fresh bus current
+    /// for at least `MEDIUM_DETACH_MIN_SPAN_MS` (`180 s`), has lost at least
+    /// `MEDIUM_DETACH_DROP_OCV_V` (`0.06 V`) of load-compensated OCV strictly within that awake
+    /// window, sits below `FLOAT_CHARGE_MIN_V` (`12.12 V`) and `ACTIVE_FLOAT_MIN_OCV_V`
+    /// (`12.2325 V`), and has cleared any settled `latest_float_plateau` by at least
+    /// `SUSTAINED_AWAKE_FLOAT_MARGIN_V` (`0.03 V`) in both raw voltage and OCV. Prevents a prior
+    /// standby current or a quantized `12.12 V` ramp step from trapping an unplugged awake rover
+    /// while still blocking pure-IR camera sags and settled float ripples.
+    fn sustained_active_awake_discharge(
+        &self,
+        now_ms: u64,
+        ema_v: f64,
+        ocv_v: f64,
+        inst: Option<(f64, f64, f64)>,
+    ) -> Option<(u64, f64)> {
+        if self.low_power_standby
+            || !self.has_fresh_bus_current()
+            || self.has_high_charger_voltage()
+        {
+            return None;
+        }
+        let awake_since = self.active_awake_since_ms?;
+        if now_ms.saturating_sub(awake_since) < MEDIUM_DETACH_MIN_SPAN_MS {
+            return None;
+        }
+        if self
+            .idle_current_a
+            .is_none_or(|i| i < STANDBY_ACTIVE_LOAD_MIN_A - CURRENT_EMA_EPS)
+        {
+            return None;
+        }
+        if ema_v >= FLOAT_CHARGE_MIN_V - V_EPS || ocv_v >= ACTIVE_FLOAT_MIN_OCV_V - V_EPS {
+            return None;
+        }
+        if let Some((inst_v, inst_ocv, inst_cur)) = inst
+            && (inst_cur < STANDBY_ACTIVE_LOAD_MIN_A
+                || inst_v >= FLOAT_CHARGE_MIN_V - V_EPS
+                || inst_ocv >= ACTIVE_FLOAT_MIN_OCV_V - V_EPS)
+        {
+            return None;
+        }
+        if let Some(plat) = self.latest_float_plateau {
+            if !plat.has_bus_current {
+                return None;
+            }
+            let plat_ocv = Self::effective_float_plateau_ocv(plat);
+            if plat.ema_v - ema_v < SUSTAINED_AWAKE_FLOAT_MARGIN_V - V_EPS
+                || plat_ocv - ocv_v < SUSTAINED_AWAKE_FLOAT_MARGIN_V - V_EPS
+            {
+                return None;
+            }
+            if let Some((inst_v, inst_ocv, _)) = inst
+                && (plat.ema_v - inst_v < SUSTAINED_AWAKE_FLOAT_MARGIN_V - V_EPS
+                    || plat_ocv - inst_ocv < SUSTAINED_AWAKE_FLOAT_MARGIN_V - V_EPS)
+            {
+                return None;
+            }
+        }
+        let &(t_ref, ocv_ref, _) = self
+            .medium_history
+            .iter()
+            .find(|&&(t, _, _)| t >= awake_since)?;
+        if now_ms.saturating_sub(t_ref) < MEDIUM_DETACH_MIN_SPAN_MS
+            || self.spans_detach_uncertainty(t_ref)
+        {
+            return None;
+        }
+        let ocv_dropped = ocv_ref - ocv_v >= MEDIUM_DETACH_DROP_OCV_V - V_EPS;
+        let inst_dropped = inst
+            .is_none_or(|(_, inst_ocv, _)| ocv_ref - inst_ocv >= MEDIUM_DETACH_DROP_OCV_V - V_EPS);
+        (ocv_dropped && inst_dropped).then_some((t_ref, ocv_ref))
     }
 
     fn has_high_charger_voltage(&self) -> bool {
@@ -2037,17 +2121,6 @@ impl PowerTracker {
         let Some((sp_v, sp_ocv, sp_ms)) = self.sustained_peak else {
             return false;
         };
-        let (peak_v, peak_ocv, peak_ms) = match self.latest_float_plateau {
-            Some(fp) => {
-                let fp_ocv = Self::effective_float_plateau_ocv(fp);
-                if fp.ema_v <= sp_v + V_EPS && fp_ocv <= sp_ocv + V_EPS {
-                    (fp.ema_v, fp_ocv, fp.mono_ms)
-                } else {
-                    (sp_v, sp_ocv, sp_ms)
-                }
-            }
-            None => (sp_v, sp_ocv, sp_ms),
-        };
         let has_cur = self.has_fresh_bus_current();
         // Never allow cached/stale ema_current_a fallback to impersonate OCV corroboration when
         // this rover has an INA219 whose measurements are currently missing or overflowed.
@@ -2076,13 +2149,42 @@ impl PowerTracker {
                 )
             })
         };
-        if !strict_below && wake_relax.is_none() {
+        let active_awake_relax = wake_relax.is_none()
+            && self.last_frame_current_a.is_some_and(|inst_cur| {
+                self.sustained_active_awake_discharge(
+                    now_ms,
+                    self.idle_ema_v.max(self.snapshot.ema_v),
+                    cur_ocv,
+                    Some((self.snapshot.v_volts, inst_ocv, inst_cur)),
+                )
+                .is_some()
+            });
+        if !strict_below && wake_relax.is_none() && !active_awake_relax {
             return false;
         }
-        let float_min_ocv = if wake_relax.is_some() {
+        let float_min_ocv = if wake_relax.is_some() || active_awake_relax {
             ACTIVE_FLOAT_MIN_OCV_V
         } else {
             strict_float_min_ocv
+        };
+        let (peak_v, peak_ocv, peak_ms) = if active_awake_relax {
+            // `sustained_active_awake_discharge` already verified >= 0.03 V raw & OCV drop below
+            // `latest_float_plateau` plus >= 0.06 V awake OCV decline over >= 180 s; retain
+            // `sustained_peak` for the full >= 0.08 V cycle drop guard so a quantized 12.12 V
+            // ramp dwell does not force voltage all the way to 12.04 V.
+            (sp_v, sp_ocv, sp_ms)
+        } else {
+            match self.latest_float_plateau {
+                Some(fp) => {
+                    let fp_ocv = Self::effective_float_plateau_ocv(fp);
+                    if fp.ema_v <= sp_v + V_EPS && fp_ocv <= sp_ocv + V_EPS {
+                        (fp.ema_v, fp_ocv, fp.mono_ms)
+                    } else {
+                        (sp_v, sp_ocv, sp_ms)
+                    }
+                }
+                None => (sp_v, sp_ocv, sp_ms),
+            }
         };
         let spans_uncertainty = self.spans_detach_uncertainty(peak_ms);
         if spans_uncertainty && !has_cur {
@@ -2127,6 +2229,13 @@ impl PowerTracker {
                         && wref.ema_v - p.ema_v >= DETACH_MIN_DROP_FROM_PEAK_V - V_EPS
                         && wref.ocv_v - p.ocv_v >= DETACH_MIN_DROP_FROM_PEAK_V - V_EPS
                 })
+                && (!active_awake_relax
+                    || self.latest_float_plateau.is_none_or(|fp| {
+                        let fp_ocv = Self::effective_float_plateau_ocv(fp);
+                        p.has_bus_current
+                            && fp.ema_v - p.ema_v >= SUSTAINED_AWAKE_FLOAT_MARGIN_V - V_EPS
+                            && fp_ocv - p.ocv_v >= SUSTAINED_AWAKE_FLOAT_MARGIN_V - V_EPS
+                    }))
         });
         if !tail_dropped {
             return false;
@@ -2662,6 +2771,7 @@ impl PowerTracker {
             self.float_flat = None;
             self.float_ema_window.clear();
             self.standby_wake = None;
+            self.active_awake_since_ms = None;
             self.last_idle_point = None;
             self.prev_idle_point = None;
             if !self.snapshot.state.is_on_charger() && !self.has_gpio_disconnected() {
@@ -2749,6 +2859,7 @@ impl PowerTracker {
             self.float_flat = None;
             self.float_ema_window.clear();
             self.standby_wake = None;
+            self.active_awake_since_ms = None;
             self.last_idle_point = None;
             self.prev_idle_point = None;
         } else {
@@ -2843,6 +2954,31 @@ impl PowerTracker {
                 {
                     self.cycle_min_idle_current_a =
                         Some(self.cycle_min_idle_current_a.map_or(i, |prev| prev.min(i)));
+                }
+                let in_cv_now = self.has_high_charger_voltage()
+                    || v_volts >= CHARGER_HIGH_V - V_EPS
+                    || self.idle_ema_v >= CHARGER_HIGH_V - V_EPS;
+                if !self.low_power_standby
+                    && !telemetry_gap
+                    && !in_cv_now
+                    && has_cur_now
+                    && self
+                        .idle_current_a
+                        .is_some_and(|i| i >= STANDBY_ACTIVE_LOAD_MIN_A - CURRENT_EMA_EPS)
+                    && self
+                        .last_frame_current_a
+                        .is_some_and(|ic| ic >= STANDBY_ACTIVE_LOAD_MIN_A)
+                {
+                    self.active_awake_since_ms.get_or_insert(mono_ms);
+                } else if self.low_power_standby
+                    || telemetry_gap
+                    || in_cv_now
+                    || !has_cur_now
+                    || self
+                        .idle_current_a
+                        .is_some_and(|i| i < STANDBY_ACTIVE_LOAD_MIN_A - CURRENT_EMA_EPS)
+                {
+                    self.active_awake_since_ms = None;
                 }
 
                 self.update_standby_wake_state(
@@ -4053,31 +4189,36 @@ impl PowerTracker {
                             ),
                         )
                     });
+                let active_awake_ref =
+                    self.sustained_active_awake_discharge(mono_ms, ema, idle_ocv, None);
                 // Protect plausible 3S float plateaus on medium-term detach as well and require
                 // real compensated OCV decline relative to the recent settled float plateau so
                 // a camera load step after a CV-to-float taper never borrows old CV decline.
-                let medium_detach_trigger = (below_float
-                    && recent_float_dropped
-                    && ocv_drop_from_peak >= MEDIUM_DETACH_DROP_FROM_PEAK_OCV_V)
+                let medium_detach_trigger = (ocv_drop_from_peak >= MEDIUM_DETACH_DROP_FROM_PEAK_OCV_V)
                     .then(|| {
-                        medium_detach_ref.and_then(|(t_ref, ocv_ref, _, _)| {
-                            let med_spans_uncert = self.spans_detach_uncertainty(t_ref);
-                            let ocv_delta = idle_ocv - ocv_ref;
-                            ((!med_spans_uncert || has_fresh_current)
-                                && ocv_delta <= -MEDIUM_DETACH_DROP_OCV_V)
-                                .then(|| {
-                                    let mins = mono_ms.saturating_sub(t_ref) as f64 / 60_000.0;
-                                    (
-                                        PendingStateKind::DetachMedium,
-                                        ema,
-                                        format!(
-                                            "falling {ocv_delta:+.2} V OCV over {mins:.0}m (-{ocv_drop_from_peak:.2} V from peak)"
-                                        ),
-                                    )
-                                })
-                        })
+                        if below_float && recent_float_dropped {
+                            medium_detach_ref.and_then(|(t_ref, ocv_ref, _, _)| {
+                                let med_spans_uncert = self.spans_detach_uncertainty(t_ref);
+                                let ocv_delta = idle_ocv - ocv_ref;
+                                ((!med_spans_uncert || has_fresh_current)
+                                    && ocv_delta <= -MEDIUM_DETACH_DROP_OCV_V)
+                                    .then_some((t_ref, ocv_delta))
+                            })
+                        } else {
+                            active_awake_ref.map(|(t_ref, ocv_ref)| (t_ref, idle_ocv - ocv_ref))
+                        }
                     })
-                    .flatten();
+                    .flatten()
+                    .map(|(t_ref, ocv_delta)| {
+                        let mins = mono_ms.saturating_sub(t_ref) as f64 / 60_000.0;
+                        (
+                            PendingStateKind::DetachMedium,
+                            ema,
+                            format!(
+                                "falling {ocv_delta:+.2} V OCV over {mins:.0}m (-{ocv_drop_from_peak:.2} V from peak)"
+                            ),
+                        )
+                    });
 
                 if let Some((kind, prev_v, reason)) = drop_ocv_trigger
                     .or(drop_trigger)
@@ -4453,6 +4594,7 @@ impl PowerTracker {
         self.sustained_peak = None;
         self.latest_float_plateau = None;
         self.standby_wake = None;
+        self.active_awake_since_ms = None;
         self.latest_charging_plateau = None;
         self.last_settled_baseline = None;
         self.post_gap_baseline = None;

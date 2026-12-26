@@ -7389,3 +7389,150 @@ fn secondary_only_corroboration_enforces_its_own_confirmation_age() {
         }
     }
 }
+
+#[test]
+fn standby_1231v_float_and_gradual_awake_unplug_clear_without_breaking_plugged_locks() {
+    let unix0 = STANDBY_TEST_UNIX0;
+
+    // 1. Real hardware trace (both Charging and Full): low-power standby float at 12.31 V @ 0.20 A
+    //    -> wake + unplug where a 100%-charged 3S pack starts at 12.18 V @ 0.47 A and gradually
+    //    discharges over >3 min down to 12.08 V @ 0.47 A (OCV 12.1975 V < 12.2325 V, above the
+    //    12.17 V standby floor). Medium auto-detach must fire cleanly from both Charging and Full
+    //    (and Confirm Unplugged must unlock while Charging) once awake OCV drops >= 0.06 V over
+    //    >= 180 s and clears the quantized 12.12 V ramp step by >= 0.03 V.
+    for (standby_end_ms, expect_full, label) in
+        [(675_000u64, false, "charging"), (975_000u64, true, "full")]
+    {
+        let mut tr = PowerTracker::new(None);
+        tr.observe_with_bus(0, unix0, 12.23, true, Some(0.46), Some(12.23 * 0.46));
+        feed_const_bus(&mut tr, 0, 360_000, 1_000, 12.23, Some(0.46));
+        tr.set_low_power_standby(true, 360_050);
+        feed_const_bus(
+            &mut tr,
+            360_000,
+            standby_end_ms - 15_000,
+            1_000,
+            12.31,
+            Some(0.20),
+        );
+        feed_const_bus(
+            &mut tr,
+            standby_end_ms - 15_000,
+            standby_end_ms,
+            50,
+            12.31,
+            Some(0.20),
+        );
+        assert_eq!(
+            tr.snapshot().state,
+            if expect_full {
+                PowerState::Full
+            } else {
+                PowerState::Charging
+            },
+            "{label}"
+        );
+
+        let wake = standby_end_ms + 50;
+        tr.set_low_power_standby(false, wake);
+        assert!(
+            tr.standby_wake.is_some(),
+            "{label}: real 12.31 V standby float (< 12.35 V CV) must capture Pending"
+        );
+        // Gradual discharge over 4 minutes: 12.18 V -> 12.08 V @ 0.47 A (5.7 W).
+        let mut detached_at = None;
+        let mut confirm_ok_at = None;
+        for t in (wake..=wake + 250_000).step_by(50) {
+            let elapsed_s = (t - wake) as f64 / 1000.0;
+            let v = (12.18 - 0.10 * (elapsed_s / 210.0).min(1.0)).max(12.08);
+            let v_q = (v * 100.0).round() / 100.0;
+            let evs =
+                tr.observe_with_bus(t, unix0 + t / 1000, v_q, true, Some(0.47), Some(v_q * 0.47));
+            if confirm_ok_at.is_none()
+                && tr.snapshot().state == PowerState::Charging
+                && tr.operator_disconnect_block_reason_at(t).is_none()
+            {
+                confirm_ok_at = Some(t - wake);
+            }
+            if detached_at.is_none()
+                && evs
+                    .iter()
+                    .any(|e| e.kind == PowerEventKind::ChargerDetached)
+            {
+                detached_at = Some(t - wake);
+            }
+        }
+        if !expect_full {
+            assert!(
+                confirm_ok_at.is_some_and(|dt| dt <= 220_000),
+                "{label}: expected Confirm Unplugged to unlock after >=180s awake discharge below 12.12V, got {confirm_ok_at:?}"
+            );
+        }
+        assert!(
+            detached_at.is_some_and(|dt| dt <= 240_000),
+            "{label}: expected medium auto-detach after >=180s awake discharge below 12.12V, got {detached_at:?}"
+        );
+        assert_eq!(tr.snapshot().state, PowerState::Discharging, "{label}");
+    }
+
+    // 2. Immediate wake + unplug from 12.31 V standby float directly to 12.07 V @ 0.50 A
+    //    unlocks Confirm Unplugged within 4 s via standby-wake relaxation.
+    let mut fast = PowerTracker::new(None);
+    fast.observe_with_bus(0, unix0, 12.23, true, Some(0.46), Some(12.23 * 0.46));
+    feed_const_bus(&mut fast, 0, 360_000, 1_000, 12.23, Some(0.46));
+    fast.set_low_power_standby(true, 360_050);
+    feed_const_bus(&mut fast, 360_000, 660_000, 1_000, 12.31, Some(0.20));
+    feed_const_bus(&mut fast, 660_000, 675_000, 50, 12.31, Some(0.20));
+    assert_eq!(fast.snapshot().state, PowerState::Charging);
+    fast.set_low_power_standby(false, 675_050);
+    feed_const_bus(&mut fast, 675_000, 679_000, 50, 12.07, Some(0.50));
+    assert!(
+        fast.operator_disconnect_block_reason_at(679_000).is_none(),
+        "immediate wake+unplug from 12.31 V standby float must unlock Confirm Unplugged: {:?}",
+        fast.operator_disconnect_block_reason_at(679_000)
+    );
+
+    // 3. Negative controls:
+    //    (a) Staying plugged in awake after standby at low-float 12.06 V @ 0.59 A (ΔOCV = 0
+    //        across the entire 5-minute awake dwell) MUST stay locked on every frame.
+    let mut ctrl = PowerTracker::new(None);
+    ctrl.observe_with_bus(0, unix0, 12.09, true, Some(0.46), Some(12.09 * 0.46));
+    feed_const_bus(&mut ctrl, 0, 360_000, 1_000, 12.09, Some(0.46));
+    ctrl.set_low_power_standby(true, 360_050);
+    feed_const_bus(&mut ctrl, 360_000, 660_000, 1_000, 12.12, Some(0.35));
+    feed_const_bus(&mut ctrl, 660_000, 675_000, 50, 12.12, Some(0.35));
+    assert_eq!(ctrl.snapshot().state, PowerState::Charging);
+    ctrl.set_low_power_standby(false, 675_050);
+    for t in (675_050u64..=980_000).step_by(50) {
+        let evs = ctrl.observe_with_bus(
+            t,
+            unix0 + t / 1000,
+            12.06,
+            true,
+            Some(0.59),
+            Some(12.06 * 0.59),
+        );
+        assert_frame_plugged_locked(&ctrl, &evs, t, "long_awake_still_plugged_ir_sag");
+    }
+
+    //    (b) Sub-CV taper (12.34 V -> settled 12.12 V float) followed by a camera IR sag with
+    //        10 mV ADC noise (12.05 V @ 0.69 A, OCV 12.2225 V < 12.2325 V) for >3 min MUST stay
+    //        locked because OCV dropped only 10 mV below the settled float plateau (< 30 mV).
+    let mut taper = PowerTracker::new(None);
+    taper.observe_with_bus(0, unix0, 12.42, true, Some(0.45), Some(12.42 * 0.45));
+    feed_const_bus(&mut taper, 0, 10_000, 50, 12.42, Some(0.45));
+    assert_eq!(taper.snapshot().state, PowerState::Charging);
+    feed_const_bus(&mut taper, 10_000, 30_000, 50, 12.34, Some(0.45));
+    feed_const_bus(&mut taper, 30_000, 60_000, 50, 12.12, Some(0.45));
+    for t in (60_050u64..=270_000).step_by(50) {
+        let evs = taper.observe_with_bus(
+            t,
+            unix0 + t / 1000,
+            12.05,
+            true,
+            Some(0.69),
+            Some(12.05 * 0.69),
+        );
+        assert_frame_plugged_locked(&taper, &evs, t, "sub_cv_taper_settled_float_camera_sag");
+    }
+}
