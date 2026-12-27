@@ -80,6 +80,10 @@ const OLED_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const OLED_PIXEL_IDLE_INTERVAL: Duration = Duration::from_millis(200);
 const OLED_PIXEL_MOVING_INTERVAL: Duration = Duration::from_millis(250);
 const OLED_PIXEL_STANDBY_INTERVAL: Duration = Duration::from_millis(1200);
+const OLED_MAX_ANIMATION_FRAMES: usize = 32;
+const OLED_ANIM_MIN_FRAME_MS: u64 = 100;
+const OLED_ANIM_MAX_FRAME_MS: u64 = 2_000;
+const OLED_ANIM_DEFAULT_FRAME_MS: u64 = 200;
 const OLED_HOST_CACHE_INTERVAL: Duration = Duration::from_secs(5);
 const OLED_MOVING_MAX_WIRE_BYTES: usize = 260;
 const OLED_MIN_PIXEL_FW: u64 = 8;
@@ -460,6 +464,75 @@ impl DaemonConfig {
 }
 
 #[derive(Clone, Debug)]
+struct OledAnimation {
+    frames: Vec<[u8; OLED_BYTES]>,
+    durations_ms: Vec<u64>,
+    loop_anim: bool,
+    frame_idx: usize,
+    frame_started_at: Instant,
+}
+
+impl OledAnimation {
+    fn current_frame(&self) -> &[u8; OLED_BYTES] {
+        &self.frames[self.frame_idx.min(self.frames.len().saturating_sub(1))]
+    }
+
+    fn current_duration(&self, driving: bool) -> Duration {
+        let base_ms = self
+            .durations_ms
+            .get(self.frame_idx)
+            .copied()
+            .unwrap_or(OLED_ANIM_DEFAULT_FRAME_MS);
+        let floor_ms = if driving {
+            OLED_PIXEL_MOVING_INTERVAL.as_millis() as u64
+        } else {
+            OLED_ANIM_MIN_FRAME_MS
+        };
+        Duration::from_millis(base_ms.max(floor_ms))
+    }
+
+    fn is_finished_oneshot(&self) -> bool {
+        !self.loop_anim && self.frame_idx + 1 >= self.frames.len()
+    }
+
+    fn is_due(&self, now: Instant, driving: bool) -> bool {
+        if self.frames.len() <= 1 || self.is_finished_oneshot() {
+            return false;
+        }
+        now.saturating_duration_since(self.frame_started_at) >= self.current_duration(driving)
+    }
+
+    /// Advance one step when the current frame duration has elapsed.
+    fn advance_if_due(&mut self, now: Instant, driving: bool) -> bool {
+        if !self.is_due(now, driving) {
+            return false;
+        }
+        if self.frame_idx + 1 < self.frames.len() {
+            self.frame_idx += 1;
+        } else if self.loop_anim {
+            self.frame_idx = 0;
+        }
+        self.frame_started_at = now;
+        true
+    }
+
+    fn status_json(&self) -> Value {
+        let avg_ms = if self.durations_ms.is_empty() {
+            OLED_ANIM_DEFAULT_FRAME_MS
+        } else {
+            self.durations_ms.iter().sum::<u64>() / self.durations_ms.len() as u64
+        };
+        json!({
+            "frame_count": self.frames.len(),
+            "frame_index": self.frame_idx,
+            "loop": self.loop_anim,
+            "frame_ms": self.durations_ms.get(self.frame_idx).copied().unwrap_or(avg_ms),
+            "avg_frame_ms": avg_ms,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
 struct OledOverride {
     lines: [String; 4],
     mood: Option<String>,
@@ -467,6 +540,7 @@ struct OledOverride {
     text_line: Option<String>,
     speech_text: Option<String>,
     raw_bitmap: Option<[u8; OLED_BYTES]>,
+    animation: Option<OledAnimation>,
     show_header: bool,
     expires_at: Option<Instant>,
     source: String,
@@ -1662,7 +1736,14 @@ impl HubState {
         let lines = if is_critical {
             MotionSupervisor::format_oled_status_array(&status)
         } else if let Some(ov) = &self.oled_override {
-            if ov.raw_bitmap.is_some() {
+            if let Some(anim) = &ov.animation {
+                [
+                    oled_compact_header(&status),
+                    format!("CUSTOM ANIM ({}F)", anim.frames.len()),
+                    String::new(),
+                    String::new(),
+                ]
+            } else if ov.raw_bitmap.is_some() {
                 [
                     oled_compact_header(&status),
                     "CUSTOM BITMAP".to_owned(),
@@ -1716,11 +1797,20 @@ impl HubState {
         self.oled_last_lines = lines.clone();
 
         if self.oled_pixel_capable() {
+            if advance_clock
+                && !is_critical
+                && let Some(ov) = self.oled_override.as_mut()
+                && let Some(anim) = ov.animation.as_mut()
+            {
+                anim.advance_if_due(now, driving.is_some());
+            }
             let moving_label_owned: String;
             let scene = if is_critical {
                 OledScene::CriticalBattery
             } else if let Some(ov) = &self.oled_override {
-                if let Some(ref raw) = ov.raw_bitmap {
+                if let Some(ref anim) = ov.animation {
+                    OledScene::RawBitmap(anim.current_frame())
+                } else if let Some(ref raw) = ov.raw_bitmap {
                     OledScene::RawBitmap(raw)
                 } else if ov.source == "activity"
                     && let Some((ref act, l_mps, r_mps)) = driving
@@ -1796,6 +1886,22 @@ impl HubState {
                 self.refresh_oled_inner(false);
                 return;
             }
+            let now = Instant::now();
+            self.expire_oled_override(now);
+            if let Some(ov) = &self.oled_override
+                && let Some(anim) = &ov.animation
+            {
+                let p = self.power.snapshot();
+                let is_critical =
+                    p.level.as_str() == "critical" || p.critical_shutdown_in_s.is_some();
+                if !is_critical {
+                    if anim.is_due(now, driving) {
+                        self.oled_frame = self.oled_frame.wrapping_add(1);
+                        self.refresh_oled_inner(true);
+                    }
+                    return;
+                }
+            }
             let standby = self.standby.is_standby() && self.oled_override.is_none() && !driving;
             let interval = if driving {
                 OLED_PIXEL_MOVING_INTERVAL
@@ -1826,26 +1932,35 @@ impl HubState {
         let now = Instant::now();
         self.expire_oled_override(now);
         let pixel_capable = self.oled_pixel_capable();
-        let (override_active, mood, source, show_header, expires_in_s, speech_text, has_bitmap) =
-            match &self.oled_override {
-                Some(ov) => (
-                    true,
-                    if pixel_capable {
-                        ov.pixel_mood.clone().or_else(|| ov.mood.clone())
-                    } else {
-                        ov.mood.clone()
-                    },
-                    Some(ov.source.clone()),
-                    ov.show_header,
-                    ov.expires_at.map(|exp| {
-                        (exp.saturating_duration_since(now).as_secs_f64() * 10.0).round() / 10.0
-                    }),
-                    ov.speech_text.clone(),
-                    ov.raw_bitmap.is_some(),
-                ),
-                None => (false, None, None, true, None, None, false),
-            };
-        json!({
+        let (
+            override_active,
+            mood,
+            source,
+            show_header,
+            expires_in_s,
+            speech_text,
+            has_bitmap,
+            animation,
+        ) = match &self.oled_override {
+            Some(ov) => (
+                true,
+                if pixel_capable {
+                    ov.pixel_mood.clone().or_else(|| ov.mood.clone())
+                } else {
+                    ov.mood.clone()
+                },
+                Some(ov.source.clone()),
+                ov.show_header,
+                ov.expires_at.map(|exp| {
+                    (exp.saturating_duration_since(now).as_secs_f64() * 10.0).round() / 10.0
+                }),
+                ov.speech_text.clone(),
+                ov.raw_bitmap.is_some() || ov.animation.is_some(),
+                ov.animation.as_ref().map(OledAnimation::status_json),
+            ),
+            None => (false, None, None, true, None, None, false, None),
+        };
+        let mut resp = json!({
             "ok": true,
             "mode": if pixel_capable { "pixel" } else { "text" },
             "pixel_capable": pixel_capable,
@@ -1860,7 +1975,11 @@ impl HubState {
             "expires_in_s": expires_in_s,
             "led_io4": self.led_io4,
             "led_io5": self.led_io5,
-        })
+        });
+        if let Some(anim) = animation {
+            resp["animation"] = anim;
+        }
+        resp
     }
 
     fn apply_oled_request(&mut self, req: OledHttpBody) -> (u16, Value) {
@@ -1932,12 +2051,42 @@ impl HubState {
         let expires_at = ttl_s.map(|s| now + Duration::from_secs_f64(s));
         let show_header = req.show_header.unwrap_or(true);
 
+        let has_single_bitmap = req.bitmap_b64.is_some() || req.bitmap_rle_b64.is_some();
+        let has_anim_frames = req.frames_b64.is_some() || req.frames_rle_b64.is_some();
         if req.bitmap_b64.is_some() && req.bitmap_rle_b64.is_some() {
             return (
                 400,
                 json!({"error": "specify either bitmap_b64 (raw 512 B) or bitmap_rle_b64 (PackBits RLE), not both"}),
             );
         }
+        if req.frames_b64.is_some() && req.frames_rle_b64.is_some() {
+            return (
+                400,
+                json!({"error": "specify either frames_b64 or frames_rle_b64, not both"}),
+            );
+        }
+        if has_single_bitmap && has_anim_frames {
+            return (
+                400,
+                json!({"error": "cannot combine single bitmap_b64/bitmap_rle_b64 with animation frames_b64/frames_rle_b64"}),
+            );
+        }
+        let timing_opts = usize::from(req.frame_ms.is_some())
+            + usize::from(req.fps.is_some())
+            + usize::from(req.frame_delays_ms.is_some());
+        if timing_opts > 1 {
+            return (
+                400,
+                json!({"error": "specify at most one of frame_ms, fps, or frame_delays_ms"}),
+            );
+        }
+        if !has_anim_frames && (timing_opts > 0 || req.loop_anim.is_some()) {
+            return (
+                400,
+                json!({"error": "frame_ms, fps, frame_delays_ms, and loop require frames_b64 or frames_rle_b64"}),
+            );
+        }
+
         let raw_bitmap = if let Some(b64) = req.bitmap_b64.as_deref() {
             match decode_oled_raw_bitmap_b64(b64) {
                 Ok(fb) => Some(fb),
@@ -1951,23 +2100,97 @@ impl HubState {
         } else {
             None
         };
-        if raw_bitmap.is_some()
+
+        let animation = if let Some(raw_list) = req.frames_b64.as_deref() {
+            if raw_list.is_empty() || raw_list.len() > OLED_MAX_ANIMATION_FRAMES {
+                return (
+                    400,
+                    json!({"error": format!("frames_b64 must contain 1..={OLED_MAX_ANIMATION_FRAMES} frames")}),
+                );
+            }
+            let mut frames = Vec::with_capacity(raw_list.len());
+            for (idx, b64) in raw_list.iter().enumerate() {
+                match decode_oled_raw_bitmap_b64(b64) {
+                    Ok(fb) => frames.push(fb),
+                    Err(msg) => {
+                        return (400, json!({"error": format!("frames_b64[{idx}]: {msg}")}));
+                    }
+                }
+            }
+            match build_oled_animation(
+                frames,
+                req.frame_ms,
+                req.fps,
+                req.frame_delays_ms.as_deref(),
+                req.loop_anim.unwrap_or(true),
+                now,
+            ) {
+                Ok(anim) => Some(anim),
+                Err(msg) => return (400, json!({"error": msg})),
+            }
+        } else if let Some(rle_list) = req.frames_rle_b64.as_deref() {
+            if rle_list.is_empty() || rle_list.len() > OLED_MAX_ANIMATION_FRAMES {
+                return (
+                    400,
+                    json!({"error": format!("frames_rle_b64 must contain 1..={OLED_MAX_ANIMATION_FRAMES} frames")}),
+                );
+            }
+            let mut frames = Vec::with_capacity(rle_list.len());
+            for (idx, b64) in rle_list.iter().enumerate() {
+                match decode_oled_rle_bitmap_b64(b64) {
+                    Ok(fb) => frames.push(fb),
+                    Err(msg) => {
+                        return (
+                            400,
+                            json!({"error": format!("frames_rle_b64[{idx}]: {msg}")}),
+                        );
+                    }
+                }
+            }
+            match build_oled_animation(
+                frames,
+                req.frame_ms,
+                req.fps,
+                req.frame_delays_ms.as_deref(),
+                req.loop_anim.unwrap_or(true),
+                now,
+            ) {
+                Ok(anim) => Some(anim),
+                Err(msg) => return (400, json!({"error": msg})),
+            }
+        } else {
+            None
+        };
+
+        if (raw_bitmap.is_some() || animation.is_some())
             && let Some(fw) = self.esp32_diag.as_ref().and_then(|d| d.fw)
             && fw < OLED_MIN_PIXEL_FW
         {
             return (
                 409,
                 json!({
-                    "error": format!("custom OLED bitmaps require ESP32 firmware v{OLED_MIN_PIXEL_FW}+ (running v{fw})"),
+                    "error": format!("custom OLED bitmaps/animations require ESP32 firmware v{OLED_MIN_PIXEL_FW}+ (running v{fw})"),
                     "pixel_capable": false,
                 }),
             );
         }
 
-        if req.lines.is_none() && req.text.is_none() && mood.is_none() && raw_bitmap.is_none() {
+        if animation.is_some() && (req.lines.is_some() || req.text.is_some() || mood.is_some()) {
             return (
                 400,
-                json!({"error": "provide at least one of lines, text, mood, bitmap_b64, bitmap_rle_b64, or clear=true"}),
+                json!({"error": "cannot combine frames_b64/frames_rle_b64 with text, lines, or mood"}),
+            );
+        }
+
+        if req.lines.is_none()
+            && req.text.is_none()
+            && mood.is_none()
+            && raw_bitmap.is_none()
+            && animation.is_none()
+        {
+            return (
+                400,
+                json!({"error": "provide at least one of lines, text, mood, bitmap_b64, bitmap_rle_b64, frames_b64, frames_rle_b64, or clear=true"}),
             );
         }
 
@@ -2040,6 +2263,7 @@ impl HubState {
             text_line,
             speech_text,
             raw_bitmap,
+            animation,
             show_header,
             expires_at,
             source,
@@ -2692,6 +2916,16 @@ impl HubState {
                 "mode": if self.oled_pixel_capable() { "pixel" } else { "text" },
                 "pixel_capable": self.oled_pixel_capable(),
                 "lines": self.oled_last_lines,
+                "custom_bitmap": self.oled_override.as_ref().is_some_and(|ov| {
+                    !ov.is_expired(Instant::now())
+                        && (ov.raw_bitmap.is_some() || ov.animation.is_some())
+                }),
+                "animation": self.oled_override.as_ref().and_then(|ov| {
+                    (!ov.is_expired(Instant::now()))
+                        .then_some(ov.animation.as_ref())
+                        .flatten()
+                        .map(OledAnimation::status_json)
+                }),
                 "override_active": self.oled_override.as_ref().is_some_and(|ov| !ov.is_expired(Instant::now())),
                 "mood": self.oled_override.as_ref().and_then(|ov| {
                     if self.oled_pixel_capable() {
@@ -5249,7 +5483,7 @@ struct StandbyHttpBody {
     enabled: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OledHttpBody {
     lines: Option<Vec<String>>,
@@ -5257,10 +5491,67 @@ struct OledHttpBody {
     mood: Option<String>,
     bitmap_b64: Option<String>,
     bitmap_rle_b64: Option<String>,
+    frames_b64: Option<Vec<String>>,
+    frames_rle_b64: Option<Vec<String>>,
+    frame_ms: Option<u64>,
+    fps: Option<f64>,
+    frame_delays_ms: Option<Vec<u64>>,
+    #[serde(rename = "loop")]
+    loop_anim: Option<bool>,
     show_header: Option<bool>,
     ttl_s: Option<f64>,
     clear: Option<bool>,
     source: Option<String>,
+}
+
+fn build_oled_animation(
+    frames: Vec<[u8; OLED_BYTES]>,
+    frame_ms: Option<u64>,
+    fps: Option<f64>,
+    frame_delays_ms: Option<&[u64]>,
+    loop_anim: bool,
+    now: Instant,
+) -> Result<OledAnimation, String> {
+    let durations_ms = if let Some(delays) = frame_delays_ms {
+        if delays.len() != frames.len() {
+            return Err(format!(
+                "frame_delays_ms length ({}) must match frame count ({})",
+                delays.len(),
+                frames.len()
+            ));
+        }
+        let mut out = Vec::with_capacity(delays.len());
+        for (idx, &ms) in delays.iter().enumerate() {
+            if !(OLED_ANIM_MIN_FRAME_MS..=OLED_ANIM_MAX_FRAME_MS).contains(&ms) {
+                return Err(format!(
+                    "frame_delays_ms[{idx}] ({ms}) must be within {OLED_ANIM_MIN_FRAME_MS}..={OLED_ANIM_MAX_FRAME_MS} ms"
+                ));
+            }
+            out.push(ms);
+        }
+        out
+    } else if let Some(rate) = fps {
+        if !rate.is_finite() || !(0.5..=10.0).contains(&rate) {
+            return Err("fps must be between 0.5 and 10.0".to_owned());
+        }
+        let ms = (1000.0 / rate).round() as u64;
+        vec![ms.clamp(OLED_ANIM_MIN_FRAME_MS, OLED_ANIM_MAX_FRAME_MS); frames.len()]
+    } else {
+        let ms = frame_ms.unwrap_or(OLED_ANIM_DEFAULT_FRAME_MS);
+        if !(OLED_ANIM_MIN_FRAME_MS..=OLED_ANIM_MAX_FRAME_MS).contains(&ms) {
+            return Err(format!(
+                "frame_ms ({ms}) must be within {OLED_ANIM_MIN_FRAME_MS}..={OLED_ANIM_MAX_FRAME_MS} ms"
+            ));
+        }
+        vec![ms; frames.len()]
+    };
+    Ok(OledAnimation {
+        frames,
+        durations_ms,
+        loop_anim,
+        frame_idx: 0,
+        frame_started_at: now,
+    })
 }
 
 #[derive(Deserialize)]
@@ -11655,6 +11946,208 @@ mod tests {
     }
 
     #[test]
+    fn oled_animation_advances_loops_holds_oneshot_and_validates_bounds() {
+        let call_http = |hub: &Arc<Mutex<HubState>>, method: &str, path: &str, body: &str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hub_bg = Arc::clone(hub);
+            let standby = hub.lock().unwrap().standby.clone();
+            let camera = Arc::new(CameraStream::new(None));
+            let stop = Arc::new(AtomicBool::new(false));
+            let srv = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                handle_http_conn(stream, &hub_bg, &camera, &standby, &stop);
+            });
+            let resp = if method == "POST" {
+                http_post(addr, path, body)
+            } else {
+                http_get(addr, path)
+            };
+            srv.join().unwrap();
+            resp
+        };
+        let drain_outbox = |hub: &Arc<Mutex<HubState>>, rx: &Receiver<String>| -> Vec<String> {
+            let mut out = Vec::new();
+            let dropped = drain_uart_outbox_with(hub, Some(rx), Instant::now(), |line| {
+                out.push(line.to_owned());
+                Ok(())
+            });
+            assert!(!dropped);
+            out
+        };
+        let (uart_tx, uart_rx) = mpsc::sync_channel::<String>(UART_QUEUE_CAP);
+        let started_at = Instant::now() - Duration::from_secs(10);
+        let hub = Arc::new(Mutex::new(HubState::new(
+            "test".into(),
+            started_at,
+            None,
+            None,
+            60,
+            None,
+            false,
+            None,
+            true,
+            Some(uart_tx),
+        )));
+
+        let mut f0 = [0u8; OLED_BYTES];
+        f0[0] = 0x0f;
+        let mut f1 = [0u8; OLED_BYTES];
+        f1[10] = 0xf0;
+        let mut f2 = [0u8; OLED_BYTES];
+        f2[20] = 0xaa;
+        let rle0 = base64_encode(&crate::oled_pixel::encode_packbits_rle(&f0));
+        let rle1 = base64_encode(&crate::oled_pixel::encode_packbits_rle(&f1));
+        let rle2 = base64_encode(&crate::oled_pixel::encode_packbits_rle(&f2));
+
+        // Firmware < 8 returns 409 Conflict for custom animations.
+        {
+            let mut g = hub.lock().unwrap();
+            g.esp32_diag = Some(Esp32Diag {
+                fw: Some(7),
+                ..Default::default()
+            });
+        }
+        let r_old = call_http(
+            &hub,
+            "POST",
+            "/oled",
+            &format!(r#"{{"frames_rle_b64":["{rle0}","{rle1}"],"fps":5,"source":"llm"}}"#),
+        );
+        assert!(r_old.starts_with("HTTP/1.1 409 Conflict"), "{r_old}");
+
+        // Upgrade to fw v8 and test validation errors.
+        {
+            let mut g = hub.lock().unwrap();
+            g.esp32_diag = Some(Esp32Diag {
+                fw: Some(8),
+                ..Default::default()
+            });
+            g.power.observe(10_000, 1_700_000_010, 12.0, false);
+        }
+        let r_bad_fps = call_http(
+            &hub,
+            "POST",
+            "/oled",
+            &format!(r#"{{"frames_rle_b64":["{rle0}","{rle1}"],"fps":30}}"#),
+        );
+        assert!(
+            r_bad_fps.starts_with("HTTP/1.1 400 Bad Request"),
+            "{r_bad_fps}"
+        );
+        let r_bad_mix = call_http(
+            &hub,
+            "POST",
+            "/oled",
+            &format!(r#"{{"frames_rle_b64":["{rle0}"],"bitmap_rle_b64":"{rle1}"}}"#),
+        );
+        assert!(
+            r_bad_mix.starts_with("HTTP/1.1 400 Bad Request"),
+            "{r_bad_mix}"
+        );
+
+        // Looping 3-frame RLE animation advances 0 -> 1 -> 2 -> 0 across ticks.
+        let r_anim = call_http(
+            &hub,
+            "POST",
+            "/oled",
+            &format!(
+                r#"{{"frames_rle_b64":["{rle0}","{rle1}","{rle2}"],"frame_delays_ms":[100,150,120],"loop":true,"source":"llm","ttl_s":60}}"#
+            ),
+        );
+        assert!(r_anim.starts_with("HTTP/1.1 200 OK"), "{r_anim}");
+        let v_anim: Value = serde_json::from_str(r_anim.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(v_anim["custom_bitmap"], true);
+        assert_eq!(v_anim["animation"]["frame_count"], 3);
+        assert_eq!(v_anim["animation"]["frame_index"], 0);
+        assert_eq!(v_anim["animation"]["loop"], true);
+        assert_eq!(drain_outbox(&hub, &uart_rx).len(), 1);
+        assert_eq!(hub.lock().unwrap().oled_actor.written_frame(), Some(&f0));
+
+        for (expected_idx, expected_fb) in [(1usize, &f1), (2usize, &f2), (0usize, &f0)] {
+            {
+                let mut g = hub.lock().unwrap();
+                let anim = g
+                    .oled_override
+                    .as_mut()
+                    .unwrap()
+                    .animation
+                    .as_mut()
+                    .unwrap();
+                anim.frame_started_at = Instant::now() - Duration::from_millis(500);
+                g.maybe_refresh_oled();
+                assert_eq!(
+                    g.oled_override
+                        .as_ref()
+                        .unwrap()
+                        .animation
+                        .as_ref()
+                        .unwrap()
+                        .frame_idx,
+                    expected_idx
+                );
+            }
+            assert_eq!(drain_outbox(&hub, &uart_rx).len(), 1);
+            assert_eq!(
+                hub.lock().unwrap().oled_actor.written_frame(),
+                Some(expected_fb)
+            );
+        }
+
+        // One-shot animation (loop=false) advances to last frame and then emits zero further UART writes.
+        let r_once = call_http(
+            &hub,
+            "POST",
+            "/oled",
+            &format!(
+                r#"{{"frames_rle_b64":["{rle0}","{rle1}"],"frame_ms":100,"loop":false,"source":"llm","ttl_s":60}}"#
+            ),
+        );
+        assert!(r_once.starts_with("HTTP/1.1 200 OK"), "{r_once}");
+        let _ = drain_outbox(&hub, &uart_rx);
+        {
+            let mut g = hub.lock().unwrap();
+            let anim = g
+                .oled_override
+                .as_mut()
+                .unwrap()
+                .animation
+                .as_mut()
+                .unwrap();
+            anim.frame_started_at = Instant::now() - Duration::from_millis(200);
+            g.maybe_refresh_oled();
+        }
+        assert_eq!(drain_outbox(&hub, &uart_rx).len(), 1);
+        assert_eq!(hub.lock().unwrap().oled_actor.written_frame(), Some(&f1));
+        {
+            let mut g = hub.lock().unwrap();
+            let anim = g
+                .oled_override
+                .as_mut()
+                .unwrap()
+                .animation
+                .as_mut()
+                .unwrap();
+            anim.frame_started_at = Instant::now() - Duration::from_millis(500);
+            g.maybe_refresh_oled();
+            assert_eq!(
+                g.oled_override
+                    .as_ref()
+                    .unwrap()
+                    .animation
+                    .as_ref()
+                    .unwrap()
+                    .frame_idx,
+                1
+            );
+        }
+        assert!(
+            drain_outbox(&hub, &uart_rx).is_empty(),
+            "finished one-shot animation should not keep sending duplicate UART frames"
+        );
+    }
+
+    #[test]
     fn oled_stop_priority_preempts_oled_and_survives_full_motion_queue() {
         let (uart_tx, uart_rx) = mpsc::sync_channel::<String>(UART_QUEUE_CAP);
         let started_at = Instant::now() - Duration::from_secs(10);
@@ -11716,15 +12209,10 @@ mod tests {
             );
             assert_eq!(code, 202);
             let (code_bm, _) = g.apply_oled_request(OledHttpBody {
-                lines: None,
-                text: None,
-                mood: None,
                 bitmap_b64: Some(dense_b64),
-                bitmap_rle_b64: None,
-                show_header: None,
                 ttl_s: Some(0.0),
-                clear: None,
                 source: Some("llm".to_owned()),
+                ..Default::default()
             });
             assert_eq!(code_bm, 200);
             now_ms
