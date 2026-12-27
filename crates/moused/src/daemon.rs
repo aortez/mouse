@@ -113,6 +113,96 @@ const ROAM_MIN_RECENCY_S: f64 = 4.0;
 const ROAM_MAX_RECENCY_S: f64 = 180.0;
 const ROAM_DRIVE_LEASE_MS: u64 = 250;
 
+/// Optional config-driven camera optics and mount pose loaded from JSON so
+/// swapping lenses or mounts (e.g., a wide-angle CSI module) exposes real FOV
+/// and pose in `hardware.camera` without code changes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizontal_fov_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical_fov_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pose: Option<CameraMountPose>,
+    #[serde(default)]
+    pub projection_calibrated: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraMountPose {
+    pub forward_mm: f64,
+    pub right_mm: f64,
+    pub height_mm: f64,
+    #[serde(default)]
+    pub yaw_deg: f64,
+    #[serde(default)]
+    pub pitch_deg: f64,
+    #[serde(default)]
+    pub roll_deg: f64,
+}
+
+impl CameraProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref label) = self.label
+            && (label.trim().is_empty() || label.len() > 80)
+        {
+            return Err("camera profile label must be 1..=80 non-empty chars".into());
+        }
+        if let Some(hfov) = self.horizontal_fov_deg
+            && (!hfov.is_finite() || !(15.0..=175.0).contains(&hfov))
+        {
+            return Err("camera profile horizontal_fov_deg must be in 15..=175".into());
+        }
+        if let Some(vfov) = self.vertical_fov_deg
+            && (!vfov.is_finite() || !(10.0..=160.0).contains(&vfov))
+        {
+            return Err("camera profile vertical_fov_deg must be in 10..=160".into());
+        }
+        if let Some(ref p) = self.pose {
+            let finite = p.forward_mm.is_finite()
+                && p.right_mm.is_finite()
+                && p.height_mm.is_finite()
+                && p.yaw_deg.is_finite()
+                && p.pitch_deg.is_finite()
+                && p.roll_deg.is_finite();
+            if !finite
+                || p.height_mm <= 0.0
+                || p.height_mm > 1000.0
+                || p.forward_mm.abs() > 500.0
+                || p.right_mm.abs() > 500.0
+                || p.yaw_deg.abs() > 180.0
+                || p.pitch_deg.abs() > 90.0
+                || p.roll_deg.abs() > 180.0
+            {
+                return Err(
+                    "camera profile pose contains out-of-range or non-finite values".into(),
+                );
+            }
+        }
+        if self.projection_calibrated && (self.horizontal_fov_deg.is_none() || self.pose.is_none())
+        {
+            return Err(
+                "camera profile with projection_calibrated=true requires horizontal_fov_deg and pose"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read camera profile {}: {e}", path.display()))?;
+        let profile: Self = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid camera profile {}: {e}", path.display()))?;
+        profile.validate()?;
+        Ok(profile)
+    }
+}
+
 pub struct DaemonConfig {
     pub listen_addr: String,
     pub http_addr: Option<String>,
@@ -120,6 +210,7 @@ pub struct DaemonConfig {
     pub lidar_dev: String,
     pub rig: mouse_sim::rig::SensorRig,
     pub camera_mount: Option<CameraMount>,
+    pub camera_profile: Option<CameraProfile>,
     pub uart_dev: Option<String>,
     pub camera_dev: Option<String>,
     pub tof_dev: Option<String>,
@@ -151,6 +242,7 @@ impl Default for DaemonConfig {
             lidar_dev: "/dev/ttyUSB0".to_owned(),
             rig: Default::default(),
             camera_mount: None,
+            camera_profile: None,
             uart_dev: Some("/dev/ttyAMA0".to_owned()),
             camera_dev: Some("/dev/video0".to_owned()),
             tof_dev: None,
@@ -436,6 +528,48 @@ impl DaemonConfig {
             Some(_) => Some("v4l2"),
         };
         let mic = self.acoustic.as_ref().map(|a| a.sensor_id_and_frame().0);
+        let mut camera_obj = serde_json::Map::new();
+        camera_obj.insert(
+            "mount".into(),
+            json!(self.camera_mount.unwrap_or_else(|| self.rig.camera_mount())),
+        );
+        camera_obj.insert("source".into(), json!(camera));
+        camera_obj.insert(
+            "pose".into(),
+            self.camera_profile
+                .as_ref()
+                .and_then(|p| p.pose.as_ref())
+                .map_or(Value::Null, |pose| json!(pose)),
+        );
+        camera_obj.insert(
+            "horizontal_fov_deg".into(),
+            self.camera_profile
+                .as_ref()
+                .and_then(|p| p.horizontal_fov_deg)
+                .map_or(Value::Null, |v| json!(v)),
+        );
+        if let Some(vfov) = self
+            .camera_profile
+            .as_ref()
+            .and_then(|p| p.vertical_fov_deg)
+        {
+            camera_obj.insert("vertical_fov_deg".into(), json!(vfov));
+        }
+        if let Some(label) = self
+            .camera_profile
+            .as_ref()
+            .and_then(|p| p.label.as_deref())
+        {
+            camera_obj.insert("profile_label".into(), json!(label));
+        }
+        camera_obj.insert(
+            "projection_calibrated".into(),
+            json!(
+                self.camera_profile
+                    .as_ref()
+                    .is_some_and(|p| p.projection_calibrated)
+            ),
+        );
         json!({
             "schema": "mouse.hardware.v1",
             "sensor_rig": self.rig,
@@ -450,13 +584,7 @@ impl DaemonConfig {
                 "calibration": self.rig.depth_calibration(),
                 "imu_alignment_loaded": self.terrain_alignment.is_some(),
             },
-            "camera": {
-                "mount": self.camera_mount.unwrap_or_else(|| self.rig.camera_mount()),
-                "source": camera,
-                "pose": null,
-                "horizontal_fov_deg": null,
-                "projection_calibrated": false,
-            },
+            "camera": Value::Object(camera_obj),
             "microphone": mic,
             "encoder_wheels": ["front_left", "front_right"],
         })
@@ -11006,6 +11134,42 @@ mod tests {
         assert_eq!(hw["camera"]["mount"], "fixed");
         assert_eq!(hw["camera"]["source"], "rpicam");
         assert_eq!(hw["camera"]["projection_calibrated"], false);
+        assert!(hw["camera"]["horizontal_fov_deg"].is_null());
+        assert!(hw["camera"]["pose"].is_null());
+
+        // Optional config-driven camera profile populates hardware.camera cleanly when present.
+        let prof = CameraProfile {
+            label: Some("wide-120".into()),
+            horizontal_fov_deg: Some(120.0),
+            vertical_fov_deg: Some(74.0),
+            pose: Some(CameraMountPose {
+                forward_mm: 95.0,
+                right_mm: 0.0,
+                height_mm: 132.0,
+                yaw_deg: 0.0,
+                pitch_deg: -6.0,
+                roll_deg: 0.0,
+            }),
+            projection_calibrated: true,
+        };
+        assert!(prof.validate().is_ok());
+        let cfg_with_prof = DaemonConfig {
+            camera_mount: Some(CameraMount::Fixed),
+            camera_dev: Some(camera_source::RPICAM.to_owned()),
+            camera_profile: Some(prof),
+            ..DaemonConfig::default()
+        };
+        let hw_prof = cfg_with_prof.hardware();
+        assert_eq!(hw_prof["camera"]["horizontal_fov_deg"], 120.0);
+        assert_eq!(hw_prof["camera"]["vertical_fov_deg"], 74.0);
+        assert_eq!(hw_prof["camera"]["profile_label"], "wide-120");
+        assert_eq!(hw_prof["camera"]["projection_calibrated"], true);
+        assert_eq!(hw_prof["camera"]["pose"]["pitch_deg"], -6.0);
+        let bad_prof = CameraProfile {
+            projection_calibrated: true,
+            ..Default::default()
+        };
+        assert!(bad_prof.validate().is_err());
         assert_eq!(hw["lidar"]["mount"]["forward_deg"], 90.);
         assert_eq!(hw["front_depth"]["mount"]["forward_mm"], 95.);
         assert_eq!(hw["encoder_wheels"], json!(["front_left", "front_right"]));
