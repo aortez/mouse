@@ -7,6 +7,7 @@ pub mod effectiveness;
 pub mod host;
 pub mod log;
 pub mod motion;
+pub mod oled_pixel;
 pub mod planner;
 pub mod power;
 pub mod session;

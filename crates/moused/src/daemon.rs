@@ -56,6 +56,9 @@ use crate::motion::{
 };
 #[cfg(unix)]
 use crate::motion::{ESP32_INIT_COMMANDS, ESP32_RESTORE_WATCHDOG_CMD, ESP32_ZERO_CMD};
+use crate::oled_pixel::{
+    OLED_BYTES, OledMouseActor, OledScene, base64_encode, decode_oled_bitmap_b64,
+};
 use crate::power::{
     PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker, TetherState, append_jsonl_rotating,
     read_tether_gpio,
@@ -73,6 +76,10 @@ const UART_QUEUE_CAP: usize = 64;
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const POWER_HEARTBEAT_MS: u64 = 5_000;
 const OLED_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const OLED_PIXEL_IDLE_INTERVAL: Duration = Duration::from_millis(200);
+const OLED_PIXEL_MOVING_INTERVAL: Duration = Duration::from_millis(250);
+const OLED_PIXEL_STANDBY_INTERVAL: Duration = Duration::from_millis(1200);
+const OLED_MIN_PIXEL_FW: u64 = 8;
 const FAULT_LOG_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_HTTP_HEADER_BYTES: usize = 4096;
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024;
@@ -454,6 +461,8 @@ struct OledOverride {
     lines: [String; 4],
     mood: Option<String>,
     text_line: Option<String>,
+    speech_text: Option<String>,
+    raw_bitmap: Option<[u8; OLED_BYTES]>,
     show_header: bool,
     expires_at: Option<Instant>,
     source: String,
@@ -506,6 +515,7 @@ struct HubState {
     oled_override: Option<OledOverride>,
     oled_last_lines: [String; 4],
     oled_frame: u64,
+    oled_actor: OledMouseActor,
     led_io4: u8,
     led_io5: u8,
     last_power_broadcast_ms: Option<u64>,
@@ -643,6 +653,7 @@ impl HubState {
             oled_override: None,
             oled_last_lines: [String::new(), String::new(), String::new(), String::new()],
             oled_frame: 0,
+            oled_actor: OledMouseActor::new(),
             led_io4: 0,
             led_io5: 0,
             last_power_broadcast_ms: None,
@@ -1458,27 +1469,46 @@ impl HubState {
         }
     }
 
+    fn oled_pixel_capable(&self) -> bool {
+        self.esp32_diag
+            .as_ref()
+            .and_then(|d| d.fw)
+            .is_some_and(|fw| fw >= OLED_MIN_PIXEL_FW)
+    }
+
+    fn measured_wheel_speeds(&self) -> (f64, f64) {
+        match self.last_telemetry {
+            Some(StreamEvent::Telemetry { l_mps, r_mps, .. }) => (l_mps, r_mps),
+            _ => (0.0, 0.0),
+        }
+    }
+
     fn current_activity_label(&self) -> Option<String> {
         if let Some(roam) = &self.active_roam {
             let mode = match roam.mode {
-                RoamMode::Cruise => "CRUISING",
-                RoamMode::Explore => "EXPLORING",
+                RoamMode::Cruise => "Cruising!",
+                RoamMode::Explore => "Exploring...",
             };
             return Some(format!("{mode} {:.0}s", roam.duration_s));
         }
         if !self.motion.is_idle() {
             let snap = self.motion.status(self.mono_ms());
             if let Some(mv) = snap.active_move.as_deref() {
-                return Some(format!("STEP {mv}"));
+                return Some(format!("Step {mv}"));
             }
-            return Some("DRIVING...".to_owned());
+            return Some("Driving!".to_owned());
         }
         None
     }
 
-    fn render_oled_array(&mut self) -> [String; 4] {
-        let now = Instant::now();
+    fn refresh_oled_inner(&mut self, force_resend: bool) {
+        if !self.motion.is_enabled() {
+            return;
+        }
+        self.last_oled_refresh = Instant::now();
+        let now = self.last_oled_refresh;
         self.expire_oled_override(now);
+
         let p = self.power.snapshot();
         // OLED only displays IPv4 + Wi-Fi RSSI; never block the serial/motion loop on `vcgencmd`.
         let host = self.host.try_lock().ok().and_then(|mut h| h.sample_fast());
@@ -1500,114 +1530,177 @@ impl HubState {
             standby: self.standby.is_standby(),
         };
 
-        // Priority 0: critical battery / safe shutdown ALWAYS overrides everything.
-        if status.battery_level == "critical" || status.critical_shutdown_in_s.is_some() {
-            return MotionSupervisor::format_oled_status_array(&status);
-        }
+        let activity = self.current_activity_label();
+        let (l_mps, r_mps) = self.measured_wheel_speeds();
+        let wheel_moving = l_mps.abs().max(r_mps.abs()) > 0.025;
+        let is_critical =
+            status.battery_level == "critical" || status.critical_shutdown_in_s.is_some();
 
-        // Priority 1: explicit operator / LLM / activity OLED override.
-        if let Some(ov) = &self.oled_override {
-            if let Some(mood) = ov.mood.as_deref()
+        // Maintain human-readable 4-line summary for GET /oled, GET /status, and fw <= 7 fallback.
+        let lines = if is_critical {
+            MotionSupervisor::format_oled_status_array(&status)
+        } else if let Some(ov) = &self.oled_override {
+            if ov.raw_bitmap.is_some() {
+                [
+                    oled_compact_header(&status),
+                    "CUSTOM BITMAP".to_owned(),
+                    String::new(),
+                    String::new(),
+                ]
+            } else if let Some(mood) = ov.mood.as_deref()
                 && let Some(frames) = oled_mood_frames(mood)
             {
                 let art = frames[(self.oled_frame as usize) % frames.len()];
                 if ov.show_header {
                     let msg = ov.text_line.as_deref().unwrap_or("");
-                    return [
+                    [
                         oled_compact_header(&status),
                         sanitize_oled_line(msg),
                         art[0].to_owned(),
                         art[1].to_owned(),
-                    ];
+                    ]
+                } else {
+                    [
+                        sanitize_oled_line(&ov.lines[0]),
+                        sanitize_oled_line(&ov.lines[1]),
+                        art[0].to_owned(),
+                        art[1].to_owned(),
+                    ]
                 }
-                return [
-                    sanitize_oled_line(&ov.lines[0]),
-                    sanitize_oled_line(&ov.lines[1]),
-                    art[0].to_owned(),
-                    art[1].to_owned(),
-                ];
-            }
-            if ov.show_header {
-                return [
+            } else if ov.show_header {
+                [
                     oled_compact_header(&status),
                     sanitize_oled_line(&ov.lines[1]),
                     sanitize_oled_line(&ov.lines[2]),
                     sanitize_oled_line(&ov.lines[3]),
-                ];
+                ]
+            } else {
+                [
+                    sanitize_oled_line(&ov.lines[0]),
+                    sanitize_oled_line(&ov.lines[1]),
+                    sanitize_oled_line(&ov.lines[2]),
+                    sanitize_oled_line(&ov.lines[3]),
+                ]
             }
-            return [
-                sanitize_oled_line(&ov.lines[0]),
-                sanitize_oled_line(&ov.lines[1]),
-                sanitize_oled_line(&ov.lines[2]),
-                sanitize_oled_line(&ov.lines[3]),
-            ];
-        }
-
-        // Priority 2: active roam or motion step displays current activity + scurrying mouse.
-        if let Some(activity) = self.current_activity_label() {
-            return MotionSupervisor::format_oled_activity(
-                &status,
-                &activity,
-                "scurry",
-                self.oled_frame,
-            );
-        }
-
-        // Priority 3: standby mode displays sleeping mouse + battery.
-        if status.standby {
-            return MotionSupervisor::format_oled_standby_mouse(&status, self.oled_frame);
-        }
-
-        // Priority 4: awake & idle cycles the playful blinking mouse, showing classic IP/status
-        // every 4th idle tick (~40 s) so network details stay easy to read on the robot.
-        if self.oled_frame % 4 == 3 {
+        } else if let Some(ref act) = activity {
+            MotionSupervisor::format_oled_activity(&status, act, "scurry", self.oled_frame)
+        } else if status.standby {
+            MotionSupervisor::format_oled_standby_mouse(&status, self.oled_frame)
+        } else if self.oled_frame.is_multiple_of(4) && self.oled_frame > 0 {
             MotionSupervisor::format_oled_status_array(&status)
         } else {
             MotionSupervisor::format_oled_idle_mouse(&status, self.oled_frame)
-        }
-    }
+        };
+        self.oled_last_lines = lines.clone();
 
-    fn force_refresh_oled(&mut self) {
-        if !self.motion.is_enabled() {
+        if self.oled_pixel_capable() {
+            if force_resend {
+                self.oled_actor.clear_dirty_cache();
+            }
+            let moving_label_owned: String;
+            let scene = if is_critical {
+                OledScene::CriticalBattery
+            } else if let Some(ov) = &self.oled_override {
+                if let Some(ref raw) = ov.raw_bitmap {
+                    OledScene::RawBitmap(raw)
+                } else {
+                    OledScene::Speech {
+                        text: ov.speech_text.as_deref().unwrap_or(""),
+                        mood: ov.mood.as_deref(),
+                        show_battery: ov.show_header,
+                    }
+                }
+            } else if activity.is_some() || wheel_moving {
+                moving_label_owned = activity.unwrap_or_else(|| "Driving!".to_owned());
+                OledScene::Moving {
+                    label: &moving_label_owned,
+                    l_mps,
+                    r_mps,
+                }
+            } else if status.standby {
+                OledScene::Standby
+            } else {
+                OledScene::Idle
+            };
+
+            let canvas = self.oled_actor.step_and_render(&status, &scene);
+            if let Some(t31_line) = self.oled_actor.encode_if_changed(&canvas) {
+                self.queue_uart_line(t31_line);
+            }
             return;
         }
-        self.last_oled_refresh = Instant::now();
-        let lines = self.render_oled_array();
-        self.oled_last_lines = lines.clone();
+
         for uart_line in encode_oled_uart_lines(&lines) {
             self.queue_uart_line(uart_line);
         }
     }
 
+    fn force_refresh_oled(&mut self) {
+        self.refresh_oled_inner(true);
+    }
+
     fn maybe_refresh_oled(&mut self) {
-        if !self.motion.is_enabled() || !self.motion.is_idle() || self.active_roam.is_some() {
+        if !self.motion.is_enabled() {
+            return;
+        }
+        if self.oled_pixel_capable() {
+            let (l_mps, r_mps) = self.measured_wheel_speeds();
+            let moving = !self.motion.is_idle()
+                || self.active_roam.is_some()
+                || l_mps.abs().max(r_mps.abs()) > 0.025;
+            let standby = self.standby.is_standby() && self.oled_override.is_none() && !moving;
+            let interval = if moving {
+                OLED_PIXEL_MOVING_INTERVAL
+            } else if standby {
+                OLED_PIXEL_STANDBY_INTERVAL
+            } else {
+                OLED_PIXEL_IDLE_INTERVAL
+            };
+            if self.last_oled_refresh.elapsed() < interval {
+                return;
+            }
+            self.oled_frame = self.oled_frame.wrapping_add(1);
+            self.refresh_oled_inner(false);
+            return;
+        }
+
+        if !self.motion.is_idle() || self.active_roam.is_some() {
             return;
         }
         if self.last_oled_refresh.elapsed() < OLED_REFRESH_INTERVAL {
             return;
         }
         self.oled_frame = self.oled_frame.wrapping_add(1);
-        self.force_refresh_oled();
+        self.refresh_oled_inner(false);
     }
 
     fn oled_status_json(&mut self) -> Value {
         let now = Instant::now();
         self.expire_oled_override(now);
-        let (override_active, mood, source, show_header, expires_in_s) = match &self.oled_override {
-            Some(ov) => (
-                true,
-                ov.mood.clone(),
-                Some(ov.source.clone()),
-                ov.show_header,
-                ov.expires_at.map(|exp| {
-                    (exp.saturating_duration_since(now).as_secs_f64() * 10.0).round() / 10.0
-                }),
-            ),
-            None => (false, None, None, true, None),
-        };
+        let pixel_capable = self.oled_pixel_capable();
+        let (override_active, mood, source, show_header, expires_in_s, speech_text, has_bitmap) =
+            match &self.oled_override {
+                Some(ov) => (
+                    true,
+                    ov.mood.clone(),
+                    Some(ov.source.clone()),
+                    ov.show_header,
+                    ov.expires_at.map(|exp| {
+                        (exp.saturating_duration_since(now).as_secs_f64() * 10.0).round() / 10.0
+                    }),
+                    ov.speech_text.clone(),
+                    ov.raw_bitmap.is_some(),
+                ),
+                None => (false, None, None, true, None, None, false),
+            };
         json!({
             "ok": true,
+            "mode": if pixel_capable { "pixel" } else { "text" },
+            "pixel_capable": pixel_capable,
             "lines": self.oled_last_lines,
+            "speech_text": speech_text,
+            "custom_bitmap": has_bitmap,
+            "bitmap_b64": self.oled_actor.last_frame().map(|fb| base64_encode(fb)),
             "override_active": override_active,
             "mood": mood,
             "source": source,
@@ -1687,20 +1780,38 @@ impl HubState {
         let expires_at = ttl_s.map(|s| now + Duration::from_secs_f64(s));
         let show_header = req.show_header.unwrap_or(true);
 
-        if req.lines.is_none() && req.text.is_none() && mood.is_none() {
+        let raw_bitmap = match req.bitmap_b64.as_deref() {
+            Some(b64) => match decode_oled_bitmap_b64(b64) {
+                Ok(fb) => Some(fb),
+                Err(msg) => return (400, json!({"error": msg})),
+            },
+            None => None,
+        };
+
+        if req.lines.is_none() && req.text.is_none() && mood.is_none() && raw_bitmap.is_none() {
             return (
                 400,
-                json!({"error": "provide at least one of lines, text, mood, or clear=true"}),
+                json!({"error": "provide at least one of lines, text, mood, bitmap_b64, or clear=true"}),
             );
         }
 
         let mut lines = [String::new(), String::new(), String::new(), String::new()];
         let mut text_line: Option<String> = None;
+        let mut speech_text: Option<String> = None;
         let mut use_mood_art = mood.clone();
 
         if let Some(raw_lines) = req.lines {
             if raw_lines.is_empty() || raw_lines.len() > 4 {
                 return (400, json!({"error": "lines must contain 1..=4 strings"}));
+            }
+            let joined = raw_lines
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !joined.is_empty() {
+                speech_text = Some(joined.chars().take(160).collect());
             }
             if show_header {
                 for (i, line) in raw_lines.iter().take(3).enumerate() {
@@ -1720,6 +1831,10 @@ impl HubState {
                 }
             }
         } else if let Some(text) = req.text {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                speech_text = Some(trimmed.chars().take(160).collect());
+            }
             if use_mood_art.is_some() {
                 if show_header {
                     let wrapped = wrap_oled_text(&text, 1);
@@ -1745,6 +1860,8 @@ impl HubState {
             lines,
             mood: use_mood_art,
             text_line,
+            speech_text,
+            raw_bitmap,
             show_header,
             expires_at,
             source,
@@ -2388,6 +2505,8 @@ impl HubState {
             "sensor_rig": self.world.rig,
             "hardware": self.hardware.as_ref(),
             "oled": {
+                "mode": if self.oled_pixel_capable() { "pixel" } else { "text" },
+                "pixel_capable": self.oled_pixel_capable(),
                 "lines": self.oled_last_lines,
                 "override_active": self.oled_override.as_ref().is_some_and(|ov| !ov.is_expired(Instant::now())),
                 "mood": self.oled_override.as_ref().and_then(|ov| ov.mood.clone()),
@@ -4788,6 +4907,7 @@ struct OledHttpBody {
     lines: Option<Vec<String>>,
     text: Option<String>,
     mood: Option<String>,
+    bitmap_b64: Option<String>,
     show_header: Option<bool>,
     ttl_s: Option<f64>,
     clear: Option<bool>,
@@ -11085,5 +11205,50 @@ mod tests {
             led_pkt2.contains("\"IO4\":120") && led_pkt2.contains("\"IO5\":0"),
             "{led_pkt2}"
         );
+
+        // 5. Once ESP32 reports fw >= 8, moused switches to compact T=31 RLE pixel mode
+        //    for speech bubbles, custom bitmaps, and critical battery safety.
+        {
+            let mut g = hub.lock().unwrap();
+            g.esp32_diag = Some(Esp32Diag {
+                fw: Some(8),
+                ..Default::default()
+            });
+            // Recover power back to normal so speech + custom bitmap render.
+            g.power = PowerTracker::new(None);
+            g.power.observe(10_000, 1_700_000_010, 12.0, false);
+        }
+        let r6 = call_http(
+            &hub,
+            "POST",
+            "/oled",
+            r#"{"text":"Scurrying around!","mood":"scurry","source":"llm","ttl_s":30}"#,
+        );
+        assert!(r6.starts_with("HTTP/1.1 200 OK"), "{r6}");
+        let v6: Value = serde_json::from_str(r6.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(v6["mode"], "pixel");
+        assert_eq!(v6["pixel_capable"], true);
+        assert_eq!(v6["speech_text"], "Scurrying around!");
+        assert!(v6["bitmap_b64"].as_str().is_some());
+        let px_pkt = uart_rx.try_recv().expect("expected T=31 pixel frame");
+        assert!(px_pkt.starts_with("{\"T\":31,\"r\":\""), "{px_pkt}");
+
+        // Custom raw 128x32 bitmap override via POST /oled bitmap_b64.
+        let mut custom = [0u8; OLED_BYTES];
+        custom[0] = 0xAA;
+        custom[511] = 0x55;
+        let b64 = base64_encode(&custom);
+        let r7 = call_http(
+            &hub,
+            "POST",
+            "/oled",
+            &format!(r#"{{"bitmap_b64":"{b64}","source":"llm","ttl_s":15}}"#),
+        );
+        assert!(r7.starts_with("HTTP/1.1 200 OK"), "{r7}");
+        let v7: Value = serde_json::from_str(r7.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(v7["custom_bitmap"], true);
+        assert_eq!(v7["bitmap_b64"].as_str(), Some(b64.as_str()));
+        let bm_pkt = uart_rx.try_recv().expect("expected custom T=31 frame");
+        assert!(bm_pkt.starts_with("{\"T\":31,"), "{bm_pkt}");
     }
 }
