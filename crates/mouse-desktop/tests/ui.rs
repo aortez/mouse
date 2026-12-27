@@ -1781,3 +1781,92 @@ fn chat_map_integration_queues_map_pick_and_renders_survey_and_route_overlays() 
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn docked_chat_with_multiple_images_preserves_ultrawide_split_viewport() {
+    use eframe::egui;
+    use mouse_desktop::chat_dock::ChatDockConfig;
+    use playtime_chat_ui::{ChatEvent, ChatTurn, TurnImage, TurnStatus};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "mouse-desktop-chat-ultrawide-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(640, 480, image::Rgba([40, 120, 180, 255]));
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("encode png");
+
+    let app = MouseApp::new(DesktopConfig {
+        chat: ChatDockConfig {
+            state_dir: Some(tmp_dir.clone()),
+            ..ChatDockConfig::default()
+        },
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+
+    let mut harness = Harness::builder()
+        .with_size([2560.0, 1080.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+
+    harness.get_by_label("Live Playground").click();
+    harness.step();
+    harness.get_by_label("Split").click();
+    harness.step();
+    harness.get_by_label("Chat").click();
+    harness.step();
+    harness.step();
+    harness.get_by_label("Demo").click();
+    harness.step();
+    harness.step();
+
+    let images = (0..4)
+        .map(|i| TurnImage {
+            id: format!("wide-img-{i}"),
+            label: format!("Mouse look frame #{i} (fixed front CSI)"),
+            mime: "image/png".to_owned(),
+            bytes: png_bytes.clone(),
+        })
+        .collect();
+    harness
+        .state_mut()
+        .apply_chat_event_for_test(ChatEvent::HistoryLoaded {
+            session_id: "demo-wide".to_owned(),
+            turns: vec![ChatTurn {
+                id: "t-wide".to_owned(),
+                prompt: "Inspect around the corner".to_owned(),
+                status: TurnStatus::Completed,
+                images,
+                assistant_text: format!(
+                    "- **Summary:** {}",
+                    "Long bullet line that must wrap cleanly inside the 460 px chat drawer. "
+                        .repeat(5)
+                ),
+                ..Default::default()
+            }],
+            context: None,
+            needs_recovery: false,
+            active_turn: None,
+        });
+    harness.run_steps(3);
+
+    let drawer_state = egui::containers::panel::PanelState::load(
+        &harness.ctx,
+        egui::Id::new("operator_chat_drawer"),
+    )
+    .expect("operator_chat_drawer panel state");
+    assert!(
+        drawer_state.rect.width() <= 470.0,
+        "operator_chat_drawer overflowed on ultrawide Split view: got {} px (expected <= 470 px)",
+        drawer_state.rect.width()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

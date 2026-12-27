@@ -380,6 +380,7 @@ impl ChatDock {
 
     /// Render the docked left-side drawer contents.
     pub fn show(&mut self, ui: &mut Ui, live_http_url: Option<&str>) {
+        ui.set_max_width(ui.available_width().max(240.0));
         let ctx = ui.ctx().clone();
         self.maybe_autostart(&ctx);
 
@@ -395,10 +396,13 @@ impl ChatDock {
                     .strong(),
             );
             if let Some(target) = &self.active_target_label {
-                ui.label(
-                    RichText::new(format!("· {target}"))
-                        .font(FontId::monospace(10.5))
-                        .color(Color32::from_rgb(156, 176, 194)),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("· {target}"))
+                            .font(FontId::monospace(10.5))
+                            .color(Color32::from_rgb(156, 176, 194)),
+                    )
+                    .truncate(),
                 );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
