@@ -44,6 +44,7 @@ Options:
   --terrain-calibration FILE   Three parked IMU references from mouse gym sensors
   --imu-flight STUDY DIR       Record private IMU transition clips (live daemon UART only)
   --camera-mount MODE          fixed or pan-tilt (defaults to the selected rig)
+  --camera-profile FILE.json   Optional camera optics/pose JSON (HFOV, mount pose, calibration)
   --camera DEV|rpicam|none     V4L2 MJPEG path, Pi CSI via rpicam-vid, or off (default: /dev/video0)
   --acoustic-device DEV        Opt-in ALSA capture device (e.g. hw:CARD=Camera,DEV=0) or 'none' (implies --daemon)
   --acoustic-rate HZ           Acoustic capture sample rate (default: 48000)
@@ -114,6 +115,7 @@ fn main() -> ExitCode {
     let mut uart = String::from("/dev/ttyAMA0");
     let mut rig = None;
     let mut camera_mount = None;
+    let mut camera_profile_path: Option<PathBuf> = None;
     let mut tof = None;
     let mut calibration = None;
     let mut imu_flight = None;
@@ -214,6 +216,12 @@ fn main() -> ExitCode {
                         "pan-tilt" => mouse_sim::rig::CameraMount::PanTilt,
                         _ => return Err("--camera-mount requires fixed or pan-tilt".into()),
                     });
+                }
+                "--camera-profile" => {
+                    if camera_profile_path.is_some() {
+                        return Err("pass --camera-profile exactly once".into());
+                    }
+                    camera_profile_path = Some(PathBuf::from(val()?));
                 }
                 "--camera" => camera = val()?.to_owned(),
                 "--acoustic-device" => {
@@ -423,6 +431,16 @@ fn main() -> ExitCode {
             }
             None => None,
         };
+        let camera_profile = match camera_profile_path {
+            Some(path) => match moused::daemon::CameraProfile::load(&path) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("invalid --camera-profile: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => None,
+        };
         let cfg = DaemonConfig {
             listen_addr: listen,
             http_addr: http,
@@ -430,6 +448,7 @@ fn main() -> ExitCode {
             lidar_dev: lidar,
             rig: rig.unwrap_or_default(),
             camera_mount,
+            camera_profile,
             uart_dev: (uart != "none").then_some(uart),
             tof_dev: tof,
             terrain_alignment,
