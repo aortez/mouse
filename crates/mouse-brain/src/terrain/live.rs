@@ -47,8 +47,18 @@ const LIVE_LOW_MIN_Z_MM: f64 = 35.0;
 /// Maximum height (mm) for live ToF obstacle fusion (just under the 150 mm
 /// centered LiDAR plane so tall walls remain governed by 1-degree LiDAR).
 const LIVE_LOW_MAX_Z_MM: f64 = 145.0;
-/// Maximum height (mm, negative = below floor) classified as a live drop hazard.
-const LIVE_DROP_MAX_Z_MM: f64 = -50.0;
+/// Maximum height (mm, negative = below floor) classified as a live drop hazard
+/// when steady live IMU tilt is available.
+/// Set below thick-rug + glossy-hardwood grazing multipath (~50-65 mm) while
+/// catching in-range recessed floor returns (>= 85 mm below nominal floor within
+/// `LIVE_DROP_MAX_Y_MM` on the steepest downward rows). Deep/out-of-range cliffs
+/// and missing returns (`4000 mm`) are not classified by this height gate.
+const LIVE_DROP_MAX_Z_MM: f64 = -85.0;
+/// Conservative drop threshold (mm) used when live IMU tilt is suppressed
+/// (e.g., braking/acceleration or uncalibrated tilt) so a 2-3 deg unmeasured
+/// nose-down pitch does not hide a 95-100 mm recessed floor drop while still
+/// rejecting carpet-edge seam tilt on rows 6-7.
+const LIVE_DROP_FALLBACK_MAX_Z_MM: f64 = -70.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -223,6 +233,15 @@ impl LiveFrontHazard {
                     continue;
                 }
 
+                let ray_z = dot(ray, up_body);
+                let drop_max_z_mm = if tilt_applied {
+                    LIVE_DROP_MAX_Z_MM
+                } else {
+                    LIVE_DROP_FALLBACK_MAX_Z_MM
+                };
+                // Account for +/-0.5 mm integer axial depth quantization along the ray.
+                let drop_quant_mm = 0.5 * ray_z.abs();
+
                 if y_from_window <= LIVE_LOW_MAX_Y_MM
                     && (LIVE_LOW_MIN_Z_MM..=LIVE_LOW_MAX_Z_MM).contains(&bz_mm)
                 {
@@ -233,14 +252,13 @@ impl LiveFrontHazard {
                         col,
                         kind: HazardKind::Low,
                     });
-                } else if row >= 5
+                } else if row >= 6
                     && y_from_window <= LIVE_DROP_MAX_Y_MM
-                    && bz_mm <= LIVE_DROP_MAX_Z_MM
+                    && bz_mm <= drop_max_z_mm + drop_quant_mm
                 {
                     // Place the drop hazard at the floor-plane brink (`z = 0`)
                     // along the ray so Reflex halts before the front wheels
                     // reach the drop edge rather than at the recessed tread.
-                    let ray_z = dot(ray, up_body);
                     let origin_z = dot(origin, up_body);
                     let brink = if ray_z < -0.05 && origin_z > 10.0 {
                         let t_floor = (origin_z / -ray_z).min(d);
@@ -508,7 +526,12 @@ mod tests {
     fn drop_hazard_places_brink_closer_than_recessed_tread() {
         let mount = r06_mount();
         let mut frame = flat_floor_frame(mount, 0.0);
-        // Simulate a 140 mm drop across row 7 center columns (c3, c4).
+        // Simulate a 140 mm drop across row 7 center columns (c3, c4), plus a
+        // grazing -60 mm specular hardwood dip on row 5 (c1, c2) which must NOT trigger a drop.
+        let ray5 = mount.ray(1, 5);
+        let d_spec = ((mount.height_mm + 60.0) / -ray5[2]).round() as u16;
+        frame[5][1] = d_spec;
+        frame[5][2] = d_spec;
         let ray = mount.ray(3, 7);
         let d_drop = ((mount.height_mm + 140.0) / -ray[2]).round() as u16;
         frame[7][3] = d_drop;
@@ -524,6 +547,7 @@ mod tests {
         );
         assert!(haz.available);
         assert_eq!(haz.drop_points.len(), 2);
+        assert!(haz.drop_points.iter().all(|p| p.row == 7));
         let brink_y = haz.drop_points[0].body_xy_m[1];
         let tread_y = ((SensorRig::Centered.lidar().forward_offset_m * 1000.0
             + mount.forward_mm
@@ -688,5 +712,265 @@ mod tests {
             "braking delta-v should suppress live accel tilt"
         );
         assert!(haz_brake.low_points.is_empty());
+    }
+
+    fn unit_alignment() -> Alignment {
+        use crate::terrain::{Alignment, Gravity};
+        let g = |v: [f64; 3]| Gravity {
+            mean_counts: v,
+            samples: 30,
+            rms_fraction: 0.002,
+        };
+        let a = 10_f64.to_radians();
+        Alignment::fit([
+            g([0.0, 0.0, 1000.0]),
+            g([0.0, -1000.0 * a.sin(), 1000.0 * a.cos()]),
+            g([1000.0 * a.sin(), 0.0, 1000.0 * a.cos()]),
+        ])
+        .unwrap()
+    }
+
+    /// Synthesize integer-mm ToF depths for a horizontal world plane at `z_offset_mm`
+    /// (negative = below nominal floor) when the chassis is pitched by `pitch_up_deg`
+    /// (positive = nose up, negative = nose down).
+    fn tilted_floor_frame(
+        mount: Mount,
+        scanner_forward_m: f64,
+        z_offset_mm: f64,
+        pitch_up_deg: f64,
+    ) -> mouse_sim::tof::Grid {
+        let (s, c) = pitch_up_deg.to_radians().sin_cos();
+        let up_true = [0.0, s, c];
+        let origin = [
+            0.0,
+            scanner_forward_m * 1000.0 + mount.forward_mm,
+            mount.height_mm,
+        ];
+        let origin_z = dot(origin, up_true);
+        let mut grid = [[4000u16; 8]; 8];
+        for (row, row_cells) in grid.iter_mut().enumerate() {
+            for (col, cell) in row_cells.iter_mut().enumerate() {
+                let ray = mount.ray(col, row);
+                let rz = dot(ray, up_true);
+                if rz < -0.05 {
+                    let d = (z_offset_mm - origin_z) / rz;
+                    if (50.0..3800.0).contains(&d) {
+                        *cell = d.round() as u16;
+                    }
+                }
+            }
+        }
+        grid
+    }
+
+    fn push_steady_level_and_depth(
+        run: &mut Run,
+        mount: Mount,
+        frame: mouse_sim::tof::Grid,
+        t0: u64,
+    ) {
+        for i in 0..3u64 {
+            let t = t0 + i * 67;
+            run.receive_telemetry(
+                t,
+                Imu {
+                    device_ms: Some(t as u32),
+                    gyro_z_raw: 0,
+                    gyro_xy_raw: None,
+                    accel_raw: Some([0.0, 0.0, 1000.0]),
+                },
+                Wheels::default(),
+            )
+            .unwrap();
+            run.receive_depth_with_mount(t, Some(frame), mount, "test_mount")
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn drop_threshold_and_row_guards_are_independently_enforced() {
+        let alignment = unit_alignment();
+        let mounts = [
+            (
+                "r06",
+                r06_mount(),
+                SensorRig::Centered.lidar().forward_offset_m,
+            ),
+            (
+                "original",
+                SensorRig::Original.depth(),
+                SensorRig::Original.lidar().forward_offset_m,
+            ),
+            (
+                "centered",
+                SensorRig::Centered.depth(),
+                SensorRig::Centered.lidar().forward_offset_m,
+            ),
+        ];
+
+        // 1. Exact 85 mm vs 84 mm quantization boundary across all three mounts (row 6 + row 7).
+        for (label, mount, fwd_m) in mounts {
+            let mut run85 = Run::open(Source::Live, Config::default()).unwrap();
+            let frame85 = tilted_floor_frame(mount, fwd_m, -85.0, 0.0);
+            push_steady_level_and_depth(&mut run85, mount, frame85, 1_000);
+            let haz85 = LiveFrontHazard::observe(run85.point(), Some(alignment), fwd_m, 1_200);
+            assert!(haz85.tilt_applied, "{label}: expected live steady tilt");
+            let r6 = haz85.drop_points.iter().filter(|p| p.row == 6).count();
+            let r7 = haz85.drop_points.iter().filter(|p| p.row == 7).count();
+            assert_eq!(
+                (r6, r7),
+                (8, 8),
+                "{label}: exact 85 mm drop must fire across rows 6 and 7"
+            );
+
+            let mut run84 = Run::open(Source::Live, Config::default()).unwrap();
+            let frame84 = tilted_floor_frame(mount, fwd_m, -84.0, 0.0);
+            push_steady_level_and_depth(&mut run84, mount, frame84, 1_000);
+            let haz84 = LiveFrontHazard::observe(run84.point(), Some(alignment), fwd_m, 1_200);
+            assert!(
+                haz84.drop_points.is_empty(),
+                "{label}: 84 mm drop must remain below threshold, got {:?}",
+                haz84.drop_points
+            );
+        }
+
+        // 2. Independently guard the height cutoff: -60 mm on row 6 must NOT fire.
+        let mount = r06_mount();
+        let fwd_m = SensorRig::Centered.lidar().forward_offset_m;
+        let mut frame_r6_60 = flat_floor_frame(mount, 0.0);
+        for col in [3, 4] {
+            let ray = mount.ray(col, 6);
+            frame_r6_60[6][col] = ((mount.height_mm + 60.0) / -ray[2]).round() as u16;
+        }
+        let mut run_r6_60 = Run::open(Source::Live, Config::default()).unwrap();
+        push_steady_level_and_depth(&mut run_r6_60, mount, frame_r6_60, 1_000);
+        let haz_r6_60 = LiveFrontHazard::observe(run_r6_60.point(), Some(alignment), fwd_m, 1_200);
+        assert!(
+            haz_r6_60.drop_points.is_empty(),
+            "-60 mm dip on row 6 must not fire: {:?}",
+            haz_r6_60.drop_points
+        );
+
+        // 3. Independently guard the row >= 6 cutoff: even a -110 mm pair on row 5 must NOT fire.
+        let mut frame_r5_110 = flat_floor_frame(mount, 0.0);
+        for col in [3, 4] {
+            let ray = mount.ray(col, 5);
+            frame_r5_110[5][col] = ((mount.height_mm + 110.0) / -ray[2]).round() as u16;
+        }
+        let mut run_r5_110 = Run::open(Source::Live, Config::default()).unwrap();
+        push_steady_level_and_depth(&mut run_r5_110, mount, frame_r5_110, 1_000);
+        let haz_r5_110 =
+            LiveFrontHazard::observe(run_r5_110.point(), Some(alignment), fwd_m, 1_200);
+        assert!(
+            haz_r5_110.drop_points.is_empty(),
+            "row 5 must be excluded from live drops: {:?}",
+            haz_r5_110.drop_points
+        );
+    }
+
+    #[test]
+    fn fallback_tilt_catches_recessed_drop_during_braking_without_rug_edge_false_positives() {
+        let alignment = unit_alignment();
+        let mounts = [
+            (
+                "r06",
+                r06_mount(),
+                SensorRig::Centered.lidar().forward_offset_m,
+            ),
+            (
+                "original",
+                SensorRig::Original.depth(),
+                SensorRig::Original.lidar().forward_offset_m,
+            ),
+            (
+                "centered",
+                SensorRig::Centered.depth(),
+                SensorRig::Centered.lidar().forward_offset_m,
+            ),
+        ];
+
+        for (label, mount, fwd_m) in mounts {
+            // Braking suppresses live IMU tilt (delta_v = 0.14 m/s), falling back to
+            // a steady level reference while the chassis pitches 3 deg nose-down over
+            // a 100 mm drop.
+            let drop_frame = tilted_floor_frame(mount, fwd_m, -100.0, -3.0);
+            let mut run = Run::open(Source::Live, Config::default()).unwrap();
+            for (i, v) in [0.14, 0.06, 0.0].into_iter().enumerate() {
+                let t = 1_000 + i as u64 * 67;
+                run.receive_telemetry(
+                    t,
+                    Imu {
+                        device_ms: Some(t as u32),
+                        gyro_z_raw: 0,
+                        gyro_xy_raw: None,
+                        accel_raw: Some([0.0, 150.0, 1000.0]),
+                    },
+                    Wheels {
+                        l_mps: v,
+                        r_mps: v,
+                        ..Wheels::default()
+                    },
+                )
+                .unwrap();
+                run.receive_depth_with_mount(t, Some(drop_frame), mount, "test_mount")
+                    .unwrap();
+            }
+            let haz = LiveFrontHazard::observe_with_fallback(
+                run.point(),
+                Some(alignment),
+                fwd_m,
+                1_200,
+                Some([0.0, 0.0, 1.0]),
+            );
+            assert!(haz.available);
+            assert!(
+                !haz.tilt_applied,
+                "{label}: braking should use fallback tilt"
+            );
+            assert!(
+                haz.drop_points.len() >= 8,
+                "{label}: 100 mm drop at -3 deg pitch under fallback tilt must fire, got {:?}",
+                haz.drop_points
+            );
+
+            // Negative control: braking with +3 deg nose-up pitch over a -15 mm rug edge
+            // must NOT trigger false drops under the fallback threshold.
+            let rug_frame = tilted_floor_frame(mount, fwd_m, -15.0, 3.0);
+            let mut rug_run = Run::open(Source::Live, Config::default()).unwrap();
+            for (i, v) in [0.14, 0.06, 0.0].into_iter().enumerate() {
+                let t = 1_000 + i as u64 * 67;
+                rug_run
+                    .receive_telemetry(
+                        t,
+                        Imu {
+                            device_ms: Some(t as u32),
+                            gyro_z_raw: 0,
+                            gyro_xy_raw: None,
+                            accel_raw: Some([0.0, 150.0, 1000.0]),
+                        },
+                        Wheels {
+                            l_mps: v,
+                            r_mps: v,
+                            ..Wheels::default()
+                        },
+                    )
+                    .unwrap();
+                rug_run
+                    .receive_depth_with_mount(t, Some(rug_frame), mount, "test_mount")
+                    .unwrap();
+            }
+            let haz_rug = LiveFrontHazard::observe_with_fallback(
+                rug_run.point(),
+                Some(alignment),
+                fwd_m,
+                1_200,
+                Some([0.0, 0.0, 1.0]),
+            );
+            assert!(
+                haz_rug.drop_points.is_empty(),
+                "{label}: rug edge (+3 deg nose-up, -15 mm) under fallback must not fire: {:?}",
+                haz_rug.drop_points
+            );
+        }
     }
 }
