@@ -203,6 +203,43 @@ impl CameraProfile {
     }
 }
 
+/// Optional config-driven front ToF mount and calibration label loaded from JSON
+/// so swapping printed sensor mounts or refitting angles updates live `/terrain`
+/// and `hardware.front_depth` while preserving built-in rig calibrations for older recordings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepthProfile {
+    pub calibration: String,
+    pub mount: mouse_sim::tof::Mount,
+}
+
+impl DepthProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.calibration.trim().is_empty()
+            || self.calibration.len() > 80
+            || !self.calibration.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(
+                "depth profile calibration must be 1..=80 printable ASCII characters without spaces"
+                    .into(),
+            );
+        }
+        if !self.mount.is_valid() {
+            return Err("depth profile mount contains out-of-range or non-finite values".into());
+        }
+        Ok(())
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read depth profile {}: {e}", path.display()))?;
+        let profile: Self = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid depth profile {}: {e}", path.display()))?;
+        profile.validate()?;
+        Ok(profile)
+    }
+}
+
 pub struct DaemonConfig {
     pub listen_addr: String,
     pub http_addr: Option<String>,
@@ -211,6 +248,7 @@ pub struct DaemonConfig {
     pub rig: mouse_sim::rig::SensorRig,
     pub camera_mount: Option<CameraMount>,
     pub camera_profile: Option<CameraProfile>,
+    pub depth_profile: Option<DepthProfile>,
     pub uart_dev: Option<String>,
     pub camera_dev: Option<String>,
     pub tof_dev: Option<String>,
@@ -243,6 +281,7 @@ impl Default for DaemonConfig {
             rig: Default::default(),
             camera_mount: None,
             camera_profile: None,
+            depth_profile: None,
             uart_dev: Some("/dev/ttyAMA0".to_owned()),
             camera_dev: Some("/dev/video0".to_owned()),
             tof_dev: None,
@@ -521,6 +560,18 @@ fn fold_virtual_obstacles_into_polar(polar: &mut PolarObservation, points: &[(f3
 /// The configured hardware is constant during a run. Device health, sample
 /// freshness and whether gravity is trusted belong to the live observations.
 impl DaemonConfig {
+    pub fn depth_mount(&self) -> mouse_sim::tof::Mount {
+        self.depth_profile
+            .as_ref()
+            .map_or_else(|| self.rig.depth(), |p| p.mount)
+    }
+
+    pub fn depth_calibration(&self) -> &str {
+        self.depth_profile
+            .as_ref()
+            .map_or_else(|| self.rig.depth_calibration(), |p| p.calibration.as_str())
+    }
+
     fn hardware(&self) -> Value {
         let camera = match self.camera_dev.as_deref() {
             None => None,
@@ -580,8 +631,8 @@ impl DaemonConfig {
             },
             "front_depth": {
                 "enabled": self.tof_dev.is_some(),
-                "mount": self.rig.depth(),
-                "calibration": self.rig.depth_calibration(),
+                "mount": self.depth_mount(),
+                "calibration": self.depth_calibration(),
                 "imu_alignment_loaded": self.terrain_alignment.is_some(),
             },
             "camera": Value::Object(camera_obj),
@@ -3980,12 +4031,17 @@ pub fn run_daemon_with_listeners(
         ));
     }
     if config.tof_dev.is_some() && config.replay_bytes.is_some()
-        || config.tof_dev.is_none() && config.terrain_alignment.is_some()
+        || config.tof_dev.is_none()
+            && (config.terrain_alignment.is_some() || config.depth_profile.is_some())
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "ToF needs a live source and calibration needs a ToF reader",
+            "ToF needs a live source and depth calibration/profile needs a ToF reader",
         ));
+    }
+    if let Some(ref prof) = config.depth_profile {
+        prof.validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
     #[cfg(target_os = "linux")]
     depth::validate_config(&config)?;
@@ -4101,6 +4157,10 @@ pub fn run_daemon_with_listeners(
     hub_init.standby = Arc::clone(&standby);
     hub_init.teleop_port = teleop_port;
     hub_init.world.rig = config.rig;
+    hub_init.world.depth_override = config
+        .depth_profile
+        .as_ref()
+        .map(|p| (p.mount, p.calibration.clone()));
     hub_init.motion.camera_mount = config
         .camera_mount
         .unwrap_or_else(|| config.rig.camera_mount());
@@ -11381,6 +11441,43 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_prof.validate().is_err());
+
+        // Optional config-driven depth profile overrides hardware.front_depth cleanly.
+        let depth_prof = DepthProfile {
+            calibration: "mouse_r06_3p5_v1".into(),
+            mount: mouse_sim::tof::Mount {
+                forward_mm: 101.5,
+                height_mm: 107.0,
+                yaw_right_deg: 5.8,
+                pitch_down_deg: 8.5,
+                roll_right_down_deg: 0.0,
+            },
+        };
+        assert!(depth_prof.validate().is_ok());
+        let cfg_with_depth = DaemonConfig {
+            rig: mouse_sim::rig::SensorRig::Centered,
+            tof_dev: Some("auto".into()),
+            depth_profile: Some(depth_prof),
+            ..DaemonConfig::default()
+        };
+        let hw_depth = cfg_with_depth.hardware();
+        assert_eq!(hw_depth["front_depth"]["calibration"], "mouse_r06_3p5_v1");
+        assert_eq!(hw_depth["front_depth"]["mount"]["height_mm"], 107.0);
+        assert_eq!(hw_depth["front_depth"]["mount"]["pitch_down_deg"], 8.5);
+        assert_eq!(hw_depth["front_depth"]["mount"]["forward_mm"], 101.5);
+        let bad_depth = DepthProfile {
+            calibration: "has spaces".into(),
+            mount: mouse_sim::tof::Mount::MOUSE,
+        };
+        assert!(bad_depth.validate().is_err());
+        let bad_depth_mount = DepthProfile {
+            calibration: "bad_height".into(),
+            mount: mouse_sim::tof::Mount {
+                height_mm: 0.0,
+                ..mouse_sim::tof::Mount::MOUSE
+            },
+        };
+        assert!(bad_depth_mount.validate().is_err());
         assert_eq!(hw["lidar"]["mount"]["forward_deg"], 90.);
         assert_eq!(hw["front_depth"]["mount"]["forward_mm"], 95.);
         assert_eq!(hw["encoder_wheels"], json!(["front_left", "front_right"]));

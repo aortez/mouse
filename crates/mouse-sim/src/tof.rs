@@ -28,6 +28,20 @@ impl Mount {
         roll_right_down_deg: -0.59,
     };
 
+    /// Sanity bounds for a physical forward ToF mount relative to the LD19 axis.
+    pub fn is_valid(self) -> bool {
+        self.forward_mm.is_finite()
+            && self.height_mm.is_finite()
+            && self.yaw_right_deg.is_finite()
+            && self.pitch_down_deg.is_finite()
+            && self.roll_right_down_deg.is_finite()
+            && (-200.0..=500.0).contains(&self.forward_mm)
+            && (10.0..=500.0).contains(&self.height_mm)
+            && (-45.0..=45.0).contains(&self.yaw_right_deg)
+            && (-45.0..=60.0).contains(&self.pitch_down_deg)
+            && (-45.0..=45.0).contains(&self.roll_right_down_deg)
+    }
+
     /// Direction per mm of axial depth. Rows increase downward.
     pub fn ray(self, col: usize, row: usize) -> [f64; 3] {
         self.ray_at(col as f64, row as f64)

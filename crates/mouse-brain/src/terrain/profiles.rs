@@ -207,9 +207,16 @@ impl Detector {
                 .iter()
                 .map(|r| r.value.raw_mm)
                 .collect();
+            let origin = super::window_origin(point, baseline.local_map.mount);
             let project = |m: Model| {
                 let imu = Inertial::from_gravity(shift(g, m.offset), Some(m.alignment));
-                Projection::of(&Estimate::with_map(&frames, &baseline.local_map, imu, true))
+                Projection::of(&Estimate::with_map(
+                    &frames,
+                    &baseline.local_map,
+                    origin,
+                    imu,
+                    true,
+                ))
             };
             report.direction = Some(project(models.high));
             report.offset = Some(project(models.corrected));

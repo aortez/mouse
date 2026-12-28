@@ -383,3 +383,74 @@ fn skipped_packets_motion_and_unreliable_gravity_cannot_produce_a_transition() {
         }
     }
 }
+
+#[test]
+fn custom_depth_profile_projects_floor_with_override_mount_and_no_legacy_bias() {
+    use mouse_brain::terrain::check::{self, Verdict};
+    use mouse_sim::tof::Mount;
+
+    let r06 = Mount {
+        forward_mm: 101.5,
+        height_mm: 107.0,
+        yaw_right_deg: 5.8,
+        pitch_down_deg: 8.5,
+        roll_right_down_deg: 0.0,
+    };
+    let mut grid = [[4000u16; 8]; 8];
+    for (row, cells) in grid.iter_mut().enumerate().skip(5) {
+        for (col, cell) in cells.iter_mut().enumerate() {
+            let dz = r06.ray(col, row)[2];
+            *cell = (-r06.height_mm / dz).round() as u16;
+        }
+    }
+
+    let mut run = Run::open(Source::Live, Config::default()).unwrap();
+    for i in 0..9u64 {
+        let ms = i * 60;
+        let (imu, wheels) = feedback(i);
+        run.receive_telemetry(ms, imu, wheels).unwrap();
+        if i % 2 == 0 {
+            let samples = (0..360)
+                .map(|d| ld19::Sample {
+                    angle_deg: d as f64,
+                    range_mm: 1200,
+                    confidence: 220,
+                })
+                .collect();
+            run.ingest(
+                ms,
+                Scan {
+                    seq: i / 2,
+                    captured_ms: ms,
+                    pose: Pose::default(),
+                    mount: SensorRig::Centered.lidar(),
+                    samples,
+                    integrate_map: false,
+                },
+            )
+            .unwrap();
+        }
+        run.receive_depth_with_mount(ms, Some(grid), r06, "mouse_r06_3p5_v1")
+            .unwrap();
+    }
+
+    let obs = run.point().process(&processor()).unwrap();
+    assert_eq!(obs.local_map.mount, r06);
+    assert_eq!(obs.local_map.sweeps, 5);
+    assert_eq!(obs.local_map.lidar_origin_mm, [0., -101.5, 150.]);
+    assert_eq!(obs.estimate.low, 0);
+    assert_eq!(obs.estimate.raised, 0);
+    assert_eq!(obs.estimate.finding, Finding::Level);
+    for row in &obs.estimate.cells {
+        for cell in row.iter().flatten() {
+            assert_eq!(cell.correction_mm, 0.0);
+            assert!(cell.xyz_mm[2].abs() < 1.0, "cell={cell:?}");
+        }
+    }
+
+    let chk = check::assess(&obs.local_map, &obs.estimate.cells, 0, None);
+    assert_eq!(chk.verdict, Verdict::Consistent);
+    let f = chk.floor.unwrap();
+    assert!(f.median_abs_error_mm < 0.5);
+    assert!((f.pitch_down_deg - 8.5).abs() < 0.1);
+}

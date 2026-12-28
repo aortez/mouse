@@ -3,6 +3,7 @@
 use super::Cell;
 use mouse_sim::{
     local_map::LocalMap,
+    rig::SensorRig,
     tof::{Mount, returns::FloorReturns},
 };
 use serde::Serialize;
@@ -56,6 +57,7 @@ fn median(mut values: Vec<f64>) -> f64 {
 }
 
 fn floor(mount: Mount, cells: &[[Option<Cell>; 8]; 3], scene: Option<Scene>) -> Option<Floor> {
+    let apply_legacy_bias = SensorRig::from_depth(mount).is_some();
     let carpet = FloorReturns::Carpet.response()?;
     let wood = FloorReturns::Hardwood.response()?;
     let level = Mount {
@@ -89,7 +91,9 @@ fn floor(mount: Mount, cells: &[[Option<Cell>; 8]; 3], scene: Option<Scene>) -> 
             {
                 continue;
             }
-            let bias = if scene.is_some() {
+            let bias = if !apply_legacy_bias {
+                0.
+            } else if scene.is_some() {
                 carpet.offset_mm(i, col, 0.)
             } else {
                 (carpet.offset_mm(i, col, 0.) + wood.offset_mm(i, col, 0.)) / 2.

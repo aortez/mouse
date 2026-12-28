@@ -41,6 +41,7 @@ Options:
   --lidar DEV                  LD19 serial device (default: /dev/ttyUSB0)
   --uart DEV                   ESP32 UART device or 'none' (default: /dev/ttyAMA0)
   --tof auto|BY-ID|none        Fixed Pico 8x8 depth reader (daemon only, default none)
+  --depth-profile FILE.json    Optional front ToF mount/calibration JSON (requires --tof)
   --terrain-calibration FILE   Three parked IMU references from mouse gym sensors
   --imu-flight STUDY DIR       Record private IMU transition clips (live daemon UART only)
   --camera-mount MODE          fixed or pan-tilt (defaults to the selected rig)
@@ -116,6 +117,7 @@ fn main() -> ExitCode {
     let mut rig = None;
     let mut camera_mount = None;
     let mut camera_profile_path: Option<PathBuf> = None;
+    let mut depth_profile_path: Option<PathBuf> = None;
     let mut tof = None;
     let mut calibration = None;
     let mut imu_flight = None;
@@ -192,6 +194,12 @@ fn main() -> ExitCode {
                 "--tof" => {
                     let arg = val()?;
                     tof = (arg != "none").then(|| arg.to_owned());
+                }
+                "--depth-profile" => {
+                    if depth_profile_path.is_some() {
+                        return Err("pass --depth-profile exactly once".into());
+                    }
+                    depth_profile_path = Some(PathBuf::from(val()?));
                 }
                 "--terrain-calibration" => calibration = Some(val()?.to_owned()),
                 "--imu-flight" => {
@@ -361,9 +369,11 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     if (tof.is_some() && (!daemon_mode || replay.is_some()))
-        || (calibration.is_some() && tof.is_none())
+        || ((calibration.is_some() || depth_profile_path.is_some()) && tof.is_none())
     {
-        eprintln!("--tof requires a live daemon and --terrain-calibration requires --tof");
+        eprintln!(
+            "--tof requires a live daemon and --terrain-calibration/--depth-profile require --tof"
+        );
         return ExitCode::from(2);
     }
     let terrain_alignment = match calibration {
@@ -441,6 +451,16 @@ fn main() -> ExitCode {
             },
             None => None,
         };
+        let depth_profile = match depth_profile_path {
+            Some(path) => match moused::daemon::DepthProfile::load(&path) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("invalid --depth-profile: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => None,
+        };
         let cfg = DaemonConfig {
             listen_addr: listen,
             http_addr: http,
@@ -449,6 +469,7 @@ fn main() -> ExitCode {
             rig: rig.unwrap_or_default(),
             camera_mount,
             camera_profile,
+            depth_profile,
             uart_dev: (uart != "none").then_some(uart),
             tof_dev: tof,
             terrain_alignment,
