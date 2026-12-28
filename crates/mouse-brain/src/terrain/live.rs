@@ -48,7 +48,9 @@ const LIVE_LOW_MIN_Z_MM: f64 = 35.0;
 /// centered LiDAR plane so tall walls remain governed by 1-degree LiDAR).
 const LIVE_LOW_MAX_Z_MM: f64 = 145.0;
 /// Maximum height (mm, negative = below floor) classified as a live drop hazard.
-const LIVE_DROP_MAX_Z_MM: f64 = -50.0;
+/// Set below thick-rug + glossy-hardwood grazing multipath (~50-65 mm) while
+/// still catching real steps, stairs, and table edges (>= 85 mm).
+const LIVE_DROP_MAX_Z_MM: f64 = -85.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -233,7 +235,7 @@ impl LiveFrontHazard {
                         col,
                         kind: HazardKind::Low,
                     });
-                } else if row >= 5
+                } else if row >= 6
                     && y_from_window <= LIVE_DROP_MAX_Y_MM
                     && bz_mm <= LIVE_DROP_MAX_Z_MM
                 {
@@ -508,7 +510,12 @@ mod tests {
     fn drop_hazard_places_brink_closer_than_recessed_tread() {
         let mount = r06_mount();
         let mut frame = flat_floor_frame(mount, 0.0);
-        // Simulate a 140 mm drop across row 7 center columns (c3, c4).
+        // Simulate a 140 mm drop across row 7 center columns (c3, c4), plus a
+        // grazing -60 mm specular hardwood dip on row 5 (c1, c2) which must NOT trigger a drop.
+        let ray5 = mount.ray(1, 5);
+        let d_spec = ((mount.height_mm + 60.0) / -ray5[2]).round() as u16;
+        frame[5][1] = d_spec;
+        frame[5][2] = d_spec;
         let ray = mount.ray(3, 7);
         let d_drop = ((mount.height_mm + 140.0) / -ray[2]).round() as u16;
         frame[7][3] = d_drop;
@@ -524,6 +531,7 @@ mod tests {
         );
         assert!(haz.available);
         assert_eq!(haz.drop_points.len(), 2);
+        assert!(haz.drop_points.iter().all(|p| p.row == 7));
         let brink_y = haz.drop_points[0].body_xy_m[1];
         let tread_y = ((SensorRig::Centered.lidar().forward_offset_m * 1000.0
             + mount.forward_mm
