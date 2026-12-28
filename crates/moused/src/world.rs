@@ -14,6 +14,11 @@ use mouse_brain::{
     Config, LIDAR, Run, Snapshot, Source, Stamp, Timing,
     perception::Tracking,
     sensors::{Imu, Wheels},
+    terrain::{
+        Alignment,
+        live::LiveFrontHazard,
+        tracks::{self, Tracker as TerrainTracker},
+    },
 };
 use mouse_sim::{
     comparison::bearing_deg,
@@ -21,6 +26,7 @@ use mouse_sim::{
     frontier::{ExplorePolicy, recommend_views},
     ld19,
     occupancy::{CellState, DEFAULT_CELL_M, Mount, OccupancyGrid, Pose},
+    spatial_memory::State as TrackState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -56,6 +62,18 @@ impl From<Pose> for PoseDto {
             heading_deg: (p.heading_deg * 10.0).round() / 10.0,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrackedLowObstacle {
+    pub id: usize,
+    pub x_m: f64,
+    pub y_m: f64,
+    pub z_m: f64,
+    pub radius_m: f64,
+    pub state: String,
+    pub hits: usize,
+    pub last_seen_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -218,6 +236,9 @@ pub struct Navigation {
     pub(crate) rig: mouse_sim::rig::SensorRig,
     pub(crate) depth_override: Option<(mouse_sim::tof::Mount, String)>,
     run: Run,
+    terrain_alignment: Option<Alignment>,
+    terrain_tracker: Option<TerrainTracker>,
+    tracked_low_obstacles: Vec<TrackedLowObstacle>,
     trail: VecDeque<PoseDto>,
     landmarks_path: Option<PathBuf>,
     landmarks: Vec<Landmark>,
@@ -255,11 +276,65 @@ impl Navigation {
                 },
             )
             .expect("built-in rover map dimensions"),
+            terrain_alignment: None,
+            terrain_tracker: None,
+            tracked_low_obstacles: Vec::new(),
             trail,
             landmarks_path,
             landmarks,
             next_landmark_id,
         }
+    }
+
+    /// Enable IMU-aligned live ToF tilt compensation and persistent parked
+    /// low-obstacle tracking inside the shared world belief.
+    pub fn configure_terrain(&mut self, alignment: Option<Alignment>) {
+        self.terrain_alignment = alignment;
+        self.terrain_tracker = alignment.map(|a| TerrainTracker::new(self.run.point(), a));
+        self.tracked_low_obstacles.clear();
+    }
+
+    fn sync_terrain_tracker(&mut self) {
+        let Some(tracker) = self.terrain_tracker.as_mut() else {
+            return;
+        };
+        if let Ok(true) = tracker.advance(self.run.point())
+            && let Ok(report) = tracker.report(self.run.point())
+        {
+            self.tracked_low_obstacles = report
+                .tracks
+                .into_iter()
+                .filter(|t| t.state != TrackState::Retired)
+                .map(|t: tracks::Obstacle| TrackedLowObstacle {
+                    id: t.id,
+                    x_m: (t.center_mm[0]).round() / 1000.0,
+                    y_m: (t.center_mm[1]).round() / 1000.0,
+                    z_m: (t.center_mm[2]).round() / 1000.0,
+                    radius_m: (t.radius_mm / 1000.0).clamp(0.06, 0.25),
+                    state: match t.state {
+                        TrackState::Observed => "observed".into(),
+                        TrackState::Remembered => "remembered".into(),
+                        TrackState::Recheck => "recheck".into(),
+                        TrackState::Retired => "retired".into(),
+                    },
+                    hits: t.hits,
+                    last_seen_ms: t.last_seen_ms,
+                })
+                .collect();
+        }
+    }
+
+    pub fn live_front_hazard(&self, now_ms: u64) -> LiveFrontHazard {
+        LiveFrontHazard::observe(
+            self.point(),
+            self.terrain_alignment,
+            self.rig.lidar().forward_offset_m,
+            now_ms,
+        )
+    }
+
+    pub fn tracked_low_obstacles(&self) -> &[TrackedLowObstacle] {
+        &self.tracked_low_obstacles
     }
 
     pub fn point(&self) -> &Snapshot {
@@ -304,6 +379,7 @@ impl Navigation {
         } else {
             self.run.receive_depth_on(receipt_ms, frame, self.rig)?;
         }
+        self.sync_terrain_tracker();
         Ok(())
     }
 
@@ -390,6 +466,8 @@ impl Navigation {
         let prev_pose = self.pose();
         let reset_ms = now_ms.max(self.point().decision_ms());
         self.run.reset_map(reset_ms).expect("monotonic reset clock");
+        self.tracked_low_obstacles.clear();
+        self.sync_terrain_tracker();
         self.trail.clear();
         self.trail.push_back(PoseDto::from(Pose::default()));
         if keep_landmarks {
@@ -412,55 +490,82 @@ impl Navigation {
         }
     }
 
-    /// Project all `low_obstacle == true` landmarks from world frame into Mouse's current
-    /// chassis body frame (`+x_right, +y_fwd`) as synthetic keep-out perimeter points for
-    /// `moused`'s real-time curved-arc Reflex.
+    /// Project all below-LiDAR obstacles (manual `low_obstacle` landmarks,
+    /// persistent parked ToF tracks, and fresh live moving/parked ToF hazards)
+    /// into Mouse's current chassis body frame (`+x_right, +y_fwd`) for Reflex
+    /// and `RoamController` polar fusion.
     pub fn low_obstacle_body_points(&self) -> Vec<(f32, f32)> {
+        self.low_obstacle_body_points_at(self.point().decision_ms())
+    }
+
+    pub fn low_obstacle_body_points_at(&self, now_ms: u64) -> Vec<(f32, f32)> {
         let pose = self.pose();
         let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
         let mut pts = Vec::new();
-        for lm in &self.landmarks {
-            if !lm.low_obstacle {
-                continue;
-            }
-            let wx = lm.x_m - pose.x_m;
-            let wy = lm.y_m - pose.y_m;
+        let mut push_world_disk = |wx_m: f64, wy_m: f64, radius_m: f64| {
+            let wx = wx_m - pose.x_m;
+            let wy = wy_m - pose.y_m;
             // World (+x right, +y north/fwd@0°) -> chassis body (+x right, +y fwd).
             let bx = wx * cos_h - wy * sin_h;
             let by = wx * sin_h + wy * cos_h;
             if bx.hypot(by) > 1.8 {
-                continue;
+                return;
             }
-            let r = lm
-                .radius_m
-                .clamp(MIN_LANDMARK_RADIUS_M, MAX_LANDMARK_RADIUS_M);
+            let r = radius_m.clamp(MIN_LANDMARK_RADIUS_M, MAX_LANDMARK_RADIUS_M);
             pts.push((bx as f32, by as f32));
             for i in 0..VIRTUAL_RING_POINTS {
                 let ang = (i as f64 / VIRTUAL_RING_POINTS as f64) * std::f64::consts::TAU;
                 pts.push(((bx + r * ang.cos()) as f32, (by + r * ang.sin()) as f32));
             }
+        };
+        for lm in &self.landmarks {
+            if lm.low_obstacle {
+                push_world_disk(lm.x_m, lm.y_m, lm.radius_m);
+            }
         }
+        for track in &self.tracked_low_obstacles {
+            push_world_disk(track.x_m, track.y_m, track.radius_m);
+        }
+        let live = self.live_front_hazard(now_ms);
+        pts.extend(live.body_points());
         pts
     }
 
-    /// Build a planning grid with all `low_obstacle == true` landmarks stamped as occupied
-    /// rings so frontier path planning routes around below-LiDAR objects.
+    /// True when any fused below-LiDAR obstacle (landmark, persistent ToF track,
+    /// or fresh live ToF hazard) needs to be stamped onto the planning grid.
     pub fn has_low_obstacles(&self) -> bool {
+        self.has_low_obstacles_at(self.point().decision_ms())
+    }
+
+    pub fn has_low_obstacles_at(&self, now_ms: u64) -> bool {
         self.landmarks.iter().any(|lm| lm.low_obstacle)
+            || !self.tracked_low_obstacles.is_empty()
+            || !self.live_front_hazard(now_ms).body_points().is_empty()
     }
 
     pub fn planning_grid(&self) -> std::borrow::Cow<'_, OccupancyGrid> {
-        if self.has_low_obstacles() {
-            std::borrow::Cow::Owned(self.grid_with_low_obstacles())
+        self.planning_grid_at(self.point().decision_ms())
+    }
+
+    pub fn planning_grid_at(&self, now_ms: u64) -> std::borrow::Cow<'_, OccupancyGrid> {
+        if self.has_low_obstacles_at(now_ms) {
+            std::borrow::Cow::Owned(self.grid_with_low_obstacles_at(now_ms))
         } else {
             std::borrow::Cow::Borrowed(self.point().grid())
         }
     }
 
     fn grid_with_low_obstacles(&self) -> OccupancyGrid {
+        self.grid_with_low_obstacles_at(self.point().decision_ms())
+    }
+
+    fn grid_with_low_obstacles_at(&self, now_ms: u64) -> OccupancyGrid {
         let mut g = self.point().grid().clone();
-        let has_low = self.landmarks.iter().any(|lm| lm.low_obstacle);
-        if !has_low {
+        let live_pts = self.live_front_hazard(now_ms).body_points();
+        let has_any = self.landmarks.iter().any(|lm| lm.low_obstacle)
+            || !self.tracked_low_obstacles.is_empty()
+            || !live_pts.is_empty();
+        if !has_any {
             return g;
         }
         let synth_mount = Mount {
@@ -471,11 +576,8 @@ impl Navigation {
             min_range_m: 0.04,
             max_range_m: 2.0,
         };
-        for lm in &self.landmarks {
-            if !lm.low_obstacle {
-                continue;
-            }
-            let r_mm = (lm.radius_m.clamp(0.05, 0.50) * 1000.0).round() as u16;
+        let mut stamp_disk = |x_m: f64, y_m: f64, radius_m: f64| {
+            let r_mm = (radius_m.clamp(0.05, 0.50) * 1000.0).round() as u16;
             let samples: Vec<ld19::Sample> = (0..24)
                 .map(|i| ld19::Sample {
                     angle_deg: i as f64 * 15.0,
@@ -484,13 +586,32 @@ impl Navigation {
                 })
                 .collect();
             let center = Pose {
-                x_m: lm.x_m,
-                y_m: lm.y_m,
+                x_m,
+                y_m,
                 heading_deg: 0.0,
             };
             // Two passes exceed OCCUPIED_THRESHOLD (2 * 0.85 = 1.70 > 0.60).
             g.integrate_scan(center, &synth_mount, &samples);
             g.integrate_scan(center, &synth_mount, &samples);
+        };
+        for lm in &self.landmarks {
+            if lm.low_obstacle {
+                stamp_disk(lm.x_m, lm.y_m, lm.radius_m);
+            }
+        }
+        for track in &self.tracked_low_obstacles {
+            stamp_disk(track.x_m, track.y_m, track.radius_m);
+        }
+        if !live_pts.is_empty() {
+            let pose = self.pose();
+            let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
+            for (bx_f, by_f) in live_pts {
+                let bx = f64::from(bx_f);
+                let by = f64::from(by_f);
+                let wx = pose.x_m + by * sin_h + bx * cos_h;
+                let wy = pose.y_m + by * cos_h - bx * sin_h;
+                stamp_disk(wx, wy, 0.06);
+            }
         }
         g
     }
@@ -838,6 +959,7 @@ impl Navigation {
             "trail_saved_to_disk": false,
             "trail": self.trail,
             "landmarks": self.landmarks,
+            "tracked_low_obstacles": self.tracked_low_obstacles,
             "grid": grid_obj,
         })
     }
@@ -1373,5 +1495,235 @@ mod tests {
         assert_eq!(map["trail_capacity"], MAX_TRAIL_POINTS);
         assert_eq!(map["trail_saved_to_disk"], false);
         assert_eq!(world.trail_len(), 1);
+    }
+
+    fn r06_test_mount() -> mouse_sim::tof::Mount {
+        mouse_sim::tof::Mount {
+            forward_mm: 101.5,
+            height_mm: 107.0,
+            yaw_right_deg: 5.8,
+            pitch_down_deg: 8.5,
+            roll_right_down_deg: 0.0,
+        }
+    }
+
+    fn synth_floor_grid(mount: mouse_sim::tof::Mount) -> mouse_sim::tof::Grid {
+        let mut grid = [[4000u16; 8]; 8];
+        for (row, row_cells) in grid.iter_mut().enumerate() {
+            for (col, cell) in row_cells.iter_mut().enumerate() {
+                let ray = mount.ray(col, row);
+                if ray[2] < -0.05 {
+                    let d = mount.height_mm / -ray[2];
+                    if (50.0..3800.0).contains(&d) {
+                        *cell = d.round() as u16;
+                    }
+                }
+            }
+        }
+        grid
+    }
+
+    #[test]
+    fn live_tof_low_obstacle_fuses_into_planning_grid_and_reflex_soft_wall() {
+        let mount = r06_test_mount();
+        let mut world = Navigation::new(None);
+        world.rig = mouse_sim::rig::SensorRig::Centered;
+        world.depth_override = Some((mount, "mouse_r06_3p5_v1".into()));
+
+        // Wide open 2.0 m LiDAR room: LiDAR alone sees no obstacle ahead.
+        let rev = synth_ld19_rev(2000);
+        world.lidar(1, 1_000, &rev, false).unwrap();
+
+        // Feed 3 ToF frames with a low (~65 mm tall) obstacle dead ahead ~24 cm from ToF (~34 cm from pivot).
+        let mut grid = synth_floor_grid(mount);
+        grid[4][3] = 240;
+        grid[4][4] = 240;
+        for i in 0..3u64 {
+            let t = 1_000 + i * 67;
+            world.depth(t, t, Some(grid)).unwrap();
+        }
+        let now_ms = 1_150;
+
+        // 1. Live fused body points report the low obstacle ahead.
+        let body_pts = world.low_obstacle_body_points_at(now_ms);
+        assert_eq!(
+            body_pts.len(),
+            2,
+            "expected 2 live ToF low points: {body_pts:?}"
+        );
+        assert!(body_pts.iter().all(|&(_, by)| (0.30..=0.40).contains(&by)));
+
+        // 2. Planning grid stamps the low obstacle while keeping the base SLAM grid untouched.
+        let base_occ = world.point().grid().counts().occupied;
+        let fused_occ = world.planning_grid_at(now_ms).counts().occupied;
+        assert!(
+            fused_occ > base_occ,
+            "fused planning grid should mark live ToF obstacle occupied (base={base_occ}, fused={fused_occ})"
+        );
+
+        // 3. MotionSupervisor soft-wall Reflex decelerates forward motion due to fused ToF points.
+        let mut sup = MotionSupervisor::new(true);
+        sup.observe_lidar_on(now_ms, &rev, world.rig);
+        sup.observe_telemetry(TelemetryInput {
+            mono_ms: now_ms,
+            v_volts: 11.8,
+            l_mps: 0.0,
+            r_mps: 0.0,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            gz_raw: 0,
+            raw_line: None,
+        });
+
+        // Baseline without virtual obstacles: full speed (scale == 1.0).
+        sup.set_virtual_obstacles(Vec::new());
+        sup.set_drive_with_soft_wall(
+            now_ms,
+            DriveRequest {
+                v_mps: 0.16,
+                omega_rps: 0.0,
+                lease_ms: 200,
+                allow_reverse: false,
+            },
+            true,
+        )
+        .unwrap();
+        let (_, _, scale_open) = sup.drive_feedback();
+        assert!((scale_open - 1.0).abs() < 1e-6);
+
+        // With fused live ToF points: soft-wall slows or halts forward motion cleanly.
+        sup.set_virtual_obstacles(body_pts);
+        sup.set_drive_with_soft_wall(
+            now_ms + 20,
+            DriveRequest {
+                v_mps: 0.16,
+                omega_rps: 0.0,
+                lease_ms: 200,
+                allow_reverse: false,
+            },
+            true,
+        )
+        .unwrap();
+        let (eff_v, _, scale_fused) = sup.drive_feedback();
+        assert!(
+            scale_fused < 0.75 && eff_v < 0.12,
+            "expected fused ToF low obstacle at ~0.34 m to trigger soft-wall taper/stop (scale={scale_fused}, v={eff_v})"
+        );
+    }
+
+    #[test]
+    fn parked_r06_tof_burst_persists_tracked_low_obstacle_after_turning_away() {
+        use mouse_brain::terrain::Gravity;
+        let mount = r06_test_mount();
+        let g = |v: [f64; 3]| Gravity {
+            mean_counts: v,
+            samples: 30,
+            rms_fraction: 0.002,
+        };
+        let a = 10_f64.to_radians();
+        let alignment = Alignment::fit([
+            g([0.0, 0.0, 1000.0]),
+            g([0.0, -1000.0 * a.sin(), 1000.0 * a.cos()]),
+            g([1000.0 * a.sin(), 0.0, 1000.0 * a.cos()]),
+        ])
+        .unwrap();
+
+        let mut world = Navigation::new(None);
+        world.rig = mouse_sim::rig::SensorRig::Centered;
+        world.depth_override = Some((mount, "mouse_r06_3p5_v1".into()));
+        world.configure_terrain(Some(alignment));
+
+        // Seed map with open LiDAR room at origin (0, 0, 0 deg).
+        let rev = synth_ld19_rev(2000);
+        world.lidar(1, 1_000, &rev, false).unwrap();
+
+        // Build a parked 9-frame burst with a ~70 mm tall low object at ~300 mm from ToF
+        // (~405 mm ahead of centered pivot).
+        let mut grid = synth_floor_grid(mount);
+        grid[4][3] = 280;
+        grid[4][4] = 280;
+        grid[5][3] = 280;
+        grid[5][4] = 280;
+
+        for i in 0..12u64 {
+            let t = 1_020 + i * 50;
+            // Alternate slightly so IMU vectors are not bit-identical (gravity.rs checks).
+            let jitter = if i % 2 == 0 { 1.0 } else { -1.0 };
+            world
+                .telemetry(
+                    t,
+                    Imu {
+                        device_ms: Some(t as u32),
+                        gyro_z_raw: 0,
+                        gyro_xy_raw: None,
+                        accel_raw: Some([jitter, 0.0, 1000.0]),
+                    },
+                    Wheels {
+                        l_mps: 0.0,
+                        r_mps: 0.0,
+                        odl_cm: 0.0,
+                        odr_cm: 0.0,
+                        el_ticks: Some(10),
+                        er_ticks: Some(10),
+                        device_seq: Some(i + 1),
+                    },
+                )
+                .unwrap();
+            if i == 4 {
+                world.lidar(2, t, &rev, false).unwrap();
+            }
+            if i < 9 {
+                world.depth(t, t, Some(grid)).unwrap();
+            }
+        }
+
+        // Track should be created and positioned using the centered scanner offset (+0.003 m),
+        // NOT shifted forward 5.5 cm by the Original rig offset.
+        let tracks = world.tracked_low_obstacles();
+        assert_eq!(
+            tracks.len(),
+            1,
+            "expected 1 persistent ToF track: {tracks:?}"
+        );
+        assert!(
+            (0.35..=0.45).contains(&tracks[0].y_m),
+            "expected world y_m ~0.39 m for r06 centered rig, got {:?}",
+            tracks[0]
+        );
+        assert_eq!(
+            world.map_json(false)["tracked_low_obstacles"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Turn 90 deg right and let live ToF frames expire (> 350 ms later):
+        // persistent world track must STILL appear on the rover's left in body points & planning grid.
+        world.set_pose_for_test(Pose {
+            x_m: 0.0,
+            y_m: 0.0,
+            heading_deg: 90.0,
+        });
+        let later_ms = 5_000;
+        assert!(!world.live_front_hazard(later_ms).available);
+        let remembered = world.low_obstacle_body_points_at(later_ms);
+        assert!(
+            !remembered.is_empty(),
+            "persistent track should still be projected into body frame after turning away"
+        );
+        // Originally at world (0, +0.39); facing +90 deg (East), it is now on our LEFT (bx < -0.25).
+        assert!(
+            remembered
+                .iter()
+                .any(|&(bx, by)| bx < -0.25 && by.abs() < 0.25),
+            "expected remembered track on left side after +90 deg pivot, got: {remembered:?}"
+        );
+
+        // Map reset clears tracked low obstacles cleanly.
+        world.reset_map_at(later_ms + 100, true);
+        assert!(world.tracked_low_obstacles().is_empty());
     }
 }

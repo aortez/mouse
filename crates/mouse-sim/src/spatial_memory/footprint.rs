@@ -1,5 +1,5 @@
 //! Horizontal bounds on sampled surfaces, independent of laser free-space votes.
-use super::{MapPose, Snapshot, State, world_mm};
+use super::{MapPose, Snapshot, State};
 use crate::local_map::{LocalMap, Surface};
 use serde::Serialize;
 
@@ -40,11 +40,17 @@ impl Footprint {
         }
     }
 
-    pub(super) fn add(&mut self, pose: MapPose, map: &LocalMap, surface: &Surface) {
+    pub(super) fn add(
+        &mut self,
+        pose: MapPose,
+        map: &LocalMap,
+        surface: &Surface,
+        scanner_offset_m: Option<(f64, f64)>,
+    ) {
         let m = map.mount;
         for &i in &surface.samples {
             let sample = &map.samples[i];
-            let anchor = world_mm(pose, m, sample.tof_xyz_mm);
+            let anchor = super::world_mm_with_scanner(pose, m, sample.tof_xyz_mm, scanner_offset_m);
             if !self.support_truncated && !self.support_mm.contains(&anchor) {
                 if self.support_mm.len() < MAX_SUPPORT {
                     self.support_mm.push(anchor);
@@ -53,15 +59,21 @@ impl Footprint {
                 }
             }
             self.include(anchor);
-            self.include(world_mm(pose, m, sample.xyz_mm));
+            self.include(super::world_mm_with_scanner(
+                pose,
+                m,
+                sample.xyz_mm,
+                scanner_offset_m,
+            ));
             let axial = sample.tof_xyz_mm[1] / m.ray(sample.col, sample.row)[1];
             for dx in [-0.5, 0.5] {
                 for dy in [-0.5, 0.5] {
                     let [x, y, z] = m.ray_at(sample.col as f64 + dx, sample.row as f64 + dy);
-                    self.include(world_mm(
+                    self.include(super::world_mm_with_scanner(
                         pose,
                         m,
                         [x * axial, y * axial, m.height_mm + z * axial],
+                        scanner_offset_m,
                     ));
                 }
             }

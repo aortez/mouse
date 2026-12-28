@@ -254,6 +254,46 @@ impl Alignment {
             roll_deg: degrees(up_body[0]),
         })
     }
+
+    /// Estimate live body tilt from steady accelerometer samples (used for
+    /// moving-frame ToF fusion). Rejects samples whose magnitude differs from
+    /// `level_counts` by more than 5% so launch, braking, and bump transients
+    /// do not skew the gravity vector.
+    pub fn project_steady_samples(self, samples: &[[f64; 3]]) -> Option<Tilt> {
+        let mut sum = [0.0_f64; 3];
+        let mut count = 0usize;
+        for &a in samples {
+            if !a.iter().all(|n| n.is_finite() && n.abs() < 32767.0) {
+                continue;
+            }
+            let ratio = norm(a) / self.level_counts;
+            if !(0.95..=1.05).contains(&ratio) {
+                continue;
+            }
+            for i in 0..3 {
+                sum[i] += a[i];
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        let mean = sum.map(|s| s / count as f64);
+        let ratio = norm(mean) / self.level_counts;
+        if !(0.95..=1.05).contains(&ratio) {
+            return None;
+        }
+        let u = unit(mean);
+        let up_body = self.axes.map(|axis| dot(axis, u));
+        if up_body[2] < 20_f64.to_radians().cos() {
+            return None;
+        }
+        Some(Tilt {
+            up_body,
+            pitch_deg: degrees(up_body[1]),
+            roll_deg: degrees(up_body[0]),
+        })
+    }
 }
 
 fn checked_vector(level_counts: f64, gravity: Gravity) -> Result<Vector, &'static str> {
