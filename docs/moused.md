@@ -156,7 +156,7 @@ and resuming a stock background service on every connection.
     `mouse_host_fan_*`, `mouse_host_pmic_*`, `mouse_host_ext5v_volts`,
     `mouse_host_memory_*`, `mouse_host_net_*`, `mouse_host_wifi_*`, `mouse_esp32_*`,
     `mouse_motion_*` (including `mouse_motion_fault_latched` and `mouse_motion_effectiveness_events_total`), `mouse_forward_clearance_meters`, `mouse_lidar_scans_total`, etc.)
-  - `GET /snapshot.jpg` — on-demand 640×480 MJPEG stream cache (`X-Frame-Seq` header, ~2 ms cached response, releases the camera automatically after 10 s idle)
+  - `GET /snapshot.jpg` — on-demand MJPEG stream cache (`768×432` full-sensor 16:9 on CSI `rpicam`, `640×480` on UVC; `X-Frame-Seq` header, ~2 ms cached response, releases the camera automatically after 10 s idle)
 
 ## Inspect perception
 
