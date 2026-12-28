@@ -5418,12 +5418,17 @@ fn parse_step_http_body(req: &StepHttpBody) -> Result<StepMove, String> {
             distance_m,
             speed_mps: None,
         } => StepMove::forward(distance_m, Some(speed)),
+        StepMove::Reverse {
+            distance_m,
+            speed_mps: None,
+        } => StepMove::reverse(distance_m, Some(speed)),
         StepMove::Forward {
             speed_mps: Some(_), ..
-        } => {
-            Err("specify forward speed via either @SPEED in move or speed_mps, not both".to_owned())
         }
-        _ => Err("speed_mps is only supported on forward steps".to_owned()),
+        | StepMove::Reverse {
+            speed_mps: Some(_), ..
+        } => Err("specify speed via either @SPEED in move or speed_mps, not both".to_owned()),
+        _ => Err("speed_mps is only supported on forward or reverse steps".to_owned()),
     }
 }
 
