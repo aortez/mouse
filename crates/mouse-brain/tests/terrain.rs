@@ -397,10 +397,10 @@ fn custom_depth_profile_projects_floor_with_override_mount_and_no_legacy_bias() 
         roll_right_down_deg: 0.0,
     };
     let mut grid = [[4000u16; 8]; 8];
-    for row in 5..8 {
-        for col in 0..8 {
+    for (row, cells) in grid.iter_mut().enumerate().skip(5) {
+        for (col, cell) in cells.iter_mut().enumerate() {
             let dz = r06.ray(col, row)[2];
-            grid[row][col] = (-r06.height_mm / dz).round() as u16;
+            *cell = (-r06.height_mm / dz).round() as u16;
         }
     }
 
