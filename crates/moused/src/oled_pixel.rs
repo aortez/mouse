@@ -414,6 +414,7 @@ pub fn base64_decode(src: &str) -> Option<Vec<u8>> {
 #[derive(Clone, Debug)]
 pub enum OledScene<'a> {
     CriticalBattery,
+    PoweringOff,
     RawBitmap(&'a [u8; OLED_BYTES]),
     Speech {
         text: &'a str,
@@ -562,6 +563,12 @@ impl OledMouseActor {
             OledScene::CriticalBattery => {
                 self.prev_scene = PrevSceneKind::Other;
                 draw_critical_battery_screen(&mut canvas, status, self.tick);
+                self.desired_fb = Some(*canvas.as_bytes());
+                return canvas;
+            }
+            OledScene::PoweringOff => {
+                self.prev_scene = PrevSceneKind::Other;
+                draw_poweroff_screen(&mut canvas, status);
                 self.desired_fb = Some(*canvas.as_bytes());
                 return canvas;
             }
@@ -1286,6 +1293,18 @@ fn draw_critical_battery_screen(canvas: &mut OledCanvas, status: &OledStatus<'_>
     canvas.draw_text_5px_centered(22, &action, true);
 }
 
+fn draw_poweroff_screen(canvas: &mut OledCanvas, status: &OledStatus<'_>) {
+    canvas.draw_rounded_box(0, 0, OLED_WIDTH as i32, OLED_HEIGHT as i32);
+    canvas.draw_text_5px_centered(3, "POWERING OFF PI", true);
+    canvas.draw_text_5px_centered(12, "WAIT ~10s (RED LED)", true);
+    let bottom = match (status.v_volts, status.soc_pct) {
+        (Some(v), Some(soc)) => format!("THEN OFF  {v:.1}V {soc:.0}%"),
+        (Some(v), None) => format!("THEN OFF  {v:.1}V"),
+        _ => "THEN SWITCH OFF".to_owned(),
+    };
+    canvas.draw_text_5px_centered(22, &bottom, true);
+}
+
 // ---------------------------------------------------------------------------
 // Tiny pixel-mouse sprites (~10..15 px wide × 6..8 px tall)
 // '#' = white pixel ON, '.' = black pixel OFF (hollow ear / enclosed eye),
@@ -1887,5 +1906,18 @@ mod tests {
         assert!(dirty_actor.encode_if_dirty(&f).is_none());
         dirty_actor.invalidate_written();
         assert!(dirty_actor.encode_if_dirty(&f).is_some());
+
+        // PoweringOff screen renders crisp framed text distinct from Standby/Idle.
+        let mut off_actor = OledMouseActor::new();
+        let off = off_actor.render_frame(&st, &OledScene::PoweringOff, false);
+        assert!(
+            off.as_bytes().iter().any(|&b| b != 0),
+            "PoweringOff OLED canvas must be non-empty"
+        );
+        assert_ne!(
+            off.as_bytes(),
+            f.as_bytes(),
+            "PoweringOff canvas must differ from Idle"
+        );
     }
 }

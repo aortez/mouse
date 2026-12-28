@@ -3992,6 +3992,21 @@ pub fn encode_led_uart_line(io4: u8, io5: u8) -> String {
 }
 
 impl MotionSupervisor {
+    /// Format the 4-line text-mode OLED shutdown screen shown while the Pi halts cleanly.
+    pub fn format_oled_poweroff_array(status: &OledStatus<'_>) -> [String; 4] {
+        let l3 = match (status.v_volts, status.soc_pct) {
+            (Some(v), Some(soc)) => format!("{v:.2}V ({soc:.0}%)"),
+            (Some(v), None) => format!("{v:.2}V"),
+            _ => "SAFE TO CUT PWR SOON".to_owned(),
+        };
+        [
+            "POWERING OFF PI...".to_owned(),
+            "WAIT ~10s (RED LED)".to_owned(),
+            "THEN SWITCH OFF".to_owned(),
+            l3,
+        ]
+    }
+
     /// Format the classic 4-line status/safety screen as plain strings.
     pub fn format_oled_status_array(status: &OledStatus<'_>) -> [String; 4] {
         if status.battery_level == "critical" || status.critical_shutdown_in_s.is_some() {

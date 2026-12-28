@@ -206,6 +206,7 @@ pub struct MouseApp {
     saved_checkpoint: Option<RuntimeCheckpoint>,
     dragging_box: bool,
     live: LiveRoverState,
+    poweroff_confirm_until: Option<Instant>,
     motion_lab: MotionLabState,
 
     playing: bool,
@@ -371,6 +372,7 @@ impl MouseApp {
             saved_checkpoint: None,
             dragging_box: false,
             live,
+            poweroff_confirm_until: None,
             motion_lab,
             playing: config.autoplay,
             speed: 1.0,
@@ -472,6 +474,66 @@ impl MouseApp {
         self.chat_dock.queue_prompt_from_map(prompt, pin);
         self.map_context_pick = None;
         ctx.request_repaint();
+    }
+
+    fn draw_power_off_control(&mut self, ui: &mut Ui) {
+        if self.live.stage2_http_addr().is_none() {
+            self.poweroff_confirm_until = None;
+            return;
+        }
+        let now = Instant::now();
+        let armed = match self.poweroff_confirm_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                self.poweroff_confirm_until = None;
+                false
+            }
+            None => false,
+        };
+        if armed {
+            if let Some(until) = self.poweroff_confirm_until {
+                ui.ctx()
+                    .request_repaint_after(until.saturating_duration_since(now));
+            }
+            let confirm_btn = egui::Button::new(
+                RichText::new("Confirm Power Off")
+                    .small()
+                    .strong()
+                    .color(Color32::from_rgb(255, 224, 224)),
+            )
+            .fill(Color32::from_rgb(148, 36, 42))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(255, 118, 118)));
+            if ui
+                .add(confirm_btn)
+                .on_hover_text(
+                    "Stops motors, displays shutdown notice on OLED, and halts the Pi cleanly (POST /shutdown). Wait ~10s for the Pi LED to turn solid red before flipping the main switch.",
+                )
+                .clicked()
+            {
+                self.poweroff_confirm_until = None;
+                self.live.shutdown_pi("operator_desktop");
+            }
+            if ui.small_button("Cancel").clicked() {
+                self.poweroff_confirm_until = None;
+            }
+        } else {
+            let off_btn = egui::Button::new(
+                RichText::new("Power Off")
+                    .small()
+                    .color(Color32::from_rgb(245, 162, 156)),
+            )
+            .fill(Color32::from_rgb(56, 24, 28))
+            .stroke(Stroke::new(1.0, Color32::from_rgb(150, 62, 68)));
+            if ui
+                .add(off_btn)
+                .on_hover_text(
+                    "Cleanly power down the Raspberry Pi before flipping the main switch (click once to arm confirmation).",
+                )
+                .clicked()
+            {
+                self.poweroff_confirm_until = Some(now + Duration::from_secs(10));
+            }
+        }
     }
 
     pub fn set_viewport_mode(&mut self, mode: ViewportMode) {
@@ -3550,6 +3612,11 @@ impl MouseApp {
                 {
                     self.live.set_standby(true);
                 }
+                self.draw_power_off_control(ui);
+            });
+        } else if self.live.stage2_http_addr().is_some() {
+            ui.horizontal_wrapped(|ui| {
+                self.draw_power_off_control(ui);
             });
         }
 

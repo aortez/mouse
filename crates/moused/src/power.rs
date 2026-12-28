@@ -880,6 +880,54 @@ impl PowerTracker {
         self.calib_uncertain_since_ms = None;
     }
 
+    /// Record an operator-initiated clean host poweroff and flush persisted battery state.
+    pub fn record_operator_shutdown(
+        &mut self,
+        mono_ms: u64,
+        unix_s: u64,
+        reason: &str,
+    ) -> PowerEvent {
+        self.save_state();
+        let mut emitted = Vec::new();
+        self.push_event(
+            &mut emitted,
+            PowerEvent {
+                unix_s,
+                mono_ms,
+                kind: PowerEventKind::SafeShutdown,
+                v_volts: self.snapshot.ema_v,
+                prev_v_volts: None,
+                detail: format!(
+                    "operator shutdown requested ({reason}) at {:.2} V ({:.0}%)",
+                    self.snapshot.ema_v, self.snapshot.soc_pct
+                ),
+            },
+        );
+        emitted.into_iter().next().expect("event pushed")
+    }
+
+    /// Record a failed operator-initiated host poweroff attempt.
+    pub fn record_operator_shutdown_failed(
+        &mut self,
+        mono_ms: u64,
+        unix_s: u64,
+        err: &str,
+    ) -> PowerEvent {
+        let mut emitted = Vec::new();
+        self.push_event(
+            &mut emitted,
+            PowerEvent {
+                unix_s,
+                mono_ms,
+                kind: PowerEventKind::SafeShutdown,
+                v_volts: self.snapshot.ema_v,
+                prev_v_volts: None,
+                detail: format!("operator shutdown failed ({err})"),
+            },
+        );
+        emitted.into_iter().next().expect("event pushed")
+    }
+
     /// Record a failed host poweroff attempt so safe shutdown retries after a bounded delay
     /// while critical battery conditions remain active (instead of latching permanently at 0 s).
     pub fn report_safe_shutdown_failed(
