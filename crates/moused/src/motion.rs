@@ -9086,7 +9086,10 @@ mod tests {
                 break;
             }
         }
-        assert!(saw_negative_cmd, "reverse step must command negative wheel velocities");
+        assert!(
+            saw_negative_cmd,
+            "reverse step must command negative wheel velocities"
+        );
         let done = completed.expect("reverse step should complete");
         assert_eq!(done.stop_reason, StopReason::TargetReached);
         assert_eq!(done.move_spec, "reverse:0.12");
