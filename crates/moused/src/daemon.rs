@@ -1144,7 +1144,7 @@ impl HubState {
                 max_age_ms: MAX_LIDAR_AGE_MS,
             })
             .map_err(|e| format!("LiDAR scan unavailable or stale: {e}"))?;
-        let virtual_pts = self.world.low_obstacle_body_points();
+        let virtual_pts = self.world.low_obstacle_body_points_at(now_ms);
         if !virtual_pts.is_empty() {
             fold_virtual_obstacles_into_polar(&mut polar, &virtual_pts);
         }
@@ -1246,7 +1246,7 @@ impl HubState {
         let pose = self.world.pose();
         let time_s = now_ms as f64 / 1000.0;
         let out = {
-            let grid = self.world.planning_grid();
+            let grid = self.world.planning_grid_at(now_ms);
             controller.step(pose, &polar, &grid, time_s, CMD_PERIOD_MS as f64 / 1000.0)
         };
 
@@ -1394,7 +1394,7 @@ impl HubState {
         let pose = self.world.pose();
         let time_s = now_ms as f64 / 1000.0;
         let (out, speed_cap, omega_cap, mode, max_dist, dist_now) = {
-            let grid = self.world.planning_grid();
+            let grid = self.world.planning_grid_at(now_ms);
             let r = self.active_roam.as_mut().expect("checked active_roam");
             r.last_tick_ms = now_ms;
             let out = r.controller.step(pose, &polar, &grid, time_s, dt_s);
@@ -2504,8 +2504,9 @@ impl HubState {
     }
 
     fn sync_world_to_motion(&mut self) {
+        let now_ms = self.mono_ms();
         self.motion
-            .set_virtual_obstacles(self.world.low_obstacle_body_points());
+            .set_virtual_obstacles(self.world.low_obstacle_body_points_at(now_ms));
         let p = self.world.pose();
         let rev = self.world.map_revision();
         self.motion.set_world_pose(Some(WorldPoseSample {
@@ -3085,6 +3086,7 @@ impl HubState {
         let uptime_s = self.started_at.elapsed().as_secs_f64();
         let now_ms = self.mono_ms();
         let motion = self.motion_status_json(now_ms);
+        let live_hazard = self.world.live_front_hazard(now_ms);
         let recent_events: Vec<PowerEvent> =
             self.power.events().into_iter().rev().take(20).collect();
         let mut out = json!({
@@ -3105,6 +3107,15 @@ impl HubState {
                 "trail_points": self.world.trail_len(),
                 "trail_capacity": MAX_TRAIL_POINTS,
                 "trail_saved_to_disk": false,
+                "fusion": {
+                    "live_tof_available": live_hazard.available,
+                    "live_tof_tilt_applied": live_hazard.tilt_applied,
+                    "live_tof_low_points": live_hazard.low_points.len(),
+                    "live_tof_drop_points": live_hazard.drop_points.len(),
+                    "nearest_tof_low_m": live_hazard.nearest_low_m,
+                    "nearest_tof_drop_m": live_hazard.nearest_drop_m,
+                    "tracked_low_obstacles": self.world.tracked_low_obstacles().len(),
+                },
             },
             "power": p,
             "shutting_down": self.operator_shutdown_initiated,
@@ -4165,6 +4176,7 @@ pub fn run_daemon_with_listeners(
         .camera_mount
         .unwrap_or_else(|| config.rig.camera_mount());
     hub_init.hardware = hardware;
+    hub_init.world.configure_terrain(config.terrain_alignment);
     hub_init.terrain = config.tof_dev.as_ref().map(|_| Terrain {
         alignment: config.terrain_alignment,
     });

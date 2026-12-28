@@ -5058,6 +5058,50 @@ fn check_final_reverse_cmd_clearance(
     )
 }
 
+/// Forward swept-bumper clearance (metres from the nominal `y = +0.058 m` front
+/// reference) to any fused below-LiDAR obstacle (`virtual_obstacles`) strictly
+/// ahead of the front bumper (`y > 0.11 m`) inside Mouse's straight-ahead
+/// chassis corridor (`|x| <= 0.125 m`).
+fn virtual_front_clearance_m(virtual_obstacles: &[(f32, f32)]) -> Option<f64> {
+    const FRONT_REF_Y_M: f64 = 0.058;
+    const FRONT_BUMPER_Y_M: f64 = 0.11;
+    const FRONT_CORRIDOR_HALF_W_M: f64 = 0.125;
+    let mut min_r: Option<f64> = None;
+    for &(bx, by) in virtual_obstacles {
+        let x = f64::from(bx);
+        let y = f64::from(by);
+        if !x.is_finite()
+            || !y.is_finite()
+            || y <= FRONT_BUMPER_Y_M
+            || x.abs() > FRONT_CORRIDOR_HALF_W_M
+        {
+            continue;
+        }
+        let sy = (y - FRONT_REF_Y_M).max(0.0);
+        let r = x.hypot(sy);
+        min_r = Some(match min_r {
+            Some(cur) => cur.min(r),
+            None => r,
+        });
+    }
+    min_r
+}
+
+fn fused_front_clearance_m(
+    lidar_clearance_m: Option<f64>,
+    virtual_obstacles: &[(f32, f32)],
+) -> Option<f64> {
+    match (
+        lidar_clearance_m,
+        virtual_front_clearance_m(virtual_obstacles),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 fn soft_wall_scale_for(
     scan: &LastLidarScan,
     virtual_obstacles: &[(f32, f32)],
@@ -5079,7 +5123,9 @@ fn soft_wall_scale_for(
     };
     let front_scale = if !scan.clearance.forward_coverage_ok {
         0.0
-    } else if let Some(clr) = scan.clearance.forward_clearance_m {
+    } else if let Some(clr) =
+        fused_front_clearance_m(scan.clearance.forward_clearance_m, virtual_obstacles)
+    {
         let eff = clr - traveled;
         if eff <= hard_floor {
             0.0

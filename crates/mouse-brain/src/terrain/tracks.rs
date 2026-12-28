@@ -30,6 +30,8 @@ pub struct Obstacle {
     pub evidence: Evidence,
     /// Millimetres right, forward, up from the map origin.
     pub center_mm: [f64; 3],
+    /// Estimated horizontal radius (mm) from observed footprint bounds.
+    pub radius_mm: f64,
     /// Millimetres right, forward from the current turn centre.
     pub body_mm: [f64; 2],
     pub last_seen_ms: u64,
@@ -165,10 +167,12 @@ impl Tracker {
             .ok_or(Error::Invalid(imu.error.unwrap_or("missing tilt")))?;
         // A default tracker pose alone does not place this observation in a
         // common frame. Require a supplied pose or primary sweep in the burst.
-        let scan = point
-            .latest::<Scan>(LIDAR)
-            .ok()
-            .map(|r| (r.stamp, r.cursor));
+        let latest_scan = point.latest::<Scan>(LIDAR).ok();
+        if let Some(ref r) = latest_scan {
+            self.memory
+                .set_scanner_offset(r.value.mount.forward_offset_m, r.value.mount.right_offset_m);
+        }
+        let scan = latest_scan.map(|r| (r.stamp, r.cursor));
         let correction = point.latest::<Pose>(POSE).ok().map(|r| (r.stamp, r.cursor));
         let (_, pose_cursor) = scan
             .into_iter()
@@ -238,11 +242,22 @@ impl Tracker {
                     }
                     other => other,
                 };
+                let (min_mm, max_mm) = t.footprint.bounds_mm();
+                let radius_mm = if min_mm[0].is_finite()
+                    && max_mm[0].is_finite()
+                    && min_mm[1].is_finite()
+                    && max_mm[1].is_finite()
+                {
+                    (0.5 * (max_mm[0] - min_mm[0]).hypot(max_mm[1] - min_mm[1])).clamp(60.0, 250.0)
+                } else {
+                    80.0
+                };
                 Obstacle {
                     id: t.id,
                     state,
                     evidence: t.evidence,
                     center_mm: t.center_mm,
+                    radius_mm,
                     body_mm: [1000. * right, 1000. * forward],
                     last_seen_ms: t.last_seen_ms,
                     age_ms,

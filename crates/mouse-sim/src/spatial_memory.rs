@@ -107,20 +107,38 @@ impl Snapshot {
 pub struct Memory {
     tracks: Vec<Track>,
     end_ms: Option<u64>,
+    scanner_offset_m: Option<(f64, f64)>,
 }
 
 pub fn sensor_origin(pose: MapPose, mount: Mount) -> Point {
-    let lidar = crate::rig::SensorRig::from_depth(mount)
-        .unwrap_or_default()
-        .lidar();
-    pose.world(
-        lidar.forward_offset_m + mount.forward_mm * 0.001,
-        lidar.right_offset_m,
-    )
+    sensor_origin_with_scanner(pose, mount, None)
 }
 
-pub fn world_mm(pose: MapPose, mount: Mount, [x, y, z]: [f64; 3]) -> [f64; 3] {
-    let origin = sensor_origin(pose, mount);
+pub fn sensor_origin_with_scanner(
+    pose: MapPose,
+    mount: Mount,
+    scanner_offset_m: Option<(f64, f64)>,
+) -> Point {
+    let (fwd, right) = scanner_offset_m.unwrap_or_else(|| {
+        let lidar = crate::rig::SensorRig::from_depth(mount)
+            .unwrap_or_default()
+            .lidar();
+        (lidar.forward_offset_m, lidar.right_offset_m)
+    });
+    pose.world(fwd + mount.forward_mm * 0.001, right)
+}
+
+pub fn world_mm(pose: MapPose, mount: Mount, p: [f64; 3]) -> [f64; 3] {
+    world_mm_with_scanner(pose, mount, p, None)
+}
+
+pub fn world_mm_with_scanner(
+    pose: MapPose,
+    mount: Mount,
+    [x, y, z]: [f64; 3],
+    scanner_offset_m: Option<(f64, f64)>,
+) -> [f64; 3] {
+    let origin = sensor_origin_with_scanner(pose, mount, scanner_offset_m);
     let p = MapPose {
         position: origin,
         ..pose
@@ -153,11 +171,34 @@ fn zone(mount: Mount, p: [f64; 3]) -> Option<(usize, usize, f64)> {
     found
 }
 
-fn height([x, y, z]: [f64; 3], up: [f64; 3]) -> f64 {
-    x * up[0] + (y + crate::terrain::window()[1]) * up[1] + z * up[2]
+fn window_forward_mm(mount: Mount, scanner_offset_m: Option<(f64, f64)>) -> f64 {
+    let lidar_fwd_m = scanner_offset_m.map_or_else(
+        || {
+            crate::rig::SensorRig::from_depth(mount)
+                .unwrap_or_default()
+                .lidar()
+                .forward_offset_m
+        },
+        |(fwd, _)| fwd,
+    );
+    lidar_fwd_m * 1000. + mount.forward_mm
+}
+
+fn height([x, y, z]: [f64; 3], up: [f64; 3], win_fwd_mm: f64) -> f64 {
+    x * up[0] + (y + win_fwd_mm) * up[1] + z * up[2]
 }
 
 fn evidence(track: &Track, w: &Window, map: &LocalMap, up: [f64; 3]) -> Evidence {
+    evidence_with_scanner(track, w, map, up, None)
+}
+
+fn evidence_with_scanner(
+    track: &Track,
+    w: &Window,
+    map: &LocalMap,
+    up: [f64; 3],
+    scanner_offset_m: Option<(f64, f64)>,
+) -> Evidence {
     if w.depths.len() < 5
         || w.depths
             .iter()
@@ -175,7 +216,7 @@ fn evidence(track: &Track, w: &Window, map: &LocalMap, up: [f64; 3]) -> Evidence
             if s.kind != Kind::Isolated || s.tof_xyz_mm[2] >= LOW_LIMIT_MM {
                 return false;
             }
-            let p = world_mm(w.pose, w.mount, s.tof_xyz_mm);
+            let p = world_mm_with_scanner(w.pose, w.mount, s.tof_xyz_mm, scanner_offset_m);
             track
                 .footprint
                 .support_mm
@@ -189,11 +230,12 @@ fn evidence(track: &Track, w: &Window, map: &LocalMap, up: [f64; 3]) -> Evidence
         return Evidence::Inconclusive;
     }
     let sensor = MapPose {
-        position: sensor_origin(w.pose, w.mount),
+        position: sensor_origin_with_scanner(w.pose, w.mount, scanner_offset_m),
         ..w.pose
     };
     let mut zones = [false; 64];
     let mut well_supported = false;
+    let win_fwd_mm = window_forward_mm(w.mount, scanner_offset_m);
     for &[x, y, z] in &track.footprint.support_mm {
         let (f, r) = sensor.local(Point::new(x * 0.001, y * 0.001));
         let Some((row, col, t)) = zone(w.mount, [r * 1000., f * 1000., z - w.mount.height_mm])
@@ -213,7 +255,7 @@ fn evidence(track: &Track, w: &Window, map: &LocalMap, up: [f64; 3]) -> Evidence
         for s in &map.samples {
             let d = distance(s.tof_xyz_mm, [r * 1000., f * 1000., z]);
             if s.kind == Kind::Floor {
-                floor |= d <= 50. && height(s.tof_xyz_mm, up).abs() <= FLOOR_BAND_MM;
+                floor |= d <= 50. && height(s.tof_xyz_mm, up, win_fwd_mm).abs() <= FLOOR_BAND_MM;
             } else if d <= 45. {
                 return Evidence::Inconclusive;
             }
@@ -261,16 +303,24 @@ impl Track {
             .then_some(d)
     }
 
-    fn new(id: usize, s: &Surface, w: &Window, map: &LocalMap) -> Self {
+    fn new(
+        id: usize,
+        s: &Surface,
+        w: &Window,
+        map: &LocalMap,
+        scanner_offset_m: Option<(f64, f64)>,
+    ) -> Self {
         let anchors_mm = s
             .samples
             .iter()
-            .map(|&i| world_mm(w.pose, w.mount, map.samples[i].tof_xyz_mm))
+            .map(|&i| {
+                world_mm_with_scanner(w.pose, w.mount, map.samples[i].tof_xyz_mm, scanner_offset_m)
+            })
             .collect();
         Self {
             id,
             kind: s.kind,
-            center_mm: world_mm(w.pose, w.mount, s.center_mm),
+            center_mm: world_mm_with_scanner(w.pose, w.mount, s.center_mm, scanner_offset_m),
             recorded_center_mm: None,
             last_hit_support: 0.,
             last_hit_source: w.source,
@@ -290,7 +340,13 @@ impl Track {
         }
     }
 
-    fn observe(&mut self, s: &Surface, w: &Window, map: &LocalMap) {
+    fn observe(
+        &mut self,
+        s: &Surface,
+        w: &Window,
+        map: &LocalMap,
+        scanner_offset_m: Option<(f64, f64)>,
+    ) {
         self.state = State::Observed;
         self.evidence = Evidence::Hit;
         self.beyond_windows = 0;
@@ -310,13 +366,20 @@ impl Track {
             self.anchors_mm = s
                 .samples
                 .iter()
-                .map(|&i| world_mm(w.pose, w.mount, map.samples[i].tof_xyz_mm))
+                .map(|&i| {
+                    world_mm_with_scanner(
+                        w.pose,
+                        w.mount,
+                        map.samples[i].tof_xyz_mm,
+                        scanner_offset_m,
+                    )
+                })
                 .collect();
         }
         if w.source == Source::Recorded || self.recorded_hits == 0 {
-            self.footprint.add(w.pose, map, s);
+            self.footprint.add(w.pose, map, s, scanner_offset_m);
         }
-        let center = world_mm(w.pose, w.mount, s.center_mm);
+        let center = world_mm_with_scanner(w.pose, w.mount, s.center_mm, scanner_offset_m);
         match w.source {
             Source::Recorded => {
                 self.last_recorded_ms = Some(w.end_ms);
@@ -339,12 +402,18 @@ impl Track {
         }
     }
 
-    fn miss(&mut self, w: &Window, map: &LocalMap, up: [f64; 3]) {
+    fn miss(
+        &mut self,
+        w: &Window,
+        map: &LocalMap,
+        up: [f64; 3],
+        scanner_offset_m: Option<(f64, f64)>,
+    ) {
         if self.state == State::Retired {
             self.evidence = Evidence::Retired;
             return;
         }
-        self.evidence = evidence(self, w, map, up);
+        self.evidence = evidence_with_scanner(self, w, map, up, scanner_offset_m);
         if self.last_vote_source != Some(w.source) {
             self.beyond_windows = 0;
         }
@@ -376,6 +445,13 @@ impl Memory {
         &self.tracks
     }
 
+    /// Record the LD19 scanner pivot offset `(forward_m, right_m)` so custom
+    /// depth mounts (such as `--depth-profile`) project accurately into world
+    /// coordinates instead of defaulting to `SensorRig::Original`.
+    pub fn set_scanner_offset(&mut self, forward_m: f64, right_m: f64) {
+        self.scanner_offset_m = Some((forward_m, right_m));
+    }
+
     /// An outage breaks a series of removal observations without inventing
     /// a pose, a depth grid or a new sighting.
     pub fn interrupt(&mut self) {
@@ -395,15 +471,12 @@ impl Memory {
         self.apply(w, None)
     }
 
-    /// Parked terrain mode for the fixed Mouse mount. The calibrated up
+    /// Parked terrain mode for any valid forward ToF mount. The calibrated up
     /// direction can veto raw evidence but cannot create additional hits.
     pub fn update_low(&mut self, w: Window<'_>, up: [f64; 3]) -> Result<Snapshot, &'static str> {
         let length = up[0].hypot(up[1]).hypot(up[2]);
-        if crate::rig::SensorRig::from_depth(w.mount).is_none()
-            || !(0.999..=1.001).contains(&length)
-            || up[2] <= 0.
-        {
-            return Err("expected fixed mount and calibrated up direction");
+        if !w.mount.is_valid() || !(0.999..=1.001).contains(&length) || up[2] <= 0. {
+            return Err("expected valid mount and calibrated up direction");
         }
         self.apply(w, Some(up))
     }
@@ -420,6 +493,8 @@ impl Memory {
             return Err("invalid chassis pose");
         }
         let mut local = LocalMap::build(w.mount, w.depths, w.scans);
+        let scanner_offset_m = self.scanner_offset_m;
+        let win_fwd_mm = window_forward_mm(w.mount, scanner_offset_m);
         if let Some(up) = near_up {
             local.surfaces.retain(|s| {
                 s.kind == Kind::Low
@@ -432,7 +507,7 @@ impl Memory {
             for s in &local.surfaces {
                 if !s.samples.iter().any(|&i| {
                     let p = local.samples[i].tof_xyz_mm;
-                    p[1] <= NEAR_MM && height(p, up) > FLOOR_BAND_MM
+                    p[1] <= NEAR_MM && height(p, up, win_fwd_mm) > FLOOR_BAND_MM
                 }) {
                     return Err("low surface conflicts with calibrated tilt");
                 }
@@ -441,7 +516,7 @@ impl Memory {
         // Globally nearest pairs first, with at most one update per ID per window.
         let mut pairs = Vec::new();
         for (j, s) in local.surfaces.iter().enumerate() {
-            let center = world_mm(w.pose, w.mount, s.center_mm);
+            let center = world_mm_with_scanner(w.pose, w.mount, s.center_mm, scanner_offset_m);
             for (i, track) in self.tracks.iter().enumerate() {
                 if let Some(d) = track.match_distance(s.kind, center) {
                     pairs.push((d, i, j));
@@ -463,18 +538,23 @@ impl Memory {
         }
         for (&id, surface) in surface_ids.iter().zip(&local.surfaces) {
             if id != 0 {
-                self.tracks[id - 1].observe(surface, &w, &local);
+                self.tracks[id - 1].observe(surface, &w, &local, scanner_offset_m);
             }
         }
         for (track, seen) in self.tracks.iter_mut().zip(hit) {
             if !seen {
-                track.miss(&w, &local, near_up.unwrap_or([0., 0., 1.]));
+                track.miss(
+                    &w,
+                    &local,
+                    near_up.unwrap_or([0., 0., 1.]),
+                    scanner_offset_m,
+                );
             }
         }
         for (s, id) in local.surfaces.iter().zip(&mut surface_ids) {
             if *id == 0 {
-                let mut track = Track::new(self.tracks.len() + 1, s, &w, &local);
-                track.observe(s, &w, &local);
+                let mut track = Track::new(self.tracks.len() + 1, s, &w, &local, scanner_offset_m);
+                track.observe(s, &w, &local, scanner_offset_m);
                 *id = track.id;
                 self.tracks.push(track);
             }

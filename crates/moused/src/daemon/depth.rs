@@ -246,10 +246,16 @@ impl Pending {
         }
         if let Ok(mut g) = hub.try_lock() {
             let available_ms = g.mono_ms();
+            let mut updated = false;
             for (receipt_ms, frame) in self.0.drain(..) {
                 if let Err(e) = g.world.depth(receipt_ms, available_ms, frame) {
                     log::warn("tof", &e.to_string());
+                } else {
+                    updated = true;
                 }
+            }
+            if updated {
+                g.sync_world_to_motion();
             }
         }
     }
