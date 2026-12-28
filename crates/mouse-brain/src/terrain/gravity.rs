@@ -257,31 +257,46 @@ impl Alignment {
 
     /// Estimate live body tilt from steady accelerometer samples (used for
     /// moving-frame ToF fusion). Rejects samples whose magnitude differs from
-    /// `level_counts` by more than 5% so launch, braking, and bump transients
-    /// do not skew the gravity vector.
+    /// `level_counts` by more than 3% or whose window RMS exceeds 2.5% so
+    /// vibration, launch, braking, and bump transients do not skew gravity.
     pub fn project_steady_samples(self, samples: &[[f64; 3]]) -> Option<Tilt> {
+        let mut accepted: Vec<Vector> = Vec::with_capacity(samples.len());
         let mut sum = [0.0_f64; 3];
-        let mut count = 0usize;
         for &a in samples {
             if !a.iter().all(|n| n.is_finite() && n.abs() < 32767.0) {
                 continue;
             }
             let ratio = norm(a) / self.level_counts;
-            if !(0.95..=1.05).contains(&ratio) {
+            if !(0.97..=1.03).contains(&ratio) {
                 continue;
             }
             for i in 0..3 {
                 sum[i] += a[i];
             }
-            count += 1;
+            accepted.push(a);
         }
-        if count == 0 {
+        if accepted.is_empty() {
             return None;
         }
-        let mean = sum.map(|s| s / count as f64);
-        let ratio = norm(mean) / self.level_counts;
-        if !(0.95..=1.05).contains(&ratio) {
+        let n = accepted.len() as f64;
+        let mean = sum.map(|s| s / n);
+        let mean_norm = norm(mean);
+        let ratio = mean_norm / self.level_counts;
+        if !(0.97..=1.03).contains(&ratio) {
             return None;
+        }
+        if accepted.len() >= 2 {
+            let residual: f64 = accepted
+                .iter()
+                .map(|v| {
+                    let d = std::array::from_fn(|i| v[i] - mean[i]);
+                    dot(d, d)
+                })
+                .sum();
+            let rms_fraction = (residual / n).sqrt() / mean_norm;
+            if !rms_fraction.is_finite() || rms_fraction > 0.025 {
+                return None;
+            }
         }
         let u = unit(mean);
         let up_body = self.axes.map(|axis| dot(axis, u));

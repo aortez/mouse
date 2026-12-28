@@ -14,14 +14,22 @@
 use super::{Alignment, same_setup};
 use crate::{
     Snapshot,
-    sensors::{DepthFrame, FRONT_DEPTH, IMU, Imu},
+    sensors::{DepthFrame, FRONT_DEPTH, IMU, Imu, WHEELS, Wheels},
 };
+use mouse_sim::tracking::GYRO_Z_LSB_PER_CW_DPS;
 use serde::Serialize;
 
 /// Number of recent consecutive valid ToF frames used for live median filtering.
 pub const LIVE_BURST: usize = 3;
 /// Maximum wall-clock age of the newest ToF frame before live hazards expire.
 pub const LIVE_MAX_AGE_MS: u64 = 350;
+/// Maximum yaw rate (deg/s) during which raw IMU accelerometer counts may
+/// update live tilt; above this, centrifugal acceleration rotates the apparent
+/// gravity vector without changing `|accel|` noticeably.
+const LIVE_MAX_GYRO_DPS: f64 = 10.0;
+/// Maximum wheel-speed swing (m/s) across the rolling window during which raw
+/// IMU accelerometer counts may update live tilt; rejects launch/braking pitch.
+const LIVE_MAX_WHEEL_DELTA_MPS: f64 = 0.03;
 /// Maximum span covered by the rolling 3-frame median window.
 const LIVE_WINDOW_MS: u64 = 450;
 /// Maximum allowed spread around the per-cell 3-frame median (mm), allowing
@@ -65,6 +73,8 @@ pub struct LiveFrontHazard {
     pub available: bool,
     pub age_ms: Option<u64>,
     pub tilt_applied: bool,
+    #[serde(skip)]
+    pub up_body: [f64; 3],
     pub low_points: Vec<HazardPoint>,
     pub drop_points: Vec<HazardPoint>,
     pub nearest_low_m: Option<f32>,
@@ -78,6 +88,19 @@ impl LiveFrontHazard {
         alignment: Option<Alignment>,
         scanner_forward_m: f64,
         now_ms: u64,
+    ) -> Self {
+        Self::observe_with_fallback(point, alignment, scanner_forward_m, now_ms, None)
+    }
+
+    /// Evaluate the latest 3-frame ToF window, falling back to `fallback_up_body`
+    /// (typically the last steady/parked tilt) whenever rapid yaw or linear
+    /// acceleration pollutes the live accelerometer vector.
+    pub fn observe_with_fallback(
+        point: &Snapshot,
+        alignment: Option<Alignment>,
+        scanner_forward_m: f64,
+        now_ms: u64,
+        fallback_up_body: Option<[f64; 3]>,
     ) -> Self {
         let Ok(latest) = point.latest::<DepthFrame>(FRONT_DEPTH) else {
             return Self::default();
@@ -124,17 +147,51 @@ impl LiveFrontHazard {
 
         let (up_body, tilt_applied) = alignment
             .and_then(|align| {
-                let imu_rows = point
-                    .between::<Imu>(IMU, start.saturating_sub(100), end)
-                    .ok()?;
-                let accels: Vec<[f64; 3]> = imu_rows
-                    .into_iter()
-                    .filter(|r| r.stamp.valid)
-                    .filter_map(|r| r.value.accel_raw)
-                    .collect();
+                let win_start = start.saturating_sub(100);
+                let imu_rows = point.between::<Imu>(IMU, win_start, end).ok()?;
+                let mut accels: Vec<[f64; 3]> = Vec::new();
+                for r in imu_rows {
+                    if !r.stamp.valid {
+                        continue;
+                    }
+                    let yaw_dps = (r.value.gyro_z_raw as f64 / GYRO_Z_LSB_PER_CW_DPS).abs();
+                    if yaw_dps > LIVE_MAX_GYRO_DPS {
+                        return None;
+                    }
+                    if let Some(a) = r.value.accel_raw {
+                        accels.push(a);
+                    }
+                }
+                if accels.len() < 3 {
+                    return None;
+                }
+                if let Ok(wheel_rows) = point.between::<Wheels>(WHEELS, win_start, end) {
+                    let mut min_l = f64::INFINITY;
+                    let mut max_l = f64::NEG_INFINITY;
+                    let mut min_r = f64::INFINITY;
+                    let mut max_r = f64::NEG_INFINITY;
+                    for r in wheel_rows {
+                        if !r.stamp.valid {
+                            continue;
+                        }
+                        min_l = min_l.min(r.value.l_mps);
+                        max_l = max_l.max(r.value.l_mps);
+                        min_r = min_r.min(r.value.r_mps);
+                        max_r = max_r.max(r.value.r_mps);
+                    }
+                    if min_l.is_finite()
+                        && ((max_l - min_l) > LIVE_MAX_WHEEL_DELTA_MPS
+                            || (max_r - min_r) > LIVE_MAX_WHEEL_DELTA_MPS)
+                    {
+                        return None;
+                    }
+                }
                 align.project_steady_samples(&accels)
             })
-            .map_or(([0.0, 0.0, 1.0], false), |t| (t.up_body, true));
+            .map_or_else(
+                || (fallback_up_body.unwrap_or([0.0, 0.0, 1.0]), false),
+                |t| (t.up_body, true),
+            );
 
         let origin = [
             0.0,
@@ -240,6 +297,7 @@ impl LiveFrontHazard {
             available: true,
             age_ms: Some(age_ms),
             tilt_applied,
+            up_body,
             low_points,
             drop_points,
             nearest_low_m,
@@ -535,5 +593,100 @@ mod tests {
         assert!(!haz.tilt_applied);
         assert!(haz.low_points.is_empty());
         assert!(haz.drop_points.is_empty());
+    }
+
+    #[test]
+    fn fast_pivot_centrifugal_and_braking_accel_are_rejected_despite_near_1g_norm() {
+        use crate::terrain::{Alignment, Gravity};
+        let g = |v: [f64; 3]| Gravity {
+            mean_counts: v,
+            samples: 30,
+            rms_fraction: 0.002,
+        };
+        let a = 10_f64.to_radians();
+        let alignment = Alignment::fit([
+            g([0.0, 0.0, 1000.0]),
+            g([0.0, -1000.0 * a.sin(), 1000.0 * a.cos()]),
+            g([1000.0 * a.sin(), 0.0, 1000.0 * a.cos()]),
+        ])
+        .unwrap();
+        let mount = r06_mount();
+        let frame = flat_floor_frame(mount, 0.0);
+
+        // Case 1: Fast in-place pivot (~65 dps) with 0.15g horizontal centrifugal accel:
+        // |accel| = 1.011g (within 3%!), which would tilt up_body by 8.5 deg if not gated on gyro.
+        let mut pivot_run = Run::open(Source::Live, Config::default()).unwrap();
+        for i in 0..3u64 {
+            let t = 1_000 + i * 67;
+            pivot_run
+                .receive_telemetry(
+                    t,
+                    Imu {
+                        device_ms: Some(t as u32),
+                        gyro_z_raw: (65.0 * GYRO_Z_LSB_PER_CW_DPS).round() as i64,
+                        gyro_xy_raw: None,
+                        accel_raw: Some([0.0, 150.0, 1000.0]),
+                    },
+                    Wheels::default(),
+                )
+                .unwrap();
+            pivot_run
+                .receive_depth_with_mount(t, Some(frame), mount, "mouse_r06_3p5_v1")
+                .unwrap();
+        }
+        let haz = LiveFrontHazard::observe(
+            pivot_run.point(),
+            Some(alignment),
+            SensorRig::Centered.lidar().forward_offset_m,
+            1_200,
+        );
+        assert!(haz.available);
+        assert!(
+            !haz.tilt_applied,
+            "pivot yaw should suppress live accel tilt"
+        );
+        assert!(
+            haz.low_points.is_empty(),
+            "flat floor must not produce phantom low points during fast pivot: {:?}",
+            haz.low_points
+        );
+
+        // Case 2: Straight-line hard braking (0.14 -> 0.0 m/s) with 0.15g horizontal accel:
+        // wheel speed swing exceeds LIVE_MAX_WHEEL_DELTA_MPS, suppressing transient pitch.
+        let mut brake_run = Run::open(Source::Live, Config::default()).unwrap();
+        for (i, v) in [0.14, 0.06, 0.0].into_iter().enumerate() {
+            let t = 1_000 + i as u64 * 67;
+            brake_run
+                .receive_telemetry(
+                    t,
+                    Imu {
+                        device_ms: Some(t as u32),
+                        gyro_z_raw: 0,
+                        gyro_xy_raw: None,
+                        accel_raw: Some([0.0, 150.0, 1000.0]),
+                    },
+                    Wheels {
+                        l_mps: v,
+                        r_mps: v,
+                        ..Wheels::default()
+                    },
+                )
+                .unwrap();
+            brake_run
+                .receive_depth_with_mount(t, Some(frame), mount, "mouse_r06_3p5_v1")
+                .unwrap();
+        }
+        let haz_brake = LiveFrontHazard::observe(
+            brake_run.point(),
+            Some(alignment),
+            SensorRig::Centered.lidar().forward_offset_m,
+            1_200,
+        );
+        assert!(haz_brake.available);
+        assert!(
+            !haz_brake.tilt_applied,
+            "braking delta-v should suppress live accel tilt"
+        );
+        assert!(haz_brake.low_points.is_empty());
     }
 }
