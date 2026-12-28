@@ -238,6 +238,7 @@ pub struct Navigation {
     run: Run,
     terrain_alignment: Option<Alignment>,
     terrain_tracker: Option<TerrainTracker>,
+    last_steady_up_body: Option<[f64; 3]>,
     tracked_low_obstacles: Vec<TrackedLowObstacle>,
     trail: VecDeque<PoseDto>,
     landmarks_path: Option<PathBuf>,
@@ -278,6 +279,7 @@ impl Navigation {
             .expect("built-in rover map dimensions"),
             terrain_alignment: None,
             terrain_tracker: None,
+            last_steady_up_body: None,
             tracked_low_obstacles: Vec::new(),
             trail,
             landmarks_path,
@@ -291,6 +293,7 @@ impl Navigation {
     pub fn configure_terrain(&mut self, alignment: Option<Alignment>) {
         self.terrain_alignment = alignment;
         self.terrain_tracker = alignment.map(|a| TerrainTracker::new(self.run.point(), a));
+        self.last_steady_up_body = None;
         self.tracked_low_obstacles.clear();
     }
 
@@ -325,11 +328,12 @@ impl Navigation {
     }
 
     pub fn live_front_hazard(&self, now_ms: u64) -> LiveFrontHazard {
-        LiveFrontHazard::observe(
+        LiveFrontHazard::observe_with_fallback(
             self.point(),
             self.terrain_alignment,
             self.rig.lidar().forward_offset_m,
             now_ms,
+            self.last_steady_up_body,
         )
     }
 
@@ -380,6 +384,10 @@ impl Navigation {
             self.run.receive_depth_on(receipt_ms, frame, self.rig)?;
         }
         self.sync_terrain_tracker();
+        let live = self.live_front_hazard(available_ms);
+        if live.available && live.tilt_applied {
+            self.last_steady_up_body = Some(live.up_body);
+        }
         Ok(())
     }
 
