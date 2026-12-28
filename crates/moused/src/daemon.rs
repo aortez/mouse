@@ -3087,6 +3087,29 @@ impl HubState {
         let now_ms = self.mono_ms();
         let motion = self.motion_status_json(now_ms);
         let live_hazard = self.world.live_front_hazard(now_ms);
+        let round3 = |v: f64| (v * 1000.0).round() / 1000.0;
+        let low_points_body_m: Vec<[f64; 3]> = live_hazard
+            .low_points
+            .iter()
+            .map(|pt| {
+                [
+                    round3(f64::from(pt.body_xy_m[0])),
+                    round3(f64::from(pt.body_xy_m[1])),
+                    round3(pt.z_mm / 1000.0),
+                ]
+            })
+            .collect();
+        let drop_points_body_m: Vec<[f64; 3]> = live_hazard
+            .drop_points
+            .iter()
+            .map(|pt| {
+                [
+                    round3(f64::from(pt.body_xy_m[0])),
+                    round3(f64::from(pt.body_xy_m[1])),
+                    round3(pt.z_mm / 1000.0),
+                ]
+            })
+            .collect();
         let recent_events: Vec<PowerEvent> =
             self.power.events().into_iter().rev().take(20).collect();
         let mut out = json!({
@@ -3115,6 +3138,8 @@ impl HubState {
                     "nearest_tof_low_m": live_hazard.nearest_low_m,
                     "nearest_tof_drop_m": live_hazard.nearest_drop_m,
                     "tracked_low_obstacles": self.world.tracked_low_obstacles().len(),
+                    "low_points_body_m": low_points_body_m,
+                    "drop_points_body_m": drop_points_body_m,
                 },
             },
             "power": p,
@@ -7668,10 +7693,13 @@ fn handle_http_conn(
                         "ok": true,
                         "pose": crate::world::PoseDto::from(g.world.pose()),
                         "landmarks": g.world.landmarks(),
+                        "tracked_low_obstacles": g.world.tracked_low_obstacles(),
                     }))
                     .unwrap_or_default()
                 })
-                .unwrap_or_else(|_| br#"{"ok":false,"landmarks":[]}"#.to_vec());
+                .unwrap_or_else(|_| {
+                    br#"{"ok":false,"landmarks":[],"tracked_low_obstacles":[]}"#.to_vec()
+                });
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
         }
         "/snapshot.jpg" => {
@@ -8748,6 +8776,18 @@ mod tests {
         assert!(
             metrics.contains("mouse_forward_clearance_meters 1.100"),
             "{metrics}"
+        );
+
+        let lm_list = http_get(http_addr, "/landmarks");
+        assert!(lm_list.starts_with("HTTP/1.1 200 OK"), "{lm_list}");
+        assert!(lm_list.contains("\"tracked_low_obstacles\""), "{lm_list}");
+
+        let status_body = http_get(http_addr, "/status");
+        assert!(status_body.starts_with("HTTP/1.1 200 OK"), "{status_body}");
+        assert!(
+            status_body.contains("\"low_points_body_m\"")
+                && status_body.contains("\"drop_points_body_m\""),
+            "{status_body}"
         );
 
         stop.store(true, Ordering::Relaxed);

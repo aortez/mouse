@@ -170,6 +170,42 @@ pub struct LiveTerrainState {
     pub received_at: Instant,
 }
 
+/// Live multi-sensor front ToF hazard & fusion snapshot parsed from `GET /status` (`world.fusion`).
+#[derive(Clone, Debug)]
+pub struct LiveFusionState {
+    pub live_tof_available: bool,
+    pub live_tof_tilt_applied: bool,
+    pub live_tof_low_points: usize,
+    pub live_tof_drop_points: usize,
+    pub nearest_tof_low_m: Option<f64>,
+    pub nearest_tof_drop_m: Option<f64>,
+    pub tracked_low_obstacles: usize,
+    /// Corroborated live low-obstacle body-frame points `[right_m, forward_m, z_m]`.
+    pub low_points_body_m: Vec<[f64; 3]>,
+    /// Corroborated live drop-brink body-frame points `[right_m, forward_m, z_m]`.
+    pub drop_points_body_m: Vec<[f64; 3]>,
+    pub received_at: Instant,
+}
+
+impl LiveFusionState {
+    /// True while the live ToF observer reported available within the recent status poll window.
+    pub fn is_fresh(&self) -> bool {
+        self.live_tof_available && self.received_at.elapsed() <= Duration::from_secs(3)
+    }
+}
+
+/// Persistent world-frame low obstacle tracked by `moused`'s `terrain::tracks::Tracker`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveTrackedLowObstacle {
+    pub id: u64,
+    pub x_m: f64,
+    pub y_m: f64,
+    pub z_m: f64,
+    pub radius_m: f64,
+    pub state: String,
+    pub hits: u32,
+}
+
 /// One subsystem doctor check parsed from `GET /devices`.
 #[derive(Clone, Debug)]
 pub struct LiveSubsystemCheck {
@@ -437,6 +473,7 @@ enum Stage2Reply {
     Landmarks {
         pi_pose: Option<Pose>,
         landmarks: Vec<LiveLandmark>,
+        tracked_low_obstacles: Vec<LiveTrackedLowObstacle>,
     },
     RefreshDiagnostics,
 }
@@ -861,7 +898,12 @@ impl Stage2Client {
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            let _ = rep_tx.send(Stage2Reply::Landmarks { pi_pose, landmarks });
+                            let tracked_low_obstacles = parse_tracked_low_obstacles(&v);
+                            let _ = rep_tx.send(Stage2Reply::Landmarks {
+                                pi_pose,
+                                landmarks,
+                                tracked_low_obstacles,
+                            });
                         }
                     }
                 }
@@ -1625,6 +1667,8 @@ struct StatusDiag {
     motion_fault: Option<EffectivenessEvent>,
     motor_stall: Option<LiveMotorStall>,
     recent_effectiveness: Vec<EffectivenessEvent>,
+    pi_pose: Option<Pose>,
+    fusion: Option<LiveFusionState>,
 }
 
 enum DiagMsg {
@@ -2038,6 +2082,20 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         .get("teleop_port")
         .and_then(serde_json::Value::as_u64)
         .and_then(|p| u16::try_from(p).ok());
+    let pi_pose = v.pointer("/world/pose").and_then(|p| {
+        let x_m = p.get("x_m")?.as_f64()?;
+        let y_m = p.get("y_m")?.as_f64()?;
+        let heading_deg = p.get("heading_deg")?.as_f64()?;
+        (x_m.is_finite() && y_m.is_finite() && heading_deg.is_finite()).then_some(Pose {
+            x_m,
+            y_m,
+            heading_deg,
+        })
+    });
+    let fusion = v
+        .pointer("/world/fusion")
+        .filter(|x| x.is_object())
+        .map(parse_fusion_state);
 
     DiagMsg::Status(Box::new(StatusDiag {
         host,
@@ -2053,7 +2111,113 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         motion_fault,
         motor_stall,
         recent_effectiveness,
+        pi_pose,
+        fusion,
     }))
+}
+
+fn parse_body_point_triples(v: Option<&serde_json::Value>) -> Vec<[f64; 3]> {
+    let Some(arr) = v.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .take(64)
+        .filter_map(|item| {
+            let pts = item.as_array()?;
+            if pts.len() < 3 {
+                return None;
+            }
+            let x = pts[0].as_f64()?;
+            let y = pts[1].as_f64()?;
+            let z = pts[2].as_f64()?;
+            (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
+        })
+        .collect()
+}
+
+fn parse_fusion_state(v: &serde_json::Value) -> LiveFusionState {
+    let low_points_body_m = parse_body_point_triples(v.get("low_points_body_m"));
+    let drop_points_body_m = parse_body_point_triples(v.get("drop_points_body_m"));
+    LiveFusionState {
+        live_tof_available: v
+            .get("live_tof_available")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        live_tof_tilt_applied: v
+            .get("live_tof_tilt_applied")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        live_tof_low_points: v
+            .get("live_tof_low_points")
+            .and_then(serde_json::Value::as_u64)
+            .map_or(low_points_body_m.len(), |n| n as usize),
+        live_tof_drop_points: v
+            .get("live_tof_drop_points")
+            .and_then(serde_json::Value::as_u64)
+            .map_or(drop_points_body_m.len(), |n| n as usize),
+        nearest_tof_low_m: v
+            .get("nearest_tof_low_m")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|d| d.is_finite() && *d >= 0.0),
+        nearest_tof_drop_m: v
+            .get("nearest_tof_drop_m")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|d| d.is_finite() && *d >= 0.0),
+        tracked_low_obstacles: v
+            .get("tracked_low_obstacles")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize,
+        low_points_body_m,
+        drop_points_body_m,
+        received_at: Instant::now(),
+    }
+}
+
+fn parse_tracked_low_obstacles(v: &serde_json::Value) -> Vec<LiveTrackedLowObstacle> {
+    v.get("tracked_low_obstacles")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(128)
+                .filter_map(|item| {
+                    let id = item.get("id")?.as_u64()?;
+                    let x_m = item.get("x_m")?.as_f64()?;
+                    let y_m = item.get("y_m")?.as_f64()?;
+                    let z_m = item
+                        .get("z_m")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.05);
+                    let radius_m = item
+                        .get("radius_m")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.09);
+                    if !x_m.is_finite()
+                        || !y_m.is_finite()
+                        || !z_m.is_finite()
+                        || !radius_m.is_finite()
+                    {
+                        return None;
+                    }
+                    Some(LiveTrackedLowObstacle {
+                        id,
+                        x_m,
+                        y_m,
+                        z_m,
+                        radius_m: radius_m.clamp(0.03, 1.0),
+                        state: item
+                            .get("state")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("confirmed")
+                            .to_owned(),
+                        hits: item
+                            .get("hits")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(1) as u32,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_hardware_camera_geometry(cam: &serde_json::Value) -> Option<FpvCameraGeometry> {
@@ -2479,6 +2643,8 @@ pub struct LiveRoverState {
     pub last_lidar_clearance: Option<LidarClearance>,
     pub pi_pose: Option<Pose>,
     pub landmarks: Vec<LiveLandmark>,
+    pub fusion: Option<LiveFusionState>,
+    pub tracked_low_obstacles: Vec<LiveTrackedLowObstacle>,
     pub auto_step_budget: usize,
     /// True once connected `moused` responds to `GET /motion` with `motion_enabled: true`.
     pub stage2_motion_enabled: bool,
@@ -2578,6 +2744,8 @@ impl LiveRoverState {
             last_lidar_clearance: None,
             pi_pose: None,
             landmarks: Vec::new(),
+            fusion: None,
+            tracked_low_obstacles: Vec::new(),
             auto_step_budget: 5,
             stage2_motion_enabled: false,
             gimbal_pan_deg: 0.0,
@@ -3404,6 +3572,7 @@ impl LiveRoverState {
             }
             self.click_waypoint_world = None;
             self.landmarks.clear();
+            self.tracked_low_obstacles.clear();
             self.clear_map();
             self.trail.clear();
         }
@@ -3650,6 +3819,8 @@ impl LiveRoverState {
         self.camera_error = None;
         self.pi_pose = None;
         self.landmarks.clear();
+        self.fusion = None;
+        self.tracked_low_obstacles.clear();
         self.last_landmarks_poll = None;
         self.stationary_scans_fused = 0;
         self.last_stationary_fuse_at = None;
@@ -3696,6 +3867,8 @@ impl LiveRoverState {
         self.click_waypoint_world = None;
         self.pi_pose = None;
         self.landmarks.clear();
+        self.fusion = None;
+        self.tracked_low_obstacles.clear();
         self.last_landmarks_poll = None;
         self.camera_fps = 0.0;
         self.acoustic = LiveAcousticState::default();
@@ -3781,6 +3954,21 @@ impl LiveRoverState {
     /// desktop connected mid-session or cleared its local map.
     pub fn landmark_desktop_xy(&self, lm: &LiveLandmark) -> (f64, f64) {
         self.pi_world_to_desktop_xy(lm.x_m, lm.y_m)
+    }
+
+    /// Project a persistent Pi-side tracked low obstacle into desktop map coordinates.
+    pub fn tracked_low_desktop_xy(&self, tr: &LiveTrackedLowObstacle) -> (f64, f64) {
+        self.pi_world_to_desktop_xy(tr.x_m, tr.y_m)
+    }
+
+    /// Transform a chassis body-frame offset `(right_m, forward_m)` into desktop world coordinates.
+    pub fn body_xy_to_desktop_xy(&self, right_m: f64, forward_m: f64) -> (f64, f64) {
+        let p = self.pose();
+        let (sin_h, cos_h) = p.heading_deg.to_radians().sin_cos();
+        (
+            p.x_m + forward_m * sin_h + right_m * cos_h,
+            p.y_m + forward_m * cos_h - right_m * sin_h,
+        )
     }
 
     /// Active onboard roam rolling lookahead target projected into desktop map coordinates.
@@ -3924,7 +4112,13 @@ impl LiveRoverState {
                 .store(self.terrain_poll_enabled, Ordering::Relaxed);
             diag.fast_terrain
                 .store(self.terrain_fast_poll, Ordering::Relaxed);
-            diag.fast_status.store(self.is_roaming(), Ordering::Relaxed);
+            diag.fast_status.store(
+                self.is_roaming()
+                    || self.is_live_driving()
+                    || self.is_gliding()
+                    || self.is_stepping(),
+                Ordering::Relaxed,
+            );
             while let Ok(msg) = diag.rx.try_recv() {
                 diag_msgs.push(msg);
             }
@@ -3951,9 +4145,19 @@ impl LiveRoverState {
                             motion_fault,
                             motor_stall,
                             recent_effectiveness,
+                            pi_pose,
+                            fusion,
                         } = *st;
                         if let Some(rig) = sensor_rig {
                             self.apply_sensor_rig(rig);
+                        }
+                        if self.pi_frame.is_none()
+                            && let Some(p) = pi_pose
+                        {
+                            self.pi_pose = Some(p);
+                        }
+                        if let Some(f) = fusion {
+                            self.fusion = Some(f);
                         }
                         self.camera_geom_override = camera_geom;
                         self.depth_mount_override = depth_mount;
@@ -4117,11 +4321,16 @@ impl LiveRoverState {
                 Stage2Reply::LastTrace { label, json } => {
                     self.captured_step_reports.push((label, json));
                 }
-                Stage2Reply::Landmarks { pi_pose, landmarks } => {
+                Stage2Reply::Landmarks {
+                    pi_pose,
+                    landmarks,
+                    tracked_low_obstacles,
+                } => {
                     if pi_pose.is_some() {
                         self.pi_pose = pi_pose;
                     }
                     self.landmarks = landmarks;
+                    self.tracked_low_obstacles = tracked_low_obstacles;
                 }
                 Stage2Reply::RefreshDiagnostics => {
                     self.request_diagnostics_refresh();
@@ -6767,5 +6976,70 @@ mod tests {
 
         done.store(true, Ordering::Relaxed);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn parse_status_diag_extracts_live_fusion_points_and_filters_non_finite() {
+        let v = serde_json::json!({
+            "world": {
+                "pose": {"x_m": 0.25, "y_m": -0.40, "heading_deg": 90.0},
+                "fusion": {
+                    "live_tof_available": true,
+                    "live_tof_tilt_applied": false,
+                    "live_tof_low_points": 2,
+                    "live_tof_drop_points": 1,
+                    "nearest_tof_low_m": 0.31,
+                    "nearest_tof_drop_m": 0.22,
+                    "tracked_low_obstacles": 3,
+                    "low_points_body_m": [[0.04, 0.31, 0.058], [-0.02, 0.34, 0.062], ["bad", 0.2, 0.1]],
+                    "drop_points_body_m": [[0.0, 0.22, -0.11]]
+                }
+            }
+        });
+        let DiagMsg::Status(st) = parse_status_diag(&v) else {
+            panic!("expected Status");
+        };
+        let pi = st.pi_pose.expect("world.pose");
+        assert!((pi.x_m - 0.25).abs() < 1e-9);
+        assert!((pi.heading_deg - 90.0).abs() < 1e-9);
+        let f = st.fusion.expect("world.fusion");
+        assert!(f.live_tof_available);
+        assert!(!f.live_tof_tilt_applied);
+        assert_eq!(f.live_tof_low_points, 2);
+        assert_eq!(f.live_tof_drop_points, 1);
+        assert_eq!(f.tracked_low_obstacles, 3);
+        assert_eq!(f.low_points_body_m.len(), 2);
+        assert_eq!(f.drop_points_body_m, vec![[0.0, 0.22, -0.11]]);
+    }
+
+    #[test]
+    fn parse_tracked_low_obstacles_and_body_xy_transform() {
+        let v = serde_json::json!({
+            "tracked_low_obstacles": [
+                {"id": 1, "x_m": 0.12, "y_m": 0.42, "z_m": 0.058, "radius_m": 0.126, "state": "confirmed", "hits": 14},
+                {"id": 2, "x_m": 0.50, "y_m": 0.10, "z_m": 0.045, "radius_m": 0.01, "state": "recheck", "hits": 3},
+                {"id": "bad", "x_m": 0.0, "y_m": 0.0}
+            ]
+        });
+        let tracks = parse_tracked_low_obstacles(&v);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, 1);
+        assert!((tracks[0].radius_m - 0.126).abs() < 1e-9);
+        assert_eq!(tracks[1].state, "recheck");
+        assert!((tracks[1].radius_m - 0.03).abs() < 1e-9); // clamped floor
+
+        let mut live = LiveRoverState::new(6.0, DEFAULT_CELL_M, None);
+        live.set_pose_with_label(
+            Pose {
+                x_m: 1.0,
+                y_m: 2.0,
+                heading_deg: 90.0,
+            },
+            "test",
+        );
+        let (wx, wy) = live.body_xy_to_desktop_xy(0.10, 0.30);
+        // At +90 deg CW (facing +X), +0.30 m forward -> +X, +0.10 m right -> -Y.
+        assert!((wx - 1.30).abs() < 1e-6);
+        assert!((wy - 1.90).abs() < 1e-6);
     }
 }

@@ -33,8 +33,8 @@ use serde_json::json;
 
 use crate::chat_dock::{self, ChatDock, ChatDockConfig, ChatMapPin};
 use crate::fpv::{
-    self, FpvCameraGeometry, FpvOverlayState, LiveFpvSource, SensorCameraView, SensorLandmark,
-    SensorTofView, SensorWorldScene,
+    self, FpvCameraGeometry, FpvOverlayState, LiveFpvSource, SensorCameraView, SensorFusionPoint,
+    SensorLandmark, SensorTofView, SensorWorldScene,
 };
 pub use crate::inspector::{InspectorCard, InspectorColumn, InspectorLayout};
 use crate::live::{LiveRoverState, LiveStatus, TerrainCellKind, next_step_spec_for_candidate};
@@ -222,6 +222,7 @@ pub struct MouseApp {
     show_truth: bool,
     show_trail: bool,
     show_landmarks: bool,
+    show_fusion: bool,
 
     inspector_layout: InspectorLayout,
     layout_path: Option<PathBuf>,
@@ -386,6 +387,7 @@ impl MouseApp {
             show_truth: true,
             show_trail: true,
             show_landmarks: true,
+            show_fusion: true,
             inspector_layout,
             layout_path: config.layout_path,
             chat_dock: ChatDock::new(config.chat),
@@ -4025,6 +4027,50 @@ impl MouseApp {
             },
         ));
 
+        // Live 3-frame sensor fusion status (stays active while driving even when
+        // the parked 9-frame terrain estimator reports `moving`).
+        if let Some(fusion) = &self.live.fusion {
+            let (badge_col, badge_txt) = if !fusion.is_fresh() {
+                (
+                    Color32::from_rgb(122, 140, 156),
+                    "Live fusion: stale / waiting".to_owned(),
+                )
+            } else {
+                let low_str = match fusion.nearest_tof_low_m {
+                    Some(d) => format!("{} low @ {:.2}m", fusion.live_tof_low_points, d),
+                    None => format!("{} low", fusion.live_tof_low_points),
+                };
+                let drop_str = match fusion.nearest_tof_drop_m {
+                    Some(d) => format!("{} drop @ {:.2}m", fusion.live_tof_drop_points, d),
+                    None => format!("{} drop", fusion.live_tof_drop_points),
+                };
+                let tilt_mode = if fusion.live_tof_tilt_applied {
+                    "tilt live"
+                } else {
+                    "tilt fallback"
+                };
+                let col = if fusion.live_tof_drop_points > 0 {
+                    Color32::from_rgb(255, 112, 112)
+                } else if fusion.live_tof_low_points > 0 {
+                    Color32::from_rgb(255, 192, 92)
+                } else {
+                    Color32::from_rgb(105, 227, 206)
+                };
+                (
+                    col,
+                    format!(
+                        "Live fusion: {low_str} · {drop_str} · {} tracked · {tilt_mode}",
+                        fusion.tracked_low_obstacles
+                    ),
+                )
+            };
+            ui.label(
+                RichText::new(badge_txt)
+                    .font(FontId::monospace(10.0))
+                    .color(badge_col),
+            );
+        }
+
         // 8x8 ToF depth heatmap with cell-class border overlays.
         ui.add_space(4.0);
         let grid_side = ui.available_width().clamp(160.0, 276.0);
@@ -4359,6 +4405,21 @@ impl MouseApp {
                 format!(
                     "Pi landmarks & low obstacles ({})",
                     self.live.landmarks.len()
+                ),
+            );
+            let live_pts = self
+                .live
+                .fusion
+                .as_ref()
+                .filter(|f| f.is_fresh())
+                .map_or(0, |f| {
+                    f.low_points_body_m.len() + f.drop_points_body_m.len()
+                });
+            ui.checkbox(
+                &mut self.show_fusion,
+                format!(
+                    "Fused ToF hazards & tracks ({live_pts} live · {} tracked)",
+                    self.live.tracked_low_obstacles.len()
                 ),
             );
         }
@@ -4847,6 +4908,7 @@ impl MouseApp {
                     laser_height_m,
                     tof: None,
                     landmarks: &[],
+                    fusion_points: &[],
                     candidates: &self.cached_candidates,
                 };
                 fpv::render_sensor_fpv_3d(&painter, avail, &scene, &overlay);
@@ -4886,6 +4948,39 @@ impl MouseApp {
                     }
                 })
                 .collect();
+            let mut fusion_points: Vec<SensorFusionPoint> = Vec::new();
+            if self.show_fusion {
+                for tr in &self.live.tracked_low_obstacles {
+                    let (x_m, y_m) = self.live.tracked_low_desktop_xy(tr);
+                    landmarks.push(SensorLandmark {
+                        name: format!("ToF #{} ({:.0}cm)", tr.id, tr.z_m * 100.0),
+                        x_m,
+                        y_m,
+                        radius_m: tr.radius_m,
+                        low_obstacle: true,
+                    });
+                }
+                if let Some(fusion) = self.live.fusion.as_ref().filter(|f| f.is_fresh()) {
+                    for &[rx, fy, z] in &fusion.low_points_body_m {
+                        let (x_m, y_m) = self.live.body_xy_to_desktop_xy(rx, fy);
+                        fusion_points.push(SensorFusionPoint {
+                            x_m,
+                            y_m,
+                            z_m: z,
+                            is_drop: false,
+                        });
+                    }
+                    for &[rx, fy, z] in &fusion.drop_points_body_m {
+                        let (x_m, y_m) = self.live.body_xy_to_desktop_xy(rx, fy);
+                        fusion_points.push(SensorFusionPoint {
+                            x_m,
+                            y_m,
+                            z_m: z,
+                            is_drop: true,
+                        });
+                    }
+                }
+            }
             if self.chat_dock.show_overlays() {
                 if let Some(pin) = self.chat_dock.map_pin() {
                     landmarks.push(SensorLandmark {
@@ -4940,6 +5035,7 @@ impl MouseApp {
                 laser_height_m: rig.laser_height_mm() / 1000.0,
                 tof,
                 landmarks: &landmarks,
+                fusion_points: &fusion_points,
                 candidates: &self.cached_candidates,
             };
             fpv::render_sensor_fpv_3d(&painter, avail, &scene, &overlay);
@@ -5711,6 +5807,136 @@ impl MouseApp {
                     StrokeKind::Outside,
                 );
                 painter.galley(text_pos, galley, label_color);
+            }
+        }
+
+        if self.mode == WorkbenchMode::Live && self.show_fusion {
+            // Subtle front ToF horizontal corridor wedge (~±22.5° out to 0.55 m) so the
+            // operator can see where live ToF watches for low obstacles ahead of Mouse.
+            if let Some(fusion) = self.live.fusion.as_ref().filter(|f| f.is_fresh()) {
+                let dmount = self.live.depth_mount();
+                let win_fwd = self.active_mount().forward_offset_m + dmount.forward_mm * 0.001;
+                let (ox, oy) = self.live.body_xy_to_desktop_xy(0.0, win_fwd);
+                let orig_pt = to_screen(ox, oy);
+                let reach = 0.55_f64;
+                let half_fov = 22.5_f64;
+                let yaw = dmount.yaw_right_deg;
+                let wedge_stroke =
+                    Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(255, 184, 72, 72));
+                let mut arc_pts = Vec::with_capacity(9);
+                for i in 0..=8 {
+                    let a_deg = yaw - half_fov + (2.0 * half_fov) * (i as f64 / 8.0);
+                    let (sa, ca) = a_deg.to_radians().sin_cos();
+                    let (wx, wy) = self
+                        .live
+                        .body_xy_to_desktop_xy(reach * sa, win_fwd + reach * ca);
+                    arc_pts.push(to_screen(wx, wy));
+                }
+                if let (Some(&first), Some(&last)) = (arc_pts.first(), arc_pts.last()) {
+                    painter.line_segment([orig_pt, first], wedge_stroke);
+                    painter.line_segment([orig_pt, last], wedge_stroke);
+                    for seg in arc_pts.windows(2) {
+                        painter.line_segment([seg[0], seg[1]], wedge_stroke);
+                    }
+                }
+
+                // Live corroborated low-obstacle ToF hits (glowing amber diamonds).
+                for &[rx, fy, _z] in &fusion.low_points_body_m {
+                    let (wx, wy) = self.live.body_xy_to_desktop_xy(rx, fy);
+                    let pt = to_screen(wx, wy);
+                    if !map_rect.expand(16.0).contains(pt) {
+                        continue;
+                    }
+                    let r = 4.5_f32;
+                    let diamond = vec![
+                        pos2(pt.x, pt.y - r),
+                        pos2(pt.x + r, pt.y),
+                        pos2(pt.x, pt.y + r),
+                        pos2(pt.x - r, pt.y),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        diamond,
+                        Color32::from_rgba_unmultiplied(255, 168, 44, 235),
+                        Stroke::new(1.1_f32, Color32::from_rgb(24, 16, 8)),
+                    ));
+                }
+
+                // Live corroborated floor-drop brink points (crimson warning triangles).
+                for &[rx, fy, _z] in &fusion.drop_points_body_m {
+                    let (wx, wy) = self.live.body_xy_to_desktop_xy(rx, fy);
+                    let pt = to_screen(wx, wy);
+                    if !map_rect.expand(16.0).contains(pt) {
+                        continue;
+                    }
+                    let r = 5.5_f32;
+                    let tri = vec![
+                        pos2(pt.x, pt.y - r),
+                        pos2(pt.x - r * 0.9, pt.y + r * 0.75),
+                        pos2(pt.x + r * 0.9, pt.y + r * 0.75),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        tri,
+                        Color32::from_rgba_unmultiplied(245, 72, 72, 240),
+                        Stroke::new(1.2_f32, Color32::from_rgb(255, 226, 226)),
+                    ));
+                }
+            }
+
+            // Persistent world-frame tracked low obstacles from `moused` terrain tracker.
+            for tr in &self.live.tracked_low_obstacles {
+                let (wx, wy) = self.live.tracked_low_desktop_xy(tr);
+                let pt = to_screen(wx, wy);
+                if !map_rect.expand(24.0).contains(pt) {
+                    continue;
+                }
+                let is_recheck = tr.state == "recheck";
+                let r_px = (tr.radius_m as f32 * px_per_m).max(8.0);
+                let fill = if is_recheck {
+                    Color32::from_rgba_unmultiplied(255, 178, 66, 28)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 164, 42, 52)
+                };
+                let stroke_col = if is_recheck {
+                    Color32::from_rgba_unmultiplied(255, 186, 86, 170)
+                } else {
+                    Color32::from_rgb(255, 176, 56)
+                };
+                painter.circle_filled(pt, r_px, fill);
+                painter.circle_stroke(pt, r_px, Stroke::new(2.0_f32, stroke_col));
+                painter.circle_stroke(
+                    pt,
+                    (r_px - 3.5).max(3.0),
+                    Stroke::new(1.0_f32, stroke_col.gamma_multiply(0.55)),
+                );
+                painter.circle_filled(pt, 2.6_f32, stroke_col);
+
+                let cm = (tr.z_m * 100.0).round();
+                let label = if is_recheck {
+                    format!("ToF #{} · {:.0}cm ?", tr.id, cm)
+                } else {
+                    format!("ToF #{} · {:.0}cm", tr.id, cm)
+                };
+                let label_col = if is_recheck {
+                    Color32::from_rgb(235, 188, 118)
+                } else {
+                    Color32::from_rgb(255, 206, 118)
+                };
+                let galley = painter.layout_no_wrap(label, FontId::monospace(10.0), label_col);
+                let text_pos = pos2(pt.x + r_px + 4.0, pt.y - galley.size().y * 0.5);
+                let pill =
+                    Rect::from_min_size(text_pos - vec2(4.0, 2.0), galley.size() + vec2(8.0, 4.0));
+                painter.rect_filled(
+                    pill,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(12, 16, 22, 215),
+                );
+                painter.rect_stroke(
+                    pill,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0_f32, label_col.gamma_multiply(0.45)),
+                    StrokeKind::Outside,
+                );
+                painter.galley(text_pos, galley, label_col);
             }
         }
 

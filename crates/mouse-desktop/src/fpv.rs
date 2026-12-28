@@ -15,7 +15,7 @@
 
 use crate::live::TerrainCellKind;
 use eframe::egui::{
-    Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, TextureId, pos2,
+    Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureId, pos2,
 };
 use mouse_sim::{
     frontier::CandidateView,
@@ -122,6 +122,15 @@ pub struct SensorLandmark {
     pub low_obstacle: bool,
 }
 
+/// Live corroborated front ToF hazard point rendered inside the 3D Sensor World.
+#[derive(Clone, Copy, Debug)]
+pub struct SensorFusionPoint {
+    pub x_m: f64,
+    pub y_m: f64,
+    pub z_m: f64,
+    pub is_drop: bool,
+}
+
 /// Sensor belief snapshot rendered by `render_sensor_fpv_3d` (Live or Recorded).
 pub struct SensorWorldScene<'a> {
     pub grid: &'a OccupancyGrid,
@@ -130,6 +139,7 @@ pub struct SensorWorldScene<'a> {
     pub laser_height_m: f64,
     pub tof: Option<SensorTofView>,
     pub landmarks: &'a [SensorLandmark],
+    pub fusion_points: &'a [SensorFusionPoint],
     pub candidates: &'a [CandidateView],
 }
 
@@ -1193,6 +1203,69 @@ fn draw_landmarks_3d(
     }
 }
 
+fn draw_fusion_points_3d(
+    p: &Painter,
+    rect: Rect,
+    cam: &FpvCamera,
+    points: &[SensorFusionPoint],
+    depth_buf: &[f64],
+    col_w: f32,
+) {
+    let cols = depth_buf.len();
+    if cols == 0 || points.is_empty() {
+        return;
+    }
+    for pt in points {
+        let z = if pt.is_drop {
+            0.015
+        } else {
+            pt.z_m.clamp(0.03, 0.25)
+        };
+        let Some((scr, depth)) = cam.project_world(pt.x_m, pt.y_m, z) else {
+            continue;
+        };
+        if !rect.contains(scr) {
+            continue;
+        }
+        let col = (((scr.x - rect.left()) / col_w) as usize).min(cols.saturating_sub(1));
+        if depth > depth_buf[col] + 0.10 {
+            continue;
+        }
+        if pt.is_drop {
+            let r = 6.0_f32;
+            let tri = vec![
+                pos2(scr.x, scr.y - r),
+                pos2(scr.x - r * 0.9, scr.y + r * 0.75),
+                pos2(scr.x + r * 0.9, scr.y + r * 0.75),
+            ];
+            p.add(Shape::convex_polygon(
+                tri,
+                Color32::from_rgba_unmultiplied(245, 72, 72, 230),
+                Stroke::new(1.2_f32, Color32::from_rgb(255, 224, 224)),
+            ));
+        } else {
+            if let Some((floor_pt, _)) = cam.project_world(pt.x_m, pt.y_m, 0.005) {
+                p.line_segment(
+                    [floor_pt, scr],
+                    Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(255, 168, 56, 170)),
+                );
+            }
+            let r = 5.0_f32;
+            let diamond = vec![
+                pos2(scr.x, scr.y - r),
+                pos2(scr.x + r, scr.y),
+                pos2(scr.x, scr.y + r),
+                pos2(scr.x - r, scr.y),
+            ];
+            p.add(Shape::convex_polygon(
+                diamond,
+                Color32::from_rgba_unmultiplied(255, 168, 48, 230),
+                Stroke::new(1.2_f32, Color32::from_rgb(255, 240, 200)),
+            ));
+        }
+    }
+}
+
 /// Draw a true-scale 3D wireframe of Mouse's physical chassis, floor footprint,
 /// and LiDAR turret in 3rd-person Chase Cam (using `RASPROVER_PT` STEP dimensions).
 fn draw_chase_rover_chassis(
@@ -1477,8 +1550,9 @@ pub fn render_sensor_fpv_3d(
         &depth_buf,
     );
 
-    // 6. Named landmarks & visual low obstacles.
+    // 6. Named landmarks, tracked low obstacles & live fused ToF hazard markers.
     draw_landmarks_3d(&p, rect, &cam, scene.landmarks, &depth_buf, col_w);
+    draw_fusion_points_3d(&p, rect, &cam, scene.fusion_points, &depth_buf, col_w);
 
     // 7. Frontier viewpoint beacons (`A`, `B`, `C`).
     draw_frontier_beacons_3d(
