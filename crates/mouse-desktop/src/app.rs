@@ -502,7 +502,7 @@ impl MouseApp {
                     .color(Color32::from_rgb(255, 224, 224)),
             )
             .fill(Color32::from_rgb(148, 36, 42))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(255, 118, 118)));
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(255, 118, 118)));
             if ui
                 .add(confirm_btn)
                 .on_hover_text(
@@ -523,7 +523,7 @@ impl MouseApp {
                     .color(Color32::from_rgb(245, 162, 156)),
             )
             .fill(Color32::from_rgb(56, 24, 28))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(150, 62, 68)));
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(150, 62, 68)));
             if ui
                 .add(off_btn)
                 .on_hover_text(
