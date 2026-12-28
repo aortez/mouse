@@ -13,7 +13,7 @@ mouse-motion = { path = "../mouse-motion" }
 mouse-brain.workspace = true
 mouse-sim.workspace = true
 moused = { path = "../moused" }
-playtime-chat-ui = { git = "https://github.com/aortez/playtime.git", rev = "f67caf28f60df1c20cc18fc4a05ccfe609b644e0", default-features = false }
+playtime-chat-ui = { git = "https://github.com/aortez/playtime.git", rev = "1db1d3e8a73dd25195a4139224c4f0b19b978cd3", default-features = false }
 serde_json = "1"
 
 [dev-dependencies]
