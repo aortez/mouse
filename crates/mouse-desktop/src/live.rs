@@ -174,12 +174,17 @@ pub struct LiveTerrainState {
 #[derive(Clone, Debug)]
 pub struct LiveFusionState {
     pub live_tof_available: bool,
+    pub age_ms: Option<u64>,
     pub live_tof_tilt_applied: bool,
     pub live_tof_low_points: usize,
     pub live_tof_drop_points: usize,
     pub nearest_tof_low_m: Option<f64>,
     pub nearest_tof_drop_m: Option<f64>,
     pub tracked_low_obstacles: usize,
+    /// Pi world pose accompanying this `/status` observation, used to anchor hits in world space.
+    pub obs_pi_pose: Option<Pose>,
+    /// Fallback desktop pose captured when this snapshot arrived (used if `obs_pi_pose` is absent).
+    pub obs_desktop_pose: Option<Pose>,
     /// Corroborated live low-obstacle body-frame points `[right_m, forward_m, z_m]`.
     pub low_points_body_m: Vec<[f64; 3]>,
     /// Corroborated live drop-brink body-frame points `[right_m, forward_m, z_m]`.
@@ -188,9 +193,17 @@ pub struct LiveFusionState {
 }
 
 impl LiveFusionState {
-    /// True while the live ToF observer reported available within the recent status poll window.
-    pub fn is_fresh(&self) -> bool {
-        self.live_tof_available && self.received_at.elapsed() <= Duration::from_secs(3)
+    /// True while the live ToF observer reported available and its combined source age plus
+    /// local receipt elapsed time remains within the active cadence window (`900 ms` moving,
+    /// `2000 ms` parked).
+    pub fn is_fresh(&self, moving: bool) -> bool {
+        if !self.live_tof_available {
+            return false;
+        }
+        let elapsed_ms = self.received_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let total_age_ms = self.age_ms.unwrap_or(0).saturating_add(elapsed_ms);
+        let limit_ms = if moving { 900 } else { 2_000 };
+        total_age_ms <= limit_ms
     }
 }
 
@@ -471,6 +484,8 @@ enum Stage2Reply {
         json: String,
     },
     Landmarks {
+        frame: Option<(u64, u64)>,
+        mono_ms: Option<u64>,
         pi_pose: Option<Pose>,
         landmarks: Vec<LiveLandmark>,
         tracked_low_obstacles: Vec<LiveTrackedLowObstacle>,
@@ -857,24 +872,34 @@ impl Stage2Client {
                             stage2_http_request(&addr_bg, "GET", "/landmarks", None)
                             && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
                         {
-                            let pi_pose = v.get("pose").and_then(|p| {
-                                Some(Pose {
-                                    x_m: p.get("x_m")?.as_f64()?,
-                                    y_m: p.get("y_m")?.as_f64()?,
-                                    heading_deg: p.get("heading_deg")?.as_f64()?,
-                                })
-                            });
+                            let frame = parse_http_frame(&v, None);
+                            let mono_ms = v.get("mono_ms").and_then(serde_json::Value::as_u64);
+                            let pi_pose = v.get("pose").and_then(parse_bounded_pose);
                             let landmarks = v
                                 .get("landmarks")
                                 .and_then(serde_json::Value::as_array)
                                 .map(|arr| {
                                     arr.iter()
                                         .filter_map(|item| {
+                                            let x_m = item.get("x_m")?.as_f64()?;
+                                            let y_m = item.get("y_m")?.as_f64()?;
+                                            let radius_m = item
+                                                .get("radius_m")
+                                                .and_then(serde_json::Value::as_f64)
+                                                .unwrap_or(0.08);
+                                            if !x_m.is_finite()
+                                                || !y_m.is_finite()
+                                                || x_m.abs() > 100.0
+                                                || y_m.abs() > 100.0
+                                                || !radius_m.is_finite()
+                                            {
+                                                return None;
+                                            }
                                             Some(LiveLandmark {
                                                 id: item.get("id")?.as_u64()?,
                                                 name: item.get("name")?.as_str()?.to_owned(),
-                                                x_m: item.get("x_m")?.as_f64()?,
-                                                y_m: item.get("y_m")?.as_f64()?,
+                                                x_m,
+                                                y_m,
                                                 kind: item
                                                     .get("kind")
                                                     .and_then(serde_json::Value::as_str)
@@ -885,10 +910,7 @@ impl Stage2Client {
                                                     .and_then(serde_json::Value::as_str)
                                                     .unwrap_or("")
                                                     .to_owned(),
-                                                radius_m: item
-                                                    .get("radius_m")
-                                                    .and_then(serde_json::Value::as_f64)
-                                                    .unwrap_or(0.08),
+                                                radius_m: radius_m.clamp(0.02, 2.0),
                                                 low_obstacle: item
                                                     .get("low_obstacle")
                                                     .and_then(serde_json::Value::as_bool)
@@ -900,6 +922,8 @@ impl Stage2Client {
                                 .unwrap_or_default();
                             let tracked_low_obstacles = parse_tracked_low_obstacles(&v);
                             let _ = rep_tx.send(Stage2Reply::Landmarks {
+                                frame,
+                                mono_ms,
                                 pi_pose,
                                 landmarks,
                                 tracked_low_obstacles,
@@ -1667,6 +1691,8 @@ struct StatusDiag {
     motion_fault: Option<EffectivenessEvent>,
     motor_stall: Option<LiveMotorStall>,
     recent_effectiveness: Vec<EffectivenessEvent>,
+    frame: Option<(u64, u64)>,
+    mono_ms: Option<u64>,
     pi_pose: Option<Pose>,
     fusion: Option<LiveFusionState>,
 }
@@ -2082,20 +2108,15 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         .get("teleop_port")
         .and_then(serde_json::Value::as_u64)
         .and_then(|p| u16::try_from(p).ok());
-    let pi_pose = v.pointer("/world/pose").and_then(|p| {
-        let x_m = p.get("x_m")?.as_f64()?;
-        let y_m = p.get("y_m")?.as_f64()?;
-        let heading_deg = p.get("heading_deg")?.as_f64()?;
-        (x_m.is_finite() && y_m.is_finite() && heading_deg.is_finite()).then_some(Pose {
-            x_m,
-            y_m,
-            heading_deg,
-        })
-    });
+    let frame = parse_http_frame(v, v.get("world"));
+    let mono_ms = v
+        .pointer("/world/mono_ms")
+        .and_then(serde_json::Value::as_u64);
+    let pi_pose = v.pointer("/world/pose").and_then(parse_bounded_pose);
     let fusion = v
         .pointer("/world/fusion")
         .filter(|x| x.is_object())
-        .map(parse_fusion_state);
+        .map(|f| parse_fusion_state(f, pi_pose));
 
     DiagMsg::Status(Box::new(StatusDiag {
         host,
@@ -2111,16 +2132,48 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         motion_fault,
         motor_stall,
         recent_effectiveness,
+        frame,
+        mono_ms,
         pi_pose,
         fusion,
     }))
 }
 
-fn parse_body_point_triples(v: Option<&serde_json::Value>) -> Vec<[f64; 3]> {
+fn parse_http_frame(
+    root: &serde_json::Value,
+    world: Option<&serde_json::Value>,
+) -> Option<(u64, u64)> {
+    let started = root.get("started_unix_s")?.as_u64()?;
+    let epoch = world
+        .and_then(|w| w.get("map_epoch"))
+        .or_else(|| root.get("map_epoch"))
+        .and_then(serde_json::Value::as_u64)?;
+    Some((started, epoch))
+}
+
+fn parse_bounded_pose(p: &serde_json::Value) -> Option<Pose> {
+    let x_m = p.get("x_m")?.as_f64()?;
+    let y_m = p.get("y_m")?.as_f64()?;
+    let heading_deg = p.get("heading_deg")?.as_f64()?;
+    (x_m.is_finite()
+        && y_m.is_finite()
+        && heading_deg.is_finite()
+        && x_m.abs() <= 100.0
+        && y_m.abs() <= 100.0
+        && heading_deg.abs() <= 10_000.0)
+        .then_some(Pose {
+            x_m,
+            y_m,
+            heading_deg,
+        })
+}
+
+fn parse_body_point_triples(v: Option<&serde_json::Value>) -> (bool, Vec<[f64; 3]>) {
     let Some(arr) = v.and_then(serde_json::Value::as_array) else {
-        return Vec::new();
+        return (false, Vec::new());
     };
-    arr.iter()
+    let pts = arr
+        .iter()
         .take(64)
         .filter_map(|item| {
             let pts = item.as_array()?;
@@ -2130,43 +2183,79 @@ fn parse_body_point_triples(v: Option<&serde_json::Value>) -> Vec<[f64; 3]> {
             let x = pts[0].as_f64()?;
             let y = pts[1].as_f64()?;
             let z = pts[2].as_f64()?;
-            (x.is_finite() && y.is_finite() && z.is_finite()).then_some([x, y, z])
+            // Bound to plausible front-ToF body coordinates so malformed payloads cannot
+            // project near-horizon artifacts or distort badge distances.
+            (x.is_finite()
+                && y.is_finite()
+                && z.is_finite()
+                && x.abs() <= 1.5
+                && y > 0.0
+                && y <= 2.0
+                && z.abs() <= 1.5)
+                .then_some([x, y, z])
         })
-        .collect()
+        .collect();
+    (true, pts)
 }
 
-fn parse_fusion_state(v: &serde_json::Value) -> LiveFusionState {
-    let low_points_body_m = parse_body_point_triples(v.get("low_points_body_m"));
-    let drop_points_body_m = parse_body_point_triples(v.get("drop_points_body_m"));
+fn nearest_body_dist(pts: &[[f64; 3]]) -> Option<f64> {
+    pts.iter().map(|p| p[0].hypot(p[1])).reduce(f64::min)
+}
+
+fn parse_fusion_state(v: &serde_json::Value, obs_pi_pose: Option<Pose>) -> LiveFusionState {
+    let (has_low_arr, low_points_body_m) = parse_body_point_triples(v.get("low_points_body_m"));
+    let (has_drop_arr, drop_points_body_m) = parse_body_point_triples(v.get("drop_points_body_m"));
+    // When detailed point arrays are present, reconcile counts & nearest distances with the
+    // validated points so badges can never contradict rendered markers. Fall back to scalar
+    // fields for older daemons that omit the arrays.
+    let live_tof_low_points = if has_low_arr {
+        low_points_body_m.len()
+    } else {
+        v.get("live_tof_low_points")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize
+    };
+    let live_tof_drop_points = if has_drop_arr {
+        drop_points_body_m.len()
+    } else {
+        v.get("live_tof_drop_points")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize
+    };
+    let nearest_tof_low_m = if has_low_arr {
+        nearest_body_dist(&low_points_body_m)
+    } else {
+        v.get("nearest_tof_low_m")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|d| d.is_finite() && (0.0..=5.0).contains(d))
+    };
+    let nearest_tof_drop_m = if has_drop_arr {
+        nearest_body_dist(&drop_points_body_m)
+    } else {
+        v.get("nearest_tof_drop_m")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|d| d.is_finite() && (0.0..=5.0).contains(d))
+    };
     LiveFusionState {
         live_tof_available: v
             .get("live_tof_available")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        age_ms: v.get("live_tof_age_ms").and_then(serde_json::Value::as_u64),
         live_tof_tilt_applied: v
             .get("live_tof_tilt_applied")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
-        live_tof_low_points: v
-            .get("live_tof_low_points")
-            .and_then(serde_json::Value::as_u64)
-            .map_or(low_points_body_m.len(), |n| n as usize),
-        live_tof_drop_points: v
-            .get("live_tof_drop_points")
-            .and_then(serde_json::Value::as_u64)
-            .map_or(drop_points_body_m.len(), |n| n as usize),
-        nearest_tof_low_m: v
-            .get("nearest_tof_low_m")
-            .and_then(serde_json::Value::as_f64)
-            .filter(|d| d.is_finite() && *d >= 0.0),
-        nearest_tof_drop_m: v
-            .get("nearest_tof_drop_m")
-            .and_then(serde_json::Value::as_f64)
-            .filter(|d| d.is_finite() && *d >= 0.0),
+        live_tof_low_points,
+        live_tof_drop_points,
+        nearest_tof_low_m,
+        nearest_tof_drop_m,
         tracked_low_obstacles: v
             .get("tracked_low_obstacles")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0) as usize,
+        obs_pi_pose,
+        obs_desktop_pose: None,
         low_points_body_m,
         drop_points_body_m,
         received_at: Instant::now(),
@@ -2195,6 +2284,9 @@ fn parse_tracked_low_obstacles(v: &serde_json::Value) -> Vec<LiveTrackedLowObsta
                         || !y_m.is_finite()
                         || !z_m.is_finite()
                         || !radius_m.is_finite()
+                        || x_m.abs() > 100.0
+                        || y_m.abs() > 100.0
+                        || z_m.abs() > 2.0
                     {
                         return None;
                     }
@@ -2512,6 +2604,59 @@ pub fn can_continue_auto_step(
     Ok(())
 }
 
+/// Transform a chassis body-frame `(right_m, forward_m)` point into world coordinates using `pose`.
+fn pose_body_to_world(pose: Pose, right_m: f64, forward_m: f64) -> (f64, f64) {
+    let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
+    (
+        pose.x_m + forward_m * sin_h + right_m * cos_h,
+        pose.y_m + forward_m * cos_h - right_m * sin_h,
+    )
+}
+
+/// Horizontal body-frame `(right_m, forward_m)` corridor polygon for the live front ToF
+/// low-obstacle observer, derived from calibrated `Mount::ray()` azimuths (plus half-zone
+/// outer edges) clipped to the observer's forward (`<= 0.55 m` from window) and lateral
+/// (`|x| <= 0.35 m`) gate.
+pub fn tof_corridor_body_polygon(dmount: tof::Mount, scanner_forward_m: f64) -> Vec<(f64, f64)> {
+    const MAX_FWD_FROM_WIN_M: f64 = 0.55;
+    const HALF_WIDTH_M: f64 = 0.35;
+    let win_fwd = scanner_forward_m + dmount.forward_mm * 0.001;
+    let mut min_az = f64::INFINITY;
+    let mut max_az = f64::NEG_INFINITY;
+    for row in 0..8 {
+        for col in [0usize, 7usize] {
+            let ray = dmount.ray(col, row);
+            if ray[1] > 1e-6 {
+                let az = ray[0].atan2(ray[1]).to_degrees();
+                min_az = min_az.min(az);
+                max_az = max_az.max(az);
+            }
+        }
+    }
+    if !min_az.is_finite() || !max_az.is_finite() {
+        return Vec::new();
+    }
+    // Expand by half a sensor zone width so outer-column centers lie strictly inside.
+    let half_zone = tof::ZONE_DEG * 0.5;
+    let left_deg = (min_az - half_zone).max(-75.0);
+    let right_deg = (max_az + half_zone).min(75.0);
+    let mut poly = Vec::with_capacity(11);
+    poly.push((0.0, win_fwd));
+    for i in 0..=8 {
+        let a_deg = left_deg + (right_deg - left_deg) * (i as f64 / 8.0);
+        let (sa, ca) = a_deg.to_radians().sin_cos();
+        let t_fwd = MAX_FWD_FROM_WIN_M / ca.max(1e-6);
+        let t_lat = if sa.abs() > 1e-6 {
+            HALF_WIDTH_M / sa.abs()
+        } else {
+            f64::INFINITY
+        };
+        let t = t_fwd.min(t_lat);
+        poly.push((t * sa, win_fwd + t * ca));
+    }
+    poly
+}
+
 /// Convert a frontier candidate viewpoint into a single bounded supervised step
 /// (`pivot:±DEG` in `5..=90°` or `forward:DIST` in `0.05..=0.20 m`).
 pub fn next_step_spec_for_candidate(pose: Pose, cand: &CandidateView) -> Option<String> {
@@ -2642,6 +2787,7 @@ pub struct LiveRoverState {
     pub motion_diag: LiveMotionDiagnostics,
     pub last_lidar_clearance: Option<LidarClearance>,
     pub pi_pose: Option<Pose>,
+    last_pi_pose_mono_ms: Option<u64>,
     pub landmarks: Vec<LiveLandmark>,
     pub fusion: Option<LiveFusionState>,
     pub tracked_low_obstacles: Vec<LiveTrackedLowObstacle>,
@@ -2743,6 +2889,7 @@ impl LiveRoverState {
             motion_diag: LiveMotionDiagnostics::default(),
             last_lidar_clearance: None,
             pi_pose: None,
+            last_pi_pose_mono_ms: None,
             landmarks: Vec::new(),
             fusion: None,
             tracked_low_obstacles: Vec::new(),
@@ -3573,6 +3720,8 @@ impl LiveRoverState {
             self.click_waypoint_world = None;
             self.landmarks.clear();
             self.tracked_low_obstacles.clear();
+            self.fusion = None;
+            self.last_pi_pose_mono_ms = None;
             self.clear_map();
             self.trail.clear();
         }
@@ -3818,6 +3967,7 @@ impl LiveRoverState {
         self.active_glide = None;
         self.camera_error = None;
         self.pi_pose = None;
+        self.last_pi_pose_mono_ms = None;
         self.landmarks.clear();
         self.fusion = None;
         self.tracked_low_obstacles.clear();
@@ -3866,6 +4016,7 @@ impl LiveRoverState {
         self.stage2_active_step = None;
         self.click_waypoint_world = None;
         self.pi_pose = None;
+        self.last_pi_pose_mono_ms = None;
         self.landmarks.clear();
         self.fusion = None;
         self.tracked_low_obstacles.clear();
@@ -3961,14 +4112,59 @@ impl LiveRoverState {
         self.pi_world_to_desktop_xy(tr.x_m, tr.y_m)
     }
 
-    /// Transform a chassis body-frame offset `(right_m, forward_m)` into desktop world coordinates.
+    /// Transform a chassis body-frame offset `(right_m, forward_m)` into desktop world coordinates
+    /// relative to the current rover pose (used for chassis-attached sensor wedges).
     pub fn body_xy_to_desktop_xy(&self, right_m: f64, forward_m: f64) -> (f64, f64) {
-        let p = self.pose();
-        let (sin_h, cos_h) = p.heading_deg.to_radians().sin_cos();
-        (
-            p.x_m + forward_m * sin_h + right_m * cos_h,
-            p.y_m + forward_m * cos_h - right_m * sin_h,
-        )
+        pose_body_to_world(self.pose(), right_m, forward_m)
+    }
+
+    /// Transform a cached live fusion body-frame point into desktop world coordinates using the
+    /// observation's original pose so stationary hits stay anchored in world space while turning.
+    pub fn fusion_point_desktop_xy(
+        &self,
+        fusion: &LiveFusionState,
+        right_m: f64,
+        forward_m: f64,
+    ) -> (f64, f64) {
+        if self.pi_frame.is_some()
+            && let Some(obs_pi) = fusion.obs_pi_pose
+        {
+            pose_body_to_world(obs_pi, right_m, forward_m)
+        } else if let Some(obs_d) = fusion.obs_desktop_pose {
+            pose_body_to_world(obs_d, right_m, forward_m)
+        } else {
+            self.body_xy_to_desktop_xy(right_m, forward_m)
+        }
+    }
+
+    /// True if any live motion mode is active (tightens fusion freshness & status polling).
+    pub fn is_actively_moving(&self) -> bool {
+        self.is_roaming() || self.is_live_driving() || self.is_gliding() || self.is_stepping()
+    }
+
+    fn accepts_http_frame(&self, frame: Option<(u64, u64)>) -> bool {
+        match (self.pi_frame, frame) {
+            (Some(active), Some(incoming)) => active == incoming,
+            _ => true,
+        }
+    }
+
+    fn accept_http_pi_pose(&mut self, pose: Pose, mono_ms: Option<u64>) {
+        if self.pi_frame.is_some() {
+            return;
+        }
+        if let Some(prev) = self.last_pi_pose_mono_ms {
+            let Some(incoming) = mono_ms else {
+                return;
+            };
+            if incoming < prev {
+                return;
+            }
+        }
+        self.pi_pose = Some(pose);
+        if mono_ms.is_some() {
+            self.last_pi_pose_mono_ms = mono_ms;
+        }
     }
 
     /// Active onboard roam rolling lookahead target projected into desktop map coordinates.
@@ -4112,13 +4308,8 @@ impl LiveRoverState {
                 .store(self.terrain_poll_enabled, Ordering::Relaxed);
             diag.fast_terrain
                 .store(self.terrain_fast_poll, Ordering::Relaxed);
-            diag.fast_status.store(
-                self.is_roaming()
-                    || self.is_live_driving()
-                    || self.is_gliding()
-                    || self.is_stepping(),
-                Ordering::Relaxed,
-            );
+            diag.fast_status
+                .store(self.is_actively_moving(), Ordering::Relaxed);
             while let Ok(msg) = diag.rx.try_recv() {
                 diag_msgs.push(msg);
             }
@@ -4145,19 +4336,24 @@ impl LiveRoverState {
                             motion_fault,
                             motor_stall,
                             recent_effectiveness,
+                            frame,
+                            mono_ms,
                             pi_pose,
-                            fusion,
+                            mut fusion,
                         } = *st;
                         if let Some(rig) = sensor_rig {
                             self.apply_sensor_rig(rig);
                         }
-                        if self.pi_frame.is_none()
-                            && let Some(p) = pi_pose
-                        {
-                            self.pi_pose = Some(p);
-                        }
-                        if let Some(f) = fusion {
-                            self.fusion = Some(f);
+                        if self.accepts_http_frame(frame) {
+                            if let Some(p) = pi_pose {
+                                self.accept_http_pi_pose(p, mono_ms);
+                            }
+                            if let Some(f) = &mut fusion {
+                                f.obs_desktop_pose = Some(self.pose());
+                            }
+                            // Replace unconditionally (including `None`) so missing or
+                            // unavailable snapshots never leave stale hazards on screen.
+                            self.fusion = fusion;
                         }
                         self.camera_geom_override = camera_geom;
                         self.depth_mount_override = depth_mount;
@@ -4322,15 +4518,19 @@ impl LiveRoverState {
                     self.captured_step_reports.push((label, json));
                 }
                 Stage2Reply::Landmarks {
+                    frame,
+                    mono_ms,
                     pi_pose,
                     landmarks,
                     tracked_low_obstacles,
                 } => {
-                    if pi_pose.is_some() {
-                        self.pi_pose = pi_pose;
+                    if self.accepts_http_frame(frame) {
+                        if let Some(p) = pi_pose {
+                            self.accept_http_pi_pose(p, mono_ms);
+                        }
+                        self.landmarks = landmarks;
+                        self.tracked_low_obstacles = tracked_low_obstacles;
                     }
-                    self.landmarks = landmarks;
-                    self.tracked_low_obstacles = tracked_low_obstacles;
                 }
                 Stage2Reply::RefreshDiagnostics => {
                     self.request_diagnostics_refresh();
@@ -6981,17 +7181,26 @@ mod tests {
     #[test]
     fn parse_status_diag_extracts_live_fusion_points_and_filters_non_finite() {
         let v = serde_json::json!({
+            "started_unix_s": 1700000000,
             "world": {
+                "map_epoch": 2,
+                "mono_ms": 5000,
                 "pose": {"x_m": 0.25, "y_m": -0.40, "heading_deg": 90.0},
                 "fusion": {
                     "live_tof_available": true,
+                    "live_tof_age_ms": 80,
                     "live_tof_tilt_applied": false,
-                    "live_tof_low_points": 2,
-                    "live_tof_drop_points": 1,
-                    "nearest_tof_low_m": 0.31,
-                    "nearest_tof_drop_m": 0.22,
+                    "live_tof_low_points": 99,
+                    "live_tof_drop_points": 0,
+                    "nearest_tof_low_m": 0.99,
+                    "nearest_tof_drop_m": null,
                     "tracked_low_obstacles": 3,
-                    "low_points_body_m": [[0.04, 0.31, 0.058], [-0.02, 0.34, 0.062], ["bad", 0.2, 0.1]],
+                    "low_points_body_m": [
+                        [0.04, 0.31, 0.058],
+                        [-0.02, 0.34, 0.062],
+                        [0.0, 1e200, 0.05],
+                        ["bad", 0.2, 0.1]
+                    ],
                     "drop_points_body_m": [[0.0, 0.22, -0.11]]
                 }
             }
@@ -6999,17 +7208,162 @@ mod tests {
         let DiagMsg::Status(st) = parse_status_diag(&v) else {
             panic!("expected Status");
         };
+        assert_eq!(st.frame, Some((1700000000, 2)));
+        assert_eq!(st.mono_ms, Some(5000));
         let pi = st.pi_pose.expect("world.pose");
         assert!((pi.x_m - 0.25).abs() < 1e-9);
         assert!((pi.heading_deg - 90.0).abs() < 1e-9);
         let f = st.fusion.expect("world.fusion");
         assert!(f.live_tof_available);
+        assert_eq!(f.age_ms, Some(80));
         assert!(!f.live_tof_tilt_applied);
+        // Counts & nearest distances reconcile against validated arrays (dropping 1e200 & bad).
+        assert_eq!(f.low_points_body_m.len(), 2);
         assert_eq!(f.live_tof_low_points, 2);
         assert_eq!(f.live_tof_drop_points, 1);
+        assert!((f.nearest_tof_drop_m.unwrap() - 0.22).abs() < 1e-6);
         assert_eq!(f.tracked_low_obstacles, 3);
-        assert_eq!(f.low_points_body_m.len(), 2);
         assert_eq!(f.drop_points_body_m, vec![[0.0, 0.22, -0.11]]);
+        assert!(f.is_fresh(true));
+
+        // Malformed out-of-range status pose must be rejected.
+        let bad_pose = serde_json::json!({
+            "world": {"pose": {"x_m": 1e9, "y_m": 0.0, "heading_deg": 0.0}}
+        });
+        let DiagMsg::Status(bad_st) = parse_status_diag(&bad_pose) else {
+            panic!("expected Status");
+        };
+        assert!(bad_st.pi_pose.is_none());
+
+        // Older daemon without point arrays still preserves scalar counts/distances.
+        let legacy = serde_json::json!({
+            "world": {
+                "fusion": {
+                    "live_tof_available": true,
+                    "live_tof_low_points": 5,
+                    "nearest_tof_low_m": 0.42
+                }
+            }
+        });
+        let DiagMsg::Status(leg_st) = parse_status_diag(&legacy) else {
+            panic!("expected Status");
+        };
+        let lf = leg_st.fusion.unwrap();
+        assert_eq!(lf.live_tof_low_points, 5);
+        assert!((lf.nearest_tof_low_m.unwrap() - 0.42).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fusion_points_anchor_to_observation_pose_and_reject_stale_frames() {
+        let mut live = LiveRoverState::new(6.0, DEFAULT_CELL_M, None);
+        live.enter_pi_frame(ScanEstimate {
+            started_unix_s: 100,
+            map_epoch: 1,
+            map_revision: 1,
+            cursor: 1,
+            pose: Pose {
+                x_m: 0.0,
+                y_m: 0.0,
+                heading_deg: 0.0,
+            },
+            integrated: true,
+        });
+        // Observation captured at heading 0 deg: hit 0.30 m straight ahead -> world (0, 0.30).
+        let fusion = LiveFusionState {
+            live_tof_available: true,
+            age_ms: Some(50),
+            live_tof_tilt_applied: true,
+            live_tof_low_points: 1,
+            live_tof_drop_points: 0,
+            nearest_tof_low_m: Some(0.30),
+            nearest_tof_drop_m: None,
+            tracked_low_obstacles: 0,
+            obs_pi_pose: Some(Pose {
+                x_m: 0.0,
+                y_m: 0.0,
+                heading_deg: 0.0,
+            }),
+            obs_desktop_pose: Some(Pose::default()),
+            low_points_body_m: vec![[0.0, 0.30, 0.06]],
+            drop_points_body_m: vec![],
+            received_at: Instant::now(),
+        };
+        // Advance authoritative Pi pose to 15 deg within epoch 1: anchored world hit stays at (0, 0.30)!
+        live.enter_pi_frame(ScanEstimate {
+            started_unix_s: 100,
+            map_epoch: 1,
+            map_revision: 2,
+            cursor: 2,
+            pose: Pose {
+                x_m: 0.0,
+                y_m: 0.0,
+                heading_deg: 15.0,
+            },
+            integrated: true,
+        });
+        let (wx, wy) = live.fusion_point_desktop_xy(&fusion, 0.0, 0.30);
+        assert!(
+            wx.abs() < 1e-6 && (wy - 0.30).abs() < 1e-6,
+            "Pi-frame hit drifted: ({wx},{wy})"
+        );
+
+        // Stale epoch from epoch 0 must be rejected once desktop is in epoch 1.
+        assert!(!live.accepts_http_frame(Some((100, 0))));
+        assert!(live.accepts_http_frame(Some((100, 1))));
+
+        // Local-map mode: manual desktop pose turn keeps cached hit anchored at obs_desktop_pose,
+        // and delayed older mono_ms cannot overwrite newer pi_pose.
+        live.set_pose_with_label(
+            Pose {
+                x_m: 0.0,
+                y_m: 0.0,
+                heading_deg: 25.0,
+            },
+            "turn",
+        );
+        let (lx, ly) = live.fusion_point_desktop_xy(&fusion, 0.0, 0.30);
+        assert!(
+            lx.abs() < 1e-6 && (ly - 0.30).abs() < 1e-6,
+            "local-map hit drifted: ({lx},{ly})"
+        );
+        live.accept_http_pi_pose(
+            Pose {
+                x_m: 0.0,
+                y_m: 0.0,
+                heading_deg: 20.0,
+            },
+            Some(2_000),
+        );
+        live.accept_http_pi_pose(
+            Pose {
+                x_m: 0.0,
+                y_m: 0.0,
+                heading_deg: 0.0,
+            },
+            Some(1_500),
+        );
+        assert!((live.pi_pose.unwrap().heading_deg - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tof_corridor_polygon_contains_real_r06_outer_left_hits() {
+        let r06 = tof::Mount {
+            forward_mm: 101.5,
+            height_mm: 107.0,
+            yaw_right_deg: 5.8,
+            pitch_down_deg: 8.5,
+            roll_right_down_deg: 0.0,
+        };
+        let poly = tof_corridor_body_polygon(r06, SensorRig::Centered.lidar().forward_offset_m);
+        assert!(poly.len() >= 10);
+        // Check left boundary azimuth is well left of -20.5 deg (real r06 left-box hits).
+        let (ox, oy) = poly[0];
+        let (lx, ly) = poly[1];
+        let left_az = (lx - ox).atan2(ly - oy).to_degrees();
+        assert!(
+            left_az < -22.0,
+            "r06 left corridor edge ({left_az:.2} deg) must contain -20.5 deg left-box hits"
+        );
     }
 
     #[test]

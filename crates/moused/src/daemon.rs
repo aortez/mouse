@@ -3126,12 +3126,15 @@ impl HubState {
             "motion": motion,
             "world": {
                 "revision": self.world.map_revision(),
+                "map_epoch": self.world.map_epoch(),
+                "mono_ms": now_ms,
                 "pose": PoseDto::from(self.world.pose()),
                 "trail_points": self.world.trail_len(),
                 "trail_capacity": MAX_TRAIL_POINTS,
                 "trail_saved_to_disk": false,
                 "fusion": {
                     "live_tof_available": live_hazard.available,
+                    "live_tof_age_ms": live_hazard.age_ms,
                     "live_tof_tilt_applied": live_hazard.tilt_applied,
                     "live_tof_low_points": live_hazard.low_points.len(),
                     "live_tof_drop_points": live_hazard.drop_points.len(),
@@ -7689,11 +7692,15 @@ fn handle_http_conn(
             let body = hub
                 .lock()
                 .map(|g| {
+                    let now_ms = g.mono_ms();
                     serde_json::to_vec_pretty(&json!({
                         "ok": true,
+                        "started_unix_s": g.started_unix_s,
+                        "map_epoch": g.world.map_epoch(),
+                        "mono_ms": now_ms,
                         "pose": crate::world::PoseDto::from(g.world.pose()),
                         "landmarks": g.world.landmarks(),
-                        "tracked_low_obstacles": g.world.tracked_low_obstacles(),
+                        "tracked_low_obstacles": g.world.tracked_low_obstacles_at(now_ms),
                     }))
                     .unwrap_or_default()
                 })

@@ -1215,6 +1215,9 @@ fn draw_fusion_points_3d(
     if cols == 0 || points.is_empty() {
         return;
     }
+    // Allow 10 cm behind the quantized occupancy wall column so floor-hugging low
+    // obstacles sitting flush against a wall cell are not hidden by cell quantization.
+    const WALL_OCCLUSION_MARGIN_M: f64 = 0.10;
     for pt in points {
         let z = if pt.is_drop {
             0.015
@@ -1224,26 +1227,47 @@ fn draw_fusion_points_3d(
         let Some((scr, depth)) = cam.project_world(pt.x_m, pt.y_m, z) else {
             continue;
         };
-        if !rect.contains(scr) {
+        if !(rect.left()..=rect.right()).contains(&scr.x) {
             continue;
         }
         let col = (((scr.x - rect.left()) / col_w) as usize).min(cols.saturating_sub(1));
-        if depth > depth_buf[col] + 0.10 {
+        if depth > depth_buf[col] + WALL_OCCLUSION_MARGIN_M {
             continue;
         }
         if pt.is_drop {
+            let below_viewport = scr.y > rect.bottom();
+            if scr.y < rect.top() {
+                continue;
+            }
+            let draw_pt = if below_viewport {
+                pos2(scr.x, rect.bottom() - 14.0)
+            } else {
+                scr
+            };
             let r = 6.0_f32;
             let tri = vec![
-                pos2(scr.x, scr.y - r),
-                pos2(scr.x - r * 0.9, scr.y + r * 0.75),
-                pos2(scr.x + r * 0.9, scr.y + r * 0.75),
+                pos2(draw_pt.x, draw_pt.y - r),
+                pos2(draw_pt.x - r * 0.9, draw_pt.y + r * 0.75),
+                pos2(draw_pt.x + r * 0.9, draw_pt.y + r * 0.75),
             ];
             p.add(Shape::convex_polygon(
                 tri,
-                Color32::from_rgba_unmultiplied(245, 72, 72, 230),
+                Color32::from_rgba_unmultiplied(245, 72, 72, 235),
                 Stroke::new(1.2_f32, Color32::from_rgb(255, 224, 224)),
             ));
+            if below_viewport {
+                p.text(
+                    pos2(draw_pt.x, draw_pt.y - r - 2.0),
+                    Align2::CENTER_BOTTOM,
+                    "DROP",
+                    FontId::monospace(8.5),
+                    Color32::from_rgb(255, 168, 168),
+                );
+            }
         } else {
+            if !rect.contains(scr) {
+                continue;
+            }
             if let Some((floor_pt, _)) = cam.project_world(pt.x_m, pt.y_m, 0.005) {
                 p.line_segment(
                     [floor_pt, scr],
@@ -2472,5 +2496,122 @@ mod tests {
         // Tiny viewports hide PiP rather than crowding the 3D scene.
         let tiny = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 150.0));
         assert!(camera_pip_rect(tiny, Some([640, 480])).is_none());
+    }
+
+    #[test]
+    fn first_person_sensors_3d_clamps_near_drop_warning_to_bottom_edge_and_respects_walls() {
+        let ctx = eframe::egui::Context::default();
+        let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 720.0));
+        let mount = Mount::mouse();
+        let pose = Pose::default();
+        let overlay = FpvOverlayState {
+            pose,
+            v_mps: 0.0,
+            omega_rps: 0.0,
+            forward_clearance_m: Some(1.0),
+            reflex_scale: 1.0,
+            reflex_veto: false,
+            gimbal_pan_deg: 0.0,
+            gimbal_tilt_deg: 0.0,
+            camera_geom: FpvCameraGeometry::CENTERED_CSI,
+            camera_view: SensorCameraView::FirstPerson,
+            gear_label: "G2",
+            clutch_label: "DRIVE",
+            mode_badge: "TEST".into(),
+            fps: None,
+            drive_lockout: None,
+        };
+        // Drop brink 0.28 m straight ahead projects below y=720 in 1280x720 first-person.
+        let near_drop = [SensorFusionPoint {
+            x_m: 0.0,
+            y_m: 0.28,
+            z_m: -0.14,
+            is_drop: true,
+        }];
+        let mut grid = OccupancyGrid::centered(3.0, 0.05);
+        let has_red_triangle = |shapes: &[eframe::egui::epaint::ClippedShape]| -> bool {
+            fn check(s: &Shape) -> bool {
+                match s {
+                    Shape::Path(poly) => poly.fill.r() > 220 && poly.fill.g() < 100,
+                    Shape::Vec(v) => v.iter().any(check),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|cs| check(&cs.shape))
+        };
+
+        let out_clear = ctx.run_ui(
+            eframe::egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                eframe::egui::CentralPanel::default()
+                    .frame(eframe::egui::Frame::NONE)
+                    .show_inside(ui, |ui| {
+                        let scene = SensorWorldScene {
+                            grid: &grid,
+                            mount: &mount,
+                            samples: &[],
+                            laser_height_m: 0.15,
+                            tof: None,
+                            landmarks: &[],
+                            fusion_points: &near_drop,
+                            candidates: &[],
+                        };
+                        render_sensor_fpv_3d(ui.painter(), rect, &scene, &overlay);
+                    });
+            },
+        );
+        assert!(
+            has_red_triangle(&out_clear.shapes),
+            "first-person 1280x720 Sensors 3D must show bottom-edge drop warning"
+        );
+
+        // Place an occupied wall at y=0.60 m and a drop behind it at y=1.10 m -> occluded!
+        let wall_mount = SensorRig::Centered.lidar();
+        let wall_samples: Vec<Sample> = (-15..=15)
+            .map(|deg| Sample {
+                angle_deg: 90.0 + deg as f64,
+                range_mm: 600,
+                confidence: 200,
+            })
+            .collect();
+        for _ in 0..4 {
+            grid.integrate_scan(Pose::default(), &wall_mount, &wall_samples);
+        }
+        let occluded_drop = [SensorFusionPoint {
+            x_m: 0.0,
+            y_m: 1.10,
+            z_m: -0.14,
+            is_drop: true,
+        }];
+        let out_wall = ctx.run_ui(
+            eframe::egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                eframe::egui::CentralPanel::default()
+                    .frame(eframe::egui::Frame::NONE)
+                    .show_inside(ui, |ui| {
+                        let scene = SensorWorldScene {
+                            grid: &grid,
+                            mount: &mount,
+                            samples: &[],
+                            laser_height_m: 0.15,
+                            tof: None,
+                            landmarks: &[],
+                            fusion_points: &occluded_drop,
+                            candidates: &[],
+                        };
+                        render_sensor_fpv_3d(ui.painter(), rect, &scene, &overlay);
+                    });
+            },
+        );
+        assert!(
+            !has_red_triangle(&out_wall.shapes),
+            "drop behind an occupied wall must stay occluded"
+        );
     }
 }

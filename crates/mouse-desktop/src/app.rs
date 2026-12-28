@@ -4030,7 +4030,8 @@ impl MouseApp {
         // Live 3-frame sensor fusion status (stays active while driving even when
         // the parked 9-frame terrain estimator reports `moving`).
         if let Some(fusion) = &self.live.fusion {
-            let (badge_col, badge_txt) = if !fusion.is_fresh() {
+            let moving = self.live.is_actively_moving();
+            let (badge_col, badge_txt) = if !fusion.is_fresh(moving) {
                 (
                     Color32::from_rgb(122, 140, 156),
                     "Live fusion: stale / waiting".to_owned(),
@@ -4407,11 +4408,12 @@ impl MouseApp {
                     self.live.landmarks.len()
                 ),
             );
+            let moving = self.live.is_actively_moving();
             let live_pts = self
                 .live
                 .fusion
                 .as_ref()
-                .filter(|f| f.is_fresh())
+                .filter(|f| f.is_fresh(moving))
                 .map_or(0, |f| {
                     f.low_points_body_m.len() + f.drop_points_body_m.len()
                 });
@@ -4960,9 +4962,10 @@ impl MouseApp {
                         low_obstacle: true,
                     });
                 }
-                if let Some(fusion) = self.live.fusion.as_ref().filter(|f| f.is_fresh()) {
+                let moving = self.live.is_actively_moving();
+                if let Some(fusion) = self.live.fusion.as_ref().filter(|f| f.is_fresh(moving)) {
                     for &[rx, fy, z] in &fusion.low_points_body_m {
-                        let (x_m, y_m) = self.live.body_xy_to_desktop_xy(rx, fy);
+                        let (x_m, y_m) = self.live.fusion_point_desktop_xy(fusion, rx, fy);
                         fusion_points.push(SensorFusionPoint {
                             x_m,
                             y_m,
@@ -4971,7 +4974,7 @@ impl MouseApp {
                         });
                     }
                     for &[rx, fy, z] in &fusion.drop_points_body_m {
-                        let (x_m, y_m) = self.live.body_xy_to_desktop_xy(rx, fy);
+                        let (x_m, y_m) = self.live.fusion_point_desktop_xy(fusion, rx, fy);
                         fusion_points.push(SensorFusionPoint {
                             x_m,
                             y_m,
@@ -5811,38 +5814,33 @@ impl MouseApp {
         }
 
         if self.mode == WorkbenchMode::Live && self.show_fusion {
-            // Subtle front ToF horizontal corridor wedge (~±22.5° out to 0.55 m) so the
-            // operator can see where live ToF watches for low obstacles ahead of Mouse.
-            if let Some(fusion) = self.live.fusion.as_ref().filter(|f| f.is_fresh()) {
+            // Subtle front ToF horizontal corridor polygon derived from calibrated `Mount::ray()`
+            // geometry and the observer's forward (`<= 0.55 m`) + lateral (`|x| <= 0.35 m`) gate.
+            let moving = self.live.is_actively_moving();
+            if let Some(fusion) = self.live.fusion.as_ref().filter(|f| f.is_fresh(moving)) {
                 let dmount = self.live.depth_mount();
-                let win_fwd = self.active_mount().forward_offset_m + dmount.forward_mm * 0.001;
-                let (ox, oy) = self.live.body_xy_to_desktop_xy(0.0, win_fwd);
-                let orig_pt = to_screen(ox, oy);
-                let reach = 0.55_f64;
-                let half_fov = 22.5_f64;
-                let yaw = dmount.yaw_right_deg;
+                let scanner_fwd = self.live.sensor_rig().lidar().forward_offset_m;
+                let poly = crate::live::tof_corridor_body_polygon(dmount, scanner_fwd);
                 let wedge_stroke =
                     Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(255, 184, 72, 72));
-                let mut arc_pts = Vec::with_capacity(9);
-                for i in 0..=8 {
-                    let a_deg = yaw - half_fov + (2.0 * half_fov) * (i as f64 / 8.0);
-                    let (sa, ca) = a_deg.to_radians().sin_cos();
-                    let (wx, wy) = self
-                        .live
-                        .body_xy_to_desktop_xy(reach * sa, win_fwd + reach * ca);
-                    arc_pts.push(to_screen(wx, wy));
-                }
-                if let (Some(&first), Some(&last)) = (arc_pts.first(), arc_pts.last()) {
-                    painter.line_segment([orig_pt, first], wedge_stroke);
-                    painter.line_segment([orig_pt, last], wedge_stroke);
-                    for seg in arc_pts.windows(2) {
+                if poly.len() >= 3 {
+                    let screen_pts: Vec<Pos2> = poly
+                        .iter()
+                        .map(|&(rx, fy)| {
+                            let (wx, wy) = self.live.body_xy_to_desktop_xy(rx, fy);
+                            to_screen(wx, wy)
+                        })
+                        .collect();
+                    for seg in screen_pts.windows(2) {
                         painter.line_segment([seg[0], seg[1]], wedge_stroke);
                     }
+                    painter
+                        .line_segment([*screen_pts.last().unwrap(), screen_pts[0]], wedge_stroke);
                 }
 
-                // Live corroborated low-obstacle ToF hits (glowing amber diamonds).
+                // Live corroborated low-obstacle ToF hits (glowing amber diamonds, anchored at observation pose).
                 for &[rx, fy, _z] in &fusion.low_points_body_m {
-                    let (wx, wy) = self.live.body_xy_to_desktop_xy(rx, fy);
+                    let (wx, wy) = self.live.fusion_point_desktop_xy(fusion, rx, fy);
                     let pt = to_screen(wx, wy);
                     if !map_rect.expand(16.0).contains(pt) {
                         continue;
@@ -5861,9 +5859,9 @@ impl MouseApp {
                     ));
                 }
 
-                // Live corroborated floor-drop brink points (crimson warning triangles).
+                // Live corroborated floor-drop brink points (crimson warning triangles, anchored at observation pose).
                 for &[rx, fy, _z] in &fusion.drop_points_body_m {
-                    let (wx, wy) = self.live.body_xy_to_desktop_xy(rx, fy);
+                    let (wx, wy) = self.live.fusion_point_desktop_xy(fusion, rx, fy);
                     let pt = to_screen(wx, wy);
                     if !map_rect.expand(16.0).contains(pt) {
                         continue;
@@ -6411,14 +6409,16 @@ fn draw_dashed_segment(
 ) {
     let delta = to - from;
     let total = delta.length();
-    if total <= 0.5_f32 {
+    if !total.is_finite() || total <= 0.5_f32 {
         return;
     }
     let dir = delta / total;
     let step = (dash_px + gap_px).max(1.0_f32);
+    // Cap dash iterations so out-of-range coordinates can never stall UI rendering.
+    let max_total = total.min(step * 512.0_f32);
     let mut dist = 0.0_f32;
-    while dist < total {
-        let end = (dist + dash_px).min(total);
+    while dist < max_total {
+        let end = (dist + dash_px).min(max_total);
         painter.line_segment([from + dir * dist, from + dir * end], stroke);
         dist += step;
     }

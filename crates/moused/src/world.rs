@@ -341,6 +341,31 @@ impl Navigation {
         &self.tracked_low_obstacles
     }
 
+    /// Persistent low-obstacle tracks with freshness states aged against `now_ms`
+    /// (`observed` -> `remembered` after `MAX_AGE_MS`, -> `recheck` after `REVISIT_MS`).
+    pub fn tracked_low_obstacles_at(&self, now_ms: u64) -> Vec<TrackedLowObstacle> {
+        let ref_ms = now_ms.max(self.point().decision_ms());
+        self.tracked_low_obstacles
+            .iter()
+            .cloned()
+            .map(|mut tr| {
+                let age_ms = ref_ms.saturating_sub(tr.last_seen_ms);
+                if tr.state != "retired" {
+                    if age_ms >= mouse_sim::spatial_memory::REVISIT_MS {
+                        tr.state = "recheck".into();
+                    } else if tr.state == "observed" && age_ms > mouse_brain::terrain::MAX_AGE_MS {
+                        tr.state = "remembered".into();
+                    }
+                }
+                tr
+            })
+            .collect()
+    }
+
+    pub fn map_epoch(&self) -> u64 {
+        self.point().map_epoch()
+    }
+
     pub fn point(&self) -> &Snapshot {
         self.run.point()
     }
@@ -967,7 +992,7 @@ impl Navigation {
             "trail_saved_to_disk": false,
             "trail": self.trail,
             "landmarks": self.landmarks,
-            "tracked_low_obstacles": self.tracked_low_obstacles,
+            "tracked_low_obstacles": self.tracked_low_obstacles_at(self.point().decision_ms()),
             "grid": grid_obj,
         })
     }
@@ -1707,6 +1732,17 @@ mod tests {
                 .len(),
             1
         );
+
+        // Persistent track state ages cleanly from `observed` -> `remembered` -> `recheck`
+        // when queried after `MAX_AGE_MS` / `REVISIT_MS` without a new parked burst.
+        let aged_remembered = world.tracked_low_obstacles_at(
+            tracks[0].last_seen_ms + mouse_brain::terrain::MAX_AGE_MS + 100,
+        );
+        assert_eq!(aged_remembered[0].state, "remembered");
+        let aged_recheck = world.tracked_low_obstacles_at(
+            tracks[0].last_seen_ms + mouse_sim::spatial_memory::REVISIT_MS + 100,
+        );
+        assert_eq!(aged_recheck[0].state, "recheck");
 
         // Turn 90 deg right and let live ToF frames expire (> 350 ms later):
         // persistent world track must STILL appear on the rover's left in body points & planning grid.
