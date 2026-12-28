@@ -137,6 +137,7 @@ and resuming a stock background service on every connection.
   - `GET /status` — full JSON status (uptime, `standby` state/countdown, motion, power snapshot, host CPU/RAM/net/Wi-Fi, ESP32 diagnostics, recent events, latest telemetry)
   - `POST /standby` — enter or exit low-power standby (`{"enabled": true|false}`; returns `409 Conflict` while motion is active)
   - `POST /wake` — immediately wake from low-power standby and restore USB VBUS
+  - `POST /shutdown` — stop active motion, display a shutdown notice on the OLED, flush persisted state, and invoke clean Pi poweroff (`{"confirm": true, "reason": "..."}` → `202 Accepted`; refuses `confirm!=true` with `400` and non-live instances with `409`)
   - `GET /motion` — Stage 2 motion & gimbal state, active step, LiDAR clearance, last stop reason, latched `motion_fault`, and active/recent `effectiveness` events
   - `GET /motion/last-trace` — Motion Lab JSON trace of the most recent completed step (including `moused_version`, `esp32_fw`, `requested_distance_m`, `requested_speed_mps`, `effectiveness_policy`, `effectiveness_events`, and `stop_request`/`tx`/`uart_tx` microsecond timestamps)
   - `POST /step` — start one bounded step (`{"move":"forward:0.15"}`, `{"move":"forward:0.40@0.12"}` or `{"move":"forward:0.40","speed_mps":0.12}` in `0.08..=0.20 m/s` up to `0.60 m`, or `{"move":"pivot:45"}`) → `202 Accepted`

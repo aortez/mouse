@@ -747,6 +747,7 @@ struct HubState {
     tether_gpio_active_low: bool,
     last_gpio_poll: Instant,
     on_safe_shutdown: Option<SafeShutdownHook>,
+    operator_shutdown_initiated: bool,
     last_oled_refresh: Instant,
     oled_dirty: bool,
     oled_override: Option<OledOverride>,
@@ -890,6 +891,7 @@ impl HubState {
             tether_gpio_active_low,
             last_gpio_poll: started_at,
             on_safe_shutdown: None,
+            operator_shutdown_initiated: false,
             last_oled_refresh: started_at - OLED_REFRESH_INTERVAL,
             oled_dirty: true,
             oled_override: None,
@@ -1696,6 +1698,21 @@ impl HubState {
         self.broadcast_event(&power_ev);
     }
 
+    fn report_operator_shutdown_failure(&mut self, err: &str) {
+        self.operator_shutdown_initiated = false;
+        self.oled_dirty = true;
+        let now_ms = self.mono_ms();
+        let unix_s = now_unix_s();
+        let fail_ev = self
+            .power
+            .record_operator_shutdown_failed(now_ms, unix_s, err);
+        log::error("power", &fail_ev.detail);
+        self.record_power_history(fail_ev.clone());
+        self.force_refresh_oled();
+        let power_ev = build_power_stream_event(now_ms, &self.power.snapshot(), Some(&fail_ev));
+        self.broadcast_event(&power_ev);
+    }
+
     #[cfg(test)]
     fn poll_platform_safety(&mut self) {
         self.poll_platform_safety_with_hub(None);
@@ -1863,6 +1880,8 @@ impl HubState {
         // Maintain human-readable 4-line summary for GET /oled, GET /status, and fw <= 7 fallback.
         let lines = if is_critical {
             MotionSupervisor::format_oled_status_array(&status)
+        } else if self.operator_shutdown_initiated {
+            MotionSupervisor::format_oled_poweroff_array(&status)
         } else if let Some(ov) = &self.oled_override {
             if let Some(anim) = &ov.animation {
                 [
@@ -1935,6 +1954,8 @@ impl HubState {
             let moving_label_owned: String;
             let scene = if is_critical {
                 OledScene::CriticalBattery
+            } else if self.operator_shutdown_initiated {
+                OledScene::PoweringOff
             } else if let Some(ov) = &self.oled_override {
                 if let Some(ref anim) = ov.animation {
                     OledScene::RawBitmap(anim.current_frame())
@@ -2938,6 +2959,7 @@ impl HubState {
             "version": PROTOCOL_VERSION,
             "source": self.source,
             "power_mode": standby.mode,
+            "shutting_down": self.operator_shutdown_initiated,
             "uptime_s": (uptime_s * 10.0).round() / 10.0,
             "clients": self.clients.len(),
             "scans_total": self.scans_total,
@@ -3034,6 +3056,7 @@ impl HubState {
                 "trail_saved_to_disk": false,
             },
             "power": p,
+            "shutting_down": self.operator_shutdown_initiated,
             "host": host,
             "esp32": self.esp32_diag,
             "recent_power_events": recent_events,
@@ -5616,6 +5639,14 @@ struct StandbyHttpBody {
     enabled: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShutdownHttpBody {
+    confirm: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OledHttpBody {
@@ -6249,6 +6280,181 @@ fn handle_http_conn(
                 let _ = write_http(
                     &mut stream,
                     http_status_text(200),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
+            "/shutdown" => {
+                const SHUTDOWN_DELAY_MS: u64 = 600;
+                let parsed: Result<ShutdownHttpBody, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"ok": false, "error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) if !req.confirm => (
+                        400u16,
+                        json!({
+                            "ok": false,
+                            "error": "confirm=true required to power down the rover"
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    ),
+                    Ok(req) => {
+                        let clean_reason = req
+                            .reason
+                            .as_deref()
+                            .map(|s| {
+                                s.trim()
+                                    .chars()
+                                    .filter(|c| !c.is_control())
+                                    .take(80)
+                                    .collect::<String>()
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "operator".to_owned());
+
+                        enum ShutdownAction {
+                            AlreadyShuttingDown,
+                            NotLive,
+                            Hook(SafeShutdownHook, String),
+                            LiveSpawn,
+                        }
+
+                        let action = if let Ok(mut g) = hub.lock() {
+                            if g.operator_shutdown_initiated {
+                                ShutdownAction::AlreadyShuttingDown
+                            } else if g.on_safe_shutdown.is_none() && g.source != "live" {
+                                ShutdownAction::NotLive
+                            } else {
+                                let now_ms = g.mono_ms();
+                                let unix_s = now_unix_s();
+                                g.finish_roam(now_ms, "operator_shutdown", None);
+                                let stop_out = g.motion.stop(now_ms, StopReason::OperatorStop);
+                                g.apply_motion_outputs(now_ms, stop_out);
+                                g.operator_shutdown_initiated = true;
+                                g.oled_dirty = true;
+                                let ev =
+                                    g.power
+                                        .record_operator_shutdown(now_ms, unix_s, &clean_reason);
+                                log::info("power", &ev.detail);
+                                g.record_power_history(ev.clone());
+                                g.force_refresh_oled();
+                                let power_ev = build_power_stream_event(
+                                    now_ms,
+                                    &g.power.snapshot(),
+                                    Some(&ev),
+                                );
+                                g.broadcast_event(&power_ev);
+                                if let Some(hook) = g.on_safe_shutdown.clone() {
+                                    ShutdownAction::Hook(hook, ev.detail)
+                                } else {
+                                    ShutdownAction::LiveSpawn
+                                }
+                            }
+                        } else {
+                            ShutdownAction::NotLive
+                        };
+
+                        match action {
+                            ShutdownAction::AlreadyShuttingDown => (
+                                202u16,
+                                serde_json::to_vec(&json!({
+                                    "ok": true,
+                                    "shutting_down": true,
+                                    "already_shutting_down": true,
+                                    "message": "Pi poweroff is already in progress (~10s; wait for the Pi LED to turn solid red before flipping the main switch).",
+                                }))
+                                .unwrap_or_default(),
+                            ),
+                            ShutdownAction::NotLive => (
+                                409u16,
+                                json!({
+                                    "ok": false,
+                                    "error": "host shutdown is only available on live rover"
+                                })
+                                .to_string()
+                                .into_bytes(),
+                            ),
+                            ShutdownAction::Hook(hook, detail) => {
+                                camera.force_stop();
+                                match hook(&detail) {
+                                    Ok(()) => (
+                                        202u16,
+                                        serde_json::to_vec(&json!({
+                                            "ok": true,
+                                            "shutting_down": true,
+                                            "already_shutting_down": false,
+                                            "delay_ms": SHUTDOWN_DELAY_MS,
+                                            "reason": clean_reason,
+                                            "message": "Stopping motors, flushing OLED notice, and powering off Pi (~10s; wait for the Pi LED to turn solid red before flipping the main switch).",
+                                        }))
+                                        .unwrap_or_default(),
+                                    ),
+                                    Err(err) => {
+                                        if let Ok(mut g) = hub.lock() {
+                                            g.report_operator_shutdown_failure(&err);
+                                        }
+                                        (
+                                            500u16,
+                                            json!({"ok": false, "error": err})
+                                                .to_string()
+                                                .into_bytes(),
+                                        )
+                                    }
+                                }
+                            }
+                            ShutdownAction::LiveSpawn => {
+                                camera.force_stop();
+                                let weak_hub = Arc::downgrade(hub);
+                                thread::spawn(move || {
+                                    // Allow HTTP 202, UART OLED notice, and zero-stop packets to flush.
+                                    thread::sleep(Duration::from_millis(SHUTDOWN_DELAY_MS));
+                                    let res = match Command::new("sudo")
+                                        .args(["-n", "systemctl", "poweroff"])
+                                        .status()
+                                    {
+                                        Ok(st) if st.success() => Ok(()),
+                                        Ok(st) => Err(format!(
+                                            "systemctl poweroff exited with status {st}"
+                                        )),
+                                        Err(err) => Err(format!(
+                                            "failed to invoke systemctl poweroff: {err}"
+                                        )),
+                                    };
+                                    if let Err(err) = res {
+                                        if let Some(hub_arc) = weak_hub.upgrade() {
+                                            if let Ok(mut g) = hub_arc.lock() {
+                                                g.report_operator_shutdown_failure(&err);
+                                            }
+                                        } else {
+                                            log::error("power", &err);
+                                        }
+                                    }
+                                });
+                                (
+                                    202u16,
+                                    serde_json::to_vec(&json!({
+                                        "ok": true,
+                                        "shutting_down": true,
+                                        "already_shutting_down": false,
+                                        "delay_ms": SHUTDOWN_DELAY_MS,
+                                        "reason": clean_reason,
+                                        "message": "Stopping motors, flushing OLED notice, and powering off Pi (~10s; wait for the Pi LED to turn solid red before flipping the main switch).",
+                                    }))
+                                    .unwrap_or_default(),
+                                )
+                            }
+                        }
+                    }
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
                     "application/json",
                     &body,
                     false,
@@ -12442,5 +12648,109 @@ mod tests {
             assert!(g.fresh_measured_wheel_speeds(stale_now).is_none());
             assert!(g.active_driving_state(stale_now).is_none());
         }
+    }
+
+    #[test]
+    fn post_shutdown_validates_confirm_stops_motion_renders_oled_and_invokes_hook_once() {
+        let hub = Arc::new(Mutex::new(HubState::new(
+            "replay".to_owned(),
+            Instant::now(),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            None,
+        )));
+        let standby = hub.lock().unwrap().standby.clone();
+        let camera = Arc::new(CameraStream::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let send_http = |method: &str, path: &str, body: &str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hub_bg = Arc::clone(&hub);
+            let standby_bg = Arc::clone(&standby);
+            let camera_bg = Arc::clone(&camera);
+            let stop_bg = Arc::clone(&stop);
+            let srv = thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_http_conn(stream, &hub_bg, &camera_bg, &standby_bg, &stop_bg);
+                }
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = client.read_to_string(&mut resp);
+            let _ = srv.join();
+            resp
+        };
+
+        // 1. Missing/false confirm must return 400.
+        let r_bad = send_http("POST", "/shutdown", r#"{"confirm":false}"#);
+        assert!(r_bad.starts_with("HTTP/1.1 400"), "{r_bad}");
+
+        // 2. Non-live replay instance without a hook must refuse with 409.
+        let r_non_live = send_http("POST", "/shutdown", r#"{"confirm":true}"#);
+        assert!(r_non_live.starts_with("HTTP/1.1 409"), "{r_non_live}");
+
+        // 3. Hook failure returns 500 and clears the shutdown latch so retry works.
+        hub.lock().unwrap().on_safe_shutdown = Some(Arc::new(|_| Err("sudo exit 1".to_owned())));
+        let r_fail = send_http(
+            "POST",
+            "/shutdown",
+            r#"{"confirm":true,"reason":"test_fail"}"#,
+        );
+        assert!(r_fail.starts_with("HTTP/1.1 500"), "{r_fail}");
+        assert!(!hub.lock().unwrap().operator_shutdown_initiated);
+
+        // 4. Hook success returns 202, renders PoweringOff OLED, updates /health, and stays idempotent.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_detail = Arc::new(Mutex::new(String::new()));
+        let calls_bg = Arc::clone(&calls);
+        let seen_bg = Arc::clone(&seen_detail);
+        hub.lock().unwrap().on_safe_shutdown = Some(Arc::new(move |detail| {
+            calls_bg.fetch_add(1, Ordering::SeqCst);
+            *seen_bg.lock().unwrap() = detail.to_owned();
+            Ok(())
+        }));
+
+        let r_ok = send_http(
+            "POST",
+            "/shutdown",
+            r#"{"confirm":true,"reason":"operator_desktop"}"#,
+        );
+        assert!(r_ok.starts_with("HTTP/1.1 202"), "{r_ok}");
+        let ok_json: Value = serde_json::from_str(r_ok.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(ok_json["ok"], true);
+        assert_eq!(ok_json["shutting_down"], true);
+        assert_eq!(ok_json["already_shutting_down"], false);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            seen_detail.lock().unwrap().contains("operator_desktop"),
+            "detail={}",
+            seen_detail.lock().unwrap()
+        );
+        assert_eq!(hub.lock().unwrap().oled_last_lines[0], "POWERING OFF PI...");
+
+        let health_raw = send_http("GET", "/health", "");
+        let health: Value =
+            serde_json::from_str(health_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(health["shutting_down"], true);
+
+        // Second call is idempotent and does NOT invoke the hook a second time.
+        let r_dup = send_http("POST", "/shutdown", r#"{"confirm":true}"#);
+        assert!(r_dup.starts_with("HTTP/1.1 202"), "{r_dup}");
+        let dup_json: Value =
+            serde_json::from_str(r_dup.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(dup_json["already_shutting_down"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

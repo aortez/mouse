@@ -400,6 +400,9 @@ enum Stage2Cmd {
     },
     SetTether(TetherState),
     SetStandby(bool),
+    Shutdown {
+        reason: String,
+    },
     FetchLastTrace {
         label: String,
     },
@@ -762,6 +765,43 @@ impl Stage2Client {
                             Err(err) => {
                                 let _ = rep_tx
                                     .send(Stage2Reply::Notice(format!("Standby error: {err}")));
+                            }
+                        }
+                    }
+                    Stage2Cmd::Shutdown { reason } => {
+                        let body = serde_json::json!({
+                            "confirm": true,
+                            "reason": reason,
+                        })
+                        .to_string();
+                        match stage2_http_request_with_timeout(
+                            &addr_bg,
+                            "POST",
+                            "/shutdown",
+                            Some(&body),
+                            Duration::from_millis(3_000),
+                        ) {
+                            Ok((200 | 202, resp)) => {
+                                let msg = serde_json::from_str::<serde_json::Value>(&resp)
+                                    .ok()
+                                    .and_then(|v| v["message"].as_str().map(ToOwned::to_owned))
+                                    .unwrap_or_else(|| {
+                                        "Powering off Pi — wait ~10s (solid red Pi LED) before flipping the main switch."
+                                            .to_owned()
+                                    });
+                                let _ = rep_tx.send(Stage2Reply::Notice(msg));
+                            }
+                            Ok((code, resp)) => {
+                                let err = serde_json::from_str::<serde_json::Value>(&resp)
+                                    .ok()
+                                    .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
+                                    .unwrap_or_else(|| format!("HTTP {code}"));
+                                let _ = rep_tx
+                                    .send(Stage2Reply::Notice(format!("Power off error: {err}")));
+                            }
+                            Err(err) => {
+                                let _ = rep_tx
+                                    .send(Stage2Reply::Notice(format!("Power off error: {err}")));
                             }
                         }
                     }
@@ -2963,6 +3003,21 @@ impl LiveRoverState {
             let _ = client.tx.send(Stage2Cmd::SetStandby(enabled));
         }
         self.request_diagnostics_refresh();
+    }
+
+    /// Request a clean Pi OS shutdown over `POST /shutdown {"confirm": true}`.
+    /// Immediately pauses local camera streaming and disarms desktop driving controls.
+    pub fn shutdown_pi(&mut self, reason: &str) {
+        self.step_armed = false;
+        self.camera_enabled = false;
+        if let Some(cam) = &self.camera_worker {
+            cam.enabled.store(false, Ordering::Relaxed);
+        }
+        if let Some(client) = &self.stage2_client {
+            let _ = client.tx.send(Stage2Cmd::Shutdown {
+                reason: reason.to_owned(),
+            });
+        }
     }
 
     /// Set the target live camera stream rate (`1..=30` fps): `30` in FPV/Split, `5` in Map.
@@ -6482,5 +6537,83 @@ mod tests {
             live.recording_banner(),
             Some((false, "Recording discarded"))
         );
+    }
+
+    #[test]
+    fn shutdown_pi_posts_confirmed_shutdown_and_surfaces_notice() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_body = Arc::new(Mutex::new(None::<String>));
+        let seen_bg = Arc::clone(&seen_body);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let srv = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !done_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                let (code, resp) = if req.starts_with("GET /motion") {
+                    ("200 OK", r#"{"motion_enabled":true}"#)
+                } else if req.starts_with("POST /shutdown") {
+                    *seen_bg.lock().unwrap() = Some(body.to_owned());
+                    (
+                        "202 Accepted",
+                        r#"{"ok":true,"shutting_down":true,"message":"Powering off Pi cleanly."}"#,
+                    )
+                } else {
+                    ("200 OK", r#"{"ok":true}"#)
+                };
+                let reply = format!(
+                    "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(6.0, DEFAULT_CELL_M, None);
+        live.stage2_client = Some(Stage2Client::spawn(addr.to_string()));
+        live.step_armed = true;
+        live.camera_enabled = true;
+        live.shutdown_pi("operator_desktop");
+        assert!(!live.step_armed);
+        assert!(!live.camera_enabled);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && seen_body.lock().unwrap().is_none() {
+            live.poll(&mount);
+            thread::sleep(Duration::from_millis(15));
+        }
+        let posted = seen_body
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("POST /shutdown body");
+        let parsed: serde_json::Value = serde_json::from_str(&posted).unwrap();
+        assert_eq!(parsed["confirm"], true);
+        assert_eq!(parsed["reason"], "operator_desktop");
+
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2
+            && live.saved_notice.as_deref() != Some("Powering off Pi cleanly.")
+        {
+            live.poll(&mount);
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            live.saved_notice.as_deref(),
+            Some("Powering off Pi cleanly.")
+        );
+
+        done.store(true, Ordering::Relaxed);
+        let _ = srv.join();
     }
 }
