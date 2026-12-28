@@ -8,7 +8,7 @@ use mouse_brain::{
         check::{self, Check, Scene, Verdict},
     },
 };
-use mouse_sim::{local_map::LocalMap, rig::SensorRig};
+use mouse_sim::{local_map::LocalMap, rig::SensorRig, tof};
 use mouse_vlm::client::{rover_get_json, rover_post_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -69,7 +69,7 @@ struct Reading {
 struct Series {
     readings: Vec<Reading>,
     skipped: usize,
-    setup: Option<(u64, SensorRig)>,
+    setup: Option<(u64, Option<SensorRig>, tof::Mount, String)>,
     previous_ms: Option<u64>,
     end_ms: Option<u64>,
 }
@@ -91,12 +91,19 @@ impl Series {
         };
         let stamp = event.stamp.ok_or("missing depth stamp")?;
         let map = &o.local_map;
-        let rig = SensorRig::from_depth(map.mount).ok_or("unknown depth geometry")?;
+        if !map.mount.is_valid() {
+            return Err("unknown depth geometry".into());
+        }
+        let rig = SensorRig::from_depth(map.mount);
+        let cal_ok = match rig {
+            Some(r) => stamp.calibration == r.depth_calibration(),
+            None => !stamp.calibration.trim().is_empty(),
+        };
         if event.summary["state"] != "observed"
             || !stamp.valid
             || stamp.sensor != "front_depth"
             || stamp.seq != o.last_seq
-            || stamp.calibration != rig.depth_calibration()
+            || !cal_ok
             || event.summary["first_seq"].as_u64() != Some(o.first_seq)
             || event.summary["last_seq"].as_u64() != Some(o.last_seq)
             || event.summary["low"].as_u64() != Some(o.estimate.low as u64)
@@ -110,10 +117,11 @@ impl Series {
         {
             return Err("inconsistent or stale terrain observation".into());
         }
+        let next_setup = (event.map_epoch, rig, map.mount, stamp.calibration.clone());
         if self
             .setup
-            .replace((event.map_epoch, rig))
-            .is_some_and(|p| p != (event.map_epoch, rig))
+            .replace(next_setup.clone())
+            .is_some_and(|p| p != next_setup)
         {
             return Err("map or sensor rig changed during the check".into());
         }
@@ -174,7 +182,8 @@ impl Series {
 
     fn report(&self, scene: Option<Scene>, as_json: bool) {
         let verdict = self.verdict();
-        let rig = self.setup.map(|(_, rig)| rig);
+        let rig = self.setup.as_ref().and_then(|(_, rig, _, _)| *rig);
+        let mount = self.setup.as_ref().map(|(_, _, m, _)| *m);
         let tilt = !self.readings.is_empty() && self.readings.iter().all(|r| r.tilt_available);
         if as_json {
             println!(
@@ -195,11 +204,10 @@ impl Series {
             self.readings.len(),
             COUNT
         );
-        if let Some(r) = rig {
+        if let Some(m) = mount {
             println!(
                 "Saved height {:.0} mm, pitch {:.1}° down",
-                r.depth().height_mm,
-                r.depth().pitch_down_deg
+                m.height_mm, m.pitch_down_deg
             );
         }
         for (i, r) in self.readings.iter().enumerate() {

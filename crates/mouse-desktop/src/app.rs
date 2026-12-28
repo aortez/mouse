@@ -4672,6 +4672,12 @@ impl MouseApp {
             } else {
                 "LIVE FPV".to_owned()
             };
+            let frame_aspect = self
+                .live
+                .camera_latest
+                .as_ref()
+                .filter(|f| f.width > 0 && f.height > 0)
+                .map_or(4.0 / 3.0, |f| f.width as f64 / f.height as f64);
             FpvOverlayState {
                 pose: self.live.pose(),
                 v_mps,
@@ -4688,8 +4694,10 @@ impl MouseApp {
                         .is_some_and(|c| c.reflex_veto),
                 gimbal_pan_deg,
                 gimbal_tilt_deg,
-                camera_geom: FpvCameraGeometry::for_rig(self.live.sensor_rig())
-                    .rotated_deg(self.inspector_layout.camera_rotation_deg),
+                camera_geom: self.live.camera_geometry().rotated_deg_with_aspect(
+                    self.inspector_layout.camera_rotation_deg,
+                    frame_aspect,
+                ),
                 camera_view,
                 gear_label: self.cockpit_gear.label(),
                 clutch_label,
@@ -4845,6 +4853,7 @@ impl MouseApp {
             }
         } else if self.live_fpv_source == LiveFpvSource::Sensors3d {
             let rig = self.live.sensor_rig();
+            let depth_mount = self.live.depth_mount();
             let mount = self.active_mount().clone();
             let tof = self
                 .live
@@ -4858,7 +4867,7 @@ impl MouseApp {
                             .any(|&mm| (20..=3200).contains(&mm))
                 })
                 .map(|t| SensorTofView {
-                    mount: rig.depth(),
+                    mount: depth_mount,
                     raw_mm: t.raw_mm,
                     cell_kinds: t.cell_kinds,
                 });

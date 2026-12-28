@@ -250,9 +250,9 @@ Read `hardware` in `GET /status` or `GET /perception`. Both expose
 | Field | Meaning |
 | --- | --- |
 | `sensor_rig`, `lidar` | LD19 orientation, raw mask, offset from the turn center in meters and approximate height in mm. The centered offset is inferred. |
-| `front_depth` | Configured reader, ToF mount, calibration ID and whether an IMU alignment was loaded. Check the current terrain result before using tilt. |
+| `front_depth` | Configured reader, ToF mount, calibration ID and whether an IMU alignment was loaded. Pass `--depth-profile FILE.json` (with `--tof`) to override the built-in rig ToF mount/calibration label without changing older rig recordings. Check the current terrain result before using tilt. |
 | `camera.mount`, `camera.source` | `fixed` or `pan_tilt`, independent of `rpicam`, `v4l2` or null when capture is disabled. |
-| `camera.projection_calibrated` | False until the lens pose and horizontal field of view are measured. Both fields are null. A display estimate cannot establish coverage. |
+| `camera.projection_calibrated` | False until the lens pose and horizontal field of view are measured (pass `--camera-profile FILE.json` to publish mount pose and FOV in `hardware.camera`). A display estimate cannot establish coverage. |
 | `encoder_wheels` | The two measured wheels are front left and front right. The rear motors are driven without independent feedback. |
 | `microphone` | Configured acoustic sensor ID or null. |
 

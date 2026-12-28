@@ -178,9 +178,20 @@ impl FpvCameraGeometry {
 
     /// Adjust horizontal FOV when a 4:3 camera frame is rotated 90° or 270° into portrait.
     pub fn rotated_deg(self, deg: u16) -> Self {
+        self.rotated_deg_with_aspect(deg, 4.0 / 3.0)
+    }
+
+    /// Adjust horizontal FOV when a camera frame with width/height `aspect_wh`
+    /// is rotated 90° or 270° into portrait.
+    pub fn rotated_deg_with_aspect(self, deg: u16, aspect_wh: f64) -> Self {
         if matches!(deg % 360, 90 | 270) {
+            let inv_aspect = if aspect_wh.is_finite() && aspect_wh > 0.1 {
+                1.0 / aspect_wh
+            } else {
+                3.0 / 4.0
+            };
             let vfov_deg = 2.0
-                * ((self.hfov_deg.to_radians() * 0.5).tan() * (3.0 / 4.0))
+                * ((self.hfov_deg.to_radians() * 0.5).tan() * inv_aspect)
                     .atan()
                     .to_degrees();
             Self {
@@ -2361,6 +2372,16 @@ mod tests {
             (csi_90.hfov_deg - 41.0).abs() < 0.6,
             "hfov={}",
             csi_90.hfov_deg
+        );
+        let wide_16x9_90 = FpvCameraGeometry {
+            hfov_deg: 102.0,
+            ..FpvCameraGeometry::CENTERED_CSI
+        }
+        .rotated_deg_with_aspect(90, 16.0 / 9.0);
+        assert!(
+            (wide_16x9_90.hfov_deg - 69.5).abs() < 1.0,
+            "16:9 102° H rotated 90° should yield ~69.5° VFOV, got {}",
+            wide_16x9_90.hfov_deg
         );
 
         // Camera PiP fits inside ultrawide & split viewports preserving portrait aspect ratio.

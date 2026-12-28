@@ -307,7 +307,18 @@ impl LocalMap {
         let height = crate::rig::SensorRig::from_depth(mount)
             .unwrap_or_default()
             .laser_height_mm();
-        let lidar = laser_map(scans, mount.forward_mm, height);
+        Self::build_with_laser_height(mount, height, depths, scans)
+    }
+
+    /// Build a stationary local map with an explicit LiDAR plane height for
+    /// custom front depth profiles that override the built-in rig ToF mount.
+    pub fn build_with_laser_height(
+        mount: Mount,
+        laser_height_mm: f64,
+        depths: &[Grid],
+        scans: &[Vec<[f64; 2]>],
+    ) -> Self {
+        let lidar = laser_map(scans, mount.forward_mm, laser_height_mm);
         let mut samples = Vec::new();
         for row in 0..8 {
             for col in 0..8 {
@@ -316,10 +327,10 @@ impl LocalMap {
                 }
             }
         }
-        let surfaces = surfaces(&mut samples, &lidar, height);
+        let surfaces = surfaces(&mut samples, &lidar, laser_height_mm);
         Self {
             mount,
-            lidar_origin_mm: [0., -mount.forward_mm, height],
+            lidar_origin_mm: [0., -mount.forward_mm, laser_height_mm],
             depth_frames: depths.len(),
             sweeps: scans.len(),
             lidar,

@@ -4,6 +4,7 @@ use super::Inertial;
 use mouse_sim::tof::returns::FloorReturns;
 use mouse_sim::{
     local_map::{FLOOR_BAND_MM, Kind, LocalMap, NEAR_MM},
+    rig::SensorRig,
     terrain::window,
     tof::{Grid, Mount},
 };
@@ -128,7 +129,15 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     (0..3).map(|i| a[i] * b[i]).sum()
 }
 
-fn zone(frames: &[Grid], up: [f64; 3], i: usize, col: usize) -> Option<Cell> {
+fn zone(
+    frames: &[Grid],
+    mount: Mount,
+    origin: [f64; 3],
+    apply_floor_bias: bool,
+    up: [f64; 3],
+    i: usize,
+    col: usize,
+) -> Option<Cell> {
     let row = i + 5;
     let mut depths: Vec<_> = frames
         .iter()
@@ -145,14 +154,17 @@ fn zone(frames: &[Grid], up: [f64; 3], i: usize, col: usize) -> Option<Cell> {
     if count < 5 || count * 10 < frames.len() * 7 {
         return None;
     }
-    let ray = Mount::MOUSE.ray(col, row);
+    let ray = mount.ray(col, row);
     let mad_mm = f64::from(*deviations.select_nth_unstable(mid).1) * dot(ray, up).abs();
-    let offset = |f: FloorReturns| f.response().unwrap().offset_mm(i, col, 0.);
-    let pooled = (offset(FloorReturns::Carpet) + offset(FloorReturns::Hardwood)) / 2.;
-    let origin = window();
     let raw_z = dot(origin, up) + dot(ray, up) * f64::from(depth_mm);
-    // Do not extrapolate a measured floor bias to a wall or an obvious object.
-    let correction_mm = if raw_z.abs() <= 35. { pooled } else { 0. };
+    // Only apply the legacy 130 mm / 5.9° floor-bias table to the mounts on
+    // which it was measured, and never extrapolate it to walls or obvious hits.
+    let correction_mm = if apply_floor_bias && raw_z.abs() <= 35. {
+        let offset = |f: FloorReturns| f.response().unwrap().offset_mm(i, col, 0.);
+        (offset(FloorReturns::Carpet) + offset(FloorReturns::Hardwood)) / 2.
+    } else {
+        0.
+    };
     let d = f64::from(depth_mm) - correction_mm;
     let p = std::array::from_fn(|j| origin[j] + ray[j] * d);
     let [x, y, z] = up;
@@ -210,17 +222,18 @@ impl Estimate {
     /// evidence on IMU failure but suppress any inferred transition.
     pub fn observed(frames: &[Grid], imu: Inertial, require_tilt: bool) -> Self {
         let map = LocalMap::build(Mount::MOUSE, frames, &[]);
-        Self::with_map(frames, &map, imu, require_tilt)
+        Self::with_map(frames, &map, window(), imu, require_tilt)
     }
 
     pub(super) fn with_map(
         frames: &[Grid],
         map: &LocalMap,
+        origin: [f64; 3],
         imu: Inertial,
         require_tilt: bool,
     ) -> Self {
         let up = imu.tilt.map_or([0., 0., 1.], |t| t.up_body);
-        let mut result = Self::project(frames, map, up);
+        let mut result = Self::project(frames, map, origin, up);
         result.imu = Some(imu);
         if require_tilt && imu.tilt.is_none() {
             // Keep the raw, level projection for inspection only.
@@ -235,12 +248,21 @@ impl Estimate {
 
     /// Simulation with a known unit up vector in the body frame.
     pub fn from_depth(frames: &[Grid], up_body: [f64; 3]) -> Self {
-        Self::project(frames, &LocalMap::build(Mount::MOUSE, frames, &[]), up_body)
+        Self::project(
+            frames,
+            &LocalMap::build(Mount::MOUSE, frames, &[]),
+            window(),
+            up_body,
+        )
     }
 
-    fn project(frames: &[Grid], map: &LocalMap, up_body: [f64; 3]) -> Self {
-        let cells: [[Option<Cell>; 8]; 3] =
-            std::array::from_fn(|i| std::array::from_fn(|col| zone(frames, up_body, i, col)));
+    fn project(frames: &[Grid], map: &LocalMap, origin: [f64; 3], up_body: [f64; 3]) -> Self {
+        let apply_floor_bias = SensorRig::from_depth(map.mount).is_some();
+        let cells: [[Option<Cell>; 8]; 3] = std::array::from_fn(|i| {
+            std::array::from_fn(|col| {
+                zone(frames, map.mount, origin, apply_floor_bias, up_body, i, col)
+            })
+        });
         let mut low = 0;
         let mut raised = 0;
         let mut elevated_after_tilt = 0;
@@ -256,7 +278,7 @@ impl Estimate {
                 Kind::Raised => raised += 1,
                 _ => continue,
             }
-            let rotated_mm = dot([x, y + window()[1], z], up_body);
+            let rotated_mm = dot([x, y + origin[1], z], up_body);
             let corrected = sample
                 .row
                 .checked_sub(5)

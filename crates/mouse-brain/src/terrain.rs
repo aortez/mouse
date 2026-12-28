@@ -17,7 +17,7 @@ use mouse_sim::{
     local_map::{Kind, LocalMap, NEAR_MM},
     occupancy::RayKind,
     rig::SensorRig,
-    tof::Grid,
+    tof::{Grid, Mount},
     tracking::GYRO_Z_LSB_PER_CW_DPS,
 };
 use serde::Serialize;
@@ -43,12 +43,22 @@ impl Run {
         frame: Option<Grid>,
         rig: SensorRig,
     ) -> Result<crate::Cursor, Error> {
+        self.receive_depth_with_mount(ms, frame, rig.depth(), rig.depth_calibration())
+    }
+
+    pub fn receive_depth_with_mount(
+        &mut self,
+        ms: u64,
+        frame: Option<Grid>,
+        mount: Mount,
+        calibration: &str,
+    ) -> Result<crate::Cursor, Error> {
         let mut stamp = Stamp::new(
             FRONT_DEPTH,
             self.next_sequence(FRONT_DEPTH)?,
             ms,
             "tof",
-            rig.depth_calibration(),
+            calibration,
         );
         stamp.timing = Timing::Receipt;
         stamp.available_ms = ms.max(self.point().decision_ms());
@@ -57,7 +67,7 @@ impl Run {
             stamp,
             DepthFrame {
                 raw_mm: frame.unwrap_or_default(),
-                mount: rig.depth(),
+                mount,
             },
         )
     }
@@ -341,7 +351,7 @@ fn burst(point: &Snapshot) -> Result<Vec<Reading<'_, DepthFrame>>, Error> {
     }
     rows.drain(..rows.len() - BURST);
     let mount = rows[0].value.mount;
-    if SensorRig::from_depth(mount).is_none()
+    if !mount.is_valid()
         || rows.iter().any(|r| {
             !r.stamp.valid || r.value.mount != mount || !same_setup(rows[0].stamp, r.stamp)
         })
@@ -354,6 +364,29 @@ fn burst(point: &Snapshot) -> Result<Vec<Reading<'_, DepthFrame>>, Error> {
         return Err(Error::Invalid("interrupted or incompatible depth burst"));
     }
     Ok(rows)
+}
+
+fn infer_rig(point: &Snapshot, mount: Mount) -> SensorRig {
+    if let Some(rig) = SensorRig::from_depth(mount) {
+        return rig;
+    }
+    if let Ok(scan) = point.latest::<Scan>(LIDAR)
+        && let Some(rig) = [SensorRig::Original, SensorRig::Centered]
+            .into_iter()
+            .find(|r| r.lidar() == scan.value.mount)
+    {
+        return rig;
+    }
+    SensorRig::Centered
+}
+
+pub(super) fn window_origin(point: &Snapshot, mount: Mount) -> [f64; 3] {
+    let rig = infer_rig(point, mount);
+    [
+        0.,
+        rig.lidar().forward_offset_m * 1000. + mount.forward_mm,
+        mount.height_mm,
+    ]
 }
 
 impl Terrain {
@@ -379,10 +412,15 @@ impl Processor for Terrain {
         let imu = self.parked_imu(point, start, end)?;
         let frames: Vec<_> = rows.iter().map(|r| r.value.raw_mm).collect();
         let mount = rows[0].value.mount;
-        let rig =
-            SensorRig::from_depth(mount).ok_or(Error::Invalid("unknown depth calibration"))?;
-        let map = LocalMap::build(mount, &frames, &laser_hits(point, start, end, rig));
-        let estimate = Estimate::with_map(&frames, &map, imu, true);
+        let rig = infer_rig(point, mount);
+        let map = LocalMap::build_with_laser_height(
+            mount,
+            rig.laser_height_mm(),
+            &frames,
+            &laser_hits(point, start, end, rig),
+        );
+        let origin = window_origin(point, mount);
+        let estimate = Estimate::with_map(&frames, &map, origin, imu, true);
         Ok(Observation {
             first_seq: a.seq,
             last_seq: b.seq,

@@ -25,6 +25,7 @@ use mouse_sim::{
     rig::SensorRig,
     roam::RoamMode,
     scan_match::{ScanMatchResult, SearchWindow, match_scan_to_grid},
+    tof,
     tracking::{ArcCommand, ArcFollower},
 };
 use moused::{
@@ -43,6 +44,7 @@ use moused::{
     },
 };
 
+use crate::fpv::FpvCameraGeometry;
 use crate::timeline::StepMetrics;
 
 #[derive(Clone, Debug)]
@@ -164,6 +166,7 @@ pub struct LiveTerrainState {
     pub tilt_error: Option<String>,
     pub raw_mm: [[u16; 8]; 8],
     pub cell_kinds: [[TerrainCellKind; 8]; 8],
+    pub mount: Option<tof::Mount>,
     pub received_at: Instant,
 }
 
@@ -1611,6 +1614,8 @@ impl Drop for CameraWorker {
 struct StatusDiag {
     host: LiveHostHealth,
     sensor_rig: Option<SensorRig>,
+    camera_geom: Option<FpvCameraGeometry>,
+    depth_mount: Option<tof::Mount>,
     standby: Option<LiveStandbyStatus>,
     roam: Option<LiveRoamStatus>,
     teleop_port: Option<u16>,
@@ -1747,6 +1752,7 @@ impl DiagnosticsWorker {
                                 tilt_error: None,
                                 raw_mm: [[0; 8]; 8],
                                 cell_kinds: [[TerrainCellKind::None; 8]; 8],
+                                mount: None,
                                 received_at: Instant::now(),
                             })));
                         }
@@ -2023,6 +2029,11 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         .get("sensor_rig")
         .and_then(serde_json::Value::as_str)
         .and_then(SensorRig::named);
+    let camera_geom = parse_hardware_camera_geometry(&v["hardware"]["camera"]);
+    let depth_mount = v
+        .pointer("/hardware/front_depth/mount")
+        .and_then(|m| serde_json::from_value::<tof::Mount>(m.clone()).ok())
+        .filter(|m| m.is_valid());
     let teleop_port = v
         .get("teleop_port")
         .and_then(serde_json::Value::as_u64)
@@ -2031,6 +2042,8 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
     DiagMsg::Status(Box::new(StatusDiag {
         host,
         sensor_rig,
+        camera_geom,
+        depth_mount,
         standby,
         roam,
         teleop_port,
@@ -2041,6 +2054,36 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         motor_stall,
         recent_effectiveness,
     }))
+}
+
+fn parse_hardware_camera_geometry(cam: &serde_json::Value) -> Option<FpvCameraGeometry> {
+    let hfov_deg = cam.get("horizontal_fov_deg")?.as_f64()?;
+    let pose = cam.get("pose")?.as_object()?;
+    let height_mm = pose.get("height_mm")?.as_f64()?;
+    let forward_mm = pose.get("forward_mm")?.as_f64()?;
+    let right_mm = pose.get("right_mm")?.as_f64()?;
+    let pitch_deg = pose
+        .get("pitch_deg")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0);
+    if !hfov_deg.is_finite()
+        || !(15.0..=175.0).contains(&hfov_deg)
+        || !height_mm.is_finite()
+        || !(1.0..=1000.0).contains(&height_mm)
+        || !forward_mm.is_finite()
+        || !right_mm.is_finite()
+        || !pitch_deg.is_finite()
+        || pitch_deg.abs() > 90.0
+    {
+        return None;
+    }
+    Some(FpvCameraGeometry {
+        height_m: height_mm * 0.001,
+        forward_offset_m: forward_mm * 0.001,
+        right_offset_m: right_mm * 0.001,
+        hfov_deg,
+        base_pitch_deg: pitch_deg,
+    })
 }
 
 fn parse_devices_diag(v: &serde_json::Value) -> DiagMsg {
@@ -2119,7 +2162,10 @@ pub fn parse_terrain_response(v: &serde_json::Value) -> LiveTerrainState {
         }
     }
     let mut cell_kinds = [[TerrainCellKind::None; 8]; 8];
-    if let Some(samples) = v["observation"]["estimate"]["local_map"]["samples"].as_array() {
+    let local_samples = v["observation"]["local_map"]["samples"]
+        .as_array()
+        .or_else(|| v["observation"]["estimate"]["local_map"]["samples"].as_array());
+    if let Some(samples) = local_samples {
         for item in samples {
             if let (Some(r), Some(c), Some(k)) = (
                 item.get("row").and_then(serde_json::Value::as_u64),
@@ -2132,6 +2178,10 @@ pub fn parse_terrain_response(v: &serde_json::Value) -> LiveTerrainState {
             }
         }
     }
+    let mount = v
+        .pointer("/depth/mount")
+        .and_then(|m| serde_json::from_value::<tof::Mount>(m.clone()).ok())
+        .filter(|m| m.is_valid());
     if let Some(ev) = v["observation"]["estimate"]["evidence"].as_array() {
         for item in ev {
             if let (Some(r), Some(c), Some(k)) = (
@@ -2203,6 +2253,7 @@ pub fn parse_terrain_response(v: &serde_json::Value) -> LiveTerrainState {
             .map(ToOwned::to_owned),
         raw_mm,
         cell_kinds,
+        mount,
         received_at: Instant::now(),
     }
 }
@@ -2392,6 +2443,8 @@ pub struct LiveRoverState {
     pub status: LiveStatus,
     perception: Run,
     sensor_rig: SensorRig,
+    camera_geom_override: Option<FpvCameraGeometry>,
+    depth_mount_override: Option<tof::Mount>,
     pi_frame: Option<(u64, u64)>,
     stream_clock: StreamClock,
     pub integrate_map: bool,
@@ -2480,6 +2533,8 @@ impl LiveRoverState {
             target: initial_target.unwrap_or_else(|| "127.0.0.1:7420".to_owned()),
             status: LiveStatus::Disconnected,
             sensor_rig: SensorRig::Original,
+            camera_geom_override: None,
+            depth_mount_override: None,
             pi_frame: None,
             stream_clock: StreamClock::default(),
             perception: Run::open(
@@ -2907,6 +2962,19 @@ impl LiveRoverState {
 
     pub fn sensor_rig(&self) -> SensorRig {
         self.sensor_rig
+    }
+
+    pub fn camera_geometry(&self) -> FpvCameraGeometry {
+        self.camera_geom_override
+            .unwrap_or_else(|| FpvCameraGeometry::for_rig(self.sensor_rig))
+    }
+
+    pub fn depth_mount(&self) -> tof::Mount {
+        self.terrain
+            .as_ref()
+            .and_then(|t| t.mount)
+            .or(self.depth_mount_override)
+            .unwrap_or_else(|| self.sensor_rig.depth())
     }
 
     pub fn has_gimbal(&self) -> bool {
@@ -3587,6 +3655,8 @@ impl LiveRoverState {
         self.last_stationary_fuse_at = None;
         self.acoustic = LiveAcousticState::default();
         self.terrain = None;
+        self.camera_geom_override = None;
+        self.depth_mount_override = None;
         self.standby = None;
         self.roam = None;
         self.teleop_status = LiveTeleopStatus::default();
@@ -3630,6 +3700,8 @@ impl LiveRoverState {
         self.camera_fps = 0.0;
         self.acoustic = LiveAcousticState::default();
         self.terrain = None;
+        self.camera_geom_override = None;
+        self.depth_mount_override = None;
         self.standby = None;
         self.roam = None;
         self.host_health = None;
@@ -3868,6 +3940,8 @@ impl LiveRoverState {
                         let StatusDiag {
                             host,
                             sensor_rig,
+                            camera_geom,
+                            depth_mount,
                             standby,
                             roam,
                             teleop_port,
@@ -3881,6 +3955,8 @@ impl LiveRoverState {
                         if let Some(rig) = sensor_rig {
                             self.apply_sensor_rig(rig);
                         }
+                        self.camera_geom_override = camera_geom;
+                        self.depth_mount_override = depth_mount;
                         if standby.is_some() {
                             self.standby = standby;
                         }
@@ -6291,6 +6367,82 @@ mod tests {
         live.send_gimbal(30.0, 15.0);
         assert_eq!(live.gimbal_pan_deg, 0.0);
         assert_eq!(live.gimbal_tilt_deg, 0.0);
+    }
+
+    #[test]
+    fn status_diag_and_terrain_parse_hardware_camera_and_depth_mount_overrides() {
+        let msg = parse_status_diag(&serde_json::json!({
+            "sensor_rig": "centered",
+            "hardware": {
+                "camera": {
+                    "mount": "fixed",
+                    "horizontal_fov_deg": 102.0,
+                    "pose": {
+                        "forward_mm": 98.9,
+                        "right_mm": 0.0,
+                        "height_mm": 124.6,
+                        "yaw_deg": 0.0,
+                        "pitch_deg": -25.0,
+                        "roll_deg": 0.0
+                    },
+                    "projection_calibrated": false
+                },
+                "front_depth": {
+                    "enabled": true,
+                    "calibration": "mouse_r06_3p5_v1",
+                    "mount": {
+                        "forward_mm": 101.5,
+                        "height_mm": 107.0,
+                        "yaw_right_deg": 5.8,
+                        "pitch_down_deg": 8.5,
+                        "roll_right_down_deg": 0.0
+                    }
+                }
+            },
+            "host": {},
+            "esp32": {},
+            "motion": {}
+        }));
+        match msg {
+            DiagMsg::Status(st) => {
+                let cam = st.camera_geom.expect("expected hardware camera geometry");
+                assert!((cam.hfov_deg - 102.0).abs() < 1e-6);
+                assert!((cam.height_m - 0.1246).abs() < 1e-6);
+                assert!((cam.forward_offset_m - 0.0989).abs() < 1e-6);
+                assert!((cam.right_offset_m - 0.0).abs() < 1e-6);
+                assert!((cam.base_pitch_deg - (-25.0)).abs() < 1e-6);
+                let dm = st.depth_mount.expect("expected hardware depth mount");
+                assert!((dm.height_mm - 107.0).abs() < 1e-6);
+                assert!((dm.pitch_down_deg - 8.5).abs() < 1e-6);
+            }
+            _ => panic!("expected DiagMsg::Status"),
+        }
+
+        let terrain = parse_terrain_response(&serde_json::json!({
+            "stamp": { "seq": 42, "valid": true },
+            "summary": { "state": "observed", "low": 0, "raised": 1 },
+            "depth": {
+                "raw_mm": [[200, 200, 200, 200, 200, 200, 200, 200]],
+                "mount": {
+                    "forward_mm": 101.5,
+                    "height_mm": 107.0,
+                    "yaw_right_deg": 5.8,
+                    "pitch_down_deg": 8.5,
+                    "roll_right_down_deg": 0.0
+                }
+            },
+            "observation": {
+                "local_map": {
+                    "samples": [
+                        { "row": 7, "col": 3, "kind": "floor" },
+                        { "row": 2, "col": 7, "kind": "raised" }
+                    ]
+                }
+            }
+        }));
+        assert_eq!(terrain.mount.unwrap().height_mm, 107.0);
+        assert_eq!(terrain.cell_kinds[7][3], TerrainCellKind::Floor);
+        assert_eq!(terrain.cell_kinds[2][7], TerrainCellKind::Raised);
     }
 
     #[test]

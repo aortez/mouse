@@ -216,6 +216,7 @@ pub fn recommended_move_for_viewpoint(path_local: &[LocalWaypointDto], turn_deg:
 
 pub struct Navigation {
     pub(crate) rig: mouse_sim::rig::SensorRig,
+    pub(crate) depth_override: Option<(mouse_sim::tof::Mount, String)>,
     run: Run,
     trail: VecDeque<PoseDto>,
     landmarks_path: Option<PathBuf>,
@@ -244,6 +245,7 @@ impl Navigation {
         trail.push_back(PoseDto::from(Pose::default()));
         Self {
             rig: Default::default(),
+            depth_override: None,
             run: Run::open(
                 source,
                 Config {
@@ -296,7 +298,12 @@ impl Navigation {
         frame: Option<mouse_sim::tof::Grid>,
     ) -> Result<(), mouse_brain::Error> {
         self.run.advance_to(available_ms)?;
-        self.run.receive_depth_on(receipt_ms, frame, self.rig)?;
+        if let Some((mount, ref calibration)) = self.depth_override {
+            self.run
+                .receive_depth_with_mount(receipt_ms, frame, mount, calibration)?;
+        } else {
+            self.run.receive_depth_on(receipt_ms, frame, self.rig)?;
+        }
         Ok(())
     }
 
