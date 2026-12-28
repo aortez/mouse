@@ -995,9 +995,12 @@ fn curved_arc_margin_horizon(
         let ox = f64::from(ox_f);
         let oy = f64::from(oy_f);
         let d0 = point_to_chassis_box_dist(ox, oy);
+        let r0 = ox.hypot(oy);
         let mut pt_min = f64::INFINITY;
         let mut all_min = f64::INFINITY;
         let mut last_d = d0;
+        let mut r_min = f64::INFINITY;
+        let mut last_r = r0;
         for &(px, py, cos_th, sin_th) in &stations {
             let dx = ox - px;
             let dy = oy - py;
@@ -1006,17 +1009,26 @@ fn curved_arc_margin_horizon(
             let lx = dx * cos_th - dy * sin_th;
             let ly = dx * sin_th + dy * cos_th;
             let d = point_to_chassis_box_dist(lx, ly);
+            let r = lx.hypot(ly);
             if d < all_min {
                 all_min = d;
             }
+            if r < r_min {
+                r_min = r;
+            }
             last_d = d;
+            last_r = r;
             if (d < d0 - 0.002 || d < 0.0) && d < pt_min {
                 pt_min = d;
             }
         }
         // When the rover is already inside a virtual keep-out's margin (`d0 < 0`),
-        // allow moves that strictly exit outward without ever penetrating deeper.
-        if allow_escape_penetration && d0 < 0.0 && all_min >= d0 - 0.001 && last_d > d0 + 0.005 {
+        // allow moves that strictly exit outward without ever penetrating deeper—including
+        // slow launch ticks whose short lookahead hasn't crossed the rear bumper yet,
+        // as long as distance from chassis center increases monotonically (`r_min >= r0`).
+        let strictly_exiting = all_min >= d0 - 0.001
+            && (last_d > d0 + 0.005 || (r_min >= r0 - 0.001 && last_r > r0 + 0.005));
+        if allow_escape_penetration && d0 < 0.0 && strictly_exiting {
             continue;
         }
         if pt_min.is_finite() {
@@ -9150,5 +9162,18 @@ mod tests {
         assert!(msg.contains("virtual margin"), "got: {msg}");
         sup2.start_step(100, StepMove::reverse(0.10, None).unwrap())
             .expect("reverse escape away from front virtual keep-out must be allowed");
+
+        // Launch-speed (v=0.07, 8 cm lookahead) consistency: a rear-side virtual point
+        // (R=+0.099, F=-0.035) slides monotonically farther from center when moving forward,
+        // so tick #1 at launch speed must NOT halt an already-accepted forward escape;
+        // whereas a front-side virtual point (R=+0.099, F=+0.035) approaches center first -> VETOED.
+        assert!(
+            curved_arc_margin_detail(&[(0.099, -0.035)], 0.07, 0.0, 0.0, 1, true).is_none(),
+            "launch-speed forward escape past rear-side virtual point must stay allowed"
+        );
+        assert!(
+            curved_arc_margin_detail(&[(0.099, 0.035)], 0.07, 0.0, 0.0, 1, true).is_some(),
+            "forward move across front-side virtual point must remain vetoed"
+        );
     }
 }
