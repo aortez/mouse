@@ -24,7 +24,7 @@ use mouse_sim::{
 use serde::Serialize;
 
 pub const BURST: usize = 9;
-const MAX_AGE_MS: u64 = 150;
+pub const MAX_AGE_MS: u64 = 150;
 const MAX_DEPTH_GAP_MS: u64 = 100;
 const MAX_FEEDBACK_GAP_MS: u64 = 150;
 // About ten 20 Hz feedback packets, within the default 32-sample history
