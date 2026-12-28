@@ -9,16 +9,21 @@ pub(super) const RPICAM: &str = "rpicam";
 pub(super) fn command(dev: &str) -> Command {
     let mut cmd = if dev == RPICAM {
         let mut cmd = Command::new("rpicam-vid");
+        // Select the full-sensor 2x2 binned 16:9 readout (2304x1296 on IMX708) instead of
+        // letting libcamera auto-pick the 1.5x center-cropped 1536x864 mode, and output
+        // mod-16 16:9 (768x432) so wide-angle CSI lenses preserve their full FoV.
         cmd.args([
             "--nopreview",
             "--camera",
             "0",
+            "--mode",
+            "2304:1296:10:P",
             "--timeout",
             "0",
             "--width",
-            "640",
+            "768",
             "--height",
-            "480",
+            "432",
             "--framerate",
             "30",
             "--codec",
@@ -122,6 +127,9 @@ mod tests {
         assert_eq!(csi.get_program(), "rpicam-vid");
         let args: Vec<_> = csi.get_args().map(|a| a.to_str().unwrap()).collect();
         for pair in [
+            ["--mode", "2304:1296:10:P"],
+            ["--width", "768"],
+            ["--height", "432"],
             ["--timeout", "0"],
             ["--codec", "mjpeg"],
             ["--buffer-count", "3"],
