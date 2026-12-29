@@ -131,7 +131,8 @@ static void process_row(struct mouse_mod_player *mp)
 
 	bool jumped = false;
 	uint8_t next_order = mp->order_idx;
-	uint8_t next_row = (uint8_t)(mp->row + 1U);
+	uint8_t next_row = 0U;
+	mp->pending_jump = false;
 
 	for (size_t c = 0U; c < MOUSE_MOD_CHANNELS; ++c) {
 		const uint8_t b0 = row_ptr[(c * 4U) + 0U];
@@ -166,6 +167,9 @@ static void process_row(struct mouse_mod_player *mp)
 				ch->playing = (ch->sample_idx >= 1U) &&
 					      (mp->samples[ch->sample_idx - 1U].len_bytes > 0U);
 			}
+		} else if (ch->playing && (ch->period > 0U)) {
+			/* Restore base pitch on tick 0 so prior row arpeggio/vibrato never latches. */
+			ch->step_fp = period_to_step_fp(ch->period);
 		}
 
 		/* Tick-0 effects */
@@ -196,11 +200,9 @@ static void process_row(struct mouse_mod_player *mp)
 			}
 			break;
 		case 0xbU: /* Position jump */
-			if (param < mp->song_len) {
-				next_order = param;
-				next_row = 0U;
-				jumped = true;
-			}
+			next_order = param;
+			next_row = 0U;
+			jumped = true;
 			break;
 		case 0xcU: /* Set volume */
 			ch->volume = (uint8_t)MOUSE_MIN(param, 64U);
@@ -222,6 +224,7 @@ static void process_row(struct mouse_mod_player *mp)
 			} else {
 				mp->bpm = param;
 				mp->samples_per_tick = bpm_to_samples_per_tick(mp->bpm);
+				mp->tick_sample_rem = mp->samples_per_tick;
 			}
 			break;
 		default:
@@ -230,8 +233,9 @@ static void process_row(struct mouse_mod_player *mp)
 	}
 
 	if (jumped) {
-		mp->order_idx = next_order;
-		mp->row = next_row;
+		mp->pending_jump = true;
+		mp->jump_order = next_order;
+		mp->jump_row = next_row;
 	}
 }
 
@@ -340,14 +344,14 @@ bool mouse_mod_load(struct mouse_mod_player *mp, const uint8_t *data, size_t len
 		return false;
 	}
 
-	uint8_t max_pat = 0U;
+	uint16_t max_pat = 0U;
 	for (size_t i = 0U; i < 128U; ++i) {
 		mp->order[i] = data[952U + i];
 		if (mp->order[i] > max_pat) {
 			max_pat = mp->order[i];
 		}
 	}
-	mp->num_patterns = (uint8_t)(max_pat + 1U);
+	mp->num_patterns = (uint16_t)(max_pat + 1U);
 
 	const size_t pat_bytes = (size_t)mp->num_patterns * MOD_PATTERN_BYTES;
 	if ((MOD_HEADER_BYTES + pat_bytes) > len) {
@@ -431,7 +435,7 @@ bool mouse_mod_next_sample(struct mouse_mod_player *mp, uint16_t *out_pwm_level)
 	int32_t mix = 0;
 	for (size_t c = 0U; c < MOUSE_MOD_CHANNELS; ++c) {
 		struct mouse_mod_channel *ch = &mp->ch[c];
-		if (!ch->playing || (ch->sample_idx == 0U) || (ch->volume == 0U)) {
+		if (!ch->playing || (ch->sample_idx == 0U)) {
 			continue;
 		}
 		const struct mouse_mod_sample_info *si = &mp->samples[ch->sample_idx - 1U];
@@ -441,20 +445,21 @@ bool mouse_mod_next_sample(struct mouse_mod_player *mp, uint16_t *out_pwm_level)
 		}
 
 		const uint32_t idx = ch->pos_fp >> MOD_FP_SHIFT;
-		if (idx < si->len_bytes) {
+		if ((ch->volume > 0U) && (idx < si->len_bytes)) {
 			mix += (int32_t)si->data[idx] * (int32_t)ch->volume; /* -8192..+8128 */
 		}
 
+		/* Advance playback cursor even while muted (C00) to match Paula hardware. */
 		ch->pos_fp += ch->step_fp;
 		const uint32_t next_idx = ch->pos_fp >> MOD_FP_SHIFT;
 		if (si->loop_len > 0U) {
 			const uint32_t loop_end = si->loop_start + si->loop_len;
 			if (next_idx >= loop_end) {
+				const uint32_t loop_start_fp = si->loop_start << MOD_FP_SHIFT;
 				const uint32_t loop_len_fp = si->loop_len << MOD_FP_SHIFT;
 				const uint32_t loop_end_fp = loop_end << MOD_FP_SHIFT;
-				while (ch->pos_fp >= loop_end_fp) {
-					ch->pos_fp -= loop_len_fp;
-				}
+				/* O(1) wrap so tiny loops can never spin inside the audio ISR. */
+				ch->pos_fp = loop_start_fp + ((ch->pos_fp - loop_end_fp) % loop_len_fp);
 			}
 		} else if (next_idx >= si->len_bytes) {
 			ch->playing = false;
@@ -483,10 +488,16 @@ bool mouse_mod_next_sample(struct mouse_mod_player *mp, uint16_t *out_pwm_level)
 		mp->tick++;
 		if (mp->tick >= mp->speed) {
 			mp->tick = 0U;
-			mp->row++;
-			if (mp->row >= 64U) {
-				mp->row = 0U;
-				mp->order_idx++;
+			if (mp->pending_jump) {
+				mp->order_idx = mp->jump_order;
+				mp->row = mp->jump_row;
+				mp->pending_jump = false;
+			} else {
+				mp->row++;
+				if (mp->row >= 64U) {
+					mp->row = 0U;
+					mp->order_idx++;
+				}
 			}
 			process_row(mp);
 		} else {

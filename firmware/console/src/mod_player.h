@@ -51,7 +51,7 @@ struct mouse_mod_player {
 	const uint8_t *patterns;
 	uint8_t song_len;
 	uint8_t order[128];
-	uint8_t num_patterns;
+	uint16_t num_patterns;
 	struct mouse_mod_sample_info samples[MOUSE_MOD_MAX_SAMPLES];
 
 	struct mouse_mod_channel ch[MOUSE_MOD_CHANNELS];
@@ -59,7 +59,7 @@ struct mouse_mod_player {
 	bool loop_song;
 	uint8_t volume_pct; /* 0..100 */
 
-	/* Timing */
+	/* Timing & deferred pattern jump/break */
 	uint8_t speed; /* ticks per row (default 6) */
 	uint8_t bpm;   /* CIA BPM (default 125) */
 	uint16_t samples_per_tick;
@@ -67,6 +67,9 @@ struct mouse_mod_player {
 	uint8_t tick;
 	uint8_t order_idx;
 	uint8_t row;
+	bool pending_jump;
+	uint8_t jump_order;
+	uint8_t jump_row;
 
 	/* Piezo pre-emphasis high-pass state */
 	int32_t hp_lp_state;

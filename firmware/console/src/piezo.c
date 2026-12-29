@@ -170,6 +170,11 @@ static void piezo_tick_handler(struct k_work *work)
 		if (!keep_going) {
 			active_mode = PIEZO_MODE_IDLE;
 		}
+	} else if (active_mode == PIEZO_MODE_IDLE) {
+		/* Silence final note slice cleanly (e.g. final tick of Track A or Voice). */
+		k_spin_unlock(&piezo_lock, key);
+		apply_pwm_output(0U, 0U);
+		return;
 	} else {
 		k_spin_unlock(&piezo_lock, key);
 		return;
@@ -262,8 +267,11 @@ void mouse_piezo_set_volume(uint8_t volume_pct)
 	mouse_voice_set_volume(&piezo_synth, volume_pct);
 	mouse_chiptune_set_volume(&piezo_chip, volume_pct);
 	mouse_mod_set_volume(&piezo_mod, volume_pct);
+	const bool in_dac = (active_mode == PIEZO_MODE_DAC_CHIP) ||
+			    (active_mode == PIEZO_MODE_DAC_MOD);
 	k_spin_unlock(&piezo_lock, key);
-	if ((volume_pct == 0U) && piezo_ready) {
+	/* Never call pwm_set_pulse_dt() in DAC mode; it would overwrite the 62.5 kHz carrier. */
+	if ((volume_pct == 0U) && piezo_ready && !in_dac) {
 		(void)pwm_set_pulse_dt(&piezo_pwm, 0U);
 	}
 }

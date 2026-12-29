@@ -581,6 +581,69 @@ static void test_imu_and_link_framing(void)
 		}
 	}
 	assert((m_max > (m_min + 800U)) && (m_samples > 100000U) && (m_samples < 400000U));
+
+	/* Regression tests for ProTracker Bxx/Dxx exact landing, arpeggio reset, C00 cursor, and O(1) tiny loop. */
+	uint8_t mod_copy[sizeof(mouse_demo_mod_data)];
+	memcpy(mod_copy, mouse_demo_mod_data, sizeof(mod_copy));
+	/* D12 on row 0 must land at order 1, row 12 (not row 13) after speed ticks. */
+	mod_copy[1084U + 2U] = (uint8_t)((mod_copy[1084U + 2U] & 0xf0U) | 0x0dU);
+	mod_copy[1084U + 3U] = 0x12U;
+	mouse_mod_init(&mp);
+	assert(mouse_mod_load(&mp, mod_copy, sizeof(mod_copy), false));
+	const uint8_t spd = mp.speed;
+	for (uint8_t t = 0U; t < spd; ++t) {
+		const uint16_t n = mp.tick_sample_rem;
+		for (uint16_t i = 0U; i < n; ++i) {
+			uint16_t lvl = 0U;
+			assert(mouse_mod_next_sample(&mp, &lvl));
+		}
+	}
+	assert((mp.order_idx == 1U) && (mp.row == 12U));
+
+	/* B01 on row 0 must land at order 1, row 0. */
+	memcpy(mod_copy, mouse_demo_mod_data, sizeof(mod_copy));
+	mod_copy[1084U + 2U] = (uint8_t)((mod_copy[1084U + 2U] & 0xf0U) | 0x0bU);
+	mod_copy[1084U + 3U] = 0x01U;
+	mouse_mod_init(&mp);
+	assert(mouse_mod_load(&mp, mod_copy, sizeof(mod_copy), false));
+	for (uint8_t t = 0U; t < mp.speed; ++t) {
+		const uint16_t n = mp.tick_sample_rem;
+		for (uint16_t i = 0U; i < n; ++i) {
+			uint16_t lvl = 0U;
+			assert(mouse_mod_next_sample(&mp, &lvl));
+		}
+	}
+	assert((mp.order_idx == 1U) && (mp.row == 0U));
+
+	/* C00 mute must still advance sample cursor like Paula hardware. */
+	memcpy(mod_copy, mouse_demo_mod_data, sizeof(mod_copy));
+	mod_copy[1084U + 6U] = 0x3cU; /* ch1 sample 3 + C00 */
+	mod_copy[1084U + 7U] = 0x00U;
+	mouse_mod_init(&mp);
+	assert(mouse_mod_load(&mp, mod_copy, sizeof(mod_copy), false));
+	assert(mp.ch[1].volume == 0U && mp.ch[1].playing);
+	for (int i = 0; i < 200; ++i) {
+		uint16_t lvl = 0U;
+		assert(mouse_mod_next_sample(&mp, &lvl));
+	}
+	assert(mp.ch[1].pos_fp > 0U);
+
+	/* O(1) tiny 2-byte loop with sample offset past loop_end must complete immediately without spinning. */
+	memcpy(mod_copy, mouse_demo_mod_data, sizeof(mod_copy));
+	/* Sample 1: loop_start=0, loop_len=2 words (4 bytes); ch0 triggers sample 1 with 904 (offset 1024). */
+	mod_copy[20U + 26U] = 0U;
+	mod_copy[20U + 27U] = 0U;
+	mod_copy[20U + 28U] = 0U;
+	mod_copy[20U + 29U] = 2U;
+	mod_copy[1084U + 0U] = 0x01U;
+	mod_copy[1084U + 1U] = 0xacU; /* C-2 = 428 */
+	mod_copy[1084U + 2U] = 0x19U; /* sample 1, effect 9xx */
+	mod_copy[1084U + 3U] = 0x04U; /* offset 1024 bytes >> loop_end 4 */
+	mouse_mod_init(&mp);
+	assert(mouse_mod_load(&mp, mod_copy, sizeof(mod_copy), false));
+	uint16_t tiny_lvl = 0U;
+	assert(mouse_mod_next_sample(&mp, &tiny_lvl));
+	assert((mp.ch[0].pos_fp >> 12) < 4U);
 }
 
 static void test_render_and_stale_radar(void)
