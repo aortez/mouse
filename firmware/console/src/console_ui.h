@@ -32,10 +32,16 @@ void mouse_ui_touch_move(struct mouse_console_state *state, int16_t x, int16_t y
 			 struct mouse_ui_events *ev);
 void mouse_ui_touch_up(struct mouse_console_state *state, uint32_t now_ms,
 		       struct mouse_ui_events *ev);
+void mouse_ui_cancel_touch(struct mouse_console_state *state);
+
 void mouse_ui_cycle_page(struct mouse_console_state *state, int8_t delta, uint32_t now_ms,
 			 struct mouse_ui_events *ev);
 void mouse_ui_hardware_swipe(struct mouse_console_state *state, int8_t delta, uint32_t now_ms,
 			     struct mouse_ui_events *ev);
+
+/* Record actual USB TX queue outcome for control actions so UI feedback stays honest. */
+void mouse_ui_report_tx_result(struct mouse_console_state *state, enum mouse_touch_action action,
+			       bool queued, uint32_t now_ms, struct mouse_ui_events *ev);
 
 void mouse_ui_apply_imu(struct mouse_console_state *state, int16_t ax_mg, int16_t ay_mg,
 			int16_t az_mg, int16_t gx_ddps, int16_t gy_ddps, int16_t gz_ddps,

@@ -5,7 +5,7 @@ if BOARD_RP2040_TOUCH_LCD_1_69
 if I2C_DW
 
 config I2C_DW_CLOCK_SPEED
-	default 400
+	default 125
 
 endif # I2C_DW
 

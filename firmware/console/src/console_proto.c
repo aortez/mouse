@@ -7,6 +7,7 @@
 #include "console_proto.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -16,6 +17,7 @@
 #include "portable_util.h"
 
 #define PROTO_MAX_SKIP_DEPTH 8U
+#define PROTO_MAX_SIG_DIGITS 12U
 
 static const char *const mood_names[MOUSE_MOOD_COUNT] = {
 	[MOUSE_MOOD_READY] = "ready",
@@ -115,25 +117,63 @@ const char *mouse_action_name(enum mouse_touch_action action)
 
 struct json_cursor {
 	const char *p;
+	const char *end;
 };
+
+static inline bool cur_eof(const struct json_cursor *c)
+{
+	return c->p >= c->end;
+}
+
+static inline char cur_peek(const struct json_cursor *c)
+{
+	return cur_eof(c) ? '\0' : *c->p;
+}
 
 static void skip_ws(struct json_cursor *c)
 {
-	while ((*c->p == ' ') || (*c->p == '\t') || (*c->p == '\r') || (*c->p == '\n')) {
+	while (!cur_eof(c) &&
+	       ((*c->p == ' ') || (*c->p == '\t') || (*c->p == '\r') || (*c->p == '\n'))) {
 		++c->p;
 	}
+}
+
+static bool match_lit(struct json_cursor *c, const char *lit, size_t len)
+{
+	if ((size_t)(c->end - c->p) < len) {
+		return false;
+	}
+	if (memcmp(c->p, lit, len) != 0) {
+		return false;
+	}
+	c->p += len;
+	return true;
+}
+
+static int hex_val(char ch)
+{
+	if ((ch >= '0') && (ch <= '9')) {
+		return ch - '0';
+	}
+	if ((ch >= 'a') && (ch <= 'f')) {
+		return 10 + (ch - 'a');
+	}
+	if ((ch >= 'A') && (ch <= 'F')) {
+		return 10 + (ch - 'A');
+	}
+	return -1;
 }
 
 static bool parse_string(struct json_cursor *c, char *dst, size_t cap, bool uppercase)
 {
 	skip_ws(c);
-	if (*c->p != '"') {
+	if (cur_peek(c) != '"') {
 		return false;
 	}
 	++c->p;
 
 	size_t out_len = 0U;
-	while (*c->p != '\0') {
+	while (!cur_eof(c)) {
 		char ch = *c->p++;
 		if (ch == '"') {
 			if ((dst != NULL) && (cap > 0U)) {
@@ -142,10 +182,10 @@ static bool parse_string(struct json_cursor *c, char *dst, size_t cap, bool uppe
 			return true;
 		}
 		if (ch == '\\') {
-			const char esc = *c->p++;
-			if (esc == '\0') {
+			if (cur_eof(c)) {
 				return false;
 			}
+			const char esc = *c->p++;
 			switch (esc) {
 			case '"':
 			case '\\':
@@ -155,22 +195,31 @@ static bool parse_string(struct json_cursor *c, char *dst, size_t cap, bool uppe
 			case 'n':
 			case 'r':
 			case 't':
-				ch = ' ';
-				break;
 			case 'b':
 			case 'f':
 				ch = ' ';
 				break;
-			case 'u':
-				/* Consume 4 hex digits; substitute '?' for non-ASCII escapes. */
+			case 'u': {
+				uint32_t code = 0U;
 				for (int i = 0; i < 4; ++i) {
-					if (!isxdigit((unsigned char)*c->p)) {
+					if (cur_eof(c)) {
 						return false;
 					}
-					++c->p;
+					const int hv = hex_val(*c->p++);
+					if (hv < 0) {
+						return false;
+					}
+					code = (code << 4) | (uint32_t)hv;
 				}
-				ch = '?';
+				if ((code >= 0x20U) && (code <= 0x7eU)) {
+					ch = (char)code;
+				} else if ((code == 0x09U) || (code == 0x0aU) || (code == 0x0dU)) {
+					ch = ' ';
+				} else {
+					ch = '?';
+				}
 				break;
+			}
 			default:
 				return false;
 			}
@@ -190,60 +239,127 @@ static bool parse_string(struct json_cursor *c, char *dst, size_t cap, bool uppe
 	return false;
 }
 
+/*
+ * RFC 8259 compliant JSON number parser with integer conversion.
+ * Enforces no leading zeros, applies decimal/scientific exponents accurately,
+ * and saturates cleanly to INT32_MIN..INT32_MAX without signed overflow.
+ */
 static bool parse_int(struct json_cursor *c, int32_t *out)
 {
 	skip_ws(c);
 	bool neg = false;
-	if (*c->p == '-') {
+	if (cur_peek(c) == '-') {
 		neg = true;
 		++c->p;
 	}
-	if (!isdigit((unsigned char)*c->p)) {
+	if (cur_eof(c) || !isdigit((unsigned char)*c->p)) {
 		return false;
 	}
 
-	int64_t val = 0;
-	while (isdigit((unsigned char)*c->p)) {
-		const int digit = *c->p - '0';
-		if (val < 100000000LL) {
-			val = (val * 10LL) + digit;
-		}
+	uint64_t mantissa = 0U;
+	unsigned int sig_digits = 0U;
+	int32_t scale10 = 0;
+
+	/* Integer part: enforce JSON no-leading-zero rule (only bare "0" may start with '0'). */
+	if (*c->p == '0') {
 		++c->p;
+		if (!cur_eof(c) && isdigit((unsigned char)*c->p)) {
+			return false;
+		}
+	} else {
+		while (!cur_eof(c) && isdigit((unsigned char)*c->p)) {
+			const uint32_t d = (uint32_t)(*c->p - '0');
+			if (sig_digits < PROTO_MAX_SIG_DIGITS) {
+				mantissa = (mantissa * 10U) + d;
+				++sig_digits;
+			} else if (scale10 < 1000) {
+				++scale10;
+			}
+			++c->p;
+		}
 	}
 
-	/* Accept and truncate fractional/exponent tails for JSON number compatibility. */
-	if (*c->p == '.') {
+	/* Optional fractional part. */
+	if (cur_peek(c) == '.') {
 		++c->p;
-		if (!isdigit((unsigned char)*c->p)) {
+		if (cur_eof(c) || !isdigit((unsigned char)*c->p)) {
 			return false;
 		}
-		while (isdigit((unsigned char)*c->p)) {
+		while (!cur_eof(c) && isdigit((unsigned char)*c->p)) {
+			const uint32_t d = (uint32_t)(*c->p - '0');
+			if ((mantissa == 0U) && (d == 0U)) {
+				/* Leading zero after decimal point: keep shifting scale when nonzero arrives. */
+				if (scale10 > -1000) {
+					--scale10;
+				}
+			} else if (sig_digits < PROTO_MAX_SIG_DIGITS) {
+				mantissa = (mantissa * 10U) + d;
+				++sig_digits;
+				if (scale10 > -1000) {
+					--scale10;
+				}
+			}
 			++c->p;
 		}
 	}
-	if ((*c->p == 'e') || (*c->p == 'E')) {
+
+	/* Optional exponent part. */
+	if ((cur_peek(c) == 'e') || (cur_peek(c) == 'E')) {
 		++c->p;
-		if ((*c->p == '+') || (*c->p == '-')) {
+		bool exp_neg = false;
+		if (cur_peek(c) == '+') {
+			++c->p;
+		} else if (cur_peek(c) == '-') {
+			exp_neg = true;
 			++c->p;
 		}
-		if (!isdigit((unsigned char)*c->p)) {
+		if (cur_eof(c) || !isdigit((unsigned char)*c->p)) {
 			return false;
 		}
-		while (isdigit((unsigned char)*c->p)) {
+		int32_t exp_val = 0;
+		while (!cur_eof(c) && isdigit((unsigned char)*c->p)) {
+			if (exp_val < 1000) {
+				exp_val = (exp_val * 10) + (*c->p - '0');
+			}
 			++c->p;
+		}
+		scale10 += exp_neg ? -exp_val : exp_val;
+	}
+
+	if (out == NULL) {
+		return true;
+	}
+
+	/* Apply base-10 exponent cleanly with saturation. */
+	uint64_t mag = mantissa;
+	if (mag != 0U) {
+		if (scale10 > 0) {
+			for (int32_t i = 0; i < scale10; ++i) {
+				if (mag > 0x100000000ULL) {
+					mag = 0x100000000ULL;
+					break;
+				}
+				mag *= 10U;
+			}
+		} else if (scale10 < 0) {
+			for (int32_t i = 0; (i < -scale10) && (mag > 0U); ++i) {
+				mag /= 10U;
+			}
 		}
 	}
 
 	if (neg) {
-		val = -val;
-	}
-	if (val > INT32_MAX) {
-		val = INT32_MAX;
-	} else if (val < INT32_MIN) {
-		val = INT32_MIN;
-	}
-	if (out != NULL) {
-		*out = (int32_t)val;
+		if (mag >= 0x80000000ULL) {
+			*out = INT32_MIN;
+		} else {
+			*out = -(int32_t)mag;
+		}
+	} else {
+		if (mag >= (uint64_t)INT32_MAX) {
+			*out = INT32_MAX;
+		} else {
+			*out = (int32_t)mag;
+		}
 	}
 	return true;
 }
@@ -251,13 +367,11 @@ static bool parse_int(struct json_cursor *c, int32_t *out)
 static bool parse_bool_like(struct json_cursor *c, bool *out)
 {
 	skip_ws(c);
-	if (strncmp(c->p, "true", 4U) == 0) {
-		c->p += 4U;
+	if (match_lit(c, "true", 4U)) {
 		*out = true;
 		return true;
 	}
-	if (strncmp(c->p, "false", 5U) == 0) {
-		c->p += 5U;
+	if (match_lit(c, "false", 5U)) {
 		*out = false;
 		return true;
 	}
@@ -273,14 +387,14 @@ static bool parse_int_array(struct json_cursor *c, int32_t *dst, size_t max_item
 			    size_t *out_count)
 {
 	skip_ws(c);
-	if (*c->p != '[') {
+	if (cur_peek(c) != '[') {
 		return false;
 	}
 	++c->p;
 	skip_ws(c);
 
 	size_t count = 0U;
-	if (*c->p == ']') {
+	if (cur_peek(c) == ']') {
 		++c->p;
 		if (out_count != NULL) {
 			*out_count = 0U;
@@ -299,11 +413,11 @@ static bool parse_int_array(struct json_cursor *c, int32_t *dst, size_t max_item
 		++count;
 
 		skip_ws(c);
-		if (*c->p == ',') {
+		if (cur_peek(c) == ',') {
 			++c->p;
 			continue;
 		}
-		if (*c->p == ']') {
+		if (cur_peek(c) == ']') {
 			++c->p;
 			if (out_count != NULL) {
 				*out_count = count;
@@ -320,29 +434,20 @@ static bool skip_json_value(struct json_cursor *c, uint8_t depth)
 		return false;
 	}
 	skip_ws(c);
-	const char ch = *c->p;
+	const char ch = cur_peek(c);
 	if (ch == '"') {
 		return parse_string(c, NULL, 0U, false);
 	}
 	if ((ch == '-') || isdigit((unsigned char)ch)) {
 		return parse_int(c, NULL);
 	}
-	if (strncmp(c->p, "true", 4U) == 0) {
-		c->p += 4U;
-		return true;
-	}
-	if (strncmp(c->p, "false", 5U) == 0) {
-		c->p += 5U;
-		return true;
-	}
-	if (strncmp(c->p, "null", 4U) == 0) {
-		c->p += 4U;
+	if (match_lit(c, "true", 4U) || match_lit(c, "false", 5U) || match_lit(c, "null", 4U)) {
 		return true;
 	}
 	if (ch == '[') {
 		++c->p;
 		skip_ws(c);
-		if (*c->p == ']') {
+		if (cur_peek(c) == ']') {
 			++c->p;
 			return true;
 		}
@@ -351,11 +456,11 @@ static bool skip_json_value(struct json_cursor *c, uint8_t depth)
 				return false;
 			}
 			skip_ws(c);
-			if (*c->p == ',') {
+			if (cur_peek(c) == ',') {
 				++c->p;
 				continue;
 			}
-			if (*c->p == ']') {
+			if (cur_peek(c) == ']') {
 				++c->p;
 				return true;
 			}
@@ -365,7 +470,7 @@ static bool skip_json_value(struct json_cursor *c, uint8_t depth)
 	if (ch == '{') {
 		++c->p;
 		skip_ws(c);
-		if (*c->p == '}') {
+		if (cur_peek(c) == '}') {
 			++c->p;
 			return true;
 		}
@@ -374,7 +479,7 @@ static bool skip_json_value(struct json_cursor *c, uint8_t depth)
 				return false;
 			}
 			skip_ws(c);
-			if (*c->p != ':') {
+			if (cur_peek(c) != ':') {
 				return false;
 			}
 			++c->p;
@@ -382,11 +487,11 @@ static bool skip_json_value(struct json_cursor *c, uint8_t depth)
 				return false;
 			}
 			skip_ws(c);
-			if (*c->p == ',') {
+			if (cur_peek(c) == ',') {
 				++c->p;
 				continue;
 			}
-			if (*c->p == '}') {
+			if (cur_peek(c) == '}') {
 				++c->p;
 				return true;
 			}
@@ -396,11 +501,29 @@ static bool skip_json_value(struct json_cursor *c, uint8_t depth)
 	return false;
 }
 
-bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line, uint32_t now_ms,
-			    struct mouse_proto_result *out)
+static void cancel_gesture_on_host_page_change(struct mouse_console_state *s)
+{
+	if (s->touch_down) {
+		s->touch_cancelled = true;
+	}
+	s->pending_tap_ctrl = MOUSE_CTRL_NONE;
+	s->poweroff_holding = false;
+	s->poweroff_fired = false;
+	s->poweroff_hold_pct = 0U;
+}
+
+bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data, size_t len,
+			     uint32_t now_ms, struct mouse_proto_result *out)
 {
 	struct mouse_proto_result res = {0};
-	if ((state == NULL) || (line == NULL)) {
+	if ((state == NULL) || (data == NULL) || (len == 0U)) {
+		if (out != NULL) {
+			*out = res;
+		}
+		return false;
+	}
+	/* Reject embedded NUL bytes so trailing garbage cannot hide behind a valid prefix. */
+	if (memchr(data, '\0', len) != NULL) {
 		if (out != NULL) {
 			*out = res;
 		}
@@ -408,26 +531,23 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 	}
 
 	struct mouse_console_state next = *state;
-	struct json_cursor cur = {.p = line};
+	struct json_cursor cur = {.p = data, .end = data + len};
 
 	skip_ws(&cur);
-	if (*cur.p != '{') {
-		if (out != NULL) {
-			*out = res;
-		}
-		return false;
+	if (cur_peek(&cur) != '{') {
+		goto parse_fail;
 	}
 	++cur.p;
 	skip_ws(&cur);
 
-	if (*cur.p != '}') {
+	if (cur_peek(&cur) != '}') {
 		for (;;) {
 			char key[24];
 			if (!parse_string(&cur, key, sizeof(key), false)) {
 				goto parse_fail;
 			}
 			skip_ws(&cur);
-			if (*cur.p != ':') {
+			if (cur_peek(&cur) != ':') {
 				goto parse_fail;
 			}
 			++cur.p;
@@ -460,6 +580,7 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 					goto parse_fail;
 				}
 				next.batt_mv = (uint16_t)MOUSE_CLAMP(v, 0, 30000);
+				next.has_batt = (next.batt_mv > 0U);
 				res.state_updated = true;
 			} else if (strcmp(key, "soc") == 0) {
 				int32_t v = 0;
@@ -474,6 +595,7 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 					goto parse_fail;
 				}
 				next.charging = b;
+				next.has_tether = true;
 				res.state_updated = true;
 			} else if (strcmp(key, "tether") == 0) {
 				bool b = false;
@@ -481,6 +603,7 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 					goto parse_fail;
 				}
 				next.tether_connected = b;
+				next.has_tether = true;
 				res.state_updated = true;
 			} else if (strcmp(key, "temp_c") == 0) {
 				int32_t v = 0;
@@ -504,6 +627,7 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 					goto parse_fail;
 				}
 				next.front_low_mm = (uint16_t)MOUSE_CLAMP(v, 0, 10000);
+				next.has_front_tof = true;
 				res.state_updated = true;
 			} else if (strcmp(key, "f_drop") == 0) {
 				bool b = false;
@@ -511,6 +635,7 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 					goto parse_fail;
 				}
 				next.front_drop = b;
+				next.has_front_tof = true;
 				res.state_updated = true;
 			} else if (strcmp(key, "r_mm") == 0) {
 				int32_t v = 0;
@@ -518,6 +643,7 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 					goto parse_fail;
 				}
 				next.rear_low_mm = (uint16_t)MOUSE_CLAMP(v, 0, 10000);
+				next.has_rear_tof = true;
 				res.state_updated = true;
 			} else if (strcmp(key, "r_drop") == 0) {
 				bool b = false;
@@ -525,6 +651,7 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 					goto parse_fail;
 				}
 				next.rear_drop = b;
+				next.has_rear_tof = true;
 				res.state_updated = true;
 			} else if (strcmp(key, "oct") == 0) {
 				int32_t arr[MOUSE_CONSOLE_LIDAR_OCTS] = {0};
@@ -537,6 +664,7 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 						(i < cnt) ? (uint16_t)MOUSE_CLAMP(arr[i], 0, 12000)
 							  : 0U;
 				}
+				next.has_lidar = true;
 				res.state_updated = true;
 			} else if (strcmp(key, "ftof") == 0) {
 				int32_t arr[MOUSE_CONSOLE_TOF_BANDS] = {0};
@@ -549,6 +677,7 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 						(i < cnt) ? (uint16_t)MOUSE_CLAMP(arr[i], 0, 4000)
 							  : 0U;
 				}
+				next.has_front_tof = true;
 				res.state_updated = true;
 			} else if (strcmp(key, "rtof") == 0) {
 				int32_t arr[MOUSE_CONSOLE_TOF_BANDS] = {0};
@@ -561,6 +690,7 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 						(i < cnt) ? (uint16_t)MOUSE_CLAMP(arr[i], 0, 4000)
 							  : 0U;
 				}
+				next.has_rear_tof = true;
 				res.state_updated = true;
 			} else if (strcmp(key, "bl") == 0) {
 				int32_t v = 0;
@@ -572,13 +702,16 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 				res.backlight_pct = next.backlight_pct;
 				res.state_updated = true;
 			} else if (strcmp(key, "page") == 0) {
-				if (*cur.p == '"') {
+				if (cur_peek(&cur) == '"') {
 					char pval[16];
 					enum mouse_page pg = MOUSE_PAGE_FACE;
 					if (!parse_string(&cur, pval, sizeof(pval), false)) {
 						goto parse_fail;
 					}
 					if (mouse_page_from_name(pval, &pg)) {
+						if (pg != next.page) {
+							cancel_gesture_on_host_page_change(&next);
+						}
 						next.page = pg;
 						next.last_interaction_ms = now_ms;
 						res.has_page = true;
@@ -591,10 +724,14 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 						goto parse_fail;
 					}
 					if ((v >= 0) && (v < (int32_t)MOUSE_PAGE_COUNT)) {
-						next.page = (enum mouse_page)v;
+						const enum mouse_page pg = (enum mouse_page)v;
+						if (pg != next.page) {
+							cancel_gesture_on_host_page_change(&next);
+						}
+						next.page = pg;
 						next.last_interaction_ms = now_ms;
 						res.has_page = true;
-						res.page = next.page;
+						res.page = pg;
 						res.state_updated = true;
 					}
 				}
@@ -624,11 +761,11 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 			}
 
 			skip_ws(&cur);
-			if (*cur.p == ',') {
+			if (cur_peek(&cur) == ',') {
 				++cur.p;
 				continue;
 			}
-			if (*cur.p == '}') {
+			if (cur_peek(&cur) == '}') {
 				break;
 			}
 			goto parse_fail;
@@ -637,11 +774,12 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 
 	++cur.p; /* consume '}' */
 	skip_ws(&cur);
-	if (*cur.p != '\0') {
+	if (!cur_eof(&cur)) {
 		goto parse_fail;
 	}
 
 	next.host_linked = true;
+	next.host_ever_linked = true;
 	next.last_host_rx_ms = now_ms;
 	*state = next;
 	res.parsed_ok = true;
@@ -652,9 +790,21 @@ bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line,
 
 parse_fail:
 	if (out != NULL) {
-		*out = res;
+		memset(out, 0, sizeof(*out));
 	}
 	return false;
+}
+
+bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line, uint32_t now_ms,
+			    struct mouse_proto_result *out)
+{
+	if (line == NULL) {
+		if (out != NULL) {
+			memset(out, 0, sizeof(*out));
+		}
+		return false;
+	}
+	return mouse_proto_apply_bytes(state, line, strlen(line), now_ms, out);
 }
 
 static size_t clamp_written(int n, size_t cap)

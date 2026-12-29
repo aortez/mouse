@@ -19,12 +19,20 @@ canonical_path()
 	)
 }
 
+is_rp2040_uf2_mount()
+{
+	local path=$1
+
+	[[ -d "$path" ]] && [[ -f "$path/INFO_UF2.TXT" ]] &&
+		grep -q "RPI-RP2" "$path/INFO_UF2.TXT"
+}
+
 validate_mount()
 {
 	local path=$1
 
-	if [[ ! -d "$path" ]] || [[ ! -f "$path/INFO_UF2.TXT" ]]; then
-		echo "not an RP2040 UF2 volume: $path" >&2
+	if ! is_rp2040_uf2_mount "$path"; then
+		echo "not a verified RP2040 RPI-RP2 UF2 volume: $path" >&2
 		exit 1
 	fi
 }
@@ -43,8 +51,7 @@ add_candidate()
 	local candidate=$1
 	local resolved
 
-	[[ -d "$candidate" ]] || return 0
-	[[ -f "$candidate/INFO_UF2.TXT" ]] || return 0
+	is_rp2040_uf2_mount "$candidate" || return 0
 	resolved=$(canonical_path "$candidate")
 
 	for existing in "${candidate_mounts[@]:-}"; do

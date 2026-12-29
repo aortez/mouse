@@ -35,9 +35,13 @@ bool mouse_page_from_name(const char *name, enum mouse_page *out);
 const char *mouse_action_name(enum mouse_touch_action action);
 
 /*
- * Parse a single NDJSON object line and atomically apply updates to `state`.
- * Returns true on syntactically valid JSON object; leaves `state` untouched on error.
+ * Parse a single NDJSON object from an explicit byte slice (rejecting embedded NUL bytes)
+ * and atomically apply updates to `state`. Leaves `state` untouched on syntax error.
  */
+bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data, size_t len,
+			     uint32_t now_ms, struct mouse_proto_result *out);
+
+/* Convenience wrapper for NUL-terminated strings. */
 bool mouse_proto_apply_line(struct mouse_console_state *state, const char *line, uint32_t now_ms,
 			    struct mouse_proto_result *out);
 

@@ -2,6 +2,7 @@
 
 FIRMWARE_IMAGE ?=
 ZEPHYR_VOLUME ?=
+UF2_MOUNT ?=
 UF2 := build/zephyr/zephyr.uf2
 HOST_SIM := build-host/console-sim
 
@@ -32,10 +33,10 @@ help:
 	@echo "  make reboot-flash Reboot console into BOOTSEL over USB-CDC, mount RPI-RP2, and flash"
 	@echo "  make clean        Remove local build outputs"
 
-$(HOST_SIM): sim/console_sim.c src/console_ui.c src/console_ui.h src/console_proto.c src/console_proto.h src/console_state.h src/graphics_raster.c src/graphics_raster.h src/graphics.h src/portable_util.h
+$(HOST_SIM): sim/console_sim.c src/console_link.c src/console_link.h src/console_ui.c src/console_ui.h src/console_proto.c src/console_proto.h src/console_state.h src/graphics_raster.c src/graphics_raster.h src/graphics.h src/portable_util.h
 	@mkdir -p build-host
 	cc -std=c11 -O2 -Wall -Wextra -Werror -DMOUSE_CONSOLE_HOST=1 \
-		-Isrc sim/console_sim.c src/console_ui.c src/console_proto.c src/graphics_raster.c \
+		-Isrc sim/console_sim.c src/console_link.c src/console_ui.c src/console_proto.c src/graphics_raster.c \
 		-lm -o $(HOST_SIM)
 
 host-sim: $(HOST_SIM)
@@ -60,10 +61,10 @@ pristine:
 	$(call RUN_DOCKER,./scripts/build.sh --pristine)
 
 flash:
-	./scripts/flash.sh "" "$(UF2)"
+	./scripts/flash.sh "$(UF2_MOUNT)" "$(UF2)"
 
 reboot-flash:
-	./scripts/reboot-flash.sh "$(UF2)"
+	./scripts/reboot-flash.sh "$(UF2)" "$(UF2_MOUNT)"
 
 clean:
 	rm -rf build build-host

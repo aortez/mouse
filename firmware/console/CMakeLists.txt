@@ -7,6 +7,7 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(mouse_console)
 
 target_sources(app PRIVATE
+	src/console_link.c
 	src/console_proto.c
 	src/console_ui.c
 	src/graphics.c

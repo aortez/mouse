@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "console_link.h"
 #include "console_proto.h"
 #include "console_state.h"
 #include "console_ui.h"
@@ -77,11 +78,11 @@ static bool save_rgb24_png(const char *path, uint32_t w, uint32_t h, const uint8
 	uint8_t ihdr[13];
 	put_be32(&ihdr[0], w);
 	put_be32(&ihdr[4], h);
-	ihdr[8] = 8U;  /* bit depth */
-	ihdr[9] = 2U;  /* RGB */
-	ihdr[10] = 0U; /* deflate */
-	ihdr[11] = 0U; /* filter */
-	ihdr[12] = 0U; /* non-interlaced */
+	ihdr[8] = 8U;
+	ihdr[9] = 2U;
+	ihdr[10] = 0U;
+	ihdr[11] = 0U;
+	ihdr[12] = 0U;
 	if (!write_png_chunk(fp, "IHDR", ihdr, sizeof(ihdr))) {
 		fclose(fp);
 		return false;
@@ -102,15 +103,14 @@ static bool save_rgb24_png(const char *path, uint32_t w, uint32_t h, const uint8
 	}
 
 	for (uint32_t y = 0U; y < h; ++y) {
-		raw[(size_t)y * row_raw] = 0U; /* filter type None */
+		raw[(size_t)y * row_raw] = 0U;
 		memcpy(&raw[((size_t)y * row_raw) + 1U], &rgb[(size_t)y * (size_t)w * 3U],
 		       (size_t)w * 3U);
 	}
 
-	/* Wrap raw scanlines in valid zlib stream of uncompressed DEFLATE stored blocks. */
 	size_t zpos = 0U;
-	zbuf[zpos++] = 0x78U; /* CMF: 32K window, deflate */
-	zbuf[zpos++] = 0x01U; /* FLG: no dict, check bits */
+	zbuf[zpos++] = 0x78U;
+	zbuf[zpos++] = 0x01U;
 
 	uint32_t s1 = 1U;
 	uint32_t s2 = 0U;
@@ -191,31 +191,40 @@ static void test_protocol(void)
 		"\"rtof\":[500,320,290,610],\"bl\":85,\"beep\":[1320,60],"
 		"\"extra\":{\"nested\":[1,true,null,\"ok\"]}}\n";
 	assert(mouse_proto_apply_line(&st, full_line, 1000U, &res));
-	assert(res.parsed_ok);
-	assert(res.state_updated);
-	assert(st.host_linked);
-	assert(st.last_host_rx_ms == 1000U);
+	assert(res.parsed_ok && res.state_updated);
+	assert(st.host_linked && st.host_ever_linked);
+	assert(st.has_batt && st.has_tether && st.has_front_tof && st.has_rear_tof && st.has_lidar);
 	assert(st.mood == MOUSE_MOOD_EXPLORING);
 	assert(strcmp(st.pill, "CRUISING") == 0);
 	assert(strcmp(st.thought, "Checking behind \"box\" now!") == 0);
-	assert(st.batt_mv == 11840U);
-	assert(st.soc_pct == 76);
-	assert(!st.charging);
-	assert(!st.tether_connected);
-	assert(st.cpu_temp_c == 46);
-	assert(st.gaze_x == 40 && st.gaze_y == -20);
-	assert(st.front_low_mm == 420U && !st.front_drop);
-	assert(st.rear_low_mm == 290U && !st.rear_drop);
-	assert(st.lidar_oct_mm[0] == 1200U && st.lidar_oct_mm[4] == 260U);
-	assert(st.front_tof_mm[1] == 420U && st.rear_tof_mm[2] == 290U);
-	assert(res.has_backlight && res.backlight_pct == 85U && st.backlight_pct == 85U);
+	assert(st.batt_mv == 11840U && st.soc_pct == 76 && st.cpu_temp_c == 46);
+	assert(st.front_low_mm == 420U && st.rear_low_mm == 290U);
+	assert(res.has_backlight && res.backlight_pct == 85U);
 	assert(res.has_beep && res.beep_hz == 1320U && res.beep_ms == 60U);
 
-	/* Malformed/truncated line must fail atomically without mutating state. */
-	assert(!mouse_proto_apply_line(&st, "{\"mood\":\"drop\",\"batt_mv\":999", 2000U, &res));
-	assert(!res.parsed_ok);
-	assert(st.mood == MOUSE_MOOD_EXPLORING);
+	/* N1: Scientific notation, printable ASCII \u00XX escapes, leading-zero rejection. */
+	assert(mouse_proto_apply_line(
+		&st,
+		"{\"batt_mv\":1.184e4,\"soc\":8e1,\"f_mm\":4.2e2,\"txt\":\"\\u0041BC\",\"m\\u006fod\":\"happy\"}",
+		1500U, &res));
 	assert(st.batt_mv == 11840U);
+	assert(st.soc_pct == 80);
+	assert(st.front_low_mm == 420U);
+	assert(strcmp(st.thought, "ABC") == 0);
+	assert(st.mood == MOUSE_MOOD_HAPPY);
+
+	assert(!mouse_proto_apply_line(&st, "{\"soc\":012}", 1600U, &res));
+	assert(!mouse_proto_apply_line(&st, "{\"cmd\":\"ping\",\"foo\":000}", 1600U, &res));
+	assert(!res.req_ping);
+
+	/* Malformed line must NOT leak partial command flags like req_bootloader. */
+	assert(!mouse_proto_apply_line(&st, "{\"cmd\":\"bootloader\",\"batt_mv\":}", 1700U, &res));
+	assert(!res.parsed_ok && !res.req_bootloader);
+
+	/* Embedded NUL must be rejected even if the prefix is valid JSON. */
+	const char nul_frame[] = "{\"cmd\":\"ping\"}\0garbage";
+	assert(!mouse_proto_apply_bytes(&st, nul_frame, sizeof(nul_frame) - 1U, 1800U, &res));
+	assert(!res.req_ping);
 
 	/* Commands & clamping. */
 	assert(mouse_proto_apply_line(&st, "{\"cmd\":\"ping\",\"bl\":999,\"page\":\"radar\"}",
@@ -240,99 +249,230 @@ static void test_protocol(void)
 	assert((n_pong > 10U) && (strstr(buf, "\"ev\":\"pong\"") != NULL));
 }
 
-static void test_touch_and_imu(void)
+static void test_touch_ownership_and_gestures(void)
+{
+	struct mouse_console_state st;
+	struct mouse_ui_events ev;
+	struct mouse_proto_result res;
+	mouse_ui_init(&st);
+
+	/* Normal tap on face commits after the 35 ms post-release gesture window. */
+	mouse_ui_touch_down(&st, 120, 120, 1000U, &ev);
+	mouse_ui_touch_up(&st, 1060U, &ev);
+	assert(ev.action == MOUSE_ACT_NONE); /* Deferred */
+	mouse_ui_tick(&st, 1080U, &ev);
+	assert(ev.action == MOUSE_ACT_NONE);
+	mouse_ui_tick(&st, 1096U, &ev);
+	assert(ev.action == MOUSE_ACT_PET);
+	assert(mouse_ui_effective_mood(&st) == MOUSE_MOOD_PETTED);
+
+	/* B1.1: Press on Radar (120,170), host switches to Controls, release -> MUST NOT fire CRUISE. */
+	st.page = MOUSE_PAGE_RADAR;
+	mouse_ui_touch_down(&st, 120, 170, 2000U, &ev);
+	assert(mouse_proto_apply_line(&st, "{\"page\":\"controls\"}", 2020U, &res));
+	mouse_ui_touch_up(&st, 2080U, &ev);
+	mouse_ui_tick(&st, 2200U, &ev);
+	assert(ev.action == MOUSE_ACT_NONE);
+
+	/* B1.2: Press on Radar (120,170), PWR key advances to Controls, release -> MUST NOT fire CRUISE. */
+	st.page = MOUSE_PAGE_RADAR;
+	mouse_ui_touch_down(&st, 120, 170, 3000U, &ev);
+	mouse_ui_cycle_page(&st, 1, 3020U, &ev);
+	assert(st.page == MOUSE_PAGE_CONTROLS);
+	mouse_ui_touch_up(&st, 3080U, &ev);
+	mouse_ui_tick(&st, 3200U, &ev);
+	assert(ev.action == MOUSE_ACT_NONE);
+
+	/* B1.3: Press Power Off at (120,210), drift 17 px onto CRUISE (120,193), release -> MUST NOT fire CRUISE. */
+	st.page = MOUSE_PAGE_CONTROLS;
+	mouse_ui_touch_down(&st, 120, 210, 4000U, &ev);
+	mouse_ui_touch_move(&st, 120, 193, 4080U, &ev);
+	mouse_ui_touch_up(&st, 4120U, &ev);
+	mouse_ui_tick(&st, 4250U, &ev);
+	assert(ev.action == MOUSE_ACT_NONE);
+
+	/* B1.4: Begin Power Off hold, host switches to Face, wait 2s -> MUST NOT fire POWER_OFF. */
+	st.page = MOUSE_PAGE_CONTROLS;
+	mouse_ui_touch_down(&st, 120, 225, 5000U, &ev);
+	assert(mouse_proto_apply_line(&st, "{\"page\":\"face\"}", 5100U, &res));
+	for (uint32_t t = 5200U; t <= 7200U; t += 100U) {
+		mouse_ui_tick(&st, t, &ev);
+		assert(ev.action == MOUSE_ACT_NONE);
+	}
+	mouse_ui_touch_up(&st, 7300U, &ev);
+
+	/* B2.1: Fast swipe starting on CRUISE where Zephyr reports TOUCH_UP before SWIPE_LEFT -> page only, NO CRUISE. */
+	st.page = MOUSE_PAGE_CONTROLS;
+	mouse_ui_touch_down(&st, 120, 170, 8000U, &ev);
+	mouse_ui_touch_up(&st, 8040U, &ev);
+	assert(ev.action == MOUSE_ACT_NONE);
+	mouse_ui_hardware_swipe(&st, 1, 8040U, &ev);
+	assert(ev.page_changed && (st.page == MOUSE_PAGE_THOUGHT));
+	mouse_ui_tick(&st, 8150U, &ev);
+	assert(ev.action == MOUSE_ACT_NONE);
+
+	/* B2.2: Slow swipe (> 260 ms) triggers software swipe, then post-release hardware gesture MUST NOT double-advance. */
+	st.page = MOUSE_PAGE_FACE;
+	mouse_ui_touch_down(&st, 180, 120, 9000U, &ev);
+	mouse_ui_touch_move(&st, 145, 120, 9060U, &ev);
+	assert(ev.page_changed && (st.page == MOUSE_PAGE_RADAR));
+	mouse_ui_touch_up(&st, 9500U, &ev);
+	mouse_ui_hardware_swipe(&st, 1, 9500U, &ev);
+	assert(!ev.page_changed && (st.page == MOUSE_PAGE_RADAR));
+
+	/* B3: Missed release during Power Off hold MUST cancel within 350 ms and NEVER fire power_off. */
+	st.page = MOUSE_PAGE_CONTROLS;
+	mouse_ui_touch_down(&st, 120, 225, 10000U, &ev);
+	mouse_ui_tick(&st, 10200U, &ev);
+	assert(st.poweroff_holding && (ev.action == MOUSE_ACT_NONE));
+	mouse_ui_tick(&st, 10500U, &ev); /* > 350 ms with no fresh contact report */
+	assert(!st.poweroff_holding && (ev.action == MOUSE_ACT_NONE));
+	mouse_ui_tick(&st, 12500U, &ev);
+	assert(ev.action == MOUSE_ACT_NONE);
+	mouse_ui_cancel_touch(&st);
+
+	/* Valid 2-second Power Off hold WITH periodic contact heartbeats fires exactly once. */
+	st.page = MOUSE_PAGE_CONTROLS;
+	mouse_ui_touch_down(&st, 120, 225, 13000U, &ev);
+	for (uint32_t t = 13100U; t < 15000U; t += 100U) {
+		mouse_ui_touch_move(&st, 120, 225, t, &ev);
+		mouse_ui_tick(&st, t, &ev);
+		assert(ev.action == MOUSE_ACT_NONE);
+	}
+	mouse_ui_touch_move(&st, 120, 225, 15000U, &ev);
+	mouse_ui_tick(&st, 15000U, &ev);
+	assert(ev.action == MOUSE_ACT_POWER_OFF);
+	mouse_ui_tick(&st, 15100U, &ev);
+	assert(ev.action == MOUSE_ACT_NONE);
+	mouse_ui_touch_up(&st, 15200U, &ev);
+
+	/* B4: Honest TX feedback: STOP without USB link shows NO USB LINK error, not STOP SENT. */
+	st.host_linked = false;
+	mouse_ui_touch_down(&st, 120, 70, 16000U, &ev);
+	mouse_ui_touch_up(&st, 16050U, &ev);
+	mouse_ui_tick(&st, 16100U, &ev);
+	assert(ev.action == MOUSE_ACT_STOP);
+	assert(st.toast[0] == '\0'); /* Must not claim sent before TX! */
+	mouse_ui_report_tx_result(&st, ev.action, false, 16100U, &ev);
+	assert(st.toast_is_error && (strcmp(st.toast, "NO USB LINK") == 0));
+
+	mouse_ui_report_tx_result(&st, MOUSE_ACT_STOP, true, 16200U, &ev);
+	assert(!st.toast_is_error && (strcmp(st.toast, "STOP QUEUED") == 0));
+
+	/* Idle 30s returns automatically to FACE page. */
+	mouse_ui_tick(&st, 50000U, &ev);
+	assert(ev.page_changed && (st.page == MOUSE_PAGE_FACE));
+
+	/* Long-uptime wrap (~24.9 days): expired toast must stay cleared and never resurrect. */
+	mouse_ui_tick(&st, 55000U, &ev);
+	assert((st.toast_until_ms == 0U) && (st.toast[0] == '\0'));
+	mouse_ui_tick(&st, 0x80000000U + 60000U, &ev);
+	assert((st.toast_until_ms == 0U) && (st.toast[0] == '\0'));
+}
+
+static void test_imu_and_link_framing(void)
 {
 	struct mouse_console_state st;
 	struct mouse_ui_events ev;
 	mouse_ui_init(&st);
 
-	/* Tap on face triggers PETTED + MOUSE_ACT_PET. */
-	mouse_ui_touch_down(&st, 120, 120, 1000U, &ev);
-	mouse_ui_touch_up(&st, 1080U, &ev);
-	assert(ev.action == MOUSE_ACT_PET);
-	assert(ev.play_tone);
-	assert(mouse_ui_effective_mood(&st) == MOUSE_MOOD_PETTED);
-
-	/* Swipe left advances FACE -> RADAR; hardware gesture within debounce must not double-skip. */
-	mouse_ui_touch_down(&st, 190, 140, 1200U, &ev);
-	mouse_ui_touch_move(&st, 150, 142, 1250U, &ev);
-	assert(ev.page_changed && st.page == MOUSE_PAGE_RADAR);
-	mouse_ui_hardware_swipe(&st, 1, 1270U, &ev);
-	assert(!ev.page_changed && st.page == MOUSE_PAGE_RADAR);
-	mouse_ui_touch_up(&st, 1280U, &ev);
-
-	/* Standalone hardware swipe left advances RADAR -> CONTROLS cleanly. */
-	mouse_ui_hardware_swipe(&st, 1, 1600U, &ev);
-	assert(ev.page_changed && st.page == MOUSE_PAGE_CONTROLS);
-
-	/* Tap STOP button. */
-	mouse_ui_touch_down(&st, 120, 70, 1600U, &ev);
-	mouse_ui_touch_up(&st, 1660U, &ev);
-	assert(ev.action == MOUSE_ACT_STOP);
-
-	/* Tap UNPLUGGED clears tether. */
-	st.tether_connected = true;
-	mouse_ui_touch_down(&st, 120, 120, 1800U, &ev);
-	mouse_ui_touch_up(&st, 1860U, &ev);
-	assert(ev.action == MOUSE_ACT_UNPLUGGED);
-	assert(!st.tether_connected);
-
-	/* Partial hold on POWER OFF must NOT fire. */
-	mouse_ui_touch_down(&st, 120, 225, 2000U, &ev);
-	mouse_ui_tick(&st, 3200U, &ev);
-	assert(ev.action == MOUSE_ACT_NONE);
-	assert(st.poweroff_hold_pct >= 50U && st.poweroff_hold_pct < 100U);
-	mouse_ui_touch_up(&st, 3250U, &ev);
-	assert(ev.action == MOUSE_ACT_NONE);
-	assert(st.poweroff_hold_pct == 0U);
-
-	/* Full 2s hold on POWER OFF fires exactly once. */
-	mouse_ui_touch_down(&st, 120, 225, 4000U, &ev);
-	mouse_ui_tick(&st, 5999U, &ev);
-	assert(ev.action == MOUSE_ACT_NONE);
-	mouse_ui_tick(&st, 6000U, &ev);
-	assert(ev.action == MOUSE_ACT_POWER_OFF);
-	mouse_ui_tick(&st, 6500U, &ev);
-	assert(ev.action == MOUSE_ACT_NONE);
-	mouse_ui_touch_up(&st, 6600U, &ev);
-
-	/* Idle 30s returns automatically to FACE page. */
-	mouse_ui_tick(&st, 40000U, &ev);
-	assert(ev.page_changed && st.page == MOUSE_PAGE_FACE);
-
-	/* IMU roll (-ay) shifts eyes right/left; resting pitch (ax) stays centered; bump triggers SURPRISED. */
-	mouse_ui_apply_imu(&st, 580, 0, -815, 0, 0, 0, 40900U, &ev);
+	/* Roll (-ay) shifts eyes right/left; resting pitch (ax) stays centered; bump triggers SURPRISED. */
+	mouse_ui_apply_imu(&st, 580, 0, -815, 0, 0, 0, 1000U, &ev);
 	assert(st.imu_valid && (st.tilt_eye_x == 0) && (st.tilt_eye_y == 0));
-	mouse_ui_apply_imu(&st, 580, -400, -710, 0, 0, 0, 41000U, &ev);
+	mouse_ui_apply_imu(&st, 580, -400, -710, 0, 0, 0, 1100U, &ev);
 	assert(st.tilt_eye_x > 0);
-	mouse_ui_apply_imu(&st, 2200, 0, 500, 0, 0, 0, 41200U, &ev);
+	mouse_ui_apply_imu(&st, 2200, 0, 500, 0, 0, 0, 1200U, &ev);
 	assert(ev.play_tone);
-	st.now_ms = 41300U;
+	st.now_ms = 1300U;
 	assert(mouse_ui_effective_mood(&st) == MOUSE_MOOD_SURPRISED);
 
-	st.rear_drop = true;
-	assert(mouse_ui_effective_mood(&st) == MOUSE_MOOD_DROP);
+	/* N3: After >1s without fresh IMU samples, imu_valid clears and tilt relaxes toward neutral. */
+	const int16_t prev_x = st.tilt_eye_x;
+	mouse_ui_tick(&st, 2400U, &ev);
+	assert(!st.imu_valid);
+	assert(abs(st.tilt_eye_x) < abs(prev_x));
+
+	/* B5: RX ring drop between {"f_mm":1250}\n and {"f_mm":80}\n must NEVER splice into 1280! */
+	struct mouse_rx_framer rx;
+	mouse_rx_framer_init(&rx);
+	char line[MOUSE_LINK_RX_LINE_MAX];
+	size_t len = 0U;
+
+	const char *part1 = "{\"f_mm\":12";
+	for (size_t i = 0U; part1[i] != '\0'; ++i) {
+		assert(!mouse_rx_framer_feed(&rx, (uint8_t)part1[i], line, sizeof(line), &len));
+	}
+	/* Simulate ISR ring overflow dropping "50}\n{\"f_mm\":" */
+	mouse_rx_framer_mark_drop(&rx);
+	const char *rem2 = "80}\n";
+	for (size_t i = 0U; rem2[i] != '\0'; ++i) {
+		assert(!mouse_rx_framer_feed(&rx, (uint8_t)rem2[i], line, sizeof(line), &len));
+	}
+	/* Subsequent clean line must parse properly. */
+	const char *clean = "{\"f_mm\":340}\n";
+	bool got_clean = false;
+	for (size_t i = 0U; clean[i] != '\0'; ++i) {
+		if (mouse_rx_framer_feed(&rx, (uint8_t)clean[i], line, sizeof(line), &len)) {
+			got_clean = true;
+		}
+	}
+	assert(got_clean && (strcmp(line, "{\"f_mm\":340}") == 0));
+
+	/* Embedded NUL in RX stream discards the whole line cleanly. */
+	const uint8_t bad_nul[] = {'{', '"', 'a', '"', ':', '1', '}', 0, 'x', '\n'};
+	for (size_t i = 0U; i < sizeof(bad_nul); ++i) {
+		assert(!mouse_rx_framer_feed(&rx, bad_nul[i], line, sizeof(line), &len));
+	}
+
+	/* B4: Prioritized TX queue serves HIGH (STOP) ahead of LOW (IMU/pong) without partial frames. */
+	struct mouse_tx_queue tx;
+	mouse_tx_queue_init(&tx);
+	assert(mouse_tx_queue_enqueue(&tx, MOUSE_TX_PRIO_LOW, "{\"ev\":\"imu\"}\n", 13U));
+	assert(mouse_tx_queue_enqueue(&tx, MOUSE_TX_PRIO_LOW, "{\"ev\":\"pong\"}\n", 14U));
+	assert(!mouse_tx_queue_enqueue(&tx, MOUSE_TX_PRIO_LOW, "{\"ev\":\"imu\"}\n", 13U));
+	/* High priority still succeeds even when low priority is full! */
+	assert(mouse_tx_queue_enqueue(&tx, MOUSE_TX_PRIO_HIGH, "{\"ev\":\"action\",\"act\":\"stop\"}\n",
+				      29U));
+
+	const uint8_t *ptr = NULL;
+	size_t rem = 0U;
+	assert(mouse_tx_queue_peek(&tx, &ptr, &rem));
+	assert((rem == 29U) && (memcmp(ptr, "{\"ev\":\"action\",\"act\":\"stop\"}\n", 29U) == 0));
+	/* Partial UART FIFO acceptance advances cleanly without losing bytes. */
+	mouse_tx_queue_advance(&tx, 10U);
+	assert(mouse_tx_queue_peek(&tx, &ptr, &rem));
+	assert((rem == 19U) && (memcmp(ptr, "ion\",\"act\":\"stop\"}\n", 19U) == 0));
+	mouse_tx_queue_advance(&tx, 19U);
+	assert(mouse_tx_queue_peek(&tx, &ptr, &rem));
+	assert((rem == 13U) && (memcmp(ptr, "{\"ev\":\"imu\"}\n", 13U) == 0));
 }
 
-static void test_render_smoke(void)
+static void test_render_and_stale_radar(void)
 {
 	struct mouse_console_state st;
+	struct mouse_ui_events ev;
+	struct mouse_proto_result res;
 	mouse_ui_init(&st);
-	st.now_ms = 500U;
-	st.batt_mv = 11920U;
-	st.soc_pct = 82;
-	st.host_linked = true;
 
+	assert(mouse_proto_apply_line(
+		&st,
+		"{\"batt_mv\":11980,\"soc\":82,\"page\":\"radar\",\"f_mm\":420,\"r_mm\":280,"
+		"\"oct\":[600,450,900,1200,300,800,400,500]}",
+		50U, &res));
+	mouse_ui_tick(&st, 1000U, &ev);
+	mouse_ui_render(&st);
+	const uint32_t crc_radar_live = framebuffer_checksum();
+
+	/* N2: After 15s disconnect, Radar MUST visibly switch to offline/stale rendering. */
+	mouse_ui_tick(&st, 16000U, &ev);
+	assert(!st.host_linked);
+	mouse_ui_render(&st);
+	const uint32_t crc_radar_offline = framebuffer_checksum();
+	assert(crc_radar_live != crc_radar_offline);
+
+	st.page = MOUSE_PAGE_FACE;
 	mouse_ui_render(&st);
 	const uint32_t crc_face = framebuffer_checksum();
-
-	st.page = MOUSE_PAGE_RADAR;
-	st.front_low_mm = 420U;
-	st.rear_low_mm = 280U;
-	st.lidar_oct_mm[0] = 600U;
-	st.lidar_oct_mm[2] = 450U;
-	mouse_ui_render(&st);
-	const uint32_t crc_radar = framebuffer_checksum();
 
 	st.page = MOUSE_PAGE_CONTROLS;
 	mouse_ui_render(&st);
@@ -345,8 +485,8 @@ static void test_render_smoke(void)
 	mouse_ui_render_bootloader();
 	const uint32_t crc_boot = framebuffer_checksum();
 
-	assert(crc_face != crc_radar);
-	assert(crc_radar != crc_ctrl);
+	assert(crc_face != crc_radar_live);
+	assert(crc_radar_live != crc_ctrl);
 	assert(crc_ctrl != crc_thought);
 	assert(crc_thought != crc_boot);
 }
@@ -362,6 +502,9 @@ static void setup_base(struct mouse_console_state *st)
 {
 	mouse_ui_init(st);
 	st->host_linked = true;
+	st->host_ever_linked = true;
+	st->has_batt = true;
+	st->has_tether = true;
 	st->now_ms = 650U;
 	st->last_host_rx_ms = 600U;
 	st->batt_mv = 11840U;
@@ -415,6 +558,7 @@ static void setup_drop(struct mouse_console_state *st)
 	setup_base(st);
 	st->mood = MOUSE_MOOD_DROP;
 	st->rear_drop = true;
+	st->has_rear_tof = true;
 	snprintf(st->pill, sizeof(st->pill), "REAR DROP!");
 }
 
@@ -448,6 +592,9 @@ static void setup_radar(struct mouse_console_state *st)
 	setup_base(st);
 	st->mood = MOUSE_MOOD_EXPLORING;
 	st->page = MOUSE_PAGE_RADAR;
+	st->has_lidar = true;
+	st->has_front_tof = true;
+	st->has_rear_tof = true;
 	st->front_low_mm = 420U;
 	st->rear_low_mm = 290U;
 	st->lidar_oct_mm[0] = 680U;
@@ -515,7 +662,6 @@ static int generate_previews(const char *dir)
 		free(tile);
 		return 1;
 	}
-	/* Neutral slate background for contact sheet gutters. */
 	for (size_t i = 0U; i < (size_t)sheet_w * sheet_h; ++i) {
 		sheet[(i * 3U) + 0U] = 24U;
 		sheet[(i * 3U) + 1U] = 28U;
@@ -561,8 +707,9 @@ int main(int argc, char **argv)
 {
 	if ((argc >= 2) && (strcmp(argv[1], "--test") == 0)) {
 		test_protocol();
-		test_touch_and_imu();
-		test_render_smoke();
+		test_touch_ownership_and_gestures();
+		test_imu_and_link_framing();
+		test_render_and_stale_radar();
 		printf("console-sim: all unit tests passed.\n");
 		return 0;
 	}

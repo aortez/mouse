@@ -19,28 +19,32 @@
 #include "portable_util.h"
 
 /* Interaction timings (ms). */
-#define UI_SWIPE_THRESHOLD_PX  26
-#define UI_SWIPE_DEBOUNCE_MS   260U
-#define UI_TAP_SLOP_PX         22
-#define UI_POWEROFF_HOLD_MS    2000U
-#define UI_IDLE_HOME_MS        30000U
-#define UI_PET_DURATION_MS     2600U
-#define UI_SURPRISE_DUR_MS     1600U
-#define UI_IMU_SPIKE_COOLDOWN  3500U
-#define UI_TOAST_DURATION_MS   1800U
-#define UI_HOST_LINK_TIMEOUT   15000U
+#define UI_SWIPE_THRESHOLD_PX      26
+#define UI_SWIPE_DEBOUNCE_MS       260U
+#define UI_TAP_SLOP_PX             22
+#define UI_TAP_DEFER_MS            35U
+#define UI_POST_RELEASE_GESTURE_MS 250U
+#define UI_POWEROFF_HOLD_MS        2000U
+#define UI_HOLD_CONTACT_TIMEOUT_MS 350U
+#define UI_IDLE_HOME_MS            30000U
+#define UI_PET_DURATION_MS         2600U
+#define UI_SURPRISE_DUR_MS         1600U
+#define UI_IMU_SPIKE_COOLDOWN      3500U
+#define UI_IMU_STALE_MS            1000U
+#define UI_TOAST_DURATION_MS       1800U
+#define UI_HOST_LINK_TIMEOUT       15000U
 
 /* Control button hitboxes on PAGE_CONTROLS (well inside 36 px corner radius). */
-#define BTN_X          24
-#define BTN_W          192
-#define BTN_H          44
-#define BTN_STOP_Y     48
-#define BTN_UNPLUG_Y   100
-#define BTN_CRUISE_Y   152
-#define BTN_PWROFF_X   30
-#define BTN_PWROFF_Y   206
-#define BTN_PWROFF_W   180
-#define BTN_PWROFF_H   46
+#define BTN_X        24
+#define BTN_W        192
+#define BTN_H        44
+#define BTN_STOP_Y   48
+#define BTN_UNPLUG_Y 100
+#define BTN_CRUISE_Y 152
+#define BTN_PWROFF_X 30
+#define BTN_PWROFF_Y 206
+#define BTN_PWROFF_W 180
+#define BTN_PWROFF_H 46
 
 /* Quarter-sine lookup table: sin(i * pi / 32) * 256 for i = 0..16. */
 static const uint16_t qsin_lut[17] = {
@@ -81,18 +85,26 @@ static uint8_t pulse_u8(uint32_t now_ms, uint32_t period_ms)
 	return (uint8_t)(((period_ms - phase) * 255U) / half);
 }
 
+static uint32_t make_deadline(uint32_t now_ms, uint32_t dur_ms)
+{
+	const uint32_t d = now_ms + dur_ms;
+	return (d == 0U) ? 1U : d;
+}
+
 static bool time_before(uint32_t now_ms, uint32_t deadline_ms)
 {
 	return (deadline_ms != 0U) && ((int32_t)(deadline_ms - now_ms) > 0);
 }
 
-static void set_toast(struct mouse_console_state *state, const char *msg, uint32_t now_ms)
+static void set_toast(struct mouse_console_state *state, const char *msg, bool is_error,
+		      uint32_t now_ms)
 {
 	if ((state == NULL) || (msg == NULL)) {
 		return;
 	}
 	snprintf(state->toast, sizeof(state->toast), "%s", msg);
-	state->toast_until_ms = now_ms + UI_TOAST_DURATION_MS;
+	state->toast_is_error = is_error;
+	state->toast_until_ms = make_deadline(now_ms, UI_TOAST_DURATION_MS);
 }
 
 static void emit_tone(struct mouse_ui_events *ev, uint32_t hz, uint32_t ms)
@@ -102,6 +114,70 @@ static void emit_tone(struct mouse_ui_events *ev, uint32_t hz, uint32_t ms)
 		ev->tone_hz = hz;
 		ev->tone_ms = ms;
 	}
+}
+
+static bool point_in_rect(int16_t x, int16_t y, int16_t rx, int16_t ry, int16_t rw, int16_t rh)
+{
+	return (x >= rx) && (x < (rx + rw)) && (y >= ry) && (y < (ry + rh));
+}
+
+static enum mouse_ctrl_id hit_test_control(enum mouse_page page, int16_t x, int16_t y)
+{
+	if (y < 38) {
+		if (x < 110) {
+			return MOUSE_CTRL_TOP_PREV;
+		}
+		if (x > 130) {
+			return MOUSE_CTRL_TOP_NEXT;
+		}
+		return MOUSE_CTRL_NONE;
+	}
+
+	if (page == MOUSE_PAGE_FACE) {
+		if ((y >= 44) && (y <= 228)) {
+			return MOUSE_CTRL_FACE;
+		}
+		return MOUSE_CTRL_NONE;
+	}
+
+	if (page == MOUSE_PAGE_CONTROLS) {
+		if (point_in_rect(x, y, BTN_X, BTN_STOP_Y, BTN_W, BTN_H)) {
+			return MOUSE_CTRL_STOP;
+		}
+		if (point_in_rect(x, y, BTN_X, BTN_UNPLUG_Y, BTN_W, BTN_H)) {
+			return MOUSE_CTRL_UNPLUGGED;
+		}
+		if (point_in_rect(x, y, BTN_X, BTN_CRUISE_Y, BTN_W, BTN_H)) {
+			return MOUSE_CTRL_CRUISE;
+		}
+		if (point_in_rect(x, y, BTN_PWROFF_X, BTN_PWROFF_Y, BTN_PWROFF_W, BTN_PWROFF_H)) {
+			return MOUSE_CTRL_POWER_OFF;
+		}
+		return MOUSE_CTRL_NONE;
+	}
+
+	if (page == MOUSE_PAGE_THOUGHT) {
+		if ((y >= 70) && (y <= 228)) {
+			return MOUSE_CTRL_THOUGHT_CARD;
+		}
+		return MOUSE_CTRL_NONE;
+	}
+
+	return MOUSE_CTRL_NONE;
+}
+
+static void cancel_active_gesture(struct mouse_console_state *state)
+{
+	if (state == NULL) {
+		return;
+	}
+	if (state->touch_down) {
+		state->touch_cancelled = true;
+	}
+	state->pending_tap_ctrl = MOUSE_CTRL_NONE;
+	state->poweroff_holding = false;
+	state->poweroff_fired = false;
+	state->poweroff_hold_pct = 0U;
 }
 
 void mouse_ui_init(struct mouse_console_state *state)
@@ -125,11 +201,12 @@ enum mouse_mood mouse_ui_effective_mood(const struct mouse_console_state *state)
 	if (state == NULL) {
 		return MOUSE_MOOD_READY;
 	}
-	/* Safety hazards always take top visual priority. */
-	if (state->front_drop || state->rear_drop || (state->mood == MOUSE_MOOD_DROP)) {
+	/* Safety hazards always take top visual priority while live. */
+	if (state->host_linked &&
+	    (state->front_drop || state->rear_drop || (state->mood == MOUSE_MOOD_DROP))) {
 		return MOUSE_MOOD_DROP;
 	}
-	if (state->mood == MOUSE_MOOD_ALERT) {
+	if (state->host_linked && (state->mood == MOUSE_MOOD_ALERT)) {
 		return MOUSE_MOOD_ALERT;
 	}
 	if (time_before(state->now_ms, state->pet_until_ms)) {
@@ -141,9 +218,19 @@ enum mouse_mood mouse_ui_effective_mood(const struct mouse_console_state *state)
 	return state->mood;
 }
 
-static bool point_in_rect(int16_t x, int16_t y, int16_t rx, int16_t ry, int16_t rw, int16_t rh)
+void mouse_ui_cancel_touch(struct mouse_console_state *state)
 {
-	return (x >= rx) && (x < (rx + rw)) && (y >= ry) && (y < (ry + rh));
+	if (state == NULL) {
+		return;
+	}
+	state->touch_down = false;
+	state->touch_swiped = false;
+	state->touch_cancelled = true;
+	state->touch_origin_ctrl = MOUSE_CTRL_NONE;
+	state->pending_tap_ctrl = MOUSE_CTRL_NONE;
+	state->poweroff_holding = false;
+	state->poweroff_fired = false;
+	state->poweroff_hold_pct = 0U;
 }
 
 void mouse_ui_cycle_page(struct mouse_console_state *state, int8_t delta, uint32_t now_ms,
@@ -152,14 +239,12 @@ void mouse_ui_cycle_page(struct mouse_console_state *state, int8_t delta, uint32
 	if (state == NULL) {
 		return;
 	}
+	cancel_active_gesture(state);
 	const int next = (((int)state->page + (int)delta) % (int)MOUSE_PAGE_COUNT +
 			  (int)MOUSE_PAGE_COUNT) %
 			 (int)MOUSE_PAGE_COUNT;
 	state->page = (enum mouse_page)next;
 	state->last_interaction_ms = now_ms;
-	state->poweroff_holding = false;
-	state->poweroff_fired = false;
-	state->poweroff_hold_pct = 0U;
 	if (ev != NULL) {
 		ev->page_changed = true;
 	}
@@ -170,13 +255,16 @@ static void trigger_swipe(struct mouse_console_state *state, int8_t delta, uint3
 			  struct mouse_ui_events *ev)
 {
 	state->touch_swiped = true;
+	state->last_contact_swiped = true;
+	state->pending_tap_ctrl = MOUSE_CTRL_NONE;
 	state->poweroff_holding = false;
+	state->poweroff_fired = false;
 	state->poweroff_hold_pct = 0U;
 	if ((state->last_swipe_ms != 0U) &&
 	    ((uint32_t)(now_ms - state->last_swipe_ms) < UI_SWIPE_DEBOUNCE_MS)) {
 		return;
 	}
-	state->last_swipe_ms = now_ms;
+	state->last_swipe_ms = (now_ms == 0U) ? 1U : now_ms;
 	mouse_ui_cycle_page(state, delta, now_ms, ev);
 }
 
@@ -190,6 +278,22 @@ void mouse_ui_hardware_swipe(struct mouse_console_state *state, int8_t delta, ui
 		return;
 	}
 	state->now_ms = now_ms;
+
+	/* Always cancel any deferred tap that belongs to this same swipe contact. */
+	state->pending_tap_ctrl = MOUSE_CTRL_NONE;
+
+	/* Suppress duplicate hardware gesture when this contact already swiped in software. */
+	if (state->touch_down) {
+		if (state->touch_swiped) {
+			return;
+		}
+		trigger_swipe(state, delta, now_ms, ev);
+		return;
+	}
+
+	if (state->last_contact_swiped) {
+		return;
+	}
 	trigger_swipe(state, delta, now_ms, ev);
 }
 
@@ -204,16 +308,23 @@ void mouse_ui_touch_down(struct mouse_console_state *state, int16_t x, int16_t y
 	}
 
 	state->now_ms = now_ms;
+	state->pending_tap_ctrl = MOUSE_CTRL_NONE;
 	state->touch_down = true;
 	state->touch_swiped = false;
+	state->touch_cancelled = false;
+	state->last_contact_swiped = false;
+	state->last_contact_end_ms = 0U;
+	state->touch_origin_page = state->page;
+	state->touch_origin_ctrl = (uint8_t)hit_test_control(state->page, x, y);
 	state->touch_start_x = x;
 	state->touch_start_y = y;
 	state->touch_x = x;
 	state->touch_y = y;
+	state->touch_last_contact_ms = now_ms;
 	state->last_interaction_ms = now_ms;
 
 	if ((state->page == MOUSE_PAGE_CONTROLS) &&
-	    point_in_rect(x, y, BTN_PWROFF_X, BTN_PWROFF_Y, BTN_PWROFF_W, BTN_PWROFF_H)) {
+	    (state->touch_origin_ctrl == MOUSE_CTRL_POWER_OFF)) {
 		state->poweroff_holding = true;
 		state->poweroff_fired = false;
 		state->poweroff_hold_start_ms = now_ms;
@@ -238,7 +349,12 @@ void mouse_ui_touch_move(struct mouse_console_state *state, int16_t x, int16_t y
 	state->now_ms = now_ms;
 	state->touch_x = x;
 	state->touch_y = y;
+	state->touch_last_contact_ms = now_ms;
 	state->last_interaction_ms = now_ms;
+
+	if (state->touch_cancelled) {
+		return;
+	}
 
 	const int16_t dx = (int16_t)(x - state->touch_start_x);
 	const int16_t dy = (int16_t)(y - state->touch_start_y);
@@ -246,10 +362,11 @@ void mouse_ui_touch_move(struct mouse_console_state *state, int16_t x, int16_t y
 	const int16_t ady = (int16_t)abs(dy);
 
 	if (state->poweroff_holding &&
-	    !point_in_rect(x, y, BTN_PWROFF_X - 8, BTN_PWROFF_Y - 8, BTN_PWROFF_W + 16,
-			   BTN_PWROFF_H + 16)) {
-		state->poweroff_holding = false;
-		state->poweroff_hold_pct = 0U;
+	    !point_in_rect(x, y, BTN_PWROFF_X - 6, BTN_PWROFF_Y - 6, BTN_PWROFF_W + 12,
+			   BTN_PWROFF_H + 12)) {
+		/* Leaving the power-off button cancels the whole gesture so it cannot hit CRUISE. */
+		cancel_active_gesture(state);
+		return;
 	}
 
 	if (!state->touch_swiped && !state->poweroff_holding && (adx >= UI_SWIPE_THRESHOLD_PX) &&
@@ -273,19 +390,26 @@ void mouse_ui_touch_up(struct mouse_console_state *state, uint32_t now_ms,
 	const int16_t dy = (int16_t)(state->touch_y - state->touch_start_y);
 	const int16_t adx = (int16_t)abs(dx);
 	const int16_t ady = (int16_t)abs(dy);
+	const bool was_cancelled = state->touch_cancelled;
 	const bool was_swiped = state->touch_swiped;
 	const bool was_pwroff_fired = state->poweroff_fired;
+	const enum mouse_page origin_page = state->touch_origin_page;
+	const uint8_t origin_ctrl = state->touch_origin_ctrl;
 	const int16_t tap_x = state->touch_x;
 	const int16_t tap_y = state->touch_y;
 
 	state->touch_down = false;
 	state->touch_swiped = false;
+	state->touch_cancelled = false;
+	state->touch_origin_ctrl = MOUSE_CTRL_NONE;
 	state->poweroff_holding = false;
 	state->poweroff_fired = false;
 	state->poweroff_hold_pct = 0U;
+	state->last_contact_swiped = was_swiped;
+	state->last_contact_end_ms = (now_ms == 0U) ? 1U : now_ms;
 	state->last_interaction_ms = now_ms;
 
-	if (was_swiped || was_pwroff_fired) {
+	if (was_cancelled || was_swiped || was_pwroff_fired || (state->page != origin_page)) {
 		return;
 	}
 	if ((adx >= UI_SWIPE_THRESHOLD_PX) && ((adx * 3) >= (ady * 2))) {
@@ -296,71 +420,130 @@ void mouse_ui_touch_up(struct mouse_console_state *state, uint32_t now_ms,
 		return;
 	}
 
-	/* Top page-dots bar tap: left side goes previous page, right side goes next page. */
-	if (tap_y < 38) {
-		if (tap_x < 110) {
-			mouse_ui_cycle_page(state, -1, now_ms, ev);
-			return;
-		}
-		if (tap_x > 130) {
-			mouse_ui_cycle_page(state, 1, now_ms, ev);
-			return;
-		}
+	const enum mouse_ctrl_id release_ctrl = hit_test_control(state->page, tap_x, tap_y);
+	if ((origin_ctrl == MOUSE_CTRL_NONE) || ((uint8_t)release_ctrl != origin_ctrl)) {
+		return;
 	}
 
-	if (state->page == MOUSE_PAGE_FACE) {
-		if ((tap_y >= 44) && (tap_y <= 228)) {
-			state->pet_until_ms = now_ms + UI_PET_DURATION_MS;
-			set_toast(state, "PETTED!", now_ms);
-			if (ev != NULL) {
-				ev->action = MOUSE_ACT_PET;
-				ev->action_x = tap_x;
-				ev->action_y = tap_y;
-			}
-			emit_tone(ev, 1760U, 45U);
+	/*
+	 * Defer tap commitment briefly so a post-release CST8xx hardware swipe gesture
+	 * (which Zephyr emits immediately after INPUT_BTN_TOUCH=0) can cancel it cleanly.
+	 */
+	state->pending_tap_ctrl = origin_ctrl;
+	state->pending_tap_page = state->page;
+	state->pending_tap_x = tap_x;
+	state->pending_tap_y = tap_y;
+	state->pending_tap_commit_ms = make_deadline(now_ms, UI_TAP_DEFER_MS);
+}
+
+static void commit_pending_tap(struct mouse_console_state *state, uint32_t now_ms,
+			       struct mouse_ui_events *ev)
+{
+	const enum mouse_ctrl_id ctrl = (enum mouse_ctrl_id)state->pending_tap_ctrl;
+	const enum mouse_page tap_page = state->pending_tap_page;
+	const int16_t tap_x = state->pending_tap_x;
+	const int16_t tap_y = state->pending_tap_y;
+
+	state->pending_tap_ctrl = MOUSE_CTRL_NONE;
+	state->pending_tap_commit_ms = 0U;
+
+	if ((ctrl == MOUSE_CTRL_NONE) || (state->page != tap_page)) {
+		return;
+	}
+
+	switch (ctrl) {
+	case MOUSE_CTRL_TOP_PREV:
+		mouse_ui_cycle_page(state, -1, now_ms, ev);
+		break;
+	case MOUSE_CTRL_TOP_NEXT:
+		mouse_ui_cycle_page(state, 1, now_ms, ev);
+		break;
+	case MOUSE_CTRL_FACE:
+		state->pet_until_ms = make_deadline(now_ms, UI_PET_DURATION_MS);
+		set_toast(state, "PETTED!", false, now_ms);
+		if (ev != NULL) {
+			ev->action = MOUSE_ACT_PET;
+			ev->action_x = tap_x;
+			ev->action_y = tap_y;
 		}
-	} else if (state->page == MOUSE_PAGE_CONTROLS) {
-		if (point_in_rect(tap_x, tap_y, BTN_X, BTN_STOP_Y, BTN_W, BTN_H)) {
-			set_toast(state, "STOP SENT", now_ms);
-			if (ev != NULL) {
-				ev->action = MOUSE_ACT_STOP;
-				ev->action_x = tap_x;
-				ev->action_y = tap_y;
-			}
-			emit_tone(ev, 620U, 80U);
-		} else if (point_in_rect(tap_x, tap_y, BTN_X, BTN_UNPLUG_Y, BTN_W, BTN_H)) {
-			state->tether_connected = false;
-			set_toast(state, "UNPLUGGED", now_ms);
-			if (ev != NULL) {
-				ev->action = MOUSE_ACT_UNPLUGGED;
-				ev->action_x = tap_x;
-				ev->action_y = tap_y;
-			}
-			emit_tone(ev, 1180U, 50U);
-		} else if (point_in_rect(tap_x, tap_y, BTN_X, BTN_CRUISE_Y, BTN_W, BTN_H)) {
-			set_toast(state, "CRUISE", now_ms);
-			if (ev != NULL) {
-				ev->action = MOUSE_ACT_CRUISE;
-				ev->action_x = tap_x;
-				ev->action_y = tap_y;
-			}
-			emit_tone(ev, 1480U, 55U);
-		} else if (point_in_rect(tap_x, tap_y, BTN_PWROFF_X, BTN_PWROFF_Y, BTN_PWROFF_W,
-					 BTN_PWROFF_H)) {
-			set_toast(state, "HOLD 2S", now_ms);
-			emit_tone(ev, 520U, 30U);
+		emit_tone(ev, 1760U, 45U);
+		break;
+	case MOUSE_CTRL_THOUGHT_CARD:
+		state->pet_until_ms = make_deadline(now_ms, UI_PET_DURATION_MS);
+		set_toast(state, "CHIRP!", false, now_ms);
+		if (ev != NULL) {
+			ev->action = MOUSE_ACT_PET;
+			ev->action_x = tap_x;
+			ev->action_y = tap_y;
 		}
-	} else if (state->page == MOUSE_PAGE_THOUGHT) {
-		if ((tap_y >= 70) && (tap_y <= 228)) {
-			state->pet_until_ms = now_ms + UI_PET_DURATION_MS;
-			set_toast(state, "CHIRP!", now_ms);
-			if (ev != NULL) {
-				ev->action = MOUSE_ACT_PET;
-				ev->action_x = tap_x;
-				ev->action_y = tap_y;
-			}
-			emit_tone(ev, 1660U, 40U);
+		emit_tone(ev, 1660U, 40U);
+		break;
+	case MOUSE_CTRL_STOP:
+		if (ev != NULL) {
+			ev->action = MOUSE_ACT_STOP;
+			ev->action_x = tap_x;
+			ev->action_y = tap_y;
 		}
+		break;
+	case MOUSE_CTRL_UNPLUGGED:
+		if (ev != NULL) {
+			ev->action = MOUSE_ACT_UNPLUGGED;
+			ev->action_x = tap_x;
+			ev->action_y = tap_y;
+		}
+		break;
+	case MOUSE_CTRL_CRUISE:
+		if (ev != NULL) {
+			ev->action = MOUSE_ACT_CRUISE;
+			ev->action_x = tap_x;
+			ev->action_y = tap_y;
+		}
+		break;
+	case MOUSE_CTRL_POWER_OFF:
+		set_toast(state, "HOLD 2S", false, now_ms);
+		emit_tone(ev, 520U, 30U);
+		break;
+	case MOUSE_CTRL_NONE:
+	default:
+		break;
+	}
+}
+
+void mouse_ui_report_tx_result(struct mouse_console_state *state, enum mouse_touch_action action,
+			       bool queued, uint32_t now_ms, struct mouse_ui_events *ev)
+{
+	if (ev != NULL) {
+		memset(ev, 0, sizeof(*ev));
+	}
+	if ((state == NULL) || (action == MOUSE_ACT_NONE) || (action == MOUSE_ACT_PET)) {
+		return;
+	}
+
+	if (!queued) {
+		set_toast(state, state->host_linked ? "TX BUSY!" : "NO USB LINK", true, now_ms);
+		emit_tone(ev, 310U, 110U);
+		return;
+	}
+
+	switch (action) {
+	case MOUSE_ACT_STOP:
+		set_toast(state, "STOP QUEUED", false, now_ms);
+		emit_tone(ev, 620U, 80U);
+		break;
+	case MOUSE_ACT_UNPLUGGED:
+		set_toast(state, "UNPLUG SENT", false, now_ms);
+		emit_tone(ev, 1180U, 50U);
+		break;
+	case MOUSE_ACT_CRUISE:
+		set_toast(state, "CRUISE SENT", false, now_ms);
+		emit_tone(ev, 1480U, 55U);
+		break;
+	case MOUSE_ACT_POWER_OFF:
+		set_toast(state, "PWR OFF SENT", false, now_ms);
+		emit_tone(ev, 440U, 180U);
+		break;
+	default:
+		break;
 	}
 }
 
@@ -383,6 +566,7 @@ void mouse_ui_apply_imu(struct mouse_console_state *state, int16_t ax_mg, int16_
 	state->imu_gy_ddps = gy_ddps;
 	state->imu_gz_ddps = gz_ddps;
 	state->imu_valid = true;
+	state->last_imu_ok_ms = now_ms;
 
 	/*
 	 * Waveshare RP2040-Touch-LCD-1.69 QMI8658 orientation in portrait mode:
@@ -414,11 +598,13 @@ void mouse_ui_apply_imu(struct mouse_console_state *state, int16_t ax_mg, int16_
 			    ((uint32_t)(now_ms - state->last_imu_spike_ms) >=
 			     UI_IMU_SPIKE_COOLDOWN);
 
-	if (spike && cooled && (state->mood != MOUSE_MOOD_DROP) &&
-	    (state->mood != MOUSE_MOOD_ALERT) && !state->front_drop && !state->rear_drop) {
-		state->last_imu_spike_ms = now_ms;
-		state->surprise_until_ms = now_ms + UI_SURPRISE_DUR_MS;
-		set_toast(state, "WHOA!", now_ms);
+	if (spike && cooled &&
+	    !(state->host_linked &&
+	      ((state->mood == MOUSE_MOOD_DROP) || (state->mood == MOUSE_MOOD_ALERT) ||
+	       state->front_drop || state->rear_drop))) {
+		state->last_imu_spike_ms = (now_ms == 0U) ? 1U : now_ms;
+		state->surprise_until_ms = make_deadline(now_ms, UI_SURPRISE_DUR_MS);
+		set_toast(state, "WHOA!", false, now_ms);
 		emit_tone(ev, 980U, 55U);
 	}
 }
@@ -433,12 +619,68 @@ void mouse_ui_tick(struct mouse_console_state *state, uint32_t now_ms, struct mo
 	}
 	state->now_ms = now_ms;
 
+	/* Clear expired transient deadlines so long uptimes (~24.9 days) cannot resurrect them. */
+	if ((state->pet_until_ms != 0U) && !time_before(now_ms, state->pet_until_ms)) {
+		state->pet_until_ms = 0U;
+	}
+	if ((state->surprise_until_ms != 0U) && !time_before(now_ms, state->surprise_until_ms)) {
+		state->surprise_until_ms = 0U;
+	}
+	if ((state->toast_until_ms != 0U) && !time_before(now_ms, state->toast_until_ms)) {
+		state->toast_until_ms = 0U;
+		state->toast_is_error = false;
+		state->toast[0] = '\0';
+	}
+	if ((state->last_imu_spike_ms != 0U) &&
+	    ((uint32_t)(now_ms - state->last_imu_spike_ms) >= UI_IMU_SPIKE_COOLDOWN)) {
+		state->last_imu_spike_ms = 0U;
+	}
+	if ((state->last_swipe_ms != 0U) &&
+	    ((uint32_t)(now_ms - state->last_swipe_ms) >= UI_SWIPE_DEBOUNCE_MS)) {
+		state->last_swipe_ms = 0U;
+	}
+	if (!state->touch_down && (state->last_contact_end_ms != 0U) &&
+	    ((uint32_t)(now_ms - state->last_contact_end_ms) >= UI_POST_RELEASE_GESTURE_MS)) {
+		state->last_contact_swiped = false;
+		state->last_contact_end_ms = 0U;
+	}
+
+	/* Expire host link and drop stale hazard latches if telemetry stops arriving. */
 	if (state->host_linked &&
 	    ((uint32_t)(now_ms - state->last_host_rx_ms) > UI_HOST_LINK_TIMEOUT)) {
 		state->host_linked = false;
+		state->front_drop = false;
+		state->rear_drop = false;
 	}
 
+	/* Invalidate stale IMU and relax visual tilt back toward neutral. */
+	if (state->imu_valid && ((uint32_t)(now_ms - state->last_imu_ok_ms) > UI_IMU_STALE_MS)) {
+		state->imu_valid = false;
+	}
+	if (!state->imu_valid) {
+		state->tilt_eye_x = (int16_t)((state->tilt_eye_x * 3) / 4);
+		state->tilt_eye_y = (int16_t)((state->tilt_eye_y * 3) / 4);
+	}
+
+	/* Commit deferred tap once post-release hardware gesture window passes. */
+	if ((state->pending_tap_ctrl != MOUSE_CTRL_NONE) && !state->touch_down &&
+	    !time_before(now_ms, state->pending_tap_commit_ms)) {
+		commit_pending_tap(state, now_ms, ev);
+		return;
+	}
+
+	/* Advance destructive power-off hold only with verified active contact on Controls. */
 	if (state->poweroff_holding && !state->poweroff_fired) {
+		const bool valid_contact =
+			state->touch_down && !state->touch_cancelled &&
+			(state->page == MOUSE_PAGE_CONTROLS) &&
+			(state->touch_origin_ctrl == MOUSE_CTRL_POWER_OFF) &&
+			((uint32_t)(now_ms - state->touch_last_contact_ms) <=
+			 UI_HOLD_CONTACT_TIMEOUT_MS);
+		if (!valid_contact) {
+			cancel_active_gesture(state);
+			return;
+		}
 		const uint32_t held_ms = now_ms - state->poweroff_hold_start_ms;
 		const uint32_t pct = (held_ms * 100U) / UI_POWEROFF_HOLD_MS;
 		state->poweroff_hold_pct = (uint8_t)MOUSE_MIN(pct, 100U);
@@ -446,18 +688,17 @@ void mouse_ui_tick(struct mouse_console_state *state, uint32_t now_ms, struct mo
 			state->poweroff_fired = true;
 			state->poweroff_holding = false;
 			state->poweroff_hold_pct = 100U;
-			set_toast(state, "POWER OFF!", now_ms);
 			if (ev != NULL) {
 				ev->action = MOUSE_ACT_POWER_OFF;
 				ev->action_x = state->touch_x;
 				ev->action_y = state->touch_y;
 			}
-			emit_tone(ev, 440U, 180U);
 		}
 		return;
 	}
 
 	if ((state->page != MOUSE_PAGE_FACE) && !state->touch_down &&
+	    (state->pending_tap_ctrl == MOUSE_CTRL_NONE) &&
 	    ((uint32_t)(now_ms - state->last_interaction_ms) >= UI_IDLE_HOME_MS)) {
 		state->page = MOUSE_PAGE_FACE;
 		if (ev != NULL) {
@@ -536,7 +777,7 @@ static void draw_bezel_and_dots(const struct mouse_console_state *state, mouse_c
 	mouse_gfx_clear(bg);
 
 	const enum mouse_mood mood = mouse_ui_effective_mood(state);
-	const uint32_t period = (mood == MOUSE_MOOD_DROP) ? 700U
+	const uint32_t period = (mood == MOUSE_MOOD_DROP)    ? 700U
 				: (mood == MOUSE_MOOD_ALERT) ? 1100U
 							     : 2400U;
 	const uint8_t p = pulse_u8(state->now_ms, period);
@@ -548,7 +789,7 @@ static void draw_bezel_and_dots(const struct mouse_console_state *state, mouse_c
 	mouse_gfx_draw_round_rect(7, 7, 226, 266, 33, 2, outer_glow);
 	mouse_gfx_draw_round_rect(3, 3, 234, 274, 36, 4, ring);
 
-	/* Centered page dots at y = 14 (well clear of corners). */
+	/* Centered page dots at y = 12 (well clear of corners). */
 	const int16_t start_x = 93;
 	const mouse_color_t dim_dot = mouse_rgb565(56, 68, 92);
 	int16_t cur_x = start_x;
@@ -594,10 +835,20 @@ static void draw_page_face(const struct mouse_console_state *state, mouse_color_
 	const enum mouse_mood mood = mouse_ui_effective_mood(state);
 	const mouse_color_t bg = mouse_rgb565(10, 14, 24);
 	const mouse_color_t text_muted = mouse_rgb565(150, 168, 198);
+	const mouse_color_t amber = mouse_rgb565(255, 184, 46);
+	const mouse_color_t red = mouse_rgb565(255, 72, 82);
 
-	/* Compact top battery/link line centered at y = 26. */
+	/* Compact top battery/link line centered at y = 26 (never shows stale voltage as live). */
 	char top_buf[24];
-	if (state->batt_mv > 0U) {
+	mouse_color_t link_col = accent;
+	if (!state->host_linked) {
+		if (state->host_ever_linked) {
+			snprintf(top_buf, sizeof(top_buf), "LINK OFFLINE");
+			link_col = amber;
+		} else {
+			snprintf(top_buf, sizeof(top_buf), "BENCH READY");
+		}
+	} else if (state->has_batt && (state->batt_mv > 0U)) {
 		const unsigned int v_whole = state->batt_mv / 1000U;
 		const unsigned int v_dec = (state->batt_mv % 1000U) / 100U;
 		if (state->soc_pct >= 0) {
@@ -607,13 +858,13 @@ static void draw_page_face(const struct mouse_console_state *state, mouse_color_
 			snprintf(top_buf, sizeof(top_buf), "%u.%uV%s", v_whole, v_dec,
 				 state->charging ? " CHG" : "");
 		}
+		link_col = mouse_rgb565(72, 232, 144);
 	} else {
-		snprintf(top_buf, sizeof(top_buf), "%s",
-			 state->host_linked ? "MOUSE ONLINE" : "BENCH READY");
+		snprintf(top_buf, sizeof(top_buf), "MOUSE ONLINE");
+		link_col = mouse_rgb565(72, 232, 144);
 	}
 	const uint16_t top_w = mouse_gfx_text_width(top_buf, 1U);
 	const int16_t dot_x = (int16_t)(120 - (int16_t)(top_w / 2U) - 8);
-	const mouse_color_t link_col = state->host_linked ? mouse_rgb565(72, 232, 144) : accent;
 	mouse_gfx_fill_circle(dot_x, 29, 3U, link_col);
 	mouse_gfx_draw_text_centered(124, 26, top_buf, 1U, text_muted);
 
@@ -736,14 +987,15 @@ static void draw_page_face(const struct mouse_console_state *state, mouse_color_
 			}
 		}
 
-		/* Mood-specific eyelids & eyebrows. */
+		/* Mood-specific curved eyelids & eyebrows. */
 		if ((mood == MOUSE_MOOD_SLEEPY) || (mood == MOUSE_MOOD_LOW_BATT)) {
 			const int16_t lid_y = (mood == MOUSE_MOOD_SLEEPY) ? (int16_t)(ey + 1)
 									  : (int16_t)(ey - 4);
 			for (int side = 0; side < 2; ++side) {
 				const int16_t ex = (side == 0) ? ex_l : ex_r;
 				for (int16_t dy = -(int16_t)eye_r; (ey + dy) <= lid_y; ++dy) {
-					for (int16_t dx = -(int16_t)eye_r; dx <= (int16_t)eye_r; ++dx) {
+					for (int16_t dx = -(int16_t)eye_r; dx <= (int16_t)eye_r;
+					     ++dx) {
 						if (((int32_t)dx * dx + (int32_t)dy * dy) <=
 						    ((int32_t)eye_r * eye_r)) {
 							mouse_gfx_draw_pixel((int16_t)(ex + dx),
@@ -838,18 +1090,24 @@ static void draw_page_face(const struct mouse_console_state *state, mouse_color_
 	}
 
 	/* Bottom status pill (toast overrides host pill temporarily). */
+	const bool show_toast =
+		time_before(state->now_ms, state->toast_until_ms) && (state->toast[0] != '\0');
 	const char *pill_text = NULL;
-	if (time_before(state->now_ms, state->toast_until_ms) && (state->toast[0] != '\0')) {
+	mouse_color_t pill_border = accent;
+	if (show_toast) {
 		pill_text = state->toast;
+		if (state->toast_is_error) {
+			pill_border = red;
+		}
 	} else if ((mood != state->mood) || (state->pill[0] == '\0')) {
 		pill_text = mood_default_pill(mood);
 	} else {
 		pill_text = state->pill;
 	}
 
-	const mouse_color_t pill_bg = mouse_blend_color(bg, accent, 42U);
+	const mouse_color_t pill_bg = mouse_blend_color(bg, pill_border, 42U);
 	mouse_gfx_fill_round_rect(32, 216, 176, 34, 17, pill_bg);
-	mouse_gfx_draw_round_rect(32, 216, 176, 34, 17, 2, accent);
+	mouse_gfx_draw_round_rect(32, 216, 176, 34, 17, 2, pill_border);
 
 	const uint8_t scale = (mouse_gfx_text_width(pill_text, 2U) <= 156U) ? 2U : 1U;
 	const int16_t ty = (scale == 2U) ? 226 : 230;
@@ -900,8 +1158,9 @@ static void draw_page_radar(const struct mouse_console_state *state)
 	const mouse_color_t cyan = mouse_rgb565(62, 218, 246);
 	const mouse_color_t red = mouse_rgb565(255, 70, 82);
 	const mouse_color_t green = mouse_rgb565(72, 232, 148);
+	const bool live = state->host_linked;
 
-	mouse_gfx_draw_text_centered(120, 24, "RADAR", 2U, white);
+	mouse_gfx_draw_text_centered(120, 24, "RADAR", 2U, live ? white : amber);
 
 	const int16_t cx = 120;
 	const int16_t cy = 116;
@@ -915,44 +1174,54 @@ static void draw_page_radar(const struct mouse_console_state *state)
 	mouse_gfx_draw_circle_ring(cx, cy, 46U, 1U, grid);
 	mouse_gfx_draw_circle_ring(cx, cy, (uint16_t)max_r, 1U, mouse_rgb565(46, 66, 98));
 
-	/* 8-octant LiDAR obstacle arcs (0..1500 mm mapped to r = 18..68). */
-	for (int oct = 0; oct < (int)MOUSE_CONSOLE_LIDAR_OCTS; ++oct) {
-		const uint16_t mm = state->lidar_oct_mm[oct];
-		if ((mm == 0U) || (mm > 1500U)) {
-			continue;
-		}
-		const int16_t r = (int16_t)MOUSE_CLAMP(((int32_t)mm * max_r) / 1500, 18, max_r);
-		draw_radar_arc(cx, cy, r, oct, range_color(mm));
-	}
-
-	/* Front & Rear ToF 4-band close-range indicators. */
-	if (state->front_drop) {
-		mouse_gfx_fill_round_rect((int16_t)(cx - 26), (int16_t)(cy - 34), 52, 7, 3, red);
-	} else {
-		for (int i = 0; i < (int)MOUSE_CONSOLE_TOF_BANDS; ++i) {
-			const uint16_t mm = state->front_tof_mm[i];
-			if ((mm == 0U) || (mm > 1200U)) {
+	/* Render obstacle/drop geometry ONLY when live telemetry is flowing. */
+	if (live && state->has_lidar) {
+		for (int oct = 0; oct < (int)MOUSE_CONSOLE_LIDAR_OCTS; ++oct) {
+			const uint16_t mm = state->lidar_oct_mm[oct];
+			if ((mm == 0U) || (mm > 1500U)) {
 				continue;
 			}
-			const int16_t dist = (int16_t)MOUSE_CLAMP(((int32_t)mm * 42) / 1200, 19, 58);
-			const int16_t bx = (int16_t)(cx - 22 + (i * 12));
-			mouse_gfx_fill_round_rect(bx, (int16_t)(cy - dist), 9, 4, 2,
-						  (mm < 300U) ? red : amber);
+			const int16_t r =
+				(int16_t)MOUSE_CLAMP(((int32_t)mm * max_r) / 1500, 18, max_r);
+			draw_radar_arc(cx, cy, r, oct, range_color(mm));
 		}
 	}
 
-	if (state->rear_drop) {
-		mouse_gfx_fill_round_rect((int16_t)(cx - 26), (int16_t)(cy + 27), 52, 7, 3, red);
-	} else {
-		for (int i = 0; i < (int)MOUSE_CONSOLE_TOF_BANDS; ++i) {
-			const uint16_t mm = state->rear_tof_mm[i];
-			if ((mm == 0U) || (mm > 1200U)) {
-				continue;
+	if (live && state->has_front_tof) {
+		if (state->front_drop) {
+			mouse_gfx_fill_round_rect((int16_t)(cx - 26), (int16_t)(cy - 34), 52, 7, 3,
+						  red);
+		} else {
+			for (int i = 0; i < (int)MOUSE_CONSOLE_TOF_BANDS; ++i) {
+				const uint16_t mm = state->front_tof_mm[i];
+				if ((mm == 0U) || (mm > 1200U)) {
+					continue;
+				}
+				const int16_t dist =
+					(int16_t)MOUSE_CLAMP(((int32_t)mm * 42) / 1200, 19, 58);
+				const int16_t bx = (int16_t)(cx - 22 + (i * 12));
+				mouse_gfx_fill_round_rect(bx, (int16_t)(cy - dist), 9, 4, 2,
+							  (mm < 300U) ? red : amber);
 			}
-			const int16_t dist = (int16_t)MOUSE_CLAMP(((int32_t)mm * 42) / 1200, 19, 58);
-			const int16_t bx = (int16_t)(cx - 22 + (i * 12));
-			mouse_gfx_fill_round_rect(bx, (int16_t)(cy + dist - 4), 9, 4, 2,
-						  (mm < 300U) ? red : cyan);
+		}
+	}
+
+	if (live && state->has_rear_tof) {
+		if (state->rear_drop) {
+			mouse_gfx_fill_round_rect((int16_t)(cx - 26), (int16_t)(cy + 27), 52, 7, 3,
+						  red);
+		} else {
+			for (int i = 0; i < (int)MOUSE_CONSOLE_TOF_BANDS; ++i) {
+				const uint16_t mm = state->rear_tof_mm[i];
+				if ((mm == 0U) || (mm > 1200U)) {
+					continue;
+				}
+				const int16_t dist =
+					(int16_t)MOUSE_CLAMP(((int32_t)mm * 42) / 1200, 19, 58);
+				const int16_t bx = (int16_t)(cx - 22 + (i * 12));
+				mouse_gfx_fill_round_rect(bx, (int16_t)(cy + dist - 4), 9, 4, 2,
+							  (mm < 300U) ? red : cyan);
+			}
 		}
 	}
 
@@ -964,34 +1233,52 @@ static void draw_page_radar(const struct mouse_console_state *state)
 	mouse_gfx_fill_rect((int16_t)(cx + 10), (int16_t)(cy + 3), 4, 8, wheel_col);
 	mouse_gfx_fill_round_rect((int16_t)(cx - 11), (int16_t)(cy - 14), 22, 28, 6,
 				  mouse_rgb565(52, 70, 102));
-	mouse_gfx_draw_round_rect((int16_t)(cx - 11), (int16_t)(cy - 14), 22, 28, 6, 1, white);
+	mouse_gfx_draw_round_rect((int16_t)(cx - 11), (int16_t)(cy - 14), 22, 28, 6, 1,
+				  live ? white : muted);
 	mouse_gfx_fill_triangle(cx, (int16_t)(cy - 10), (int16_t)(cx - 5), (int16_t)(cy - 2),
-				(int16_t)(cx + 5), (int16_t)(cy - 2), green);
+				(int16_t)(cx + 5), (int16_t)(cy - 2), live ? green : amber);
 
-	/* Front / Rear distance chips (y = 194). */
+	if (!live) {
+		const char *badge = state->host_ever_linked ? "OFFLINE" : "NO LINK";
+		mouse_gfx_fill_round_rect((int16_t)(cx - 46), (int16_t)(cy + 30), 92, 22, 11,
+					  mouse_rgb565(52, 34, 14));
+		mouse_gfx_draw_round_rect((int16_t)(cx - 46), (int16_t)(cy + 30), 92, 22, 11, 1,
+					  amber);
+		mouse_gfx_draw_text_centered(cx, (int16_t)(cy + 38), badge, 1U, amber);
+	}
+
+	/* Front / Rear distance chips (y = 194): distinguish unknown/stale from confirmed clear. */
 	char f_buf[12];
 	char r_buf[12];
-	mouse_color_t f_col = green;
-	mouse_color_t r_col = green;
+	mouse_color_t f_col = muted;
+	mouse_color_t r_col = muted;
 
-	if (state->front_drop) {
+	if (!live || !state->has_front_tof) {
+		snprintf(f_buf, sizeof(f_buf), "F:--");
+	} else if (state->front_drop) {
 		snprintf(f_buf, sizeof(f_buf), "F:DROP");
 		f_col = red;
 	} else if (state->front_low_mm > 0U) {
-		snprintf(f_buf, sizeof(f_buf), "F:%ucm", (unsigned int)((state->front_low_mm + 5U) / 10U));
+		snprintf(f_buf, sizeof(f_buf), "F:%ucm",
+			 (unsigned int)((state->front_low_mm + 5U) / 10U));
 		f_col = (state->front_low_mm < 300U) ? red : amber;
 	} else {
 		snprintf(f_buf, sizeof(f_buf), "F:CLR");
+		f_col = green;
 	}
 
-	if (state->rear_drop) {
+	if (!live || !state->has_rear_tof) {
+		snprintf(r_buf, sizeof(r_buf), "R:--");
+	} else if (state->rear_drop) {
 		snprintf(r_buf, sizeof(r_buf), "R:DROP");
 		r_col = red;
 	} else if (state->rear_low_mm > 0U) {
-		snprintf(r_buf, sizeof(r_buf), "R:%ucm", (unsigned int)((state->rear_low_mm + 5U) / 10U));
+		snprintf(r_buf, sizeof(r_buf), "R:%ucm",
+			 (unsigned int)((state->rear_low_mm + 5U) / 10U));
 		r_col = (state->rear_low_mm < 300U) ? red : cyan;
 	} else {
 		snprintf(r_buf, sizeof(r_buf), "R:CLR");
+		r_col = green;
 	}
 
 	mouse_gfx_draw_text_centered(72, 194, f_buf, 2U, f_col);
@@ -999,7 +1286,10 @@ static void draw_page_radar(const struct mouse_console_state *state)
 
 	/* Battery + temp + tether strip (y = 218..244). */
 	char batt_buf[24];
-	if (state->batt_mv > 0U) {
+	if (!live) {
+		snprintf(batt_buf, sizeof(batt_buf), "%s",
+			 state->host_ever_linked ? "LINK LOST" : "NO TELEM");
+	} else if (state->has_batt && (state->batt_mv > 0U)) {
 		const unsigned int vw = state->batt_mv / 1000U;
 		const unsigned int vd = (state->batt_mv % 1000U) / 100U;
 		if (state->soc_pct >= 0) {
@@ -1009,21 +1299,29 @@ static void draw_page_radar(const struct mouse_console_state *state)
 			snprintf(batt_buf, sizeof(batt_buf), "%u.%uV", vw, vd);
 		}
 	} else {
-		snprintf(batt_buf, sizeof(batt_buf), "NO TELEM");
+		snprintf(batt_buf, sizeof(batt_buf), "BATT --");
 	}
-	mouse_gfx_draw_text_centered(120, 218, batt_buf, 2U, white);
+	mouse_gfx_draw_text_centered(120, 218, batt_buf, 2U, live ? white : amber);
 
 	char sub_buf[28];
-	const char *mode_str = state->charging          ? "CHARGING"
-			       : state->tether_connected ? "TETHERED"
-							 : "FREE";
-	if (state->cpu_temp_c > -100) {
-		snprintf(sub_buf, sizeof(sub_buf), "%dC  %s", (int)state->cpu_temp_c, mode_str);
+	if (!live) {
+		snprintf(sub_buf, sizeof(sub_buf), "WAITING FOR HOST");
+		mouse_gfx_draw_text_centered(120, 240, sub_buf, 1U, muted);
 	} else {
-		snprintf(sub_buf, sizeof(sub_buf), "%s", mode_str);
+		const char *mode_str = !state->has_tether       ? "ONLINE"
+				       : state->charging        ? "CHARGING"
+				       : state->tether_connected ? "TETHERED"
+								 : "FREE";
+		if (state->cpu_temp_c > -100) {
+			snprintf(sub_buf, sizeof(sub_buf), "%dC  %s", (int)state->cpu_temp_c,
+				 mode_str);
+		} else {
+			snprintf(sub_buf, sizeof(sub_buf), "%s", mode_str);
+		}
+		mouse_gfx_draw_text_centered(120, 240, sub_buf, 1U,
+					     (state->has_tether && state->tether_connected) ? amber
+											    : muted);
 	}
-	mouse_gfx_draw_text_centered(120, 240, sub_buf, 1U,
-				     state->tether_connected ? amber : muted);
 }
 
 /* --- Page 2: Touch Controls --- */
@@ -1044,16 +1342,20 @@ static void draw_page_controls(const struct mouse_console_state *state)
 	const mouse_color_t white = mouse_rgb565(248, 250, 255);
 	const bool has_toast =
 		time_before(state->now_ms, state->toast_until_ms) && (state->toast[0] != '\0');
-	mouse_gfx_draw_text_centered(120, 24, has_toast ? state->toast : "CONTROLS", 2U,
-				     has_toast ? mouse_rgb565(255, 224, 96) : white);
+	const mouse_color_t hdr_col = !has_toast           ? white
+				      : state->toast_is_error ? mouse_rgb565(255, 88, 96)
+							      : mouse_rgb565(255, 224, 96);
+	mouse_gfx_draw_text_centered(120, 24, has_toast ? state->toast : "CONTROLS", 2U, hdr_col);
 
-	const bool p_stop = state->touch_down &&
+	const bool press_ok = state->touch_down && !state->touch_cancelled &&
+			      (state->touch_origin_page == MOUSE_PAGE_CONTROLS);
+	const bool p_stop = press_ok && (state->touch_origin_ctrl == MOUSE_CTRL_STOP) &&
 			    point_in_rect(state->touch_x, state->touch_y, BTN_X, BTN_STOP_Y, BTN_W,
 					  BTN_H);
-	const bool p_unplug = state->touch_down &&
+	const bool p_unplug = press_ok && (state->touch_origin_ctrl == MOUSE_CTRL_UNPLUGGED) &&
 			      point_in_rect(state->touch_x, state->touch_y, BTN_X, BTN_UNPLUG_Y,
 					    BTN_W, BTN_H);
-	const bool p_cruise = state->touch_down &&
+	const bool p_cruise = press_ok && (state->touch_origin_ctrl == MOUSE_CTRL_CRUISE) &&
 			      point_in_rect(state->touch_x, state->touch_y, BTN_X, BTN_CRUISE_Y,
 					    BTN_W, BTN_H);
 
@@ -1083,7 +1385,7 @@ static void draw_page_controls(const struct mouse_console_state *state)
 	mouse_gfx_draw_round_rect(BTN_PWROFF_X, BTN_PWROFF_Y, BTN_PWROFF_W, BTN_PWROFF_H, 18U, 2U,
 				  pwr_border);
 
-	const char *pwr_label = state->poweroff_fired    ? "POWER OFF!"
+	const char *pwr_label = state->poweroff_fired     ? "POWER OFF!"
 				: state->poweroff_holding ? "HOLDING..."
 							  : "HOLD: PWR OFF";
 	mouse_gfx_draw_text_centered(120, (int16_t)(BTN_PWROFF_Y + 16), pwr_label, 2U, white);
@@ -1156,7 +1458,8 @@ static void draw_page_thought(const struct mouse_console_state *state, mouse_col
 
 	/* Rounded thought card (y = 74..220). */
 	mouse_gfx_fill_round_rect(18, 74, 204, 146, 18, card_bg);
-	mouse_gfx_draw_round_rect(18, 74, 204, 146, 18, 2, mouse_blend_color(card_bg, accent, 140U));
+	mouse_gfx_draw_round_rect(18, 74, 204, 146, 18, 2,
+				  mouse_blend_color(card_bg, accent, 140U));
 
 	const char *body = (state->thought[0] != '\0')
 				   ? state->thought
