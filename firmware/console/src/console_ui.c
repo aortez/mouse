@@ -574,7 +574,7 @@ void mouse_ui_apply_imu(struct mouse_console_state *state, int16_t ax_mg, int16_
 	 *   +Y points toward the right edge (roll),
 	 *   +Z points into the display (away from the viewer).
 	 * Track a slow resting baseline on pitch (ax) so Mouse stays centered whether flat,
-	 * angled on the rover deck, or held upright, while roll (-ay) follows left/right tilt.
+	 * angled on the rover deck, or held upright, while roll (+ay) follows the raised edge.
 	 */
 	if (first_imu) {
 		state->imu_base_ax_mg = ax_mg;
@@ -583,7 +583,8 @@ void mouse_ui_apply_imu(struct mouse_console_state *state, int16_t ax_mg, int16_
 			(int16_t)(((int32_t)state->imu_base_ax_mg * 63 + (int32_t)ax_mg) / 64);
 	}
 	const int32_t pitch_delta_mg = (int32_t)ax_mg - (int32_t)state->imu_base_ax_mg;
-	const int32_t target_x = MOUSE_CLAMP(-(int32_t)ay_mg / 7, -100, 100);
+	/* Both roll (+ay) and pitch (-ax_delta) look toward the raised/upward side consistently. */
+	const int32_t target_x = MOUSE_CLAMP((int32_t)ay_mg / 7, -100, 100);
 	const int32_t target_y = MOUSE_CLAMP(-pitch_delta_mg / 5, -100, 100);
 	state->tilt_eye_x = (int16_t)(((int32_t)state->tilt_eye_x + target_x) / 2);
 	state->tilt_eye_y = (int16_t)(((int32_t)state->tilt_eye_y + target_y) / 2);

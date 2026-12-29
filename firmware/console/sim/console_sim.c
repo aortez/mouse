@@ -376,10 +376,10 @@ static void test_imu_and_link_framing(void)
 	struct mouse_ui_events ev;
 	mouse_ui_init(&st);
 
-	/* Roll (-ay) shifts eyes right/left; resting pitch (ax) stays centered; bump triggers SURPRISED. */
+	/* IMU roll (+ay) and pitch (-ax_delta) look toward the raised side; resting pitch stays centered; bump triggers SURPRISED. */
 	mouse_ui_apply_imu(&st, 580, 0, -815, 0, 0, 0, 1000U, &ev);
 	assert(st.imu_valid && (st.tilt_eye_x == 0) && (st.tilt_eye_y == 0));
-	mouse_ui_apply_imu(&st, 580, -400, -710, 0, 0, 0, 1100U, &ev);
+	mouse_ui_apply_imu(&st, 580, 400, -710, 0, 0, 0, 1100U, &ev);
 	assert(st.tilt_eye_x > 0);
 	mouse_ui_apply_imu(&st, 2200, 0, 500, 0, 0, 0, 1200U, &ev);
 	assert(ev.play_tone);
