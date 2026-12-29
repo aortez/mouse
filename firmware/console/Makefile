@@ -33,10 +33,10 @@ help:
 	@echo "  make reboot-flash Reboot console into BOOTSEL over USB-CDC, mount RPI-RP2, and flash"
 	@echo "  make clean        Remove local build outputs"
 
-$(HOST_SIM): sim/console_sim.c src/chiptune.c src/chiptune.h src/console_link.c src/console_link.h src/console_ui.c src/console_ui.h src/console_proto.c src/console_proto.h src/console_state.h src/graphics_raster.c src/graphics_raster.h src/graphics.h src/mod_demo_data.h src/mod_player.c src/mod_player.h src/portable_util.h src/voice_synth.c src/voice_synth.h
+$(HOST_SIM): sim/console_sim.c src/chiptune.c src/chiptune.h src/console_link.c src/console_link.h src/console_ui.c src/console_ui.h src/console_proto.c src/console_proto.h src/console_state.h src/graphics_raster.c src/graphics_raster.h src/graphics.h src/imu_filter.c src/imu_filter.h src/mod_demo_data.h src/mod_player.c src/mod_player.h src/portable_util.h src/voice_synth.c src/voice_synth.h
 	@mkdir -p build-host
 	cc -std=c11 -O2 -Wall -Wextra -Werror -DMOUSE_CONSOLE_HOST=1 \
-		-Isrc sim/console_sim.c src/chiptune.c src/console_link.c src/console_ui.c src/console_proto.c src/graphics_raster.c src/mod_player.c src/voice_synth.c \
+		-Isrc sim/console_sim.c src/chiptune.c src/console_link.c src/console_ui.c src/console_proto.c src/graphics_raster.c src/imu_filter.c src/mod_player.c src/voice_synth.c \
 		-lm -o $(HOST_SIM)
 
 host-sim: $(HOST_SIM)

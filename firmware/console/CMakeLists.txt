@@ -13,6 +13,7 @@ target_sources(app PRIVATE
 	src/console_ui.c
 	src/graphics.c
 	src/graphics_raster.c
+	src/imu_filter.c
 	src/main.c
 	src/mod_player.c
 	src/piezo.c

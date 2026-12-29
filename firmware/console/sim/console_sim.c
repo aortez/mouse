@@ -19,6 +19,7 @@
 #include "console_ui.h"
 #include "graphics.h"
 #include "graphics_raster.h"
+#include "imu_filter.h"
 #include "mod_demo_data.h"
 #include "mod_player.h"
 #include "voice_synth.h"
@@ -644,6 +645,112 @@ static void test_imu_and_link_framing(void)
 	uint16_t tiny_lvl = 0U;
 	assert(mouse_mod_next_sample(&mp, &tiny_lvl));
 	assert((mp.ch[0].pos_fp >> 12) < 4U);
+
+	/* 250 Hz fixed-point IMU DSP filter tests. */
+	assert(mouse_imu_isqrt32(0U) == 0U);
+	assert(mouse_imu_isqrt32(1000000U) == 1000U);
+	assert(abs(mouse_imu_atan2_ddeg(0, 1000)) <= 2);
+	assert(abs(mouse_imu_atan2_ddeg(1000, 1000) - 450) <= 4);
+	assert(abs(mouse_imu_atan2_ddeg(-1000, 1000) + 450) <= 4);
+	assert(abs(mouse_imu_atan2_ddeg(1000, 0) - 900) <= 2);
+	assert(abs(mouse_imu_atan2_ddeg(-1000, 0) + 900) <= 2);
+	assert(abs(mouse_imu_atan2_ddeg(0, -1000) - 1800) <= 2);
+
+	struct mouse_imu_filter f;
+	struct mouse_imu_events iev;
+	struct mouse_imu_snapshot snap;
+	mouse_imu_filter_init(&f);
+
+	/* 1) Gyro bias auto-lock at rest with +45 ddps constant drift on all axes. */
+	uint32_t t_ms = 100U;
+	for (int i = 0; i < 100; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, -1000, 45, 45, 45, 4U, t_ms, &iev);
+		assert(!iev.bump_detected && !iev.lift_detected);
+	}
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	assert(snap.valid && snap.gyro_cal_locked);
+	assert((abs(snap.pitch_ddeg) <= 10) && (abs(snap.roll_ddeg) <= 10));
+	assert(abs(snap.yaw_ddps) <= 15);
+	assert(snap.surface == MOUSE_SURF_STILL);
+
+	/* 2) Linear acceleration surge (~0.5 g, no rotation) must be rejected by gyro complementary filter. */
+	for (int i = 0; i < 15; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 500, 0, -1000, 45, 45, 45, 4U, t_ms, &iev);
+	}
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	assert(abs(snap.pitch_ddeg) <= 20); /* Does not jump to atan2(500, 1000) = 26.6 deg! */
+
+	/* 3) Real 30 deg pitch-up rotation via +gy (300 ddps for 1.0 s -> +30.0 deg) tracks smoothly. */
+	for (int i = 0; i < 50; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, -1000, 45, 45, 45, 4U, t_ms, &iev);
+	}
+	for (int i = 0; i < 250; ++i, t_ms += 4U) {
+		/* Ramp gravity slowly while rotating at +30 dps (300 ddps + 45 bias). */
+		const int16_t ax_cur = (int16_t)((500 * i) / 250);
+		const int16_t az_cur = (int16_t)(-1000 + ((134 * i) / 250));
+		mouse_imu_filter_update(&f, ax_cur, 0, az_cur, 45, 345, 45, 4U, t_ms, &iev);
+	}
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	assert((snap.pitch_ddeg >= 260) && (snap.pitch_ddeg <= 340));
+
+	/* 4) Broadband rug vibration (~140 mg alternating) classifies as ROUGH. */
+	mouse_imu_filter_init(&f);
+	t_ms = 5000U;
+	for (int i = 0; i < 120; ++i, t_ms += 4U) {
+		const int16_t jitter = (i & 1) ? 160 : -160;
+		mouse_imu_filter_update(&f, jitter, 0, (int16_t)(-1000 + jitter / 2), 0, 0, 0, 4U,
+					t_ms, &iev);
+	}
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	assert((snap.vib_rms_mg >= 100U) && (snap.surface == MOUSE_SURF_ROUGH));
+
+	/* 5) Directional bump detection (impact from LEFT pushes +Y) + cooldown debounce. */
+	mouse_imu_filter_init(&f);
+	t_ms = 10000U;
+	for (int i = 0; i < 30; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	}
+	mouse_imu_filter_update(&f, 0, 480, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	assert(iev.bump_detected && (iev.bump_dir == MOUSE_BUMP_LEFT) && (iev.bump_mg >= 340U));
+	/* Immediate follow-up sample within 450 ms cooldown must NOT re-trigger. */
+	t_ms += 4U;
+	mouse_imu_filter_update(&f, 0, 500, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	assert(!iev.bump_detected);
+
+	/* 6) Sustained low-g (~50 ms at 0.3 g) detects LIFTED; single low-g glitch does NOT. */
+	mouse_imu_filter_init(&f);
+	t_ms = 20000U;
+	mouse_imu_filter_update(&f, 0, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	t_ms += 4U;
+	mouse_imu_filter_update(&f, 0, 0, -300, 0, 0, 0, 4U, t_ms, &iev);
+	assert(!iev.lift_detected);
+	t_ms += 4U;
+	mouse_imu_filter_update(&f, 0, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	bool lifted = false;
+	for (int i = 0; i < 16; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, -300, 0, 0, 0, 4U, t_ms, &iev);
+		if (iev.lift_detected) {
+			lifted = true;
+		}
+	}
+	assert(lifted);
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	assert(snap.surface == MOUSE_SURF_LIFTED);
+
+	/* 7) Enriched IMU/bump/lift NDJSON formatting & PAGE_IMU parsing. */
+	char ibuf[160];
+	st.imu = snap;
+	const size_t ni = mouse_proto_fmt_imu(ibuf, sizeof(ibuf), &st, t_ms);
+	assert((ni > 20U) && (strstr(ibuf, "\"vib\":") != NULL) &&
+	       (strstr(ibuf, "\"surf\":\"lifted\"") != NULL));
+	const size_t nb = mouse_proto_fmt_bump(ibuf, sizeof(ibuf), MOUSE_BUMP_FRONT, 520U, t_ms);
+	assert((nb > 15U) && (strstr(ibuf, "\"dir\":\"front\"") != NULL));
+	const size_t nl = mouse_proto_fmt_lift(ibuf, sizeof(ibuf), t_ms);
+	assert((nl > 10U) && (strstr(ibuf, "\"ev\":\"lift\"") != NULL));
+
+	struct mouse_proto_result ires;
+	assert(mouse_proto_apply_line(&st, "{\"page\":\"imu\"}", t_ms, &ires));
+	assert(ires.has_page && (st.page == MOUSE_PAGE_IMU));
 }
 
 static void test_render_and_stale_radar(void)
@@ -681,13 +788,25 @@ static void test_render_and_stale_radar(void)
 	mouse_ui_render(&st);
 	const uint32_t crc_thought = framebuffer_checksum();
 
+	st.page = MOUSE_PAGE_IMU;
+	st.imu.valid = true;
+	st.imu.gyro_cal_locked = true;
+	st.imu.pitch_ddeg = 145;
+	st.imu.roll_ddeg = -185;
+	st.imu.yaw_ddps = 620;
+	st.imu.vib_rms_mg = 48U;
+	st.imu.surface = MOUSE_SURF_SMOOTH;
+	mouse_ui_render(&st);
+	const uint32_t crc_imu = framebuffer_checksum();
+
 	mouse_ui_render_bootloader();
 	const uint32_t crc_boot = framebuffer_checksum();
 
 	assert(crc_face != crc_radar_live);
 	assert(crc_radar_live != crc_ctrl);
 	assert(crc_ctrl != crc_thought);
-	assert(crc_thought != crc_boot);
+	assert(crc_thought != crc_imu);
+	assert(crc_imu != crc_boot);
 }
 
 /* --- Preview Generator (individual PNGs + 4x3 contact sheet) --- */
@@ -779,13 +898,6 @@ static void setup_sleepy(struct mouse_console_state *st)
 	snprintf(st->pill, sizeof(st->pill), "STANDBY");
 }
 
-static void setup_surprised(struct mouse_console_state *st)
-{
-	setup_base(st);
-	st->mood = MOUSE_MOOD_SURPRISED;
-	snprintf(st->pill, sizeof(st->pill), "WHOA!");
-}
-
 static void setup_radar(struct mouse_console_state *st)
 {
 	setup_base(st);
@@ -832,6 +944,29 @@ static void setup_thought(struct mouse_console_state *st)
 		 "Found a cozy gap beside the cardboard boxes. Checking rear clearance first!");
 }
 
+static void setup_imu_lab(struct mouse_console_state *st)
+{
+	setup_base(st);
+	st->mood = MOUSE_MOOD_EXPLORING;
+	st->page = MOUSE_PAGE_IMU;
+	st->imu.valid = true;
+	st->imu.gyro_cal_locked = true;
+	st->imu.pitch_ddeg = 142;  /* +14.2 deg */
+	st->imu.roll_ddeg = -185;  /* -18.5 deg */
+	st->imu.yaw_ddps = 720;    /* +72 dps clockwise */
+	st->imu.vib_rms_mg = 64U;
+	st->imu.surface = MOUSE_SURF_BUMP;
+	st->imu.last_bump_dir = MOUSE_BUMP_FRONT;
+	st->imu.last_bump_mg = 420U;
+	for (size_t i = 0U; i < MOUSE_IMU_HIST_LEN; ++i) {
+		st->imu.vib_hist_mg[i] = (uint16_t)(18U + ((i * 7U) % 55U));
+	}
+	st->imu.vib_hist_mg[36] = 140U;
+	st->imu.vib_hist_mg[37] = 385U;
+	st->imu.vib_hist_mg[38] = 240U;
+	st->imu.vib_hist_mg[39] = 110U;
+}
+
 static int generate_previews(const char *dir)
 {
 	static const struct preview_case cases[12] = {
@@ -843,7 +978,7 @@ static int generate_previews(const char *dir)
 		{"06_face_drop", setup_drop},
 		{"07_face_charging", setup_charging},
 		{"08_face_sleepy", setup_sleepy},
-		{"09_face_surprised", setup_surprised},
+		{"09_page_imu", setup_imu_lab},
 		{"10_page_radar", setup_radar},
 		{"11_page_controls", setup_controls},
 		{"12_page_thought", setup_thought},

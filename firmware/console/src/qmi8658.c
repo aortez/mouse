@@ -14,6 +14,7 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/i2c.h>
 #include <zephyr/kernel.h>
+#include <zephyr/sys/atomic.h>
 
 #define QMI8658_ADDR_H 0x6bU
 #define QMI8658_ADDR_L 0x6aU
@@ -36,29 +37,29 @@
 #define QMI_GYR_LSB_PER_DPS 64
 
 static const struct device *const i2c_bus = DEVICE_DT_GET(DT_NODELABEL(i2c1));
-static uint8_t imu_addr;
+static atomic_t imu_addr = ATOMIC_INIT(0);
 static bool imu_ready;
 
 static int write_reg(uint8_t reg, uint8_t val)
 {
 	const uint8_t buf[2] = {reg, val};
-	return i2c_write(i2c_bus, buf, sizeof(buf), imu_addr);
+	return i2c_write(i2c_bus, buf, sizeof(buf), (uint8_t)atomic_get(&imu_addr));
 }
 
 static int read_regs(uint8_t reg, uint8_t *buf, size_t len)
 {
-	return i2c_write_read(i2c_bus, imu_addr, &reg, 1U, buf, len);
+	return i2c_write_read(i2c_bus, (uint8_t)atomic_get(&imu_addr), &reg, 1U, buf, len);
 }
 
 uint8_t mouse_qmi8658_addr(void)
 {
-	return imu_addr;
+	return (uint8_t)atomic_get(&imu_addr);
 }
 
 int mouse_qmi8658_init(void)
 {
 	imu_ready = false;
-	imu_addr = 0U;
+	atomic_set(&imu_addr, 0);
 
 	if (!device_is_ready(i2c_bus)) {
 		return -ENODEV;
@@ -67,7 +68,7 @@ int mouse_qmi8658_init(void)
 	const uint8_t candidates[2] = {QMI8658_ADDR_H, QMI8658_ADDR_L};
 	uint8_t whoami = 0U;
 	for (size_t i = 0U; i < 2U; ++i) {
-		imu_addr = candidates[i];
+		atomic_set(&imu_addr, candidates[i]);
 		for (int tries = 0; tries < 3; ++tries) {
 			if ((read_regs(QMI_REG_WHO_AM_I, &whoami, 1U) == 0) &&
 			    (whoami == QMI8658_WHOAMI)) {
@@ -80,7 +81,7 @@ int mouse_qmi8658_init(void)
 		}
 	}
 	if (whoami != QMI8658_WHOAMI) {
-		imu_addr = 0U;
+		atomic_set(&imu_addr, 0);
 		return -ENODEV;
 	}
 

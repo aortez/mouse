@@ -71,6 +71,33 @@ static int16_t cos64(int idx)
 	return sin64(idx + 16);
 }
 
+/* Smooth interpolated sin(ddeg) in Q8 (-256..+256) for sub-degree horizon rotation. */
+static int16_t sin_ddeg_q8(int16_t ddeg)
+{
+	int32_t a = ((int32_t)ddeg % 3600 + 3600) % 3600;
+	int32_t sign = 1;
+	if (a >= 1800) {
+		a -= 1800;
+		sign = -1;
+	}
+	if (a > 900) {
+		a = 1800 - a;
+	}
+	/* Map 0..900 ddeg onto 0..16 LUT indices with linear interpolation. */
+	const int32_t scaled = a * 16;
+	const int32_t idx = scaled / 900;
+	const int32_t rem = scaled % 900;
+	const int32_t v0 = (int32_t)qsin_lut[idx];
+	const int32_t v1 = (idx < 16) ? (int32_t)qsin_lut[idx + 1] : v0;
+	const int32_t val = v0 + (((v1 - v0) * rem) / 900);
+	return (int16_t)(sign * val);
+}
+
+static int16_t cos_ddeg_q8(int16_t ddeg)
+{
+	return sin_ddeg_q8((int16_t)(ddeg + 900));
+}
+
 /* Smooth 0..255 triangle pulse with given period_ms. */
 static uint8_t pulse_u8(uint32_t now_ms, uint32_t period_ms)
 {
@@ -609,6 +636,89 @@ void mouse_ui_apply_imu(struct mouse_console_state *state, int16_t ax_mg, int16_
 	}
 }
 
+void mouse_ui_apply_imu_snapshot(struct mouse_console_state *state,
+				 const struct mouse_imu_snapshot *snap,
+				 const struct mouse_imu_events *imu_ev, uint32_t now_ms,
+				 struct mouse_ui_events *ev)
+{
+	if (ev != NULL) {
+		memset(ev, 0, sizeof(*ev));
+	}
+	if ((state == NULL) || (snap == NULL)) {
+		return;
+	}
+
+	state->imu = *snap;
+	state->imu_ax_mg = snap->ax_mg;
+	state->imu_ay_mg = snap->ay_mg;
+	state->imu_az_mg = snap->az_mg;
+	state->imu_gx_ddps = snap->gx_ddps;
+	state->imu_gy_ddps = snap->gy_ddps;
+	state->imu_gz_ddps = snap->gz_ddps;
+	state->imu_valid = snap->valid;
+	if (snap->valid) {
+		state->last_imu_ok_ms = snap->last_sample_ms;
+
+		/* Gyro-stabilized complementary roll & baseline-centered pitch for buttery eye parallax. */
+		if (!state->imu_base_pitch_valid) {
+			state->imu_base_pitch_valid = true;
+			state->imu_base_pitch_q8 = (int32_t)snap->pitch_ddeg * 256;
+		} else {
+			int32_t err_q8 =
+				((int32_t)snap->pitch_ddeg * 256) - state->imu_base_pitch_q8;
+			const int32_t half_q8 = 1800 * 256;
+			const int32_t full_q8 = 3600 * 256;
+			if (err_q8 > half_q8) {
+				err_q8 -= full_q8;
+			} else if (err_q8 < -half_q8) {
+				err_q8 += full_q8;
+			}
+			state->imu_base_pitch_q8 += err_q8 / 64;
+			if (state->imu_base_pitch_q8 > half_q8) {
+				state->imu_base_pitch_q8 -= full_q8;
+			} else if (state->imu_base_pitch_q8 < -half_q8) {
+				state->imu_base_pitch_q8 += full_q8;
+			}
+		}
+		int32_t pitch_delta =
+			(int32_t)snap->pitch_ddeg - (state->imu_base_pitch_q8 / 256);
+		if (pitch_delta > 1800) {
+			pitch_delta -= 3600;
+		} else if (pitch_delta < -1800) {
+			pitch_delta += 3600;
+		}
+		/* +/-40 deg roll/pitch -> +/-100 gaze units; both look toward the raised edge. */
+		const int32_t target_x = MOUSE_CLAMP(((int32_t)snap->roll_ddeg * 100) / 400, -100, 100);
+		const int32_t target_y = MOUSE_CLAMP((-pitch_delta * 100) / 320, -100, 100);
+		state->tilt_eye_x = (int16_t)(((int32_t)state->tilt_eye_x + target_x) / 2);
+		state->tilt_eye_y = (int16_t)(((int32_t)state->tilt_eye_y + target_y) / 2);
+	}
+
+	if (imu_ev == NULL) {
+		return;
+	}
+
+	const bool hazard_active =
+		state->host_linked && ((state->mood == MOUSE_MOOD_DROP) ||
+				       (state->mood == MOUSE_MOOD_ALERT) || state->front_drop ||
+				       state->rear_drop);
+
+	if (imu_ev->lift_detected && !hazard_active) {
+		state->surprise_until_ms = make_deadline(now_ms, UI_SURPRISE_DUR_MS);
+		set_toast(state, "LIFTED!", false, now_ms);
+		emit_voice(ev, MOUSE_VOICE_WHOA);
+	} else if (imu_ev->bump_detected) {
+		if (state->page == MOUSE_PAGE_IMU) {
+			/* Tactile feedback when testing directional taps on the IMU Lab page. */
+			emit_voice(ev, MOUSE_VOICE_TICK);
+		} else if ((imu_ev->bump_mg >= 520U) && !hazard_active) {
+			state->surprise_until_ms = make_deadline(now_ms, UI_SURPRISE_DUR_MS);
+			set_toast(state, "WHOA!", false, now_ms);
+			emit_voice(ev, MOUSE_VOICE_WHOA);
+		}
+	}
+}
+
 void mouse_ui_tick(struct mouse_console_state *state, uint32_t now_ms, struct mouse_ui_events *ev)
 {
 	if (ev != NULL) {
@@ -656,6 +766,7 @@ void mouse_ui_tick(struct mouse_console_state *state, uint32_t now_ms, struct mo
 	/* Invalidate stale IMU and relax visual tilt back toward neutral. */
 	if (state->imu_valid && ((uint32_t)(now_ms - state->last_imu_ok_ms) > UI_IMU_STALE_MS)) {
 		state->imu_valid = false;
+		state->imu.valid = false;
 	}
 	if (!state->imu_valid) {
 		state->tilt_eye_x = (int16_t)((state->tilt_eye_x * 3) / 4);
@@ -789,8 +900,8 @@ static void draw_bezel_and_dots(const struct mouse_console_state *state, mouse_c
 	mouse_gfx_draw_round_rect(7, 7, 226, 266, 33, 2, outer_glow);
 	mouse_gfx_draw_round_rect(3, 3, 234, 274, 36, 4, ring);
 
-	/* Centered page dots at y = 12 (well clear of corners). */
-	const int16_t start_x = 93;
+	/* Centered 5 page dots at y = 12 (total width 66 px -> start_x = 87, dead center 120). */
+	const int16_t start_x = 87;
 	const mouse_color_t dim_dot = mouse_rgb565(56, 68, 92);
 	int16_t cur_x = start_x;
 	for (int i = 0; i < (int)MOUSE_PAGE_COUNT; ++i) {
@@ -1478,6 +1589,181 @@ static void draw_page_thought(const struct mouse_console_state *state, mouse_col
 				     1U, has_toast ? accent : muted);
 }
 
+/* --- Page 4: IMU Lab (Avionics Artificial Horizon + 250 Hz Vibration Seismograph) --- */
+
+static const char *bump_banner_label(enum mouse_bump_dir dir)
+{
+	switch (dir) {
+	case MOUSE_BUMP_FRONT:
+		return "BUMP FRONT";
+	case MOUSE_BUMP_REAR:
+		return "BUMP REAR";
+	case MOUSE_BUMP_LEFT:
+		return "BUMP LEFT";
+	case MOUSE_BUMP_RIGHT:
+		return "BUMP RIGHT";
+	case MOUSE_BUMP_VERT:
+		return "BUMP TOP";
+	case MOUSE_BUMP_NONE:
+	default:
+		return "BUMP!";
+	}
+}
+
+static void draw_page_imu(const struct mouse_console_state *state)
+{
+	const mouse_color_t white = mouse_rgb565(244, 248, 255);
+	const mouse_color_t muted = mouse_rgb565(132, 150, 178);
+	const mouse_color_t bg = mouse_rgb565(10, 14, 24);
+	const mouse_color_t sky_col = mouse_rgb565(24, 92, 172);
+	const mouse_color_t earth_col = mouse_rgb565(112, 66, 28);
+	const mouse_color_t horizon_col = mouse_rgb565(102, 236, 255);
+	const mouse_color_t reticle_col = mouse_rgb565(255, 196, 48);
+	const mouse_color_t green = mouse_rgb565(72, 232, 148);
+	const mouse_color_t cyan = mouse_rgb565(56, 214, 248);
+	const mouse_color_t amber = mouse_rgb565(255, 184, 46);
+	const mouse_color_t red = mouse_rgb565(255, 72, 82);
+
+	const struct mouse_imu_snapshot *im = &state->imu;
+	const bool live = im->valid;
+
+	/* Header + gyro calibration lock dot. */
+	mouse_gfx_draw_text_centered(112, 24, "IMU LAB", 2U, live ? white : amber);
+	mouse_gfx_fill_circle(172, 31, 4U,
+			      !live ? red : (im->gyro_cal_locked ? green : amber));
+	mouse_gfx_draw_text(180, 28, "CAL", 1U, live && im->gyro_cal_locked ? green : muted);
+
+	/* Circular Artificial Horizon dial (cx=120, cy=96, r=46). */
+	const int16_t cx = 120;
+	const int16_t cy = 96;
+	const int16_t r = 46;
+	const int32_t r2 = (int32_t)r * r;
+
+	if (!live) {
+		mouse_gfx_fill_circle(cx, cy, (uint16_t)r, mouse_rgb565(18, 26, 42));
+		mouse_gfx_draw_circle_ring(cx, cy, (uint16_t)(r + 2), 2U, amber);
+		mouse_gfx_draw_text_centered(cx, (int16_t)(cy - 7), "NO IMU", 2U, amber);
+	} else {
+		const int32_t sin_r = sin_ddeg_q8(im->roll_ddeg);
+		const int32_t cos_r = cos_ddeg_q8(im->roll_ddeg);
+		const int32_t pitch_px = MOUSE_CLAMP(((int32_t)im->pitch_ddeg * 32) / 450, -34, 34);
+
+		for (int16_t dy = -r; dy <= r; ++dy) {
+			const int32_t dy2 = (int32_t)dy * dy;
+			for (int16_t dx = -r; dx <= r; ++dx) {
+				if (((int32_t)dx * dx + dy2) > r2) {
+					continue;
+				}
+				const int32_t rot_x = (((int32_t)dx * cos_r) +
+						       ((int32_t)dy * sin_r)) >>
+						      8;
+				const int32_t rot_y = ((-(int32_t)dx * sin_r) +
+						       ((int32_t)dy * cos_r)) >>
+						      8;
+				const int32_t dist = rot_y - pitch_px;
+				mouse_color_t c = (dist < 0) ? sky_col : earth_col;
+				if ((dist >= -1) && (dist <= 1)) {
+					c = horizon_col;
+				} else if (((dist == -14) || (dist == 14)) &&
+					   (abs((int)rot_x) <= 12)) {
+					c = mouse_blend_color(c, white, 140U);
+				}
+				mouse_gfx_draw_pixel((int16_t)(cx + dx), (int16_t)(cy + dy), c);
+			}
+		}
+
+		/* Dial outer ring + fixed center Mouse/aircraft reticle wings. */
+		mouse_gfx_draw_circle_ring(cx, cy, (uint16_t)(r + 2), 2U,
+					   mouse_rgb565(84, 118, 162));
+		mouse_gfx_fill_rect((int16_t)(cx - 22), (int16_t)(cy - 1), 15U, 3U, reticle_col);
+		mouse_gfx_fill_rect((int16_t)(cx + 8), (int16_t)(cy - 1), 15U, 3U, reticle_col);
+		mouse_gfx_fill_rect((int16_t)(cx - 9), cy, 3U, 6U, reticle_col);
+		mouse_gfx_fill_rect((int16_t)(cx + 7), cy, 3U, 6U, reticle_col);
+		mouse_gfx_fill_circle(cx, cy, 3U, reticle_col);
+	}
+
+	/* Attitude readout (P & R in degrees) + horizontal yaw-rate indicator. */
+	char att_buf[28];
+	if (live) {
+		const int p_abs = abs((int)im->pitch_ddeg);
+		const int r_abs = abs((int)im->roll_ddeg);
+		snprintf(att_buf, sizeof(att_buf), "P:%c%d.%d  R:%c%d.%d",
+			 (im->pitch_ddeg < 0) ? '-' : '+', p_abs / 10, p_abs % 10,
+			 (im->roll_ddeg < 0) ? '-' : '+', r_abs / 10, r_abs % 10);
+	} else {
+		snprintf(att_buf, sizeof(att_buf), "P:--.-  R:--.-");
+	}
+	mouse_gfx_draw_text_centered(120, 148, att_buf, 1U, white);
+
+	/* Centered yaw-rate bar at y = 160 (full bar = +/-180 dps). */
+	mouse_gfx_fill_round_rect(42, 159, 156, 6, 3, mouse_rgb565(24, 34, 54));
+	mouse_gfx_fill_rect(119, 158, 2U, 8U, muted);
+	if (live) {
+		const int32_t yaw_px = MOUSE_CLAMP(((int32_t)im->yaw_ddps * 74) / 1800, -74, 74);
+		if (yaw_px > 0) {
+			mouse_gfx_fill_round_rect(120, 159, (uint16_t)yaw_px, 6U, 2U, cyan);
+		} else if (yaw_px < 0) {
+			mouse_gfx_fill_round_rect((int16_t)(120 + yaw_px), 159,
+						  (uint16_t)(-yaw_px), 6U, 2U, cyan);
+		}
+	}
+
+	/* Live 250 Hz vibration seismograph box (x=22..218, y=170..214, 48 samples @ 4 px). */
+	const int16_t gx = 22;
+	const int16_t gy = 170;
+	const uint16_t gw = 196;
+	const uint16_t gh = 44;
+	mouse_gfx_fill_round_rect(gx, gy, gw, gh, 10U, mouse_rgb565(14, 20, 34));
+	mouse_gfx_draw_round_rect(gx, gy, gw, gh, 10U, 1U, mouse_rgb565(44, 64, 96));
+	/* Subtle rough-threshold dashed line (~100 mg -> 1/4 height). */
+	mouse_gfx_draw_line((int16_t)(gx + 4), (int16_t)(gy + gh - 12), (int16_t)(gx + gw - 5),
+			    (int16_t)(gy + gh - 12), mouse_rgb565(28, 42, 66));
+
+	if (live) {
+		for (size_t i = 0U; i < MOUSE_IMU_HIST_LEN; ++i) {
+			const uint16_t mg = im->vib_hist_mg[i];
+			const uint16_t bar_h =
+				(uint16_t)MOUSE_CLAMP(((uint32_t)mg * (gh - 8U)) / 400U, 1U,
+						      gh - 8U);
+			const mouse_color_t col = (mg >= 280U) ? red
+						  : (mg >= 95U) ? amber
+						  : (mg >= 25U) ? cyan
+								: green;
+			const int16_t bx = (int16_t)(gx + 3 + ((int16_t)i * 4));
+			const int16_t by = (int16_t)(gy + (int16_t)gh - 4 - (int16_t)bar_h);
+			mouse_gfx_fill_rect(bx, by, 3U, bar_h, col);
+		}
+	}
+
+	/* Bottom surface / directional bump pill (y=222..252). */
+	char pill_buf[24];
+	mouse_color_t pill_col = green;
+	if (!live) {
+		snprintf(pill_buf, sizeof(pill_buf), "IMU OFFLINE");
+		pill_col = amber;
+	} else if (im->surface == MOUSE_SURF_BUMP) {
+		snprintf(pill_buf, sizeof(pill_buf), "%s", bump_banner_label(im->last_bump_dir));
+		pill_col = red;
+	} else if (im->surface == MOUSE_SURF_LIFTED) {
+		snprintf(pill_buf, sizeof(pill_buf), "LIFTED!");
+		pill_col = amber;
+	} else if (im->surface == MOUSE_SURF_ROUGH) {
+		snprintf(pill_buf, sizeof(pill_buf), "ROUGH %uMG", (unsigned int)im->vib_rms_mg);
+		pill_col = amber;
+	} else if (im->surface == MOUSE_SURF_SMOOTH) {
+		snprintf(pill_buf, sizeof(pill_buf), "SMOOTH %uMG", (unsigned int)im->vib_rms_mg);
+		pill_col = cyan;
+	} else {
+		snprintf(pill_buf, sizeof(pill_buf), "STILL %uMG", (unsigned int)im->vib_rms_mg);
+		pill_col = green;
+	}
+
+	mouse_gfx_fill_round_rect(28, 222, 184, 30, 15U, mouse_blend_color(bg, pill_col, 44U));
+	mouse_gfx_draw_round_rect(28, 222, 184, 30, 15U, 2U, pill_col);
+	const uint8_t pscale = (mouse_gfx_text_width(pill_buf, 2U) <= 164U) ? 2U : 1U;
+	mouse_gfx_draw_text_centered(120, (pscale == 2U) ? 230 : 234, pill_buf, pscale, white);
+}
+
 void mouse_ui_render(const struct mouse_console_state *state)
 {
 	if (state == NULL) {
@@ -1497,6 +1783,9 @@ void mouse_ui_render(const struct mouse_console_state *state)
 		break;
 	case MOUSE_PAGE_THOUGHT:
 		draw_page_thought(state, accent);
+		break;
+	case MOUSE_PAGE_IMU:
+		draw_page_imu(state);
 		break;
 	case MOUSE_PAGE_FACE:
 	default:

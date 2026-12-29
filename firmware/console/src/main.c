@@ -1,7 +1,8 @@
 /*
  * Mouse Console firmware entry point for Waveshare RP2040-Touch-LCD-1.69.
  * Drives ST7789V2 (240x280 RGB565X over SPI1 DMA), CST816T capacitive touch,
- * QMI8658 IMU, GP2 PWM buzzer, and frame-safe prioritized NDJSON over USB-CDC.
+ * 250 Hz QMI8658 fixed-point attitude/vibration/bump thread, GP2 dual-mode piezo synth,
+ * and frame-safe prioritized NDJSON over USB-CDC.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -30,13 +31,16 @@
 #include "console_state.h"
 #include "console_ui.h"
 #include "graphics.h"
+#include "imu_filter.h"
 #include "piezo.h"
 #include "qmi8658.h"
 
 #define FRAME_PERIOD_MS       16U
-#define IMU_TX_PERIOD_MS      200U
+#define IMU_PERIOD_MS         4U    /* 250 Hz QMI8658 DSP sampling */
+#define IMU_TX_PERIOD_MS      200U  /* 5 Hz enriched IMU telemetry stream */
 #define IMU_RETRY_BACKOFF_MS  2000U
 #define IMU_REINIT_STALE_MS   1500U
+#define IMU_THREAD_STACK_SIZE 1536U
 #define USB_RX_RING_BYTES     1024U
 #define BOOTLOADER_DELAY_MS   120U
 
@@ -44,6 +48,87 @@ static const struct gpio_dt_spec bat_pwr_latch =
 	GPIO_DT_SPEC_GET(DT_NODELABEL(bat_pwr_latch), gpios);
 static const struct device *const cdc_dev = DEVICE_DT_GET(DT_NODELABEL(board_cdc_acm_uart));
 static const struct device *const touch_dev = DEVICE_DT_GET(DT_NODELABEL(touchscreen));
+
+/* --- Dedicated 250 Hz QMI8658 DSP worker thread --- */
+
+struct imu_queued_ev {
+	struct mouse_imu_events ev;
+	uint32_t ms;
+};
+
+K_THREAD_STACK_DEFINE(imu_thread_stack, IMU_THREAD_STACK_SIZE);
+static struct k_thread imu_thread_data;
+K_MUTEX_DEFINE(imu_mutex);
+static struct mouse_imu_filter imu_filter;
+static atomic_t imu_hw_ready = ATOMIC_INIT(0);
+K_MSGQ_DEFINE(imu_event_queue, sizeof(struct imu_queued_ev), 8U, 4U);
+
+static void imu_thread_entry(void *p1, void *p2, void *p3)
+{
+	ARG_UNUSED(p1);
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	bool ok = (atomic_get(&imu_hw_ready) != 0);
+	int64_t next_tick_ms = k_uptime_get() + IMU_PERIOD_MS;
+	uint32_t prev_ms = (uint32_t)k_uptime_get();
+	uint32_t last_ok_ms = prev_ms;
+	uint32_t next_retry_ms = prev_ms + IMU_RETRY_BACKOFF_MS;
+
+	for (;;) {
+		const uint32_t now_ms = (uint32_t)k_uptime_get();
+
+		if (!ok) {
+			if ((int32_t)(now_ms - next_retry_ms) >= 0) {
+				ok = (mouse_qmi8658_init() == 0);
+				atomic_set(&imu_hw_ready, ok ? 1 : 0);
+				next_retry_ms = now_ms + IMU_RETRY_BACKOFF_MS;
+				if (ok) {
+					last_ok_ms = now_ms;
+					prev_ms = now_ms;
+					next_tick_ms = k_uptime_get() + IMU_PERIOD_MS;
+				}
+			}
+			k_msleep(20U);
+			continue;
+		}
+
+		struct mouse_imu_sample sample = {0};
+		if ((mouse_qmi8658_read(&sample) == 0) && sample.valid) {
+			uint32_t dt = (uint32_t)(now_ms - prev_ms);
+			if (dt == 0U) {
+				dt = IMU_PERIOD_MS;
+			} else if (dt > 50U) {
+				dt = 50U;
+			}
+			prev_ms = now_ms;
+			last_ok_ms = now_ms;
+
+			struct mouse_imu_events ev = {0};
+			(void)k_mutex_lock(&imu_mutex, K_FOREVER);
+			mouse_imu_filter_update(&imu_filter, sample.ax_mg, sample.ay_mg,
+						sample.az_mg, sample.gx_ddps, sample.gy_ddps,
+						sample.gz_ddps, (uint16_t)dt, now_ms, &ev);
+			(void)k_mutex_unlock(&imu_mutex);
+
+			if (ev.bump_detected || ev.lift_detected) {
+				const struct imu_queued_ev qev = {.ev = ev, .ms = now_ms};
+				(void)k_msgq_put(&imu_event_queue, &qev, K_NO_WAIT);
+			}
+		} else if ((uint32_t)(now_ms - last_ok_ms) >= IMU_REINIT_STALE_MS) {
+			ok = false;
+			atomic_set(&imu_hw_ready, 0);
+			next_retry_ms = now_ms + IMU_RETRY_BACKOFF_MS;
+		}
+
+		const int64_t cur_ms = k_uptime_get();
+		if (next_tick_ms <= cur_ms) {
+			next_tick_ms = cur_ms + IMU_PERIOD_MS;
+		}
+		k_sleep(K_TIMEOUT_ABS_MS(next_tick_ms));
+		next_tick_ms += IMU_PERIOD_MS;
+	}
+}
 
 /* --- Input queue (discrete transitions) + coalesced move slot --- */
 
@@ -397,6 +482,50 @@ static void drain_input_events(struct mouse_console_state *state, uint32_t now_m
 	}
 }
 
+static void sync_imu_state(struct mouse_console_state *state, uint32_t now_ms, bool dtr,
+			   uint32_t *last_imu_tx_ms)
+{
+	struct mouse_imu_snapshot snap;
+	(void)k_mutex_lock(&imu_mutex, K_FOREVER);
+	mouse_imu_filter_snapshot(&imu_filter, now_ms, &snap);
+	(void)k_mutex_unlock(&imu_mutex);
+
+	bool had_event = false;
+	struct imu_queued_ev qev;
+	while (k_msgq_get(&imu_event_queue, &qev, K_NO_WAIT) == 0) {
+		had_event = true;
+		struct mouse_ui_events ui_ev = {0};
+		mouse_ui_apply_imu_snapshot(state, &snap, &qev.ev, qev.ms, &ui_ev);
+		handle_ui_events(&ui_ev, state, qev.ms);
+
+		if (dtr) {
+			char tx[MOUSE_LINK_TX_FRAME_MAX];
+			if (qev.ev.bump_detected) {
+				const size_t n = mouse_proto_fmt_bump(tx, sizeof(tx),
+								      qev.ev.bump_dir,
+								      qev.ev.bump_mg, qev.ms);
+				(void)usb_enqueue_frame(MOUSE_TX_PRIO_HIGH, tx, n);
+			}
+			if (qev.ev.lift_detected) {
+				const size_t n = mouse_proto_fmt_lift(tx, sizeof(tx), qev.ms);
+				(void)usb_enqueue_frame(MOUSE_TX_PRIO_HIGH, tx, n);
+			}
+		}
+	}
+
+	if (!had_event) {
+		mouse_ui_apply_imu_snapshot(state, &snap, NULL, now_ms, NULL);
+	}
+
+	if (dtr && snap.valid && ((uint32_t)(now_ms - *last_imu_tx_ms) >= IMU_TX_PERIOD_MS)) {
+		char imu_tx[MOUSE_LINK_TX_FRAME_MAX];
+		const size_t n = mouse_proto_fmt_imu(imu_tx, sizeof(imu_tx), state, now_ms);
+		if (usb_enqueue_frame(MOUSE_TX_PRIO_LOW, imu_tx, n)) {
+			*last_imu_tx_ms = now_ms;
+		}
+	}
+}
+
 int main(void)
 {
 	/* Assert ETA6098 power latch immediately so board stays alive on battery or USB. */
@@ -411,6 +540,7 @@ int main(void)
 	struct mouse_rx_framer rx_framer;
 	mouse_rx_framer_init(&rx_framer);
 	mouse_tx_queue_init(&usb_tx_queue);
+	mouse_imu_filter_init(&imu_filter);
 
 	const bool gfx_ok = (mouse_gfx_init() == 0);
 	if (gfx_ok) {
@@ -423,15 +553,18 @@ int main(void)
 		(void)mouse_piezo_play_voice(MOUSE_VOICE_BOOT);
 	}
 
-	bool imu_ok = (mouse_qmi8658_init() == 0);
-	uint32_t next_imu_retry_ms = state.now_ms + IMU_RETRY_BACKOFF_MS;
-
-	/* Keep CST816T awake (DisAutoSleep=1) so the start of quick swipes is never dropped. */
+	/* Keep CST816T awake (DisAutoSleep=1) before launching 250 Hz I2C1 IMU thread. */
 	const struct device *const i2c1 = DEVICE_DT_GET(DT_NODELABEL(i2c1));
 	if (device_is_ready(i2c1)) {
 		static const uint8_t dis_sleep[2] = {0xfeU, 0x01U};
 		(void)i2c_write(i2c1, dis_sleep, sizeof(dis_sleep), 0x15U);
 	}
+
+	const bool imu_boot_ok = (mouse_qmi8658_init() == 0);
+	atomic_set(&imu_hw_ready, imu_boot_ok ? 1 : 0);
+	(void)k_thread_create(&imu_thread_data, imu_thread_stack,
+			      K_THREAD_STACK_SIZEOF(imu_thread_stack), imu_thread_entry, NULL, NULL,
+			      NULL, K_PRIO_PREEMPT(2), 0U, K_NO_WAIT);
 
 	if (device_is_ready(cdc_dev)) {
 		uart_irq_callback_set(cdc_dev, usb_uart_isr);
@@ -449,7 +582,8 @@ int main(void)
 		const bool dtr = usb_dtr_high();
 		if (dtr && !prev_dtr) {
 			char boot_tx[MOUSE_LINK_TX_FRAME_MAX];
-			const size_t n = mouse_proto_fmt_boot(boot_tx, sizeof(boot_tx), imu_ok,
+			const size_t n = mouse_proto_fmt_boot(boot_tx, sizeof(boot_tx),
+							      atomic_get(&imu_hw_ready) != 0,
 							      mouse_qmi8658_addr());
 			(void)usb_enqueue_frame(MOUSE_TX_PRIO_HIGH, boot_tx, n);
 		} else if (!dtr && prev_dtr) {
@@ -463,36 +597,8 @@ int main(void)
 		/* Drain coalesced touch moves and discrete touch/button/gesture events. */
 		drain_input_events(&state, now_ms);
 
-		/* Poll QMI8658 IMU with automatic bounded-backoff recovery on I2C failures. */
-		if (!imu_ok) {
-			if ((int32_t)(now_ms - next_imu_retry_ms) >= 0) {
-				imu_ok = (mouse_qmi8658_init() == 0);
-				next_imu_retry_ms = now_ms + IMU_RETRY_BACKOFF_MS;
-			}
-		} else {
-			struct mouse_imu_sample imu = {0};
-			if ((mouse_qmi8658_read(&imu) == 0) && imu.valid) {
-				struct mouse_ui_events imu_ev = {0};
-				mouse_ui_apply_imu(&state, imu.ax_mg, imu.ay_mg, imu.az_mg,
-						   imu.gx_ddps, imu.gy_ddps, imu.gz_ddps, now_ms,
-						   &imu_ev);
-				handle_ui_events(&imu_ev, &state, now_ms);
-
-				if (dtr && ((uint32_t)(now_ms - last_imu_tx_ms) >= IMU_TX_PERIOD_MS)) {
-					char imu_tx[MOUSE_LINK_TX_FRAME_MAX];
-					const size_t n = mouse_proto_fmt_imu(imu_tx, sizeof(imu_tx),
-									     &state, now_ms);
-					if (usb_enqueue_frame(MOUSE_TX_PRIO_LOW, imu_tx, n)) {
-						last_imu_tx_ms = now_ms;
-					}
-				}
-			} else if (!state.imu_valid &&
-				   ((uint32_t)(now_ms - state.last_imu_ok_ms) >=
-				    IMU_REINIT_STALE_MS)) {
-				imu_ok = false;
-				next_imu_retry_ms = now_ms + IMU_RETRY_BACKOFF_MS;
-			}
-		}
+		/* Pull latest 250 Hz QMI8658 DSP snapshot & emit bump/lift/IMU telemetry. */
+		sync_imu_state(&state, now_ms, dtr, &last_imu_tx_ms);
 
 		/* Advance timers (deferred taps, 2s hold, IMU/host staleness, 30s idle home). */
 		struct mouse_ui_events tick_ev = {0};
