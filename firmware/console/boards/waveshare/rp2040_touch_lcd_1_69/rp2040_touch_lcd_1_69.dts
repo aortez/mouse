@@ -1,0 +1,212 @@
+/*
+ * Waveshare RP2040-Touch-LCD-1.69 board definition for Mouse console firmware.
+ * Pin assignments verified against Waveshare RP2040-Touch-LCD-1.69 DEV_Config.h.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/dts-v1/;
+
+#include <raspberrypi/rpi_pico/rp2040.dtsi>
+#include <vendor/raspberrypi/rp2040-boot-mode-retention.dtsi>
+#include <zephyr/dt-bindings/dma/rpi-pico-dma-rp2040.h>
+#include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/input/input-event-codes.h>
+#include <zephyr/dt-bindings/mipi_dbi/mipi_dbi.h>
+#include <zephyr/dt-bindings/pwm/pwm.h>
+#include "rp2040_touch_lcd_1_69-pinctrl.dtsi"
+
+/ {
+	model = "Waveshare RP2040-Touch-LCD-1.69";
+	compatible = "waveshare,rp2040-touch-lcd-1-69";
+
+	chosen {
+		zephyr,sram = &sram0;
+		zephyr,flash = &flash0;
+		zephyr,flash-controller = &ssi;
+		zephyr,code-partition = &code_partition;
+		zephyr,display = &lcd;
+	};
+
+	aliases {
+		sw0 = &pwr_button;
+		watchdog0 = &wdt0;
+	};
+
+	gpio_outputs {
+		compatible = "gpio-leds";
+
+		/* Drives ETA6098 power latch high so the board stays powered on battery or USB. */
+		bat_pwr_latch: bat_pwr_latch {
+			gpios = <&gpio0 15 GPIO_ACTIVE_HIGH>;
+			label = "System power latch";
+		};
+	};
+
+	buttons {
+		compatible = "gpio-keys";
+
+		pwr_button: pwr_button {
+			gpios = <&gpio0 14 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "Power key";
+			zephyr,code = <INPUT_KEY_POWER>;
+		};
+	};
+
+	pwm_leds {
+		compatible = "pwm-leds";
+
+		/* GP25 -> PWM slice 4 channel B (channel 9). */
+		lcd_backlight: lcd-backlight {
+			pwms = <&pwm 9 PWM_USEC(50) PWM_POLARITY_NORMAL>;
+			label = "RP2040-Touch-LCD-1.69 backlight";
+		};
+	};
+
+	/* GP2 -> PWM slice 1 channel A (channel 2). */
+	piezo: buzzer {
+		compatible = "waveshare,rp2040-buzzer";
+		pwms = <&pwm 2 PWM_HZ(1000) PWM_POLARITY_NORMAL>;
+		status = "okay";
+	};
+
+	lcd_mipi_dbi: mipi-dbi {
+		compatible = "zephyr,mipi-dbi-spi";
+		spi-dev = <&spi1>;
+		dc-gpios = <&gpio0 8 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+		write-only;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		lcd: st7789v@0 {
+			compatible = "sitronix,st7789v";
+			reg = <0>;
+			mipi-max-frequency = <62500000>;
+			width = <240>;
+			height = <280>;
+			x-offset = <0>;
+			y-offset = <20>;
+			vcom = <0x35>;
+			gctrl = <0x11>;
+			vrhs = <0x0d>;
+			vdvs = <0x20>;
+			mdac = <0x00>;
+			gamma = <0x01>;
+			colmod = <0x05>;
+			lcm = <0x2c>;
+			porch-param = [0b 0b 00 33 35];
+			cmd2en-param = [5a 69 02 01];
+			pwctrl1-param = [a4 a1];
+			pvgam-param = [f0 06 0b 0a 09 26 29 33 41 18 16 15 29 2d];
+			nvgam-param = [f0 04 08 08 07 03 28 32 40 3b 19 18 2a 2e];
+			ram-param = [00 f0];
+			rgb-param = [cd 08 14];
+			mipi-mode = "MIPI_DBI_MODE_SPI_4WIRE";
+			status = "okay";
+		};
+	};
+};
+
+&adc {
+	pinctrl-0 = <&touch_lcd_adc_default>;
+	pinctrl-names = "default";
+	vref-mv = <3300>;
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	channel@3 {
+		reg = <3>;
+		zephyr,gain = "ADC_GAIN_1";
+		zephyr,reference = "ADC_REF_INTERNAL";
+		zephyr,acquisition-time = <ADC_ACQ_TIME_DEFAULT>;
+		zephyr,resolution = <12>;
+	};
+};
+
+&flash0 {
+	reg = <0x10000000 DT_SIZE_M(16)>;
+	ranges = <0x0 0x10000000 DT_SIZE_M(16)>;
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		second_stage_bootloader: partition@0 {
+			label = "second_stage_bootloader";
+			reg = <0x00000000 0x100>;
+			read-only;
+		};
+
+		code_partition: partition@100 {
+			label = "code-partition";
+			reg = <0x100 (DT_SIZE_M(16) - 0x100)>;
+			read-only;
+		};
+	};
+};
+
+&gpio0 {
+	status = "okay";
+};
+
+&i2c1 {
+	pinctrl-0 = <&touch_lcd_i2c1_default>;
+	pinctrl-names = "default";
+	clock-frequency = <I2C_BITRATE_FAST>;
+	status = "okay";
+
+	touchscreen: cst8xx@15 {
+		compatible = "hynitron,cst8xx";
+		reg = <0x15>;
+		irq-gpios = <&gpio0 21 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+		rst-gpios = <&gpio0 22 GPIO_ACTIVE_LOW>;
+		status = "okay";
+	};
+};
+
+&pwm {
+	pinctrl-0 = <&touch_lcd_pwm_default>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&dma {
+	status = "okay";
+};
+
+&spi1 {
+	pinctrl-0 = <&touch_lcd_spi1_default>;
+	pinctrl-names = "default";
+	cs-gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+	dmas = <&dma 0 RPI_PICO_DMA_SLOT_SPI1_TX 0>,
+	       <&dma 1 RPI_PICO_DMA_SLOT_SPI1_RX 0>;
+	dma-names = "tx", "rx";
+	status = "okay";
+};
+
+&timer {
+	status = "okay";
+};
+
+&wdt0 {
+	status = "okay";
+};
+
+zephyr_udc0: &usbd {
+	status = "okay";
+};
+
+&vreg {
+	regulator-always-on;
+	regulator-allowed-modes = <REGULATOR_RPI_PICO_MODE_NORMAL>;
+};
+
+&xosc {
+	startup-delay-multiplier = <64>;
+};
+
+#include <../boards/common/usb/cdc_acm_serial.dtsi>

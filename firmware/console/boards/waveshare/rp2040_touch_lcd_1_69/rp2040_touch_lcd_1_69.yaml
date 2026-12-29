@@ -1,0 +1,22 @@
+identifier: rp2040_touch_lcd_1_69
+name: Waveshare RP2040-Touch-LCD-1.69
+type: mcu
+arch: arm
+flash: 16384
+ram: 264
+toolchain:
+  - zephyr
+  - gnuarmemb
+supported:
+  - adc
+  - clock
+  - counter
+  - display
+  - flash
+  - gpio
+  - i2c
+  - input
+  - pwm
+  - spi
+  - usbd
+  - watchdog

@@ -1,4 +1,6 @@
 /target/
+/firmware/console/build/
+/firmware/console/build-host/
 
 # Local experiments and device captures can contain personal data.
 /work/

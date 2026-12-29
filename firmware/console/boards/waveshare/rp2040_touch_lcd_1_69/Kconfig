@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+
+config BOARD_RP2040_TOUCH_LCD_1_69
+	select RP2_FLASH_W25Q080
