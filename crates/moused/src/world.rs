@@ -232,6 +232,27 @@ pub fn recommended_move_for_viewpoint(path_local: &[LocalWaypointDto], turn_deg:
     format!("path:{}", segs.join(";"))
 }
 
+/// Pinned inputs for rendering `GET /terrain/rear` off the daemon hub lock.
+pub struct RearTerrainSnapshot {
+    point: mouse_brain::Snapshot,
+    rig: mouse_sim::rig::SensorRig,
+    alignment: Option<mouse_brain::terrain::Alignment>,
+    last_steady_up_body: Option<[f64; 3]>,
+    now_ms: u64,
+}
+
+impl RearTerrainSnapshot {
+    pub fn to_json(&self) -> serde_json::Value {
+        Navigation::rear_terrain_json_from_snapshot(
+            &self.point,
+            self.rig,
+            self.alignment,
+            self.last_steady_up_body,
+            self.now_ms,
+        )
+    }
+}
+
 pub struct Navigation {
     pub(crate) rig: mouse_sim::rig::SensorRig,
     pub(crate) depth_override: Option<(mouse_sim::tof::Mount, String)>,
@@ -462,9 +483,43 @@ impl Navigation {
     /// JSON snapshot for `GET /terrain/rear`: latest upright 8×8 rear ToF frame,
     /// mount metadata, per-cell hazard classes, and live 3-frame rear hazard summary.
     pub fn rear_terrain_json(&self, now_ms: u64) -> serde_json::Value {
+        Self::rear_terrain_json_from_snapshot(
+            self.point(),
+            self.rig,
+            self.terrain_alignment,
+            self.last_steady_up_body,
+            now_ms,
+        )
+    }
+
+    /// Snapshot parameters needed to compute `GET /terrain/rear` off the hub lock.
+    pub fn rear_terrain_snapshot(&self, now_ms: u64) -> Option<RearTerrainSnapshot> {
+        let current = self.point();
+        let point = current.at(now_ms.max(current.decision_ms())).ok()?;
+        Some(RearTerrainSnapshot {
+            point,
+            rig: self.rig,
+            alignment: self.terrain_alignment,
+            last_steady_up_body: self.last_steady_up_body,
+            now_ms,
+        })
+    }
+
+    pub fn rear_terrain_json_from_snapshot(
+        point: &mouse_brain::Snapshot,
+        rig: mouse_sim::rig::SensorRig,
+        alignment: Option<mouse_brain::terrain::Alignment>,
+        last_steady_up_body: Option<[f64; 3]>,
+        now_ms: u64,
+    ) -> serde_json::Value {
         use mouse_brain::sensors::{DepthFrame, REAR_DEPTH};
-        let point = self.point();
-        let live = self.live_rear_hazard(now_ms);
+        let live = LiveFrontHazard::observe_rear_with_fallback(
+            point,
+            alignment,
+            rig.lidar().forward_offset_m,
+            now_ms,
+            last_steady_up_body,
+        );
         let Ok(latest) = point.latest::<DepthFrame>(REAR_DEPTH) else {
             return json!({
                 "available": false,
@@ -672,6 +727,21 @@ impl Navigation {
         let live_rear = self.live_rear_hazard(now_ms);
         pts.extend(live_rear.body_points());
         pts
+    }
+
+    /// Confirmed live rear drop-brink body-frame points `(right_m, forward_m)`
+    /// kept distinct from solid low obstacles so `MotionSupervisor` can apply
+    /// a dedicated reverse drop veto across positive and negative pitch.
+    pub fn rear_drop_body_points(&self) -> Vec<(f32, f32)> {
+        self.rear_drop_body_points_at(self.point().decision_ms())
+    }
+
+    pub fn rear_drop_body_points_at(&self, now_ms: u64) -> Vec<(f32, f32)> {
+        self.live_rear_hazard(now_ms)
+            .drop_points
+            .iter()
+            .map(|p| (p.body_xy_m[0], p.body_xy_m[1]))
+            .collect()
     }
 
     /// True when any fused below-LiDAR obstacle (landmark, persistent ToF track,
@@ -1970,5 +2040,121 @@ mod tests {
             },
         )
         .expect("forward escape away from rear ToF obstacle must stay allowed");
+    }
+
+    #[test]
+    fn rear_drop_at_negative_pitch_vetoes_reverse_step_and_drive_while_allowing_forward_escape() {
+        let mut world = Navigation::new(None);
+        world.rig = mouse_sim::rig::SensorRig::Centered;
+        let rear_mount = mouse_sim::tof::Mount {
+            forward_mm: -104.2,
+            height_mm: 109.0,
+            yaw_right_deg: 180.0,
+            pitch_down_deg: 15.0,
+            roll_right_down_deg: 0.0,
+        };
+        world.rear_depth_override = Some((rear_mount, "mouse_r02_rear_15_v1".into()));
+
+        // Synthesize a 140 mm drop across row 6..7 at -5 deg chassis pitch (nose down, rear up),
+        // which shifts the floor-intersection brink just past 250 mm (> solid reverse stop floor).
+        let pitch_rad = (-5.0_f64).to_radians();
+        let up = [0.0, -pitch_rad.sin(), pitch_rad.cos()];
+        world.last_steady_up_body = Some(up);
+        let fwd_m = world.rig.lidar().forward_offset_m;
+        let origin = [
+            0.0,
+            fwd_m * 1000.0 + rear_mount.forward_mm,
+            rear_mount.height_mm,
+        ];
+        let origin_z = origin[0] * up[0] + origin[1] * up[1] + origin[2] * up[2];
+        let mut drop_frame = [[4000u16; 8]; 8];
+        for (r, row) in drop_frame.iter_mut().enumerate() {
+            for (c, cell) in row.iter_mut().enumerate() {
+                let ray = rear_mount.ray(c, r);
+                let ray_z = ray[0] * up[0] + ray[1] * up[1] + ray[2] * up[2];
+                if ray_z < -0.05 {
+                    let target_z = if r >= 6 { -140.0 } else { 0.0 };
+                    let d = (origin_z - target_z) / -ray_z;
+                    if (50.0..3800.0).contains(&d) {
+                        *cell = d.round() as u16;
+                    }
+                }
+            }
+        }
+        // Raw inverted PCB frame rotated 180 deg must match upright drop_frame exactly (B1 check).
+        let raw_inverted = mouse_sim::tof::Mount::rotate_grid_180(drop_frame);
+        let unrotated = mouse_sim::tof::Mount::rotate_grid_180(raw_inverted);
+        assert_eq!(unrotated, drop_frame);
+
+        for i in 0..3u64 {
+            let t = 1_000 + i * 67;
+            world.rear_depth(t, t, Some(unrotated)).unwrap();
+        }
+        let now_ms = 1_180;
+        let drop_pts = world.rear_drop_body_points_at(now_ms);
+        assert!(
+            !drop_pts.is_empty(),
+            "expected confirmed rear drops at -5 deg pitch"
+        );
+        let all_pts = world.low_obstacle_body_points_at(now_ms);
+
+        let mut sup = MotionSupervisor::new(true);
+        let rev = synth_ld19_rev(2000);
+        sup.observe_lidar_on(now_ms, &rev, world.rig);
+        sup.observe_telemetry(TelemetryInput {
+            mono_ms: now_ms,
+            v_volts: 11.8,
+            l_mps: 0.0,
+            r_mps: 0.0,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            gz_raw: 0,
+            raw_line: None,
+        });
+        sup.set_virtual_obstacles(all_pts);
+        sup.set_rear_drop_points(drop_pts);
+
+        // 1. Reverse Drive must be immediately vetoed by confirmed rear drop.
+        let drv_err = sup
+            .set_drive(
+                now_ms,
+                DriveRequest {
+                    v_mps: -0.08,
+                    omega_rps: 0.0,
+                    lease_ms: 200,
+                    allow_reverse: true,
+                },
+            )
+            .expect_err("confirmed rear drop at -5 deg pitch must veto reverse drive");
+        assert!(
+            drv_err.1.contains("rear drop veto"),
+            "expected rear drop veto, got: {drv_err:?}"
+        );
+
+        // 2. Bounded StepMove::reverse must also be immediately vetoed.
+        let step_err = sup
+            .start_step(
+                now_ms,
+                crate::motion::StepMove::reverse(0.10, None).unwrap(),
+            )
+            .expect_err("confirmed rear drop at -5 deg pitch must veto reverse step");
+        assert!(
+            step_err.1.contains("rear drop veto"),
+            "expected rear drop veto on step, got: {step_err:?}"
+        );
+
+        // 3. Forward escape away from the rear drop remains allowed.
+        sup.set_drive(
+            now_ms + 20,
+            DriveRequest {
+                v_mps: 0.12,
+                omega_rps: 0.0,
+                lease_ms: 200,
+                allow_reverse: false,
+            },
+        )
+        .expect("forward escape away from rear drop must stay allowed");
     }
 }

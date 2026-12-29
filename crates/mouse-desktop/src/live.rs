@@ -189,6 +189,24 @@ pub struct LiveRearTerrainState {
     pub received_at: Instant,
 }
 
+impl LiveRearTerrainState {
+    /// Combined source age plus local receipt elapsed time in milliseconds.
+    pub fn effective_age_ms(&self) -> Option<u64> {
+        let elapsed_ms = self.received_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        Some(self.age_ms.unwrap_or(0).saturating_add(elapsed_ms))
+    }
+
+    /// True while raw rear ToF readings are available, valid, and within the live cadence window
+    /// (`900 ms` moving, `2000 ms` parked).
+    pub fn is_fresh(&self, moving: bool) -> bool {
+        if !self.available || !self.valid {
+            return false;
+        }
+        let limit_ms = if moving { 900 } else { 2_000 };
+        self.effective_age_ms().is_some_and(|ms| ms <= limit_ms)
+    }
+}
+
 /// Live multi-sensor front & rear ToF hazard & fusion snapshot parsed from `GET /status` (`world.fusion`).
 #[derive(Clone, Debug)]
 pub struct LiveFusionState {
@@ -7133,10 +7151,18 @@ mod tests {
             }
         }));
         assert!(rear_terrain.available && rear_terrain.valid);
+        assert!(rear_terrain.is_fresh(false));
         assert_eq!(rear_terrain.raw_mm[0][0], 250);
         assert_eq!(rear_terrain.cell_kinds[0][0], TerrainCellKind::Floor);
         assert_eq!(rear_terrain.cell_kinds[0][1], TerrainCellKind::Low);
         assert!(rear_terrain.mount.is_some_and(|m| m.is_valid_rear()));
+        // Stale or invalid rear terrain snapshots must expire cleanly (N2).
+        let mut stale_rear = rear_terrain.clone();
+        stale_rear.age_ms = Some(5_000);
+        assert!(!stale_rear.is_fresh(false));
+        let mut invalid_rear = rear_terrain;
+        invalid_rear.valid = false;
+        assert!(!invalid_rear.is_fresh(false));
 
         let terrain = parse_terrain_response(&serde_json::json!({
             "stamp": { "seq": 42, "valid": true },

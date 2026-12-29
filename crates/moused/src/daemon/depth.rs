@@ -10,7 +10,7 @@ use std::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -22,6 +22,41 @@ use std::{
 const PORTS: &str = "/dev/serial/by-id";
 const ROW_LIMIT: usize = 56;
 
+/// Lexically normalize an absolute device path by collapsing `.` and duplicate
+/// separators while rejecting relative paths or `..` traversal components.
+fn normalize_device_path(raw: &str) -> Option<PathBuf> {
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::RootDir => out.push("/"),
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn same_device_identity(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(na), Some(nb)) = (normalize_device_path(a), normalize_device_path(b)) else {
+        return false;
+    };
+    if na == nb {
+        return true;
+    }
+    match (fs::canonicalize(&na), fs::canonicalize(&nb)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 fn pico(path: &Path) -> bool {
     path.parent() == Some(Path::new(PORTS))
         && path
@@ -30,8 +65,9 @@ fn pico(path: &Path) -> bool {
             .is_some_and(|s| s.starts_with("usb-Raspberry_Pi_Pico_") && s.ends_with("-if00"))
 }
 
-fn simulated(path: &str) -> bool {
-    path.strip_prefix("/dev/pts/")
+fn simulated(path: &Path) -> bool {
+    path.to_str()
+        .and_then(|s| s.strip_prefix("/dev/pts/"))
         .is_some_and(|n| n.parse::<u32>().is_ok())
 }
 
@@ -51,14 +87,36 @@ impl DepthRole {
 }
 
 pub(super) fn validate_config(c: &DaemonConfig) -> io::Result<()> {
+    let lidar_norm = normalize_device_path(&c.lidar_dev);
+    let uart_norm = c.uart_dev.as_deref().and_then(normalize_device_path);
     let check_dev = |path: &str, allow_auto: bool| -> io::Result<()> {
+        if allow_auto && path == "auto" {
+            return Ok(());
+        }
+        let Some(norm) = normalize_device_path(path) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                if allow_auto {
+                    "expected a dedicated Pico by-id device or auto"
+                } else {
+                    "expected a dedicated Pico by-id device (auto disallowed when pairing rear ToF)"
+                },
+            ));
+        };
         // A pseudoterminal is for an entirely synthetic read-only bench.
-        let mock = simulated(path)
+        let mock = simulated(&norm)
             && !c.enable_motion
-            && simulated(&c.lidar_dev)
-            && c.uart_dev.as_deref().is_none_or(simulated);
-        let valid_path = mock || pico(Path::new(path)) || (allow_auto && path == "auto");
-        if path == c.lidar_dev || c.uart_dev.as_deref() == Some(path) || !valid_path {
+            && lidar_norm.as_deref().is_some_and(simulated)
+            && c.uart_dev
+                .as_deref()
+                .is_none_or(|_| uart_norm.as_deref().is_some_and(simulated));
+        let valid_path = mock || pico(&norm);
+        if same_device_identity(path, &c.lidar_dev)
+            || c.uart_dev
+                .as_deref()
+                .is_some_and(|u| same_device_identity(path, u))
+            || !valid_path
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 if allow_auto {
@@ -76,7 +134,10 @@ pub(super) fn validate_config(c: &DaemonConfig) -> io::Result<()> {
     }
     if let Some(rear) = c.rear_tof_dev.as_deref() {
         check_dev(rear, false)?;
-        if c.tof_dev.as_deref() == Some(rear) {
+        if c.tof_dev
+            .as_deref()
+            .is_some_and(|front| same_device_identity(front, rear))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "front and rear ToF devices must be distinct",
@@ -117,7 +178,10 @@ impl Port {
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(resolve(name)?)?;
-        if !simulated(name) {
+        if !normalize_device_path(name)
+            .as_deref()
+            .is_some_and(simulated)
+        {
             // Check the open file, not just its symlink, before configuring it.
             let dev = file.metadata()?.rdev();
             let sys = fs::canonicalize(format!(
@@ -532,10 +596,15 @@ mod tests {
         assert!(validate_config(&c).is_err());
         c.tof_dev = Some("auto".into());
         validate_config(&c).unwrap();
-        // Pairing rear ToF disallows `auto` on either sensor and requires distinct by-id paths.
+        // Pairing rear ToF disallows `auto` on either sensor and requires distinct normalized by-id paths.
         c.rear_tof_dev = Some("/dev/serial/by-id/usb-Raspberry_Pi_Pico_TEST_REAR-if00".into());
         assert!(validate_config(&c).is_err());
         c.tof_dev = Some("/dev/serial/by-id/usb-Raspberry_Pi_Pico_TEST_REAR-if00".into());
+        assert!(validate_config(&c).is_err());
+        // Path alias with `/./` or `//` must still be rejected as the same physical device.
+        c.tof_dev = Some("/dev/serial/by-id/./usb-Raspberry_Pi_Pico_TEST_REAR-if00".into());
+        assert!(validate_config(&c).is_err());
+        c.tof_dev = Some("/dev/serial//by-id/usb-Raspberry_Pi_Pico_TEST_REAR-if00".into());
         assert!(validate_config(&c).is_err());
         c.tof_dev = Some("/dev/serial/by-id/usb-Raspberry_Pi_Pico_TEST_FRONT-if00".into());
         validate_config(&c).unwrap();

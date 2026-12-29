@@ -2613,10 +2613,20 @@ impl MouseApp {
                         .on_hover_text(
                             "Follow the Pi pose and map updates. Custom calibration or a raw stream uses the same estimator locally.",
                         );
+                    let moving = self.live.is_actively_moving();
                     let reverse_tip = if self.live.has_gimbal() {
                         "Explicitly enable slow S/Down reverse driving (rear gimbal blind sector)"
+                    } else if self
+                        .live
+                        .fusion
+                        .as_ref()
+                        .is_some_and(|f| f.is_rear_fresh(moving))
+                    {
+                        "Explicitly enable slow S/Down reverse driving (guarded by rear LiDAR + live rear ToF)"
+                    } else if self.live.rear_depth_mount().is_some() {
+                        "Explicitly enable slow S/Down reverse driving (guarded by rear LiDAR; rear ToF stale/waiting)"
                     } else {
-                        "Explicitly enable slow S/Down reverse driving (no rear camera or depth sensor)"
+                        "Explicitly enable slow S/Down reverse driving (guarded by rear LiDAR; no rear camera or rear ToF)"
                     };
                     ui.checkbox(&mut self.live.allow_reverse_drive, "Allow reverse")
                         .on_hover_text(reverse_tip);
@@ -4124,16 +4134,36 @@ impl MouseApp {
         // Optional Rear 8x8 ToF heatmap when a rear ToF sensor is active on moused.
         if let Some(rt) = self.live.rear_terrain.as_ref().filter(|r| r.available) {
             ui.add_space(6.0);
+            let moving = self.live.is_actively_moving();
+            let eff_age = rt.effective_age_ms().unwrap_or(0);
+            let fresh = rt.is_fresh(moving);
+            let (lbl, lbl_col) = if !rt.valid {
+                (
+                    format!("Rear 8×8 ToF · INVALID ({eff_age}ms)"),
+                    Color32::from_rgb(255, 187, 105),
+                )
+            } else if !fresh {
+                (
+                    format!("Rear 8×8 ToF · STALE ({eff_age}ms)"),
+                    Color32::from_rgb(142, 160, 176),
+                )
+            } else {
+                (
+                    format!("Rear 8×8 ToF · #{} ({eff_age}ms)", rt.seq.unwrap_or(0)),
+                    Color32::from_rgb(122, 206, 224),
+                )
+            };
             ui.label(
-                RichText::new(format!(
-                    "Rear 8×8 ToF · #{} ({}ms)",
-                    rt.seq.unwrap_or(0),
-                    rt.age_ms.unwrap_or(0)
-                ))
-                .font(FontId::monospace(10.0))
-                .color(Color32::from_rgb(122, 206, 224)),
+                RichText::new(lbl)
+                    .font(FontId::monospace(10.0))
+                    .color(lbl_col),
             );
-            draw_tof_heatmap_grid(ui, &rt.raw_mm, &rt.cell_kinds, 236.0);
+            let kinds = if fresh {
+                rt.cell_kinds
+            } else {
+                [[TerrainCellKind::None; 8]; 8]
+            };
+            draw_tof_heatmap_grid(ui, &rt.raw_mm, &kinds, 236.0);
         }
     }
 
@@ -4941,17 +4971,12 @@ impl MouseApp {
                     raw_mm: t.raw_mm,
                     cell_kinds: t.cell_kinds,
                 });
+            let moving = self.live.is_actively_moving();
             let rear_tof = self.live.rear_depth_mount().and_then(|rear_mount| {
                 self.live
                     .rear_terrain
                     .as_ref()
-                    .filter(|t| {
-                        t.available
-                            || t.raw_mm
-                                .iter()
-                                .flatten()
-                                .any(|&mm| (20..=3200).contains(&mm))
-                    })
+                    .filter(|t| t.is_fresh(moving))
                     .map(|t| SensorTofView {
                         mount: rear_mount,
                         raw_mm: t.raw_mm,

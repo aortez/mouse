@@ -623,6 +623,14 @@ impl DaemonConfig {
             .map_or("mouse_r02_rear_15_v1", |p| p.calibration.as_str())
     }
 
+    /// Built-in R02 rear dock mounts the VL53L7CX upside-down (`rotate_180 = true`);
+    /// an explicit `--rear-depth-profile` overrides this default.
+    pub fn rear_depth_rotate_180(&self) -> bool {
+        self.rear_depth_profile
+            .as_ref()
+            .is_none_or(|p| p.rotate_180)
+    }
+
     fn hardware(&self) -> Value {
         let camera = match self.camera_dev.as_deref() {
             None => None,
@@ -690,7 +698,7 @@ impl DaemonConfig {
                 "enabled": self.rear_tof_dev.is_some(),
                 "mount": self.rear_depth_mount(),
                 "calibration": self.rear_depth_calibration(),
-                "rotate_180": self.rear_depth_profile.as_ref().is_some_and(|p| p.rotate_180),
+                "rotate_180": self.rear_depth_rotate_180(),
                 "imu_alignment_loaded": self.terrain_alignment.is_some(),
             },
             "camera": Value::Object(camera_obj),
@@ -937,6 +945,7 @@ impl HubState {
         );
         let mut motion = MotionSupervisor::new(enable_motion);
         motion.set_virtual_obstacles(world.low_obstacle_body_points());
+        motion.set_rear_drop_points(world.rear_drop_body_points());
         let p = world.pose();
         motion.set_world_pose(Some(WorldPoseSample {
             x_m: p.x_m,
@@ -2565,6 +2574,8 @@ impl HubState {
         let now_ms = self.mono_ms();
         self.motion
             .set_virtual_obstacles(self.world.low_obstacle_body_points_at(now_ms));
+        self.motion
+            .set_rear_drop_points(self.world.rear_drop_body_points_at(now_ms));
         let p = self.world.pose();
         let rev = self.world.map_revision();
         self.motion.set_world_pose(Some(WorldPoseSample {
@@ -4247,6 +4258,10 @@ pub fn run_daemon_with_listeners(
             config.rear_depth_calibration().to_owned(),
         )
     });
+    #[cfg(target_os = "linux")]
+    let front_rotate_180 = config.depth_profile.as_ref().is_some_and(|p| p.rotate_180);
+    #[cfg(target_os = "linux")]
+    let rear_rotate_180 = config.rear_depth_rotate_180();
     let mut hub_init = HubState::new(
         source.clone(),
         started_at,
@@ -4303,13 +4318,6 @@ pub fn run_daemon_with_listeners(
     let hub = Arc::new(Mutex::new(hub_init));
     let camera = Arc::new(CameraStream::new(config.camera_dev.clone()));
 
-    #[cfg(target_os = "linux")]
-    let front_rotate_180 = config.depth_profile.as_ref().is_some_and(|p| p.rotate_180);
-    #[cfg(target_os = "linux")]
-    let rear_rotate_180 = config
-        .rear_depth_profile
-        .as_ref()
-        .is_some_and(|p| p.rotate_180);
     #[cfg(target_os = "linux")]
     let depth_handle = config.tof_dev.map(|device| {
         let hub = Arc::clone(&hub);
@@ -7700,21 +7708,33 @@ fn handle_http_conn(
             );
         }
         "/terrain/rear" => {
-            let resp = hub.lock().ok().map(|g| {
+            // Pin snapshot inputs once; keep projection and JSON serialization off the hub lock.
+            enum RearSnap {
+                Disabled,
+                Ready(Box<crate::world::RearTerrainSnapshot>),
+            }
+            let snap = hub.lock().ok().and_then(|g| {
                 if g.world.rear_depth_override.is_none() {
-                    (
-                        "404 Not Found",
-                        br#"{"available":false,"reason":"rear depth sensor disabled"}"#.to_vec(),
-                    )
+                    Some(RearSnap::Disabled)
                 } else {
-                    let body = serde_json::to_vec(&g.world.rear_terrain_json(g.mono_ms()))
-                        .unwrap_or_default();
-                    ("200 OK", body)
+                    g.world
+                        .rear_terrain_snapshot(g.mono_ms())
+                        .map(|s| RearSnap::Ready(Box::new(s)))
                 }
             });
-            match resp {
-                Some((status, body)) => {
-                    let _ = write_http(&mut stream, status, "application/json", &body, head_only);
+            match snap {
+                Some(RearSnap::Disabled) => {
+                    let _ = write_http(
+                        &mut stream,
+                        "404 Not Found",
+                        "application/json",
+                        br#"{"available":false,"reason":"rear depth sensor disabled"}"#,
+                        head_only,
+                    );
+                }
+                Some(RearSnap::Ready(s)) => {
+                    let body = serde_json::to_vec(&s.to_json()).unwrap_or_default();
+                    let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
                 }
                 None => {
                     let _ = write_http(
@@ -11694,6 +11714,31 @@ mod tests {
         assert_eq!(hw_depth["rear_depth"]["mount"]["forward_mm"], -104.2);
         assert_eq!(hw_depth["rear_depth"]["mount"]["yaw_right_deg"], 180.0);
         assert_eq!(hw_depth["rear_depth"]["rotate_180"], true);
+        // Default built-in R02 rear config without explicit profile defaults rotate_180=true;
+        // an explicit profile with rotate_180=false overrides it cleanly.
+        let cfg_default_rear = DaemonConfig {
+            rig: mouse_sim::rig::SensorRig::Centered,
+            rear_tof_dev: Some("/dev/serial/by-id/rear".into()),
+            ..DaemonConfig::default()
+        };
+        assert!(cfg_default_rear.rear_depth_rotate_180());
+        assert_eq!(
+            cfg_default_rear.hardware()["rear_depth"]["rotate_180"],
+            true
+        );
+        let cfg_upright_rear = DaemonConfig {
+            rear_depth_profile: Some(DepthProfile {
+                calibration: "upright_rear_v1".into(),
+                mount: cfg_default_rear.rear_depth_mount(),
+                rotate_180: false,
+            }),
+            ..cfg_default_rear
+        };
+        assert!(!cfg_upright_rear.rear_depth_rotate_180());
+        assert_eq!(
+            cfg_upright_rear.hardware()["rear_depth"]["rotate_180"],
+            false
+        );
         let bad_depth = DepthProfile {
             calibration: "has spaces".into(),
             mount: mouse_sim::tof::Mount::MOUSE,

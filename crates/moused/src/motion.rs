@@ -1790,6 +1790,8 @@ pub struct MotionSupervisor {
     last_lidar: Option<LastLidarScan>,
     /// Synthetic body-frame keep-out points projected from visual-only `low_obstacle` landmarks.
     virtual_obstacles: Vec<(f32, f32)>,
+    /// Confirmed live rear drop-brink body-frame points `(right_m, forward_m)` from rear ToF.
+    rear_drop_points: Vec<(f32, f32)>,
     /// Latest 2D SLAM world pose from `mouse_brain::Snapshot` (`map_revision > 0` once seeded).
     last_world_pose: Option<WorldPoseSample>,
     /// Independent external position fix from the latest accepted LiDAR scan-to-map match
@@ -1830,6 +1832,7 @@ impl MotionSupervisor {
             cmd_right_mps: 0.0,
             last_lidar: None,
             virtual_obstacles: Vec::new(),
+            rear_drop_points: Vec::new(),
             last_world_pose: None,
             last_lidar_fix: None,
             last_telemetry: None,
@@ -1937,6 +1940,12 @@ impl MotionSupervisor {
     /// pinned via `POST /landmarks` with `low_obstacle: true`).
     pub fn set_virtual_obstacles(&mut self, pts: Vec<(f32, f32)>) {
         self.virtual_obstacles = pts;
+    }
+
+    /// Update confirmed live rear drop-brink points `(right_m, forward_m)` from the rear ToF
+    /// observer so reverse moves always halt before a rear drop regardless of pitch shift.
+    pub fn set_rear_drop_points(&mut self, pts: Vec<(f32, f32)>) {
+        self.rear_drop_points = pts;
     }
 
     /// Supply the latest LiDAR-corrected 2D SLAM pose from `mouse_brain::Snapshot`.
@@ -2179,6 +2188,15 @@ impl MotionSupervisor {
             )),
             _ => None,
         };
+        let drive_reverse_check = match &self.mode {
+            Mode::Drive(drv) if drv.target_v_mps < 0.0 || drv.cur_v_mps < 0.0 => Some((
+                drv.cur_v_mps.min(-MIN_REVERSE_SPEED_MPS),
+                drv.cur_omega_rps,
+                drv.target_v_mps.min(-MIN_REVERSE_SPEED_MPS),
+                drv.target_omega_rps,
+            )),
+            _ => None,
+        };
         let scan_snapshot = LastLidarScan {
             rig,
             mono_ms: now_ms,
@@ -2215,9 +2233,12 @@ impl MotionSupervisor {
             && let Err((_, msg)) = check_reverse_clearance_for(
                 &scan_snapshot,
                 &self.virtual_obstacles,
+                &self.rear_drop_points,
                 0.0,
-                rev_speed,
+                -rev_speed.abs(),
+                0.0,
                 REVERSE_STOP_CLEARANCE_M + BRAKING_MARGIN_M,
+                false,
             )
         {
             veto_step_detail = Some(msg);
@@ -2246,6 +2267,34 @@ impl MotionSupervisor {
                 tw,
                 min_fwd,
                 enforce_default_veto,
+            )
+            .is_err();
+            if cur_err || target_err {
+                veto_drive = true;
+            }
+        }
+        if let Some((cv, cw, tv, tw)) = drive_reverse_check {
+            let min_rear = REVERSE_STOP_CLEARANCE_M + BRAKING_MARGIN_M;
+            let cur_err = check_reverse_clearance_for(
+                &scan_snapshot,
+                &self.virtual_obstacles,
+                &self.rear_drop_points,
+                0.0,
+                cv,
+                cw,
+                min_rear,
+                true,
+            )
+            .is_err();
+            let target_err = check_reverse_clearance_for(
+                &scan_snapshot,
+                &self.virtual_obstacles,
+                &self.rear_drop_points,
+                0.0,
+                tv,
+                tw,
+                min_rear,
+                true,
             )
             .is_err();
             if cur_err || target_err {
@@ -2711,9 +2760,12 @@ impl MotionSupervisor {
                         if let Err((reason, msg)) = check_reverse_clearance_for(
                             scan,
                             &self.virtual_obstacles,
+                            &self.rear_drop_points,
                             age_s,
-                            mv.forward_cruise_mps(),
+                            -mv.forward_cruise_mps().abs(),
+                            0.0,
                             MIN_REVERSE_CLEARANCE_M,
+                            false,
                         ) {
                             self.last_stop_reason = Some(reason);
                             return Err((409, msg));
@@ -3570,6 +3622,7 @@ impl MotionSupervisor {
             && let Err((reason, msg)) = check_drive_reverse_clearance(
                 self.last_lidar.as_ref(),
                 &self.virtual_obstacles,
+                &self.rear_drop_points,
                 now_ms,
                 v_clamped,
                 omega_clamped,
@@ -3577,7 +3630,12 @@ impl MotionSupervisor {
         {
             self.last_reflex_scale = 0.0;
             self.last_stop_reason = Some(reason);
-            return Err((409, msg));
+            let code = if reason == StopReason::StaleLidar {
+                503
+            } else {
+                409
+            };
+            return Err((code, msg));
         }
         self.last_reflex_scale = reflex_scale;
 
@@ -4211,6 +4269,29 @@ impl MotionSupervisor {
                         })
                 {
                     TickPreAction::HaltDrive(reason)
+                } else if (drv.target_v_mps < 0.0 || drv.cur_v_mps < 0.0)
+                    && let Some((reason, _)) = check_drive_reverse_clearance(
+                        self.last_lidar.as_ref(),
+                        &self.virtual_obstacles,
+                        &self.rear_drop_points,
+                        now_ms,
+                        drv.cur_v_mps.min(-MIN_REVERSE_SPEED_MPS),
+                        drv.cur_omega_rps,
+                    )
+                    .err()
+                    .or_else(|| {
+                        check_drive_reverse_clearance(
+                            self.last_lidar.as_ref(),
+                            &self.virtual_obstacles,
+                            &self.rear_drop_points,
+                            now_ms,
+                            drv.target_v_mps.min(-MIN_REVERSE_SPEED_MPS),
+                            drv.target_omega_rps,
+                        )
+                        .err()
+                    })
+                {
+                    TickPreAction::HaltDrive(reason)
                 } else {
                     TickPreAction::Continue
                 }
@@ -4441,12 +4522,16 @@ impl MotionSupervisor {
                     )
                 } else if cur_v < 0.0 || 0.5 * (left + right) < -1e-4 {
                     let rev_v = cur_v.min(0.5 * (left + right)).min(-MIN_REVERSE_SPEED_MPS);
-                    check_drive_reverse_clearance(
+                    check_final_reverse_wheel_cmd_clearance(
                         self.last_lidar.as_ref(),
                         &self.virtual_obstacles,
+                        &self.rear_drop_points,
                         now_ms,
                         rev_v,
                         cur_w,
+                        left,
+                        right,
+                        true,
                     )
                 } else {
                     Ok(())
@@ -4486,11 +4571,16 @@ impl MotionSupervisor {
                         .cur_linear_mps
                         .max((-0.5 * (left + right)).max(0.0))
                         .max(MIN_REVERSE_SPEED_MPS);
-                    if let Err((reason, msg)) = check_final_reverse_cmd_clearance(
+                    if let Err((reason, msg)) = check_final_reverse_wheel_cmd_clearance(
                         self.last_lidar.as_ref(),
                         &self.virtual_obstacles,
+                        &self.rear_drop_points,
                         now_ms,
-                        rev_speed,
+                        -rev_speed,
+                        0.0,
+                        left,
+                        right,
+                        false,
                     ) {
                         post_veto = PostCmdVeto::BeginSettle(reason, msg);
                     }
@@ -4836,6 +4926,7 @@ impl MotionSupervisor {
         check_final_reverse_cmd_clearance(
             self.last_lidar.as_ref(),
             &self.virtual_obstacles,
+            &self.rear_drop_points,
             now_ms,
             speed_mag_mps,
         )
@@ -5007,25 +5098,77 @@ fn combined_arc_margin_detail_for(
     }
 }
 
+const REAR_DROP_CORRIDOR_HALF_W_M: f64 = 0.16;
+const REAR_DROP_ARC_MIN_MARGIN_M: f64 = 0.16;
+
+fn check_rear_drop_veto(
+    rear_drop_points: &[(f32, f32)],
+    v_mps: f64,
+    omega_rps: f64,
+    age_s: f64,
+) -> Result<(), (StopReason, String)> {
+    // Confirmed 3-frame rear drop brinks inside Mouse's rear track corridor
+    // immediately veto reverse motion even when chassis pitch shifts the floor
+    // intersection brink slightly beyond the solid-obstacle reverse stop distance.
+    for &(bx, by) in rear_drop_points {
+        let x = f64::from(bx);
+        let y = f64::from(by);
+        if x.is_finite() && y.is_finite() && y < -0.05 && x.abs() <= REAR_DROP_CORRIDOR_HALF_W_M {
+            return Err((
+                StopReason::ObstacleVeto,
+                format!("rear drop veto (confirmed drop brink at R={bx:+.3},F={by:+.3})"),
+            ));
+        }
+    }
+    if let Some((margin, ox, oy)) =
+        curved_arc_margin_detail(rear_drop_points, v_mps, omega_rps, age_s, 1, true)
+        && margin < REAR_DROP_ARC_MIN_MARGIN_M
+    {
+        return Err((
+            StopReason::ObstacleVeto,
+            format!(
+                "rear drop arc veto (margin={margin:.3} m < {REAR_DROP_ARC_MIN_MARGIN_M:.3} m at R={ox:+.3},F={oy:+.3} v={v_mps:.2} w={omega_rps:+.2})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_reverse_clearance_for(
     scan: &LastLidarScan,
     virtual_obstacles: &[(f32, f32)],
+    rear_drop_points: &[(f32, f32)],
     age_s: f64,
-    speed_mag_mps: f64,
+    v_mps: f64,
+    omega_rps: f64,
     min_rear_m: f64,
+    allow_original_blind_reverse: bool,
 ) -> Result<(), (StopReason, String)> {
-    if !scan.rear_clearance.rear_coverage_ok {
+    let speed_mag = v_mps.abs();
+    let traveled = speed_mag * age_s;
+
+    // 1. Confirmed rear drop brinks always veto reverse motion.
+    check_rear_drop_veto(rear_drop_points, v_mps, omega_rps, age_s)?;
+
+    // 2. Centered rig always requires complete rear LiDAR coverage; only explicit
+    //    manual/roam reverse on the Original rig (masked gimbal mast) may waive
+    //    rear sector completeness, while still enforcing all known hits below.
+    let blind_original_exception = allow_original_blind_reverse && scan.rig.is_original();
+    if !blind_original_exception && !scan.rear_clearance.rear_coverage_ok {
         return Err((
             StopReason::ObstacleVeto,
             "rear LiDAR coverage incomplete (masked or missing rear sector)".to_owned(),
         ));
     }
-    let traveled = speed_mag_mps.max(0.0) * age_s;
+
+    // 3. Enforce known rear LiDAR hits independently of coverage completeness.
     if scan.rear_clearance.rear_reflex_veto
+        || (!blind_original_exception && scan.rear_clearance.rear_clearance_m.is_none())
         || scan
             .rear_clearance
             .rear_clearance_m
-            .is_none_or(|c| c - traveled < min_rear_m)
+            .is_some_and(|c| c - traveled < min_rear_m)
     {
         return Err((
             StopReason::ObstacleVeto,
@@ -5035,6 +5178,8 @@ fn check_reverse_clearance_for(
             ),
         ));
     }
+
+    // 4. Straight-back fused below-LiDAR rear obstacle clearance.
     if let Some(vr) = virtual_rear_clearance_m(virtual_obstacles)
         && vr - traveled < min_rear_m
     {
@@ -5043,21 +5188,27 @@ fn check_reverse_clearance_for(
             format!("rear obstacle veto (virtual rear_clearance={vr:.3} m < {min_rear_m:.3} m)"),
         ));
     }
+
+    // 5. Swept-chassis curved arc margin against both LiDAR and virtual obstacles
+    //    (falling back to rotational pivot sweep when rounded wheels are nearly an in-place turn).
     if let Some((margin, source, ox, oy)) = combined_arc_margin_detail_for(
         &scan.near_points,
         virtual_obstacles,
-        -speed_mag_mps.abs(),
-        0.0,
+        v_mps,
+        omega_rps,
         age_s,
     ) && margin < CURVED_ARC_MIN_MARGIN_M
     {
         return Err((
             StopReason::ObstacleVeto,
             format!(
-                "reverse obstacle veto ({source} margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m at R={ox:+.3},F={oy:+.3} v=-{:.2})",
-                speed_mag_mps.abs()
+                "reverse obstacle veto ({source} margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m at R={ox:+.3},F={oy:+.3} v={v_mps:.2} w={omega_rps:+.2})"
             ),
         ));
+    }
+    if v_mps.abs() <= 0.01 && omega_rps.abs() > 0.02 {
+        let sweep_deg = (omega_rps * (age_s.max(0.0) + CURVED_ARC_LOOKAHEAD_S)).to_degrees();
+        check_pivot_clearance_for(scan, virtual_obstacles, sweep_deg)?;
     }
     Ok(())
 }
@@ -5065,63 +5216,82 @@ fn check_reverse_clearance_for(
 fn check_drive_reverse_clearance(
     last_lidar: Option<&LastLidarScan>,
     virtual_obstacles: &[(f32, f32)],
+    rear_drop_points: &[(f32, f32)],
     now_ms: u64,
     v_mps: f64,
     omega_rps: f64,
 ) -> Result<(), (StopReason, String)> {
-    let speed_mag = v_mps.abs();
-    let min_rear_m = REVERSE_STOP_CLEARANCE_M + BRAKING_MARGIN_M;
-    let fresh_scan = last_lidar.filter(|s| now_ms.saturating_sub(s.mono_ms) <= MAX_LIDAR_AGE_MS);
-    let age_s = fresh_scan.map_or(0.0, |s| now_ms.saturating_sub(s.mono_ms) as f64 / 1000.0);
-    let traveled = speed_mag * age_s;
+    let Some(scan) = last_lidar else {
+        return Err((StopReason::StaleLidar, "no LiDAR scan yet".to_owned()));
+    };
+    let age_ms = now_ms.saturating_sub(scan.mono_ms);
+    if age_ms > MAX_LIDAR_AGE_MS {
+        return Err((
+            StopReason::StaleLidar,
+            format!("LiDAR scan stale ({age_ms} ms > {MAX_LIDAR_AGE_MS} ms)"),
+        ));
+    }
+    check_reverse_clearance_for(
+        scan,
+        virtual_obstacles,
+        rear_drop_points,
+        age_ms as f64 / 1000.0,
+        v_mps,
+        omega_rps,
+        REVERSE_STOP_CLEARANCE_M + BRAKING_MARGIN_M,
+        true,
+    )
+}
 
-    if let Some(vr) = virtual_rear_clearance_m(virtual_obstacles)
-        && vr - traveled < min_rear_m
-    {
+#[allow(clippy::too_many_arguments)]
+fn check_final_reverse_wheel_cmd_clearance(
+    last_lidar: Option<&LastLidarScan>,
+    virtual_obstacles: &[(f32, f32)],
+    rear_drop_points: &[(f32, f32)],
+    now_ms: u64,
+    v_cmd: f64,
+    omega_cmd: f64,
+    left: f64,
+    right: f64,
+    allow_original_blind_reverse: bool,
+) -> Result<(), (StopReason, String)> {
+    let Some(scan) = last_lidar else {
+        return Err((StopReason::StaleLidar, "no LiDAR scan yet".to_owned()));
+    };
+    let age_ms = now_ms.saturating_sub(scan.mono_ms);
+    if age_ms > MAX_LIDAR_AGE_MS {
         return Err((
-            StopReason::ObstacleVeto,
-            format!("rear obstacle veto (virtual rear_clearance={vr:.3} m < {min_rear_m:.3} m)"),
+            StopReason::StaleLidar,
+            format!("LiDAR scan stale ({age_ms} ms > {MAX_LIDAR_AGE_MS} ms)"),
         ));
     }
-    if let Some((margin, ox, oy)) =
-        curved_arc_margin_detail(virtual_obstacles, v_mps, omega_rps, age_s, 1, true)
-        && margin < CURVED_ARC_MIN_MARGIN_M
-    {
-        return Err((
-            StopReason::ObstacleVeto,
-            format!(
-                "reverse obstacle veto (virtual margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m at R={ox:+.3},F={oy:+.3} v={v_mps:.2} w={omega_rps:+.2})"
-            ),
-        ));
+    let age_s = age_ms as f64 / 1000.0;
+    let min_rear_m = REVERSE_STOP_CLEARANCE_M + BRAKING_MARGIN_M;
+    if v_cmd < 0.0 || omega_cmd.abs() > 1e-4 {
+        check_reverse_clearance_for(
+            scan,
+            virtual_obstacles,
+            rear_drop_points,
+            age_s,
+            v_cmd,
+            omega_cmd,
+            min_rear_m,
+            allow_original_blind_reverse,
+        )?;
     }
-    if let Some(scan) = fresh_scan
-        && scan.rear_clearance.rear_coverage_ok
-    {
-        if scan.rear_clearance.rear_reflex_veto
-            || scan
-                .rear_clearance
-                .rear_clearance_m
-                .is_none_or(|c| c - traveled < min_rear_m)
-        {
-            return Err((
-                StopReason::ObstacleVeto,
-                format!(
-                    "rear obstacle veto (rear_clearance={:?} m)",
-                    scan.rear_clearance.rear_clearance_m
-                ),
-            ));
-        }
-        if let Some((margin, ox, oy)) =
-            curved_arc_margin_detail(&scan.near_points, v_mps, omega_rps, age_s, 2, false)
-            && margin < CURVED_ARC_MIN_MARGIN_M
-        {
-            return Err((
-                StopReason::ObstacleVeto,
-                format!(
-                    "reverse obstacle veto (lidar margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m at R={ox:+.3},F={oy:+.3} v={v_mps:.2} w={omega_rps:+.2})"
-                ),
-            ));
-        }
+    let v_kin = 0.5 * (left + right);
+    let omega_kin = (left - right) / EFFECTIVE_ARC_TRACK_WIDTH_M;
+    if v_kin < -1e-4 || omega_kin.abs() > 1e-4 {
+        check_reverse_clearance_for(
+            scan,
+            virtual_obstacles,
+            rear_drop_points,
+            age_s,
+            v_kin,
+            omega_kin,
+            min_rear_m,
+            allow_original_blind_reverse,
+        )?;
     }
     Ok(())
 }
@@ -5129,6 +5299,7 @@ fn check_drive_reverse_clearance(
 fn check_final_reverse_cmd_clearance(
     last_lidar: Option<&LastLidarScan>,
     virtual_obstacles: &[(f32, f32)],
+    rear_drop_points: &[(f32, f32)],
     now_ms: u64,
     speed_mag_mps: f64,
 ) -> Result<(), (StopReason, String)> {
@@ -5145,9 +5316,12 @@ fn check_final_reverse_cmd_clearance(
     check_reverse_clearance_for(
         scan,
         virtual_obstacles,
+        rear_drop_points,
         age_ms as f64 / 1000.0,
-        speed_mag_mps,
+        -speed_mag_mps.abs(),
+        0.0,
         REVERSE_STOP_CLEARANCE_M + BRAKING_MARGIN_M,
+        false,
     )
 }
 
@@ -9355,6 +9529,175 @@ mod tests {
         assert!(
             curved_arc_margin_detail(&[(0.099, 0.035)], 0.07, 0.0, 0.0, 1, true).is_some(),
             "forward move across front-side virtual point must remain vetoed"
+        );
+    }
+
+    #[test]
+    fn reverse_drive_enforces_fresh_lidar_coverage_wheel_derived_arc_and_immediate_feedback() {
+        let synth_ld19_rev_with_ranges = |f: fn(f64) -> u16| -> Vec<u8> {
+            let mut out = Vec::new();
+            for step in 0..36usize {
+                let start_deg = (step * 10) as f64;
+                let end_deg = start_deg + 9.1667;
+                let mut pkt = [0u8; 47];
+                pkt[0] = 0x54;
+                pkt[1] = 0x2c;
+                pkt[2..4].copy_from_slice(&3600u16.to_le_bytes());
+                pkt[4..6].copy_from_slice(&((start_deg * 100.0).round() as u16).to_le_bytes());
+                for i in 0..12usize {
+                    let ang =
+                        (start_deg + (end_deg - start_deg) * (i as f64 / 11.0)).rem_euclid(360.0);
+                    let d_mm = f(ang);
+                    let pos = 6 + i * 3;
+                    pkt[pos..pos + 2].copy_from_slice(&d_mm.to_le_bytes());
+                    pkt[pos + 2] = if d_mm == 0 { 0 } else { 200 };
+                }
+                pkt[42..44].copy_from_slice(&((end_deg * 100.0).round() as u16).to_le_bytes());
+                pkt[44..46].copy_from_slice(&(step as u16).to_le_bytes());
+                pkt[46] = crc8(&pkt[..46]);
+                out.extend_from_slice(&pkt);
+            }
+            out
+        };
+        let clear = synth_ld19_rev_with_ranges(|_| 2000);
+        let tel_at = |ms: u64| TelemetryInput {
+            mono_ms: ms,
+            v_volts: 11.8,
+            l_mps: 0.0,
+            r_mps: 0.0,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            gz_raw: 0,
+            raw_line: None,
+        };
+
+        // 1. Centered rig: stale LiDAR (> MAX_LIDAR_AGE_MS) must reject reverse Drive (503).
+        let mut sup = MotionSupervisor::new(true);
+        sup.observe_lidar_on(100, &clear, SensorRig::Centered);
+        sup.observe_telemetry(tel_at(450));
+        let (code, msg) = sup
+            .set_drive(
+                450,
+                DriveRequest {
+                    v_mps: -0.08,
+                    omega_rps: 0.0,
+                    lease_ms: 200,
+                    allow_reverse: true,
+                },
+            )
+            .expect_err("stale LiDAR must reject reverse drive");
+        assert_eq!(code, 503, "{msg}");
+
+        // 2. Centered rig: missing rear sector with a close 172 mm wall must reject reverse Drive (409).
+        let partial_wall = synth_ld19_rev_with_ranges(|raw_deg| {
+            // Centered rig: forward = 90 deg, rear = 270 deg.
+            let rear_off = ((raw_deg - 270.0 + 540.0) % 360.0) - 180.0;
+            if (-15.0..=5.0).contains(&rear_off) {
+                0 // missing adjacent rear sector
+            } else if (5.0..=25.0).contains(&rear_off) {
+                172
+            } else {
+                2000
+            }
+        });
+        sup.observe_lidar_on(500, &partial_wall, SensorRig::Centered);
+        sup.observe_telemetry(tel_at(500));
+        let (code, msg) = sup
+            .set_drive(
+                500,
+                DriveRequest {
+                    v_mps: -0.08,
+                    omega_rps: 0.0,
+                    lease_ms: 200,
+                    allow_reverse: true,
+                },
+            )
+            .expect_err(
+                "incomplete rear coverage or close rear wall must reject centered reverse drive",
+            );
+        assert_eq!(code, 409, "{msg}");
+
+        // 3. Original rig blind-reverse exception still enforces known close LiDAR hits.
+        let mut sup_orig = MotionSupervisor::new(true);
+        let orig_wall = synth_ld19_rev_with_ranges(|raw_deg| {
+            // Original rig: forward = 270 deg, rear-left flank near raw 170 deg is unmasked.
+            if (155.0..=185.0).contains(&raw_deg) {
+                140
+            } else {
+                2000
+            }
+        });
+        sup_orig.observe_lidar_on(100, &orig_wall, SensorRig::Original);
+        sup_orig.observe_telemetry(tel_at(100));
+        let (code, msg) = sup_orig
+            .set_drive(
+                100,
+                DriveRequest {
+                    v_mps: -0.08,
+                    omega_rps: 0.0,
+                    lease_ms: 200,
+                    allow_reverse: true,
+                },
+            )
+            .expect_err(
+                "Original rig blind reverse must still enforce known close rear/flank hits",
+            );
+        assert_eq!(code, 409, "{msg}");
+
+        // 4. Wheel-derived reverse arc check (B4): with +omega (CW), the tail swings LEFT (-X).
+        // Place an obstacle outside the straight-back corridor (`|x| > 0.125`) where requested
+        // straight reverse (-0.08, 0.0) keeps 50 mm margin (>= 35 mm), while rounded/trimmed
+        // wheels (+0.020, -0.100) imply a CW tail swing that violates the 35 mm margin -> VETO!
+        let mut sup_arc = MotionSupervisor::new(true);
+        sup_arc.observe_lidar_on(100, &clear, SensorRig::Centered);
+        let obs = vec![(-0.155_f32, -0.115_f32)];
+        assert!(
+            check_drive_reverse_clearance(sup_arc.last_lidar.as_ref(), &obs, &[], 100, -0.08, 0.0,)
+                .is_ok(),
+            "sanity check: requested straight reverse (-0.08, 0.0) clears (-0.155, -0.115)"
+        );
+        let res = check_final_reverse_wheel_cmd_clearance(
+            sup_arc.last_lidar.as_ref(),
+            &obs,
+            &[],
+            100,
+            -0.08,
+            0.0,
+            0.020,
+            -0.100,
+            true,
+        );
+        assert!(
+            res.is_err(),
+            "rounded wheel-derived reverse arc violating margin must be vetoed: {res:?}"
+        );
+
+        // 5. Immediate feedback on newly arrived rear wall halts active reverse Drive right away
+        // (without waiting for the next 50 ms command timer).
+        let mut sup_live = MotionSupervisor::new(true);
+        sup_live.observe_lidar_on(100, &clear, SensorRig::Centered);
+        sup_live.observe_telemetry(tel_at(100));
+        sup_live
+            .set_drive(
+                100,
+                DriveRequest {
+                    v_mps: -0.08,
+                    omega_rps: 0.0,
+                    lease_ms: 250,
+                    allow_reverse: true,
+                },
+            )
+            .expect("open rear allows reverse drive");
+        let close_rear = synth_ld19_rev_with_ranges(|raw_deg| {
+            let rear_off = ((raw_deg - 270.0 + 540.0) % 360.0) - 180.0;
+            if rear_off.abs() <= 25.0 { 170 } else { 2000 }
+        });
+        let out = sup_live.observe_lidar_on(120, &close_rear, SensorRig::Centered);
+        assert!(
+            sup_live.is_idle() && out.uart_lines.iter().any(|l| l == ESP32_ZERO_CMD),
+            "newly observed rear obstacle must halt active reverse drive immediately at 20 ms: {out:?}"
         );
     }
 }
