@@ -3566,6 +3566,18 @@ impl MotionSupervisor {
                 self.last_stop_reason = Some(reason);
                 return Err((409, msg));
             }
+        } else if v_clamped < 0.0
+            && let Err((reason, msg)) = check_drive_reverse_clearance(
+                self.last_lidar.as_ref(),
+                &self.virtual_obstacles,
+                now_ms,
+                v_clamped,
+                omega_clamped,
+            )
+        {
+            self.last_reflex_scale = 0.0;
+            self.last_stop_reason = Some(reason);
+            return Err((409, msg));
         }
         self.last_reflex_scale = reflex_scale;
 
@@ -4427,6 +4439,15 @@ impl MotionSupervisor {
                         min_fwd,
                         enforce_default_veto,
                     )
+                } else if cur_v < 0.0 || 0.5 * (left + right) < -1e-4 {
+                    let rev_v = cur_v.min(0.5 * (left + right)).min(-MIN_REVERSE_SPEED_MPS);
+                    check_drive_reverse_clearance(
+                        self.last_lidar.as_ref(),
+                        &self.virtual_obstacles,
+                        now_ms,
+                        rev_v,
+                        cur_w,
+                    )
                 } else {
                     Ok(())
                 };
@@ -5014,6 +5035,14 @@ fn check_reverse_clearance_for(
             ),
         ));
     }
+    if let Some(vr) = virtual_rear_clearance_m(virtual_obstacles)
+        && vr - traveled < min_rear_m
+    {
+        return Err((
+            StopReason::ObstacleVeto,
+            format!("rear obstacle veto (virtual rear_clearance={vr:.3} m < {min_rear_m:.3} m)"),
+        ));
+    }
     if let Some((margin, source, ox, oy)) = combined_arc_margin_detail_for(
         &scan.near_points,
         virtual_obstacles,
@@ -5029,6 +5058,70 @@ fn check_reverse_clearance_for(
                 speed_mag_mps.abs()
             ),
         ));
+    }
+    Ok(())
+}
+
+fn check_drive_reverse_clearance(
+    last_lidar: Option<&LastLidarScan>,
+    virtual_obstacles: &[(f32, f32)],
+    now_ms: u64,
+    v_mps: f64,
+    omega_rps: f64,
+) -> Result<(), (StopReason, String)> {
+    let speed_mag = v_mps.abs();
+    let min_rear_m = REVERSE_STOP_CLEARANCE_M + BRAKING_MARGIN_M;
+    let fresh_scan = last_lidar.filter(|s| now_ms.saturating_sub(s.mono_ms) <= MAX_LIDAR_AGE_MS);
+    let age_s = fresh_scan.map_or(0.0, |s| now_ms.saturating_sub(s.mono_ms) as f64 / 1000.0);
+    let traveled = speed_mag * age_s;
+
+    if let Some(vr) = virtual_rear_clearance_m(virtual_obstacles)
+        && vr - traveled < min_rear_m
+    {
+        return Err((
+            StopReason::ObstacleVeto,
+            format!("rear obstacle veto (virtual rear_clearance={vr:.3} m < {min_rear_m:.3} m)"),
+        ));
+    }
+    if let Some((margin, ox, oy)) =
+        curved_arc_margin_detail(virtual_obstacles, v_mps, omega_rps, age_s, 1, true)
+        && margin < CURVED_ARC_MIN_MARGIN_M
+    {
+        return Err((
+            StopReason::ObstacleVeto,
+            format!(
+                "reverse obstacle veto (virtual margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m at R={ox:+.3},F={oy:+.3} v={v_mps:.2} w={omega_rps:+.2})"
+            ),
+        ));
+    }
+    if let Some(scan) = fresh_scan
+        && scan.rear_clearance.rear_coverage_ok
+    {
+        if scan.rear_clearance.rear_reflex_veto
+            || scan
+                .rear_clearance
+                .rear_clearance_m
+                .is_none_or(|c| c - traveled < min_rear_m)
+        {
+            return Err((
+                StopReason::ObstacleVeto,
+                format!(
+                    "rear obstacle veto (rear_clearance={:?} m)",
+                    scan.rear_clearance.rear_clearance_m
+                ),
+            ));
+        }
+        if let Some((margin, ox, oy)) =
+            curved_arc_margin_detail(&scan.near_points, v_mps, omega_rps, age_s, 2, false)
+            && margin < CURVED_ARC_MIN_MARGIN_M
+        {
+            return Err((
+                StopReason::ObstacleVeto,
+                format!(
+                    "reverse obstacle veto (lidar margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m at R={ox:+.3},F={oy:+.3} v={v_mps:.2} w={omega_rps:+.2})"
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -5079,6 +5172,33 @@ fn virtual_front_clearance_m(virtual_obstacles: &[(f32, f32)]) -> Option<f64> {
         }
         let sy = (y - FRONT_REF_Y_M).max(0.0);
         let r = x.hypot(sy);
+        min_r = Some(match min_r {
+            Some(cur) => cur.min(r),
+            None => r,
+        });
+    }
+    min_r
+}
+
+/// Rear swept-bumper clearance (metres from the chassis center `y = 0`) to any
+/// fused below-LiDAR obstacle (`virtual_obstacles`) strictly behind the rear
+/// bumper (`y < -0.10 m`) inside Mouse's straight-back chassis corridor
+/// (`|x| <= 0.125 m`).
+fn virtual_rear_clearance_m(virtual_obstacles: &[(f32, f32)]) -> Option<f64> {
+    const REAR_BUMPER_Y_M: f64 = 0.10;
+    const REAR_CORRIDOR_HALF_W_M: f64 = 0.125;
+    let mut min_r: Option<f64> = None;
+    for &(bx, by) in virtual_obstacles {
+        let x = f64::from(bx);
+        let y = f64::from(by);
+        if !x.is_finite()
+            || !y.is_finite()
+            || y >= -REAR_BUMPER_Y_M
+            || x.abs() > REAR_CORRIDOR_HALF_W_M
+        {
+            continue;
+        }
+        let r = x.hypot(-y);
         min_r = Some(match min_r {
             Some(cur) => cur.min(r),
             None => r,

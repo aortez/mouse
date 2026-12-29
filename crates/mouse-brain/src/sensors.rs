@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub const IMU: &str = "imu";
 pub const FRONT_DEPTH: &str = "front_depth";
+pub const REAR_DEPTH: &str = "rear_depth";
 pub const CAMERA_MIC: &str = "camera_mic";
 pub const CHASSIS_MIC: &str = "chassis_mic";
 

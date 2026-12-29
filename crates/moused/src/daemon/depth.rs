@@ -35,23 +35,53 @@ fn simulated(path: &str) -> bool {
         .is_some_and(|n| n.parse::<u32>().is_ok())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DepthRole {
+    Front,
+    Rear,
+}
+
+impl DepthRole {
+    fn log_tag(self) -> &'static str {
+        match self {
+            Self::Front => "tof",
+            Self::Rear => "rear_tof",
+        }
+    }
+}
+
 pub(super) fn validate_config(c: &DaemonConfig) -> io::Result<()> {
-    let Some(path) = c.tof_dev.as_deref() else {
-        return Ok(());
+    let check_dev = |path: &str, allow_auto: bool| -> io::Result<()> {
+        // A pseudoterminal is for an entirely synthetic read-only bench.
+        let mock = simulated(path)
+            && !c.enable_motion
+            && simulated(&c.lidar_dev)
+            && c.uart_dev.as_deref().is_none_or(simulated);
+        let valid_path = mock || pico(Path::new(path)) || (allow_auto && path == "auto");
+        if path == c.lidar_dev || c.uart_dev.as_deref() == Some(path) || !valid_path {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                if allow_auto {
+                    "expected a dedicated Pico by-id device or auto"
+                } else {
+                    "expected a dedicated Pico by-id device (auto disallowed when pairing rear ToF)"
+                },
+            ));
+        }
+        Ok(())
     };
-    // A pseudoterminal is for an entirely synthetic read-only bench.
-    let mock = simulated(path)
-        && !c.enable_motion
-        && simulated(&c.lidar_dev)
-        && c.uart_dev.as_deref().is_none_or(simulated);
-    if path == c.lidar_dev
-        || c.uart_dev.as_deref() == Some(path)
-        || (!mock && path != "auto" && !pico(Path::new(path)))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a dedicated Pico by-id device or auto",
-        ));
+    let dual = c.tof_dev.is_some() && c.rear_tof_dev.is_some();
+    if let Some(front) = c.tof_dev.as_deref() {
+        check_dev(front, !dual)?;
+    }
+    if let Some(rear) = c.rear_tof_dev.as_deref() {
+        check_dev(rear, false)?;
+        if c.tof_dev.as_deref() == Some(rear) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "front and rear ToF devices must be distinct",
+            ));
+        }
     }
     Ok(())
 }
@@ -240,7 +270,7 @@ impl Pending {
         }
     }
 
-    fn flush(&mut self, hub: &Mutex<HubState>) {
+    fn flush(&mut self, role: DepthRole, hub: &Mutex<HubState>) {
         if self.0.is_empty() {
             return;
         }
@@ -248,8 +278,12 @@ impl Pending {
             let available_ms = g.mono_ms();
             let mut updated = false;
             for (receipt_ms, frame) in self.0.drain(..) {
-                if let Err(e) = g.world.depth(receipt_ms, available_ms, frame) {
-                    log::warn("tof", &e.to_string());
+                let res = match role {
+                    DepthRole::Front => g.world.depth(receipt_ms, available_ms, frame),
+                    DepthRole::Rear => g.world.rear_depth(receipt_ms, available_ms, frame),
+                };
+                if let Err(e) = res {
+                    log::warn(role.log_tag(), &e.to_string());
                 } else {
                     updated = true;
                 }
@@ -263,6 +297,8 @@ impl Pending {
 
 fn listen(
     port: &mut Port,
+    role: DepthRole,
+    rotate_180: bool,
     started_at: Instant,
     stop: &AtomicBool,
     standby: Option<&crate::standby::StandbyCoordinator>,
@@ -273,7 +309,7 @@ fn listen(
     let mut data = [0u8; 2048];
     let mut last = Instant::now();
     while !stop.load(Ordering::Relaxed) && !standby.is_some_and(|s| s.is_standby()) {
-        pending.flush(hub);
+        pending.flush(role, hub);
         match port.file.read(&mut data) {
             Ok(0) => return Err(io::Error::other("depth port disconnected")),
             Ok(n) => {
@@ -286,7 +322,16 @@ fn listen(
                     pending.push(ms, None);
                 }
                 last = now;
-                decoder.send(&data[..n], |frame| pending.push(ms, frame));
+                decoder.send(&data[..n], |frame| {
+                    let oriented = frame.map(|g| {
+                        if rotate_180 {
+                            mouse_sim::tof::Mount::rotate_grid_180(g)
+                        } else {
+                            g
+                        }
+                    });
+                    pending.push(ms, oriented);
+                });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(3))
@@ -300,26 +345,47 @@ fn listen(
 
 pub(super) fn run(
     name: &str,
+    role: DepthRole,
+    rotate_180: bool,
     started_at: Instant,
     hub: Arc<Mutex<HubState>>,
     stop: Arc<AtomicBool>,
     standby: Arc<crate::standby::StandbyCoordinator>,
 ) {
+    let set_paused = |paused: bool| match role {
+        DepthRole::Front => standby.set_depth_paused(paused),
+        DepthRole::Rear => standby.set_rear_depth_paused(paused),
+    };
     let mut warned = false;
     while !stop.load(Ordering::Relaxed) {
         if standby.is_standby() {
-            standby.set_depth_paused(true);
+            set_paused(true);
             while !stop.load(Ordering::Relaxed) && standby.is_standby() {
                 thread::sleep(Duration::from_millis(50));
             }
-            standby.set_depth_paused(false);
+            set_paused(false);
             warned = false;
             continue;
         }
         let result = Port::open(name).and_then(|mut port| {
             warned = false;
-            log::info("tof", "opened 8x8 depth bridge read-only");
-            listen(&mut port, started_at, &stop, Some(&standby), &hub)
+            log::info(
+                role.log_tag(),
+                if rotate_180 {
+                    "opened 8x8 depth bridge read-only (rotate_180=true)"
+                } else {
+                    "opened 8x8 depth bridge read-only"
+                },
+            );
+            listen(
+                &mut port,
+                role,
+                rotate_180,
+                started_at,
+                &stop,
+                Some(&standby),
+                &hub,
+            )
         });
         if standby.is_standby() || stop.load(Ordering::Relaxed) {
             continue;
@@ -332,11 +398,15 @@ pub(super) fn run(
             if !warned {
                 if let Ok(mut g) = hub.lock() {
                     let ms = g.mono_ms();
-                    if let Err(e) = g.world.depth(ms, ms, None) {
-                        log::warn("tof", &e.to_string());
+                    let res = match role {
+                        DepthRole::Front => g.world.depth(ms, ms, None),
+                        DepthRole::Rear => g.world.rear_depth(ms, ms, None),
+                    };
+                    if let Err(e) = res {
+                        log::warn(role.log_tag(), &e.to_string());
                     }
                 }
-                log::warn("tof", &format!("depth unavailable, retrying: {e}"));
+                log::warn(role.log_tag(), &format!("depth unavailable, retrying: {e}"));
                 warned = true;
             }
             for _ in 0..20 {
@@ -378,10 +448,10 @@ mod tests {
         let held = hub.lock().unwrap();
         for ms in [600, 667, 734] {
             pending.push(ms, Some([[300; 8]; 8]));
-            pending.flush(&hub);
+            pending.flush(DepthRole::Front, &hub);
         }
         drop(held);
-        pending.flush(&hub);
+        pending.flush(DepthRole::Front, &hub);
         let g = hub.lock().unwrap();
         let point = g.world.point();
         let rows = point
@@ -461,6 +531,13 @@ mod tests {
         c.tof_dev = Some("/dev/ttyACM0".into());
         assert!(validate_config(&c).is_err());
         c.tof_dev = Some("auto".into());
+        validate_config(&c).unwrap();
+        // Pairing rear ToF disallows `auto` on either sensor and requires distinct by-id paths.
+        c.rear_tof_dev = Some("/dev/serial/by-id/usb-Raspberry_Pi_Pico_TEST_REAR-if00".into());
+        assert!(validate_config(&c).is_err());
+        c.tof_dev = Some("/dev/serial/by-id/usb-Raspberry_Pi_Pico_TEST_REAR-if00".into());
+        assert!(validate_config(&c).is_err());
+        c.tof_dev = Some("/dev/serial/by-id/usb-Raspberry_Pi_Pico_TEST_FRONT-if00".into());
         validate_config(&c).unwrap();
     }
 }

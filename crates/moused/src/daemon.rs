@@ -211,10 +211,13 @@ impl CameraProfile {
 pub struct DepthProfile {
     pub calibration: String,
     pub mount: mouse_sim::tof::Mount,
+    /// When true, rotate incoming 8×8 frames 180° in-plane (e.g. upside-down rear PCB).
+    #[serde(default)]
+    pub rotate_180: bool,
 }
 
 impl DepthProfile {
-    pub fn validate(&self) -> Result<(), String> {
+    fn validate_calibration(&self) -> Result<(), String> {
         if self.calibration.trim().is_empty()
             || self.calibration.len() > 80
             || !self.calibration.bytes().all(|b| b.is_ascii_graphic())
@@ -224,8 +227,24 @@ impl DepthProfile {
                     .into(),
             );
         }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_calibration()?;
         if !self.mount.is_valid() {
             return Err("depth profile mount contains out-of-range or non-finite values".into());
+        }
+        Ok(())
+    }
+
+    pub fn validate_rear(&self) -> Result<(), String> {
+        self.validate_calibration()?;
+        if !self.mount.is_valid_rear() {
+            return Err(
+                "rear depth profile mount must sit aft (forward_mm <= 0) and face aft (|yaw_right_deg| >= 135)"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -236,6 +255,15 @@ impl DepthProfile {
         let profile: Self = serde_json::from_str(&raw)
             .map_err(|e| format!("invalid depth profile {}: {e}", path.display()))?;
         profile.validate()?;
+        Ok(profile)
+    }
+
+    pub fn load_rear(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read rear depth profile {}: {e}", path.display()))?;
+        let profile: Self = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid rear depth profile {}: {e}", path.display()))?;
+        profile.validate_rear()?;
         Ok(profile)
     }
 }
@@ -249,9 +277,11 @@ pub struct DaemonConfig {
     pub camera_mount: Option<CameraMount>,
     pub camera_profile: Option<CameraProfile>,
     pub depth_profile: Option<DepthProfile>,
+    pub rear_depth_profile: Option<DepthProfile>,
     pub uart_dev: Option<String>,
     pub camera_dev: Option<String>,
     pub tof_dev: Option<String>,
+    pub rear_tof_dev: Option<String>,
     pub terrain_alignment: Option<Alignment>,
     pub imu_flight: Option<ImuFlightConfig>,
     pub power_log: Option<PathBuf>,
@@ -282,9 +312,11 @@ impl Default for DaemonConfig {
             camera_mount: None,
             camera_profile: None,
             depth_profile: None,
+            rear_depth_profile: None,
             uart_dev: Some("/dev/ttyAMA0".to_owned()),
             camera_dev: Some("/dev/video0".to_owned()),
             tof_dev: None,
+            rear_tof_dev: None,
             terrain_alignment: None,
             imu_flight: None,
             power_log: None,
@@ -572,6 +604,25 @@ impl DaemonConfig {
             .map_or_else(|| self.rig.depth_calibration(), |p| p.calibration.as_str())
     }
 
+    pub fn rear_depth_mount(&self) -> mouse_sim::tof::Mount {
+        self.rear_depth_profile.as_ref().map_or(
+            mouse_sim::tof::Mount {
+                forward_mm: -104.2,
+                height_mm: 109.0,
+                yaw_right_deg: 180.0,
+                pitch_down_deg: 15.0,
+                roll_right_down_deg: 0.0,
+            },
+            |p| p.mount,
+        )
+    }
+
+    pub fn rear_depth_calibration(&self) -> &str {
+        self.rear_depth_profile
+            .as_ref()
+            .map_or("mouse_r02_rear_15_v1", |p| p.calibration.as_str())
+    }
+
     fn hardware(&self) -> Value {
         let camera = match self.camera_dev.as_deref() {
             None => None,
@@ -633,6 +684,13 @@ impl DaemonConfig {
                 "enabled": self.tof_dev.is_some(),
                 "mount": self.depth_mount(),
                 "calibration": self.depth_calibration(),
+                "imu_alignment_loaded": self.terrain_alignment.is_some(),
+            },
+            "rear_depth": {
+                "enabled": self.rear_tof_dev.is_some(),
+                "mount": self.rear_depth_mount(),
+                "calibration": self.rear_depth_calibration(),
+                "rotate_180": self.rear_depth_profile.as_ref().is_some_and(|p| p.rotate_180),
                 "imu_alignment_loaded": self.terrain_alignment.is_some(),
             },
             "camera": Value::Object(camera_obj),
@@ -3087,29 +3145,23 @@ impl HubState {
         let now_ms = self.mono_ms();
         let motion = self.motion_status_json(now_ms);
         let live_hazard = self.world.live_front_hazard(now_ms);
+        let live_rear = self.world.live_rear_hazard(now_ms);
         let round3 = |v: f64| (v * 1000.0).round() / 1000.0;
-        let low_points_body_m: Vec<[f64; 3]> = live_hazard
-            .low_points
-            .iter()
-            .map(|pt| {
-                [
-                    round3(f64::from(pt.body_xy_m[0])),
-                    round3(f64::from(pt.body_xy_m[1])),
-                    round3(pt.z_mm / 1000.0),
-                ]
-            })
-            .collect();
-        let drop_points_body_m: Vec<[f64; 3]> = live_hazard
-            .drop_points
-            .iter()
-            .map(|pt| {
-                [
-                    round3(f64::from(pt.body_xy_m[0])),
-                    round3(f64::from(pt.body_xy_m[1])),
-                    round3(pt.z_mm / 1000.0),
-                ]
-            })
-            .collect();
+        let encode_pts = |pts: &[mouse_brain::terrain::live::HazardPoint]| -> Vec<[f64; 3]> {
+            pts.iter()
+                .map(|pt| {
+                    [
+                        round3(f64::from(pt.body_xy_m[0])),
+                        round3(f64::from(pt.body_xy_m[1])),
+                        round3(pt.z_mm / 1000.0),
+                    ]
+                })
+                .collect()
+        };
+        let low_points_body_m = encode_pts(&live_hazard.low_points);
+        let drop_points_body_m = encode_pts(&live_hazard.drop_points);
+        let rear_low_points_body_m = encode_pts(&live_rear.low_points);
+        let rear_drop_points_body_m = encode_pts(&live_rear.drop_points);
         let recent_events: Vec<PowerEvent> =
             self.power.events().into_iter().rev().take(20).collect();
         let mut out = json!({
@@ -3143,6 +3195,15 @@ impl HubState {
                     "tracked_low_obstacles": self.world.tracked_low_obstacles().len(),
                     "low_points_body_m": low_points_body_m,
                     "drop_points_body_m": drop_points_body_m,
+                    "rear_tof_available": live_rear.available,
+                    "rear_tof_age_ms": live_rear.age_ms,
+                    "rear_tof_tilt_applied": live_rear.tilt_applied,
+                    "rear_tof_low_points": live_rear.low_points.len(),
+                    "rear_tof_drop_points": live_rear.drop_points.len(),
+                    "nearest_rear_tof_low_m": live_rear.nearest_low_m,
+                    "nearest_rear_tof_drop_m": live_rear.nearest_drop_m,
+                    "rear_low_points_body_m": rear_low_points_body_m,
+                    "rear_drop_points_body_m": rear_drop_points_body_m,
                 },
             },
             "power": p,
@@ -4069,23 +4130,30 @@ pub fn run_daemon_with_listeners(
             "IMU flight recording requires live UART telemetry",
         ));
     }
-    if config.tof_dev.is_some() && config.replay_bytes.is_some()
-        || config.tof_dev.is_none()
-            && (config.terrain_alignment.is_some() || config.depth_profile.is_some())
+    if (config.tof_dev.is_some() || config.rear_tof_dev.is_some()) && config.replay_bytes.is_some()
+        || (config.tof_dev.is_none() && config.depth_profile.is_some())
+        || (config.rear_tof_dev.is_none() && config.rear_depth_profile.is_some())
+        || (config.tof_dev.is_none()
+            && config.rear_tof_dev.is_none()
+            && config.terrain_alignment.is_some())
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "ToF needs a live source and depth calibration/profile needs a ToF reader",
+            "ToF needs a live source and depth calibration/profile needs a matching ToF reader",
         ));
     }
     if let Some(ref prof) = config.depth_profile {
         prof.validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
+    if let Some(ref prof) = config.rear_depth_profile {
+        prof.validate_rear()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
     #[cfg(target_os = "linux")]
     depth::validate_config(&config)?;
     #[cfg(not(target_os = "linux"))]
-    if config.tof_dev.is_some() {
+    if config.tof_dev.is_some() || config.rear_tof_dev.is_some() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "the Pico depth reader requires Linux",
@@ -4127,14 +4195,18 @@ pub fn run_daemon_with_listeners(
     let usb_ports_n = usb_control.port_count();
     let has_lidar = source == "live" && !config.lidar_dev.is_empty();
     let has_depth = config.tof_dev.is_some();
+    let has_rear_depth = config.rear_tof_dev.is_some();
     let has_acoustic = config.acoustic.is_some() && config.acoustic_replay_pcm.is_none();
-    let standby = Arc::new(StandbyCoordinator::new(
-        config.idle_standby_secs,
-        usb_control,
-        has_lidar,
-        has_depth,
-        has_acoustic,
-    ));
+    let standby = Arc::new(
+        StandbyCoordinator::new(
+            config.idle_standby_secs,
+            usb_control,
+            has_lidar,
+            has_depth,
+            has_acoustic,
+        )
+        .with_rear_depth(has_rear_depth),
+    );
 
     log::info(
         "boot",
@@ -4169,6 +4241,12 @@ pub fn run_daemon_with_listeners(
         (None, None)
     };
     let hardware = Arc::new(config.hardware());
+    let rear_depth_override = config.rear_tof_dev.as_ref().map(|_| {
+        (
+            config.rear_depth_mount(),
+            config.rear_depth_calibration().to_owned(),
+        )
+    });
     let mut hub_init = HubState::new(
         source.clone(),
         started_at,
@@ -4200,6 +4278,7 @@ pub fn run_daemon_with_listeners(
         .depth_profile
         .as_ref()
         .map(|p| (p.mount, p.calibration.clone()));
+    hub_init.world.rear_depth_override = rear_depth_override;
     hub_init.motion.camera_mount = config
         .camera_mount
         .unwrap_or_else(|| config.rig.camera_mount());
@@ -4225,11 +4304,45 @@ pub fn run_daemon_with_listeners(
     let camera = Arc::new(CameraStream::new(config.camera_dev.clone()));
 
     #[cfg(target_os = "linux")]
+    let front_rotate_180 = config.depth_profile.as_ref().is_some_and(|p| p.rotate_180);
+    #[cfg(target_os = "linux")]
+    let rear_rotate_180 = config
+        .rear_depth_profile
+        .as_ref()
+        .is_some_and(|p| p.rotate_180);
+    #[cfg(target_os = "linux")]
     let depth_handle = config.tof_dev.map(|device| {
         let hub = Arc::clone(&hub);
         let stop = Arc::clone(&stop);
         let standby = Arc::clone(&standby);
-        thread::spawn(move || depth::run(&device, started_at, hub, stop, standby))
+        thread::spawn(move || {
+            depth::run(
+                &device,
+                depth::DepthRole::Front,
+                front_rotate_180,
+                started_at,
+                hub,
+                stop,
+                standby,
+            )
+        })
+    });
+    #[cfg(target_os = "linux")]
+    let rear_depth_handle = config.rear_tof_dev.map(|device| {
+        let hub = Arc::clone(&hub);
+        let stop = Arc::clone(&stop);
+        let standby = Arc::clone(&standby);
+        thread::spawn(move || {
+            depth::run(
+                &device,
+                depth::DepthRole::Rear,
+                rear_rotate_180,
+                started_at,
+                hub,
+                stop,
+                standby,
+            )
+        })
     });
 
     // 1b. Optional live (or mock replay) USB acoustic capture + STFT worker thread.
@@ -4394,6 +4507,10 @@ pub fn run_daemon_with_listeners(
     let _ = sensor_handle.join();
     #[cfg(target_os = "linux")]
     if let Some(h) = depth_handle {
+        let _ = h.join();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(h) = rear_depth_handle {
         let _ = h.join();
     }
     if let Some(h) = acoustic_handle {
@@ -7581,6 +7698,34 @@ fn handle_http_conn(
                 &body,
                 head_only,
             );
+        }
+        "/terrain/rear" => {
+            let resp = hub.lock().ok().map(|g| {
+                if g.world.rear_depth_override.is_none() {
+                    (
+                        "404 Not Found",
+                        br#"{"available":false,"reason":"rear depth sensor disabled"}"#.to_vec(),
+                    )
+                } else {
+                    let body = serde_json::to_vec(&g.world.rear_terrain_json(g.mono_ms()))
+                        .unwrap_or_default();
+                    ("200 OK", body)
+                }
+            });
+            match resp {
+                Some((status, body)) => {
+                    let _ = write_http(&mut stream, status, "application/json", &body, head_only);
+                }
+                None => {
+                    let _ = write_http(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "application/json",
+                        br#"{"error":"rear terrain unavailable"}"#,
+                        head_only,
+                    );
+                }
+            }
         }
         "/perception" | "/terrain" => {
             // Pin once. No serialization, projection or fitting under the sensor lock.
@@ -11511,12 +11656,29 @@ mod tests {
                 pitch_down_deg: 8.5,
                 roll_right_down_deg: 0.0,
             },
+            rotate_180: false,
         };
         assert!(depth_prof.validate().is_ok());
+        assert!(depth_prof.validate_rear().is_err());
+        let rear_prof = DepthProfile {
+            calibration: "mouse_r02_rear_15_v1".into(),
+            mount: mouse_sim::tof::Mount {
+                forward_mm: -104.2,
+                height_mm: 109.0,
+                yaw_right_deg: 180.0,
+                pitch_down_deg: 15.0,
+                roll_right_down_deg: 0.0,
+            },
+            rotate_180: true,
+        };
+        assert!(rear_prof.validate_rear().is_ok());
+        assert!(rear_prof.validate().is_err());
         let cfg_with_depth = DaemonConfig {
             rig: mouse_sim::rig::SensorRig::Centered,
-            tof_dev: Some("auto".into()),
+            tof_dev: Some("/dev/serial/by-id/front".into()),
             depth_profile: Some(depth_prof),
+            rear_tof_dev: Some("/dev/serial/by-id/rear".into()),
+            rear_depth_profile: Some(rear_prof),
             ..DaemonConfig::default()
         };
         let hw_depth = cfg_with_depth.hardware();
@@ -11524,9 +11686,18 @@ mod tests {
         assert_eq!(hw_depth["front_depth"]["mount"]["height_mm"], 107.0);
         assert_eq!(hw_depth["front_depth"]["mount"]["pitch_down_deg"], 8.5);
         assert_eq!(hw_depth["front_depth"]["mount"]["forward_mm"], 101.5);
+        assert_eq!(hw_depth["rear_depth"]["enabled"], true);
+        assert_eq!(
+            hw_depth["rear_depth"]["calibration"],
+            "mouse_r02_rear_15_v1"
+        );
+        assert_eq!(hw_depth["rear_depth"]["mount"]["forward_mm"], -104.2);
+        assert_eq!(hw_depth["rear_depth"]["mount"]["yaw_right_deg"], 180.0);
+        assert_eq!(hw_depth["rear_depth"]["rotate_180"], true);
         let bad_depth = DepthProfile {
             calibration: "has spaces".into(),
             mount: mouse_sim::tof::Mount::MOUSE,
+            rotate_180: false,
         };
         assert!(bad_depth.validate().is_err());
         let bad_depth_mount = DepthProfile {
@@ -11535,10 +11706,14 @@ mod tests {
                 height_mm: 0.0,
                 ..mouse_sim::tof::Mount::MOUSE
             },
+            rotate_180: false,
         };
         assert!(bad_depth_mount.validate().is_err());
         assert_eq!(hw["lidar"]["mount"]["forward_deg"], 90.);
         assert_eq!(hw["front_depth"]["mount"]["forward_mm"], 95.);
+        assert_eq!(hw["rear_depth"]["enabled"], false);
+        assert_eq!(status["world"]["fusion"]["rear_tof_available"], false);
+        assert!(http_get(addr, "/terrain/rear").starts_with("HTTP/1.1 404"));
         assert_eq!(hw["encoder_wheels"], json!(["front_left", "front_right"]));
         let devices = get("/devices");
         assert_eq!(devices["gimbal"]["enabled"], false);

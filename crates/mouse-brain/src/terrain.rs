@@ -10,7 +10,7 @@ pub mod tracks;
 
 use crate::{
     Error, LIDAR, Processor, Reading, Run, Scan, Snapshot, Stamp, Timing,
-    sensors::{DepthFrame, FRONT_DEPTH, IMU, Imu, WHEELS, Wheels},
+    sensors::{DepthFrame, FRONT_DEPTH, IMU, Imu, REAR_DEPTH, WHEELS, Wheels},
 };
 pub use estimate::{Band, Cell, Estimate, Evidence, Finding, Split};
 pub use gravity::{Alignment, DeviceClock, Gravity, Inertial, InertialSample, References, Tilt};
@@ -54,9 +54,30 @@ impl Run {
         mount: Mount,
         calibration: &str,
     ) -> Result<crate::Cursor, Error> {
+        self.receive_depth_channel_with_mount(FRONT_DEPTH, ms, frame, mount, calibration)
+    }
+
+    pub fn receive_rear_depth_with_mount(
+        &mut self,
+        ms: u64,
+        frame: Option<Grid>,
+        mount: Mount,
+        calibration: &str,
+    ) -> Result<crate::Cursor, Error> {
+        self.receive_depth_channel_with_mount(REAR_DEPTH, ms, frame, mount, calibration)
+    }
+
+    fn receive_depth_channel_with_mount(
+        &mut self,
+        channel: &'static str,
+        ms: u64,
+        frame: Option<Grid>,
+        mount: Mount,
+        calibration: &str,
+    ) -> Result<crate::Cursor, Error> {
         let mut stamp = Stamp::new(
-            FRONT_DEPTH,
-            self.next_sequence(FRONT_DEPTH)?,
+            channel,
+            self.next_sequence(channel)?,
             ms,
             "tof",
             calibration,

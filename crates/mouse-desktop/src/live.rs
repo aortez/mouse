@@ -170,7 +170,26 @@ pub struct LiveTerrainState {
     pub received_at: Instant,
 }
 
-/// Live multi-sensor front ToF hazard & fusion snapshot parsed from `GET /status` (`world.fusion`).
+/// Latest live rear 8x8 ToF depth & live-hazard snapshot parsed from `GET /terrain/rear`.
+#[derive(Clone, Debug)]
+pub struct LiveRearTerrainState {
+    pub available: bool,
+    pub seq: Option<u64>,
+    pub valid: bool,
+    pub age_ms: Option<u64>,
+    pub tilt_applied: bool,
+    pub low_points: usize,
+    pub drop_points: usize,
+    pub nearest_low_m: Option<f64>,
+    pub nearest_drop_m: Option<f64>,
+    pub raw_mm: [[u16; 8]; 8],
+    pub cell_kinds: [[TerrainCellKind; 8]; 8],
+    pub mount: Option<tof::Mount>,
+    pub reason: Option<String>,
+    pub received_at: Instant,
+}
+
+/// Live multi-sensor front & rear ToF hazard & fusion snapshot parsed from `GET /status` (`world.fusion`).
 #[derive(Clone, Debug)]
 pub struct LiveFusionState {
     pub live_tof_available: bool,
@@ -185,15 +204,26 @@ pub struct LiveFusionState {
     pub obs_pi_pose: Option<Pose>,
     /// Fallback desktop pose captured when this snapshot arrived (used if `obs_pi_pose` is absent).
     pub obs_desktop_pose: Option<Pose>,
-    /// Corroborated live low-obstacle body-frame points `[right_m, forward_m, z_m]`.
+    /// Corroborated live front low-obstacle body-frame points `[right_m, forward_m, z_m]`.
     pub low_points_body_m: Vec<[f64; 3]>,
-    /// Corroborated live drop-brink body-frame points `[right_m, forward_m, z_m]`.
+    /// Corroborated live front drop-brink body-frame points `[right_m, forward_m, z_m]`.
     pub drop_points_body_m: Vec<[f64; 3]>,
+    pub rear_tof_available: bool,
+    pub rear_age_ms: Option<u64>,
+    pub rear_tof_tilt_applied: bool,
+    pub rear_tof_low_points: usize,
+    pub rear_tof_drop_points: usize,
+    pub nearest_rear_tof_low_m: Option<f64>,
+    pub nearest_rear_tof_drop_m: Option<f64>,
+    /// Corroborated live rear low-obstacle body-frame points `[right_m, forward_m, z_m]` (`forward_m < 0`).
+    pub rear_low_points_body_m: Vec<[f64; 3]>,
+    /// Corroborated live rear drop-brink body-frame points `[right_m, forward_m, z_m]` (`forward_m < 0`).
+    pub rear_drop_points_body_m: Vec<[f64; 3]>,
     pub received_at: Instant,
 }
 
 impl LiveFusionState {
-    /// True while the live ToF observer reported available and its combined source age plus
+    /// True while the live front ToF observer reported available and its combined source age plus
     /// local receipt elapsed time remains within the active cadence window (`900 ms` moving,
     /// `2000 ms` parked).
     pub fn is_fresh(&self, moving: bool) -> bool {
@@ -202,6 +232,17 @@ impl LiveFusionState {
         }
         let elapsed_ms = self.received_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let total_age_ms = self.age_ms.unwrap_or(0).saturating_add(elapsed_ms);
+        let limit_ms = if moving { 900 } else { 2_000 };
+        total_age_ms <= limit_ms
+    }
+
+    /// True while the live rear ToF observer reported available and fresh within the active cadence window.
+    pub fn is_rear_fresh(&self, moving: bool) -> bool {
+        if !self.rear_tof_available {
+            return false;
+        }
+        let elapsed_ms = self.received_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let total_age_ms = self.rear_age_ms.unwrap_or(0).saturating_add(elapsed_ms);
         let limit_ms = if moving { 900 } else { 2_000 };
         total_age_ms <= limit_ms
     }
@@ -1682,6 +1723,7 @@ struct StatusDiag {
     sensor_rig: Option<SensorRig>,
     camera_geom: Option<FpvCameraGeometry>,
     depth_mount: Option<tof::Mount>,
+    rear_depth_mount: Option<tof::Mount>,
     standby: Option<LiveStandbyStatus>,
     roam: Option<LiveRoamStatus>,
     teleop_port: Option<u16>,
@@ -1699,6 +1741,7 @@ struct StatusDiag {
 
 enum DiagMsg {
     Terrain(Box<LiveTerrainState>),
+    RearTerrain(Box<LiveRearTerrainState>),
     Status(Box<StatusDiag>),
     Devices {
         healthy: bool,
@@ -1737,13 +1780,15 @@ impl DiagnosticsWorker {
         let fast_status_bg = Arc::clone(&fast_status);
         let refresh_now = Arc::new(AtomicBool::new(true));
         let refresh_now_bg = Arc::clone(&refresh_now);
-        let (tx, rx) = mpsc::sync_channel::<DiagMsg>(8);
+        let (tx, rx) = mpsc::sync_channel::<DiagMsg>(12);
 
         let handle = thread::spawn(move || {
             let mut last_terrain = Instant::now() - LIVE_TERRAIN_POLL_PERIOD;
+            let mut last_rear_terrain = Instant::now() - LIVE_TERRAIN_POLL_PERIOD;
             let mut last_status = Instant::now() - LIVE_STATUS_POLL_PERIOD;
             let mut last_devices = Instant::now() - LIVE_STATUS_POLL_PERIOD;
             let mut terrain_404_until: Option<Instant> = None;
+            let mut rear_terrain_404_until: Option<Instant> = None;
 
             while !stop_bg.load(Ordering::Relaxed) {
                 let forced = refresh_now_bg.swap(false, Ordering::Relaxed);
@@ -1825,6 +1870,48 @@ impl DiagnosticsWorker {
                                 mount: None,
                                 received_at: Instant::now(),
                             })));
+                        }
+                        _ => {}
+                    }
+                }
+                let rear_terrain_cooled = rear_terrain_404_until.is_none_or(|t| now >= t);
+                if poll_terrain_bg.load(Ordering::Relaxed)
+                    && rear_terrain_cooled
+                    && (forced
+                        || now.saturating_duration_since(last_rear_terrain) >= terrain_period)
+                {
+                    last_rear_terrain = now;
+                    match stage2_http_request(&http_addr, "GET", "/terrain/rear", None) {
+                        Ok((200, body)) => {
+                            rear_terrain_404_until = None;
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                                let _ = tx.try_send(DiagMsg::RearTerrain(Box::new(
+                                    parse_rear_terrain_response(&v),
+                                )));
+                            }
+                        }
+                        Ok((404, _)) => {
+                            // Rear depth reader disabled or unsupported on this daemon; back off to 10 s.
+                            rear_terrain_404_until = Some(now + Duration::from_secs(10));
+                            let _ =
+                                tx.try_send(DiagMsg::RearTerrain(Box::new(LiveRearTerrainState {
+                                    available: false,
+                                    seq: None,
+                                    valid: false,
+                                    age_ms: None,
+                                    tilt_applied: false,
+                                    low_points: 0,
+                                    drop_points: 0,
+                                    nearest_low_m: None,
+                                    nearest_drop_m: None,
+                                    raw_mm: [[0; 8]; 8],
+                                    cell_kinds: [[TerrainCellKind::None; 8]; 8],
+                                    mount: None,
+                                    reason: Some(
+                                        "rear depth reader not enabled on moused".to_owned(),
+                                    ),
+                                    received_at: Instant::now(),
+                                })));
                         }
                         _ => {}
                     }
@@ -2104,6 +2191,13 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         .pointer("/hardware/front_depth/mount")
         .and_then(|m| serde_json::from_value::<tof::Mount>(m.clone()).ok())
         .filter(|m| m.is_valid());
+    let rear_depth_mount = v
+        .pointer("/hardware/rear_depth/enabled")
+        .and_then(serde_json::Value::as_bool)
+        .filter(|&on| on)
+        .and_then(|_| v.pointer("/hardware/rear_depth/mount"))
+        .and_then(|m| serde_json::from_value::<tof::Mount>(m.clone()).ok())
+        .filter(|m| m.is_valid_rear());
     let teleop_port = v
         .get("teleop_port")
         .and_then(serde_json::Value::as_u64)
@@ -2123,6 +2217,7 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         sensor_rig,
         camera_geom,
         depth_mount,
+        rear_depth_mount,
         standby,
         roam,
         teleop_port,
@@ -2168,7 +2263,7 @@ fn parse_bounded_pose(p: &serde_json::Value) -> Option<Pose> {
         })
 }
 
-fn parse_body_point_triples(v: Option<&serde_json::Value>) -> (bool, Vec<[f64; 3]>) {
+fn parse_body_point_triples(v: Option<&serde_json::Value>, rear: bool) -> (bool, Vec<[f64; 3]>) {
     let Some(arr) = v.and_then(serde_json::Value::as_array) else {
         return (false, Vec::new());
     };
@@ -2183,14 +2278,18 @@ fn parse_body_point_triples(v: Option<&serde_json::Value>) -> (bool, Vec<[f64; 3
             let x = pts[0].as_f64()?;
             let y = pts[1].as_f64()?;
             let z = pts[2].as_f64()?;
-            // Bound to plausible front-ToF body coordinates so malformed payloads cannot
+            let y_ok = if rear {
+                (-2.0..0.0).contains(&y)
+            } else {
+                y > 0.0 && y <= 2.0
+            };
+            // Bound to plausible ToF body coordinates so malformed payloads cannot
             // project near-horizon artifacts or distort badge distances.
             (x.is_finite()
                 && y.is_finite()
                 && z.is_finite()
                 && x.abs() <= 1.5
-                && y > 0.0
-                && y <= 2.0
+                && y_ok
                 && z.abs() <= 1.5)
                 .then_some([x, y, z])
         })
@@ -2203,8 +2302,14 @@ fn nearest_body_dist(pts: &[[f64; 3]]) -> Option<f64> {
 }
 
 fn parse_fusion_state(v: &serde_json::Value, obs_pi_pose: Option<Pose>) -> LiveFusionState {
-    let (has_low_arr, low_points_body_m) = parse_body_point_triples(v.get("low_points_body_m"));
-    let (has_drop_arr, drop_points_body_m) = parse_body_point_triples(v.get("drop_points_body_m"));
+    let (has_low_arr, low_points_body_m) =
+        parse_body_point_triples(v.get("low_points_body_m"), false);
+    let (has_drop_arr, drop_points_body_m) =
+        parse_body_point_triples(v.get("drop_points_body_m"), false);
+    let (has_rear_low_arr, rear_low_points_body_m) =
+        parse_body_point_triples(v.get("rear_low_points_body_m"), true);
+    let (has_rear_drop_arr, rear_drop_points_body_m) =
+        parse_body_point_triples(v.get("rear_drop_points_body_m"), true);
     // When detailed point arrays are present, reconcile counts & nearest distances with the
     // validated points so badges can never contradict rendered markers. Fall back to scalar
     // fields for older daemons that omit the arrays.
@@ -2236,6 +2341,34 @@ fn parse_fusion_state(v: &serde_json::Value, obs_pi_pose: Option<Pose>) -> LiveF
             .and_then(serde_json::Value::as_f64)
             .filter(|d| d.is_finite() && (0.0..=5.0).contains(d))
     };
+    let rear_tof_low_points = if has_rear_low_arr {
+        rear_low_points_body_m.len()
+    } else {
+        v.get("rear_tof_low_points")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize
+    };
+    let rear_tof_drop_points = if has_rear_drop_arr {
+        rear_drop_points_body_m.len()
+    } else {
+        v.get("rear_tof_drop_points")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize
+    };
+    let nearest_rear_tof_low_m = if has_rear_low_arr {
+        nearest_body_dist(&rear_low_points_body_m)
+    } else {
+        v.get("nearest_rear_tof_low_m")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|d| d.is_finite() && (0.0..=5.0).contains(d))
+    };
+    let nearest_rear_tof_drop_m = if has_rear_drop_arr {
+        nearest_body_dist(&rear_drop_points_body_m)
+    } else {
+        v.get("nearest_rear_tof_drop_m")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|d| d.is_finite() && (0.0..=5.0).contains(d))
+    };
     LiveFusionState {
         live_tof_available: v
             .get("live_tof_available")
@@ -2258,6 +2391,21 @@ fn parse_fusion_state(v: &serde_json::Value, obs_pi_pose: Option<Pose>) -> LiveF
         obs_desktop_pose: None,
         low_points_body_m,
         drop_points_body_m,
+        rear_tof_available: v
+            .get("rear_tof_available")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        rear_age_ms: v.get("rear_tof_age_ms").and_then(serde_json::Value::as_u64),
+        rear_tof_tilt_applied: v
+            .get("rear_tof_tilt_applied")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        rear_tof_low_points,
+        rear_tof_drop_points,
+        nearest_rear_tof_low_m,
+        nearest_rear_tof_drop_m,
+        rear_low_points_body_m,
+        rear_drop_points_body_m,
         received_at: Instant::now(),
     }
 }
@@ -2514,6 +2662,83 @@ pub fn parse_terrain_response(v: &serde_json::Value) -> LiveTerrainState {
     }
 }
 
+pub fn parse_rear_terrain_response(v: &serde_json::Value) -> LiveRearTerrainState {
+    let available = v
+        .get("available")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let mut raw_mm = [[0u16; 8]; 8];
+    if let Some(rows) = v["depth"]["raw_mm"].as_array() {
+        for (r, row) in rows.iter().take(8).enumerate() {
+            if let Some(cols) = row.as_array() {
+                for (c, val) in cols.iter().take(8).enumerate() {
+                    if let Some(mm) = val.as_u64() {
+                        raw_mm[r][c] = mm.min(u64::from(u16::MAX)) as u16;
+                    }
+                }
+            }
+        }
+    }
+    let mut cell_kinds = [[TerrainCellKind::None; 8]; 8];
+    if let Some(rows) = v["cell_kinds"].as_array() {
+        for (r, row) in rows.iter().take(8).enumerate() {
+            if let Some(cols) = row.as_array() {
+                for (c, val) in cols.iter().take(8).enumerate() {
+                    if let Some(s) = val.as_str() {
+                        cell_kinds[r][c] = parse_terrain_kind(s);
+                    }
+                }
+            }
+        }
+    }
+    let mount = v
+        .pointer("/depth/mount")
+        .and_then(|m| serde_json::from_value::<tof::Mount>(m.clone()).ok())
+        .filter(|m| m.is_valid_rear());
+    let live = &v["live_hazard"];
+    let stamp = &v["stamp"];
+    LiveRearTerrainState {
+        available,
+        seq: stamp.get("seq").and_then(serde_json::Value::as_u64),
+        valid: stamp
+            .get("valid")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        age_ms: v
+            .get("age_ms")
+            .or_else(|| live.get("age_ms"))
+            .and_then(serde_json::Value::as_u64),
+        tilt_applied: live
+            .get("tilt_applied")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        low_points: live
+            .get("low_points")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize,
+        drop_points: live
+            .get("drop_points")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize,
+        nearest_low_m: live
+            .get("nearest_low_m")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|d| d.is_finite() && (0.0..=5.0).contains(d)),
+        nearest_drop_m: live
+            .get("nearest_drop_m")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|d| d.is_finite() && (0.0..=5.0).contains(d)),
+        raw_mm,
+        cell_kinds,
+        mount,
+        reason: v
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned),
+        received_at: Instant::now(),
+    }
+}
+
 fn stage2_http_get_bytes(addr: &str, path: &str) -> Result<(u16, Option<u64>, Vec<u8>), String> {
     let sock = addr
         .to_socket_addrs()
@@ -2613,21 +2838,23 @@ fn pose_body_to_world(pose: Pose, right_m: f64, forward_m: f64) -> (f64, f64) {
     )
 }
 
-/// Horizontal body-frame `(right_m, forward_m)` corridor polygon for the live front ToF
+/// Horizontal body-frame `(right_m, forward_m)` corridor polygon for a live front or rear ToF
 /// low-obstacle observer, derived from calibrated `Mount::ray()` azimuths (plus half-zone
-/// outer edges) clipped to the observer's forward (`<= 0.55 m` from window) and lateral
+/// outer edges) clipped to the observer's along-axis (`<= 0.55 m` from window) and lateral
 /// (`|x| <= 0.35 m`) gate.
 pub fn tof_corridor_body_polygon(dmount: tof::Mount, scanner_forward_m: f64) -> Vec<(f64, f64)> {
-    const MAX_FWD_FROM_WIN_M: f64 = 0.55;
+    const MAX_REACH_FROM_WIN_M: f64 = 0.55;
     const HALF_WIDTH_M: f64 = 0.35;
+    let facing = if dmount.is_rear_facing() { -1.0 } else { 1.0 };
     let win_fwd = scanner_forward_m + dmount.forward_mm * 0.001;
     let mut min_az = f64::INFINITY;
     let mut max_az = f64::NEG_INFINITY;
     for row in 0..8 {
         for col in [0usize, 7usize] {
             let ray = dmount.ray(col, row);
-            if ray[1] > 1e-6 {
-                let az = ray[0].atan2(ray[1]).to_degrees();
+            let along = ray[1] * facing;
+            if along > 1e-6 {
+                let az = ray[0].atan2(along).to_degrees();
                 min_az = min_az.min(az);
                 max_az = max_az.max(az);
             }
@@ -2645,14 +2872,14 @@ pub fn tof_corridor_body_polygon(dmount: tof::Mount, scanner_forward_m: f64) -> 
     for i in 0..=8 {
         let a_deg = left_deg + (right_deg - left_deg) * (i as f64 / 8.0);
         let (sa, ca) = a_deg.to_radians().sin_cos();
-        let t_fwd = MAX_FWD_FROM_WIN_M / ca.max(1e-6);
+        let t_fwd = MAX_REACH_FROM_WIN_M / ca.max(1e-6);
         let t_lat = if sa.abs() > 1e-6 {
             HALF_WIDTH_M / sa.abs()
         } else {
             f64::INFINITY
         };
         let t = t_fwd.min(t_lat);
-        poly.push((t * sa, win_fwd + t * ca));
+        poly.push((t * sa, win_fwd + facing * t * ca));
     }
     poly
 }
@@ -2754,6 +2981,7 @@ pub struct LiveRoverState {
     sensor_rig: SensorRig,
     camera_geom_override: Option<FpvCameraGeometry>,
     depth_mount_override: Option<tof::Mount>,
+    rear_depth_mount_override: Option<tof::Mount>,
     pi_frame: Option<(u64, u64)>,
     stream_clock: StreamClock,
     pub integrate_map: bool,
@@ -2778,6 +3006,7 @@ pub struct LiveRoverState {
     pub camera_error: Option<String>,
     pub acoustic: LiveAcousticState,
     pub terrain: Option<LiveTerrainState>,
+    pub rear_terrain: Option<LiveRearTerrainState>,
     pub standby: Option<LiveStandbyStatus>,
     pub roam: Option<LiveRoamStatus>,
     pub roam_mode: RoamMode,
@@ -2847,6 +3076,7 @@ impl LiveRoverState {
             sensor_rig: SensorRig::Original,
             camera_geom_override: None,
             depth_mount_override: None,
+            rear_depth_mount_override: None,
             pi_frame: None,
             stream_clock: StreamClock::default(),
             perception: Run::open(
@@ -2880,6 +3110,7 @@ impl LiveRoverState {
             camera_error: None,
             acoustic: LiveAcousticState::default(),
             terrain: None,
+            rear_terrain: None,
             standby: None,
             roam: None,
             roam_mode: RoamMode::Cruise,
@@ -3290,6 +3521,13 @@ impl LiveRoverState {
             .and_then(|t| t.mount)
             .or(self.depth_mount_override)
             .unwrap_or_else(|| self.sensor_rig.depth())
+    }
+
+    pub fn rear_depth_mount(&self) -> Option<tof::Mount> {
+        self.rear_terrain
+            .as_ref()
+            .and_then(|t| t.mount)
+            .or(self.rear_depth_mount_override)
     }
 
     pub fn has_gimbal(&self) -> bool {
@@ -3976,8 +4214,10 @@ impl LiveRoverState {
         self.last_stationary_fuse_at = None;
         self.acoustic = LiveAcousticState::default();
         self.terrain = None;
+        self.rear_terrain = None;
         self.camera_geom_override = None;
         self.depth_mount_override = None;
+        self.rear_depth_mount_override = None;
         self.standby = None;
         self.roam = None;
         self.teleop_status = LiveTeleopStatus::default();
@@ -4024,8 +4264,10 @@ impl LiveRoverState {
         self.camera_fps = 0.0;
         self.acoustic = LiveAcousticState::default();
         self.terrain = None;
+        self.rear_terrain = None;
         self.camera_geom_override = None;
         self.depth_mount_override = None;
+        self.rear_depth_mount_override = None;
         self.standby = None;
         self.roam = None;
         self.host_health = None;
@@ -4321,12 +4563,16 @@ impl LiveRoverState {
                     DiagMsg::Terrain(t) => {
                         self.terrain = Some(*t);
                     }
+                    DiagMsg::RearTerrain(t) => {
+                        self.rear_terrain = Some(*t);
+                    }
                     DiagMsg::Status(st) => {
                         let StatusDiag {
                             host,
                             sensor_rig,
                             camera_geom,
                             depth_mount,
+                            rear_depth_mount,
                             standby,
                             roam,
                             teleop_port,
@@ -4357,6 +4603,7 @@ impl LiveRoverState {
                         }
                         self.camera_geom_override = camera_geom;
                         self.depth_mount_override = depth_mount;
+                        self.rear_depth_mount_override = rear_depth_mount;
                         if standby.is_some() {
                             self.standby = standby;
                         }
@@ -6806,6 +7053,31 @@ mod tests {
                         "pitch_down_deg": 8.5,
                         "roll_right_down_deg": 0.0
                     }
+                },
+                "rear_depth": {
+                    "enabled": true,
+                    "calibration": "mouse_r02_rear_15_v1",
+                    "rotate_180": true,
+                    "mount": {
+                        "forward_mm": -104.2,
+                        "height_mm": 109.0,
+                        "yaw_right_deg": 180.0,
+                        "pitch_down_deg": 15.0,
+                        "roll_right_down_deg": 0.0
+                    }
+                }
+            },
+            "world": {
+                "fusion": {
+                    "live_tof_available": true,
+                    "live_tof_age_ms": 40,
+                    "low_points_body_m": [[0.0, 0.32, 0.06]],
+                    "drop_points_body_m": [],
+                    "rear_tof_available": true,
+                    "rear_tof_age_ms": 35,
+                    "rear_tof_tilt_applied": true,
+                    "rear_low_points_body_m": [[-0.02, -0.28, 0.05], [0.0, 0.20, 0.05]],
+                    "rear_drop_points_body_m": []
                 }
             },
             "host": {},
@@ -6823,9 +7095,48 @@ mod tests {
                 let dm = st.depth_mount.expect("expected hardware depth mount");
                 assert!((dm.height_mm - 107.0).abs() < 1e-6);
                 assert!((dm.pitch_down_deg - 8.5).abs() < 1e-6);
+                let rdm = st
+                    .rear_depth_mount
+                    .expect("expected hardware rear depth mount");
+                assert!((rdm.forward_mm - (-104.2)).abs() < 1e-6);
+                assert!((rdm.yaw_right_deg - 180.0).abs() < 1e-6);
+                let fusion = st.fusion.expect("expected fusion");
+                assert!(fusion.is_rear_fresh(false));
+                // Out-of-bounds positive-Y point in rear array must be filtered and count reconciled!
+                assert_eq!(fusion.rear_tof_low_points, 1);
+                assert_eq!(fusion.rear_low_points_body_m.len(), 1);
             }
             _ => panic!("expected DiagMsg::Status"),
         }
+
+        let rear_terrain = parse_rear_terrain_response(&serde_json::json!({
+            "available": true,
+            "age_ms": 42,
+            "stamp": { "seq": 9, "valid": true },
+            "depth": {
+                "raw_mm": [[250, 250, 250, 250, 250, 250, 250, 250]],
+                "mount": {
+                    "forward_mm": -104.2,
+                    "height_mm": 109.0,
+                    "yaw_right_deg": 180.0,
+                    "pitch_down_deg": 15.0,
+                    "roll_right_down_deg": 0.0
+                }
+            },
+            "cell_kinds": [["floor", "low", "none", "none", "none", "none", "none", "none"]],
+            "live_hazard": {
+                "available": true,
+                "tilt_applied": true,
+                "low_points": 1,
+                "drop_points": 0,
+                "nearest_low_m": 0.29
+            }
+        }));
+        assert!(rear_terrain.available && rear_terrain.valid);
+        assert_eq!(rear_terrain.raw_mm[0][0], 250);
+        assert_eq!(rear_terrain.cell_kinds[0][0], TerrainCellKind::Floor);
+        assert_eq!(rear_terrain.cell_kinds[0][1], TerrainCellKind::Low);
+        assert!(rear_terrain.mount.is_some_and(|m| m.is_valid_rear()));
 
         let terrain = parse_terrain_response(&serde_json::json!({
             "stamp": { "seq": 42, "valid": true },
@@ -7286,6 +7597,15 @@ mod tests {
             obs_desktop_pose: Some(Pose::default()),
             low_points_body_m: vec![[0.0, 0.30, 0.06]],
             drop_points_body_m: vec![],
+            rear_tof_available: false,
+            rear_age_ms: None,
+            rear_tof_tilt_applied: false,
+            rear_tof_low_points: 0,
+            rear_tof_drop_points: 0,
+            nearest_rear_tof_low_m: None,
+            nearest_rear_tof_drop_m: None,
+            rear_low_points_body_m: vec![],
+            rear_drop_points_body_m: vec![],
             received_at: Instant::now(),
         };
         // Advance authoritative Pi pose to 15 deg within epoch 1: anchored world hit stays at (0, 0.30)!
@@ -7364,6 +7684,32 @@ mod tests {
             left_az < -22.0,
             "r06 left corridor edge ({left_az:.2} deg) must contain -20.5 deg left-box hits"
         );
+
+        let r02_rear = tof::Mount {
+            forward_mm: -104.2,
+            height_mm: 109.0,
+            yaw_right_deg: 180.0,
+            pitch_down_deg: 15.0,
+            roll_right_down_deg: 0.0,
+        };
+        let rear_poly =
+            tof_corridor_body_polygon(r02_rear, SensorRig::Centered.lidar().forward_offset_m);
+        assert!(rear_poly.len() >= 10);
+        let (rox, roy) = rear_poly[0];
+        assert!(rox.abs() < 1e-6 && roy < -0.09 && roy > -0.11);
+        assert!(
+            rear_poly[1..].iter().all(|&(_, y)| y < roy - 0.25),
+            "rear corridor polygon must extend aft of the rear ToF window: {rear_poly:?}"
+        );
+        let min_x = rear_poly[1..]
+            .iter()
+            .map(|p| p.0)
+            .fold(f64::INFINITY, f64::min);
+        let max_x = rear_poly[1..]
+            .iter()
+            .map(|p| p.0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(min_x < -0.18 && max_x > 0.18);
     }
 
     #[test]

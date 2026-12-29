@@ -42,6 +42,36 @@ impl Mount {
             && (-45.0..=45.0).contains(&self.roll_right_down_deg)
     }
 
+    /// Sanity bounds for either a forward-facing or rear-facing ToF mount.
+    pub fn is_valid_any_direction(self) -> bool {
+        self.forward_mm.is_finite()
+            && self.height_mm.is_finite()
+            && self.yaw_right_deg.is_finite()
+            && self.pitch_down_deg.is_finite()
+            && self.roll_right_down_deg.is_finite()
+            && (-300.0..=500.0).contains(&self.forward_mm)
+            && (10.0..=500.0).contains(&self.height_mm)
+            && (-180.0..=180.0).contains(&self.yaw_right_deg)
+            && (-45.0..=60.0).contains(&self.pitch_down_deg)
+            && (-45.0..=45.0).contains(&self.roll_right_down_deg)
+    }
+
+    /// Sanity bounds for a rear-facing ToF mount (aft of the scanner, aimed within ±45° of straight aft).
+    pub fn is_valid_rear(self) -> bool {
+        self.is_valid_any_direction() && self.forward_mm <= 0.0 && self.yaw_right_deg.abs() >= 135.0
+    }
+
+    /// True when this mount faces aft (`|yaw_right_deg| > 90°`).
+    pub fn is_rear_facing(self) -> bool {
+        self.yaw_right_deg.abs() > 90.0
+    }
+
+    /// Rotate an 8×8 grid 180° in-plane so upside-down sensors (USB-C up) obey the
+    /// canonical `DepthFrame` convention (row 0 = top, row 7 = bottom, col 0 = sensor-left).
+    pub fn rotate_grid_180(grid: Grid) -> Grid {
+        std::array::from_fn(|r| std::array::from_fn(|c| grid[7 - r][7 - c]))
+    }
+
     /// Direction per mm of axial depth. Rows increase downward.
     pub fn ray(self, col: usize, row: usize) -> [f64; 3] {
         self.ray_at(col as f64, row as f64)
@@ -88,5 +118,40 @@ mod tests {
         assert!((z - 38.1).abs() < 0.2);
         assert!(m.ray(4, 5)[0] > m.ray(3, 5)[0]);
         assert!(m.ray(3, 6)[2] < m.ray(3, 5)[2]);
+    }
+
+    #[test]
+    fn rear_mount_projects_aft_and_rotates_grid_180() {
+        let rear = Mount {
+            forward_mm: -104.2,
+            height_mm: 109.0,
+            yaw_right_deg: 180.0,
+            pitch_down_deg: 15.0,
+            roll_right_down_deg: 0.0,
+        };
+        assert!(!rear.is_valid(), "forward-only validator rejects rear yaw");
+        assert!(rear.is_valid_any_direction());
+        assert!(rear.is_valid_rear());
+        assert!(rear.is_rear_facing());
+
+        // Facing aft: y points negative, row 7 points steeper down than row 0,
+        // col 0 is sensor-left (chassis +X right), col 7 is sensor-right (chassis -X left).
+        let r_bot_left = rear.ray(0, 7);
+        let r_bot_right = rear.ray(7, 7);
+        assert!(r_bot_left[1] < -0.5 && r_bot_right[1] < -0.5);
+        assert!(r_bot_left[0] > 0.2 && r_bot_right[0] < -0.2);
+        assert!(r_bot_left[2] < rear.ray(0, 0)[2]);
+
+        // Measured flat-floor return (~153 mm on upright row 7) lands near z = 0 behind Mouse.
+        let [_, y, z] = rear.point(3, 7, 150).unwrap();
+        assert!(y < -200.0, "expected point behind rear window, got y={y}");
+        assert!(z.abs() < 6.0, "expected floor near z=0, got z={z}");
+
+        let mut raw = [[0u16; 8]; 8];
+        raw[0][0] = 48;
+        raw[7][5] = 777;
+        let rot = Mount::rotate_grid_180(raw);
+        assert_eq!(rot[7][7], 48);
+        assert_eq!(rot[0][2], 777);
     }
 }
