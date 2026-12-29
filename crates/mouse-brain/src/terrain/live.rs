@@ -14,7 +14,7 @@
 use super::{Alignment, same_setup};
 use crate::{
     Snapshot,
-    sensors::{DepthFrame, FRONT_DEPTH, IMU, Imu, WHEELS, Wheels},
+    sensors::{DepthFrame, FRONT_DEPTH, IMU, Imu, REAR_DEPTH, WHEELS, Wheels},
 };
 use mouse_sim::tracking::GYRO_Z_LSB_PER_CW_DPS;
 use serde::Serialize;
@@ -32,6 +32,9 @@ const LIVE_MAX_GYRO_DPS: f64 = 10.0;
 const LIVE_MAX_WHEEL_DELTA_MPS: f64 = 0.03;
 /// Maximum span covered by the rolling 3-frame median window.
 const LIVE_WINDOW_MS: u64 = 450;
+/// Maximum allowed inter-frame gap inside a consecutive 3-frame live ToF burst
+/// (15 Hz nominal = 66.7 ms; rejects dropped frames and acquisition pauses).
+const LIVE_MAX_FRAME_GAP_MS: u64 = 120;
 /// Maximum allowed spread around the per-cell 3-frame median (mm), allowing
 /// ~3-4 cm of chassis motion across 200 ms without discarding true obstacles.
 const LIVE_DEPTH_SPREAD_MM: u16 = 45;
@@ -102,7 +105,7 @@ impl LiveFrontHazard {
         Self::observe_with_fallback(point, alignment, scanner_forward_m, now_ms, None)
     }
 
-    /// Evaluate the latest 3-frame ToF window, falling back to `fallback_up_body`
+    /// Evaluate the latest 3-frame front ToF window, falling back to `fallback_up_body`
     /// (typically the last steady/parked tilt) whenever rapid yaw or linear
     /// acceleration pollutes the live accelerometer vector.
     pub fn observe_with_fallback(
@@ -112,10 +115,48 @@ impl LiveFrontHazard {
         now_ms: u64,
         fallback_up_body: Option<[f64; 3]>,
     ) -> Self {
-        let Ok(latest) = point.latest::<DepthFrame>(FRONT_DEPTH) else {
+        Self::observe_channel_with_fallback(
+            point,
+            FRONT_DEPTH,
+            alignment,
+            scanner_forward_m,
+            now_ms,
+            fallback_up_body,
+        )
+    }
+
+    /// Evaluate the latest 3-frame rear ToF window with the same rolling median,
+    /// IMU tilt gating, spatial corroboration, and floor-brink projection.
+    pub fn observe_rear_with_fallback(
+        point: &Snapshot,
+        alignment: Option<Alignment>,
+        scanner_forward_m: f64,
+        now_ms: u64,
+        fallback_up_body: Option<[f64; 3]>,
+    ) -> Self {
+        Self::observe_channel_with_fallback(
+            point,
+            REAR_DEPTH,
+            alignment,
+            scanner_forward_m,
+            now_ms,
+            fallback_up_body,
+        )
+    }
+
+    /// Evaluate the latest 3-frame ToF window on `channel` (`FRONT_DEPTH` or `REAR_DEPTH`).
+    pub fn observe_channel_with_fallback(
+        point: &Snapshot,
+        channel: &str,
+        alignment: Option<Alignment>,
+        scanner_forward_m: f64,
+        now_ms: u64,
+        fallback_up_body: Option<[f64; 3]>,
+    ) -> Self {
+        let Ok(latest) = point.latest::<DepthFrame>(channel) else {
             return Self::default();
         };
-        if !latest.stamp.valid || !latest.value.mount.is_valid() {
+        if !latest.stamp.valid || !latest.value.mount.is_valid_any_direction() {
             return Self::default();
         }
         let end = latest.stamp.captured_ms;
@@ -129,7 +170,7 @@ impl LiveFrontHazard {
         }
 
         let Ok(all_rows) =
-            point.between::<DepthFrame>(FRONT_DEPTH, end.saturating_sub(LIVE_WINDOW_MS), end)
+            point.between::<DepthFrame>(channel, end.saturating_sub(LIVE_WINDOW_MS), end)
         else {
             return Self {
                 available: false,
@@ -139,20 +180,32 @@ impl LiveFrontHazard {
         };
 
         let mount = latest.value.mount;
-        let mut rows: Vec<_> = all_rows
-            .into_iter()
-            .filter(|r| {
-                r.stamp.valid && r.value.mount == mount && same_setup(latest.stamp, r.stamp)
-            })
-            .collect();
-        if rows.len() < LIVE_BURST {
+        if all_rows.len() < LIVE_BURST {
             return Self {
                 available: false,
                 age_ms: Some(age_ms),
                 ..Self::default()
             };
         }
-        rows.drain(..rows.len() - LIVE_BURST);
+        // Require LIVE_BURST strictly consecutive, valid, compatible frames so
+        // damaged frames or acquisition gaps reset the rolling window instead of
+        // bridging old hazards across discontinuities.
+        let rows = &all_rows[all_rows.len() - LIVE_BURST..];
+        let valid_burst = rows
+            .iter()
+            .all(|r| r.stamp.valid && r.value.mount == mount && same_setup(latest.stamp, r.stamp))
+            && rows.windows(2).all(|w| {
+                w[1].missing_before == 0
+                    && w[1].stamp.captured_ms > w[0].stamp.captured_ms
+                    && (w[1].stamp.captured_ms - w[0].stamp.captured_ms) <= LIVE_MAX_FRAME_GAP_MS
+            });
+        if !valid_burst {
+            return Self {
+                available: false,
+                age_ms: Some(age_ms),
+                ..Self::default()
+            };
+        }
         let start = rows[0].stamp.captured_ms;
 
         let (up_body, tilt_applied) = alignment
@@ -208,11 +261,16 @@ impl LiveFrontHazard {
             scanner_forward_m * 1000.0 + mount.forward_mm,
             mount.height_mm,
         ];
+        // Project the sensor origin into the same level frame as hit points so
+        // outward reach along the facing axis is unaffected by chassis pitch.
+        let level_origin = project_body_level(origin, up_body);
+        // Measure outward reach along the sensor's facing axis (+Y for front, -Y for rear).
+        let facing_sign = if mount.is_rear_facing() { -1.0 } else { 1.0 };
 
         let mut candidates: [[Option<HazardPoint>; 8]; 8] = [[None; 8]; 8];
         for (row, cand_row) in candidates.iter_mut().enumerate() {
             for (col, slot) in cand_row.iter_mut().enumerate() {
-                let Some(depth_mm) = median_depth(&rows, row, col) else {
+                let Some(depth_mm) = median_depth(rows, row, col) else {
                     continue;
                 };
                 let d = f64::from(depth_mm);
@@ -223,11 +281,11 @@ impl LiveFrontHazard {
                     origin[2] + ray[2] * d,
                 ];
                 let [bx_mm, by_mm, bz_mm] = project_body_level(p, up_body);
-                let y_from_window = by_mm - origin[1];
+                let reach_from_window = (by_mm - level_origin[1]) * facing_sign;
                 if !bx_mm.is_finite()
                     || !by_mm.is_finite()
                     || !bz_mm.is_finite()
-                    || y_from_window <= 0.0
+                    || reach_from_window <= 0.0
                     || bx_mm.abs() > LIVE_HALF_WIDTH_MM
                 {
                     continue;
@@ -242,7 +300,7 @@ impl LiveFrontHazard {
                 // Account for +/-0.5 mm integer axial depth quantization along the ray.
                 let drop_quant_mm = 0.5 * ray_z.abs();
 
-                if y_from_window <= LIVE_LOW_MAX_Y_MM
+                if reach_from_window <= LIVE_LOW_MAX_Y_MM
                     && (LIVE_LOW_MIN_Z_MM..=LIVE_LOW_MAX_Z_MM).contains(&bz_mm)
                 {
                     *slot = Some(HazardPoint {
@@ -253,7 +311,7 @@ impl LiveFrontHazard {
                         kind: HazardKind::Low,
                     });
                 } else if row >= 6
-                    && y_from_window <= LIVE_DROP_MAX_Y_MM
+                    && reach_from_window <= LIVE_DROP_MAX_Y_MM
                     && bz_mm <= drop_max_z_mm + drop_quant_mm
                 {
                     // Place the drop hazard at the floor-plane brink (`z = 0`)
@@ -972,5 +1030,237 @@ mod tests {
                 haz_rug.drop_points
             );
         }
+    }
+
+    #[test]
+    fn rear_r02_mount_detects_aft_low_obstacle_and_drop_brink_without_flat_floor_fp() {
+        let rear = Mount {
+            forward_mm: -104.2,
+            height_mm: 109.0,
+            yaw_right_deg: 180.0,
+            pitch_down_deg: 15.0,
+            roll_right_down_deg: 0.0,
+        };
+        let fwd_m = SensorRig::Centered.lidar().forward_offset_m;
+
+        // 1. Flat open floor behind Mouse -> 0 false low, 0 false drop.
+        let flat = flat_floor_frame(rear, 0.0);
+        let mut run_flat = Run::open(Source::Live, Config::default()).unwrap();
+        for i in 0..3u64 {
+            run_flat
+                .receive_rear_depth_with_mount(
+                    1_000 + i * 67,
+                    Some(flat),
+                    rear,
+                    "mouse_r02_rear_15_v1",
+                )
+                .unwrap();
+        }
+        let haz_flat =
+            LiveFrontHazard::observe_rear_with_fallback(run_flat.point(), None, fwd_m, 1_200, None);
+        assert!(haz_flat.available);
+        assert!(haz_flat.low_points.is_empty(), "{:?}", haz_flat.low_points);
+        assert!(
+            haz_flat.drop_points.is_empty(),
+            "{:?}",
+            haz_flat.drop_points
+        );
+
+        // 2. Low box ~220 mm behind the rear ToF window on row 4 (c3, c4) -> fires at y < -0.28 m.
+        let mut box_frame = flat;
+        box_frame[4][3] = 220;
+        box_frame[4][4] = 220;
+        let mut run_box = Run::open(Source::Live, Config::default()).unwrap();
+        for i in 0..3u64 {
+            run_box
+                .receive_rear_depth_with_mount(
+                    1_000 + i * 67,
+                    Some(box_frame),
+                    rear,
+                    "mouse_r02_rear_15_v1",
+                )
+                .unwrap();
+        }
+        let haz_box =
+            LiveFrontHazard::observe_rear_with_fallback(run_box.point(), None, fwd_m, 1_200, None);
+        assert_eq!(haz_box.low_points.len(), 2, "{:?}", haz_box.low_points);
+        assert!(
+            haz_box.low_points.iter().all(|p| p.body_xy_m[1] < -0.28),
+            "rear low obstacle must project strictly aft (-Y): {:?}",
+            haz_box.low_points
+        );
+
+        // 3. 140 mm drop on row 7 (c3, c4) -> brink sits closer to rear bumper than recessed tread.
+        let mut drop_frame = flat;
+        let ray = rear.ray(3, 7);
+        let d_drop = ((rear.height_mm + 140.0) / -ray[2]).round() as u16;
+        drop_frame[7][3] = d_drop;
+        drop_frame[7][4] = d_drop;
+        let mut run_drop = Run::open(Source::Live, Config::default()).unwrap();
+        for i in 0..3u64 {
+            run_drop
+                .receive_rear_depth_with_mount(
+                    1_000 + i * 67,
+                    Some(drop_frame),
+                    rear,
+                    "mouse_r02_rear_15_v1",
+                )
+                .unwrap();
+        }
+        let haz_drop =
+            LiveFrontHazard::observe_rear_with_fallback(run_drop.point(), None, fwd_m, 1_200, None);
+        assert_eq!(haz_drop.drop_points.len(), 2, "{:?}", haz_drop.drop_points);
+        let brink_y = haz_drop.drop_points[0].body_xy_m[1];
+        let tread_y =
+            ((fwd_m * 1000.0 + rear.forward_mm + ray[1] * f64::from(d_drop)) / 1000.0) as f32;
+        assert!(
+            brink_y < -0.15 && brink_y > tread_y + 0.08,
+            "rear brink ({brink_y:.3} m) must sit closer to rear bumper than recessed tread ({tread_y:.3} m)"
+        );
+    }
+
+    #[test]
+    fn tilted_reach_gate_projects_origin_into_level_frame_for_front_and_rear() {
+        let fwd_m = SensorRig::Centered.lidar().forward_offset_m;
+        let front = Mount {
+            forward_mm: 101.5,
+            height_mm: 107.0,
+            yaw_right_deg: 0.0,
+            pitch_down_deg: 8.5,
+            roll_right_down_deg: 0.0,
+        };
+        let rear = Mount {
+            forward_mm: -104.2,
+            height_mm: 109.0,
+            yaw_right_deg: 180.0,
+            pitch_down_deg: 15.0,
+            roll_right_down_deg: 0.0,
+        };
+        for &(label, mount, is_rear, pitch_deg) in &[
+            ("front +8deg", front, false, 8.0_f64),
+            ("front -8deg", front, false, -8.0_f64),
+            ("rear +8deg", rear, true, 8.0_f64),
+            ("rear -8deg", rear, true, -8.0_f64),
+        ] {
+            let p_rad = pitch_deg.to_radians();
+            // Positive pitch_deg = nose up => gravity in body has -Y component, up_body has -Y.
+            let up = [0.0, -p_rad.sin(), p_rad.cos()];
+            let facing = if is_rear { -1.0 } else { 1.0 };
+            let origin = [0.0, fwd_m * 1000.0 + mount.forward_mm, mount.height_mm];
+            let level_origin = project_body_level(origin, up);
+
+            // Pick a ray whose level-frame outward reach at ~540 mm puts z inside [40, 120] mm.
+            let mut frame = [[4000u16; 8]; 8];
+            let mut placed = false;
+            for (r, row) in frame.iter_mut().enumerate() {
+                let ray = mount.ray(3, r);
+                let lray = project_body_level(ray, up);
+                let along = lray[1] * facing;
+                if along > 0.2 {
+                    let d = 540.0 / along;
+                    let z = level_origin[2] + lray[2] * d;
+                    if (40.0..=120.0).contains(&z) {
+                        row[3] = d.round() as u16;
+                        row[4] = d.round() as u16;
+                        placed = true;
+                        break;
+                    }
+                }
+            }
+            assert!(placed, "{label}: could not synthesize 540 mm obstacle");
+
+            let mut run = Run::open(Source::Live, Config::default()).unwrap();
+            for i in 0..3u64 {
+                if is_rear {
+                    run.receive_rear_depth_with_mount(1_000 + i * 67, Some(frame), mount, "test")
+                        .unwrap();
+                } else {
+                    run.receive_depth_with_mount(1_000 + i * 67, Some(frame), mount, "test")
+                        .unwrap();
+                }
+            }
+            let haz = if is_rear {
+                LiveFrontHazard::observe_rear_with_fallback(
+                    run.point(),
+                    None,
+                    fwd_m,
+                    1_200,
+                    Some(up),
+                )
+            } else {
+                LiveFrontHazard::observe_with_fallback(run.point(), None, fwd_m, 1_200, Some(up))
+            };
+            assert_eq!(
+                haz.low_points.len(),
+                2,
+                "{label}: 540 mm level-frame low obstacle must not be discarded by chassis-origin mismatch: {haz:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_frame_or_acquisition_gap_resets_three_frame_window() {
+        let fwd_m = SensorRig::Centered.lidar().forward_offset_m;
+        let rear = Mount {
+            forward_mm: -104.2,
+            height_mm: 109.0,
+            yaw_right_deg: 180.0,
+            pitch_down_deg: 15.0,
+            roll_right_down_deg: 0.0,
+        };
+        let mut flat = [[4000u16; 8]; 8];
+        for (r, row) in flat.iter_mut().enumerate() {
+            for (c, cell) in row.iter_mut().enumerate() {
+                let ray = rear.ray(c, r);
+                if ray[2] < -0.05 {
+                    let d = rear.height_mm / -ray[2];
+                    if (50.0..3800.0).contains(&d) {
+                        *cell = d.round() as u16;
+                    }
+                }
+            }
+        }
+        let mut drop_frame = flat;
+        let ray = rear.ray(3, 7);
+        let d_drop = ((rear.height_mm + 140.0) / -ray[2]).round() as u16;
+        drop_frame[7][3] = d_drop;
+        drop_frame[7][4] = d_drop;
+
+        // 1. After 3 drop frames + 1 damaged invalid frame, the first clean flat frame must NOT
+        // bridge the prior drops (availability must remain false until 3 consecutive valid frames).
+        let mut run = Run::open(Source::Live, Config::default()).unwrap();
+        for i in 0..3u64 {
+            run.receive_rear_depth_with_mount(1_000 + i * 67, Some(drop_frame), rear, "test")
+                .unwrap();
+        }
+        run.receive_rear_depth_with_mount(1_201, None, rear, "test")
+            .unwrap();
+        run.receive_rear_depth_with_mount(1_268, Some(flat), rear, "test")
+            .unwrap();
+        let after_bad =
+            LiveFrontHazard::observe_rear_with_fallback(run.point(), None, fwd_m, 1_280, None);
+        assert!(
+            !after_bad.available && after_bad.drop_points.is_empty(),
+            "damaged frame must reset rolling window instead of bridging prior drops: {after_bad:?}"
+        );
+
+        // 2. An acquisition gap (> LIVE_MAX_FRAME_GAP_MS) between flat frames and a new drop frame
+        // must also keep availability false until 3 consecutive bounded-gap frames accumulate.
+        let mut run_gap = Run::open(Source::Live, Config::default()).unwrap();
+        run_gap
+            .receive_rear_depth_with_mount(1_000, Some(flat), rear, "test")
+            .unwrap();
+        run_gap
+            .receive_rear_depth_with_mount(1_067, Some(flat), rear, "test")
+            .unwrap();
+        run_gap
+            .receive_rear_depth_with_mount(1_300, Some(drop_frame), rear, "test")
+            .unwrap();
+        let after_gap =
+            LiveFrontHazard::observe_rear_with_fallback(run_gap.point(), None, fwd_m, 1_320, None);
+        assert!(
+            !after_gap.available,
+            "acquisition gap must invalidate rolling window until 3 fresh consecutive frames arrive: {after_gap:?}"
+        );
     }
 }

@@ -235,9 +235,11 @@ pub struct StandbyCoordinator {
     standby_requested: Arc<AtomicBool>,
     lidar_paused: Arc<AtomicBool>,
     depth_paused: Arc<AtomicBool>,
+    rear_depth_paused: Arc<AtomicBool>,
     acoustic_paused: Arc<AtomicBool>,
     has_lidar: bool,
     has_depth: bool,
+    has_rear_depth: bool,
     has_acoustic: bool,
     transition_lock: Mutex<()>,
     inner: Mutex<StandbyInner>,
@@ -255,9 +257,11 @@ impl StandbyCoordinator {
             standby_requested: Arc::new(AtomicBool::new(false)),
             lidar_paused: Arc::new(AtomicBool::new(!has_lidar)),
             depth_paused: Arc::new(AtomicBool::new(!has_depth)),
+            rear_depth_paused: Arc::new(AtomicBool::new(true)),
             acoustic_paused: Arc::new(AtomicBool::new(!has_acoustic)),
             has_lidar,
             has_depth,
+            has_rear_depth: false,
             has_acoustic,
             transition_lock: Mutex::new(()),
             inner: Mutex::new(StandbyInner {
@@ -286,8 +290,18 @@ impl StandbyCoordinator {
         self.lidar_paused.store(paused, Ordering::Release);
     }
 
+    pub fn with_rear_depth(mut self, has_rear_depth: bool) -> Self {
+        self.has_rear_depth = has_rear_depth;
+        self.rear_depth_paused = Arc::new(AtomicBool::new(!has_rear_depth));
+        self
+    }
+
     pub fn set_depth_paused(&self, paused: bool) {
         self.depth_paused.store(paused, Ordering::Release);
+    }
+
+    pub fn set_rear_depth_paused(&self, paused: bool) {
+        self.rear_depth_paused.store(paused, Ordering::Release);
     }
 
     pub fn set_acoustic_paused(&self, paused: bool) {
@@ -363,9 +377,11 @@ impl StandbyCoordinator {
             }
             let lidar_ok = !self.has_lidar || self.lidar_paused.load(Ordering::Acquire);
             let depth_ok = !self.has_depth || self.depth_paused.load(Ordering::Acquire);
+            let rear_depth_ok =
+                !self.has_rear_depth || self.rear_depth_paused.load(Ordering::Acquire);
             let acoustic_ok = !self.has_acoustic || self.acoustic_paused.load(Ordering::Acquire);
             let cam_ok = !is_camera_active();
-            if lidar_ok && depth_ok && acoustic_ok && cam_ok {
+            if lidar_ok && depth_ok && rear_depth_ok && acoustic_ok && cam_ok {
                 break;
             }
             thread::sleep(Duration::from_millis(15));

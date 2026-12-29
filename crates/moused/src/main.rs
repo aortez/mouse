@@ -40,8 +40,10 @@ Options:
   --sensor-rig NAME            Paired LD19/ToF mounting: original or centered (required for live motion)
   --lidar DEV                  LD19 serial device (default: /dev/ttyUSB0)
   --uart DEV                   ESP32 UART device or 'none' (default: /dev/ttyAMA0)
-  --tof auto|BY-ID|none        Fixed Pico 8x8 depth reader (daemon only, default none)
+  --tof auto|BY-ID|none        Fixed Pico 8x8 front depth reader (daemon only, default none)
   --depth-profile FILE.json    Optional front ToF mount/calibration JSON (requires --tof)
+  --rear-tof BY-ID|none        Optional rear Pico 8x8 depth reader (daemon only, explicit by-id)
+  --rear-depth-profile FILE    Optional rear ToF mount/calibration JSON (requires --rear-tof)
   --terrain-calibration FILE   Three parked IMU references from mouse gym sensors
   --imu-flight STUDY DIR       Record private IMU transition clips (live daemon UART only)
   --camera-mount MODE          fixed or pan-tilt (defaults to the selected rig)
@@ -118,7 +120,9 @@ fn main() -> ExitCode {
     let mut camera_mount = None;
     let mut camera_profile_path: Option<PathBuf> = None;
     let mut depth_profile_path: Option<PathBuf> = None;
+    let mut rear_depth_profile_path: Option<PathBuf> = None;
     let mut tof = None;
+    let mut rear_tof = None;
     let mut calibration = None;
     let mut imu_flight = None;
     let mut camera = String::from("/dev/video0");
@@ -195,11 +199,21 @@ fn main() -> ExitCode {
                     let arg = val()?;
                     tof = (arg != "none").then(|| arg.to_owned());
                 }
+                "--rear-tof" => {
+                    let arg = val()?;
+                    rear_tof = (arg != "none").then(|| arg.to_owned());
+                }
                 "--depth-profile" => {
                     if depth_profile_path.is_some() {
                         return Err("pass --depth-profile exactly once".into());
                     }
                     depth_profile_path = Some(PathBuf::from(val()?));
+                }
+                "--rear-depth-profile" => {
+                    if rear_depth_profile_path.is_some() {
+                        return Err("pass --rear-depth-profile exactly once".into());
+                    }
+                    rear_depth_profile_path = Some(PathBuf::from(val()?));
                 }
                 "--terrain-calibration" => calibration = Some(val()?.to_owned()),
                 "--imu-flight" => {
@@ -368,11 +382,13 @@ fn main() -> ExitCode {
         eprintln!("--imu-flight requires a live daemon with UART telemetry");
         return ExitCode::from(2);
     }
-    if (tof.is_some() && (!daemon_mode || replay.is_some()))
-        || ((calibration.is_some() || depth_profile_path.is_some()) && tof.is_none())
+    if ((tof.is_some() || rear_tof.is_some()) && (!daemon_mode || replay.is_some()))
+        || (depth_profile_path.is_some() && tof.is_none())
+        || (rear_depth_profile_path.is_some() && rear_tof.is_none())
+        || (calibration.is_some() && tof.is_none() && rear_tof.is_none())
     {
         eprintln!(
-            "--tof requires a live daemon and --terrain-calibration/--depth-profile require --tof"
+            "--tof/--rear-tof require a live daemon, --depth-profile requires --tof, --rear-depth-profile requires --rear-tof, and --terrain-calibration requires a ToF reader"
         );
         return ExitCode::from(2);
     }
@@ -461,6 +477,16 @@ fn main() -> ExitCode {
             },
             None => None,
         };
+        let rear_depth_profile = match rear_depth_profile_path {
+            Some(path) => match moused::daemon::DepthProfile::load_rear(&path) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("invalid --rear-depth-profile: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            None => None,
+        };
         let cfg = DaemonConfig {
             listen_addr: listen,
             http_addr: http,
@@ -470,8 +496,10 @@ fn main() -> ExitCode {
             camera_mount,
             camera_profile,
             depth_profile,
+            rear_depth_profile,
             uart_dev: (uart != "none").then_some(uart),
             tof_dev: tof,
+            rear_tof_dev: rear_tof,
             terrain_alignment,
             imu_flight,
             camera_dev: (camera != "none").then_some(camera),

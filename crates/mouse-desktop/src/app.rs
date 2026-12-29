@@ -2613,10 +2613,20 @@ impl MouseApp {
                         .on_hover_text(
                             "Follow the Pi pose and map updates. Custom calibration or a raw stream uses the same estimator locally.",
                         );
+                    let moving = self.live.is_actively_moving();
                     let reverse_tip = if self.live.has_gimbal() {
                         "Explicitly enable slow S/Down reverse driving (rear gimbal blind sector)"
+                    } else if self
+                        .live
+                        .fusion
+                        .as_ref()
+                        .is_some_and(|f| f.is_rear_fresh(moving))
+                    {
+                        "Explicitly enable slow S/Down reverse driving (guarded by rear LiDAR + live rear ToF)"
+                    } else if self.live.rear_depth_mount().is_some() {
+                        "Explicitly enable slow S/Down reverse driving (guarded by rear LiDAR; rear ToF stale/waiting)"
                     } else {
-                        "Explicitly enable slow S/Down reverse driving (no rear camera or depth sensor)"
+                        "Explicitly enable slow S/Down reverse driving (guarded by rear LiDAR; no rear camera or rear ToF)"
                     };
                     ui.checkbox(&mut self.live.allow_reverse_drive, "Allow reverse")
                         .on_hover_text(reverse_tip);
@@ -4034,7 +4044,7 @@ impl MouseApp {
             let (badge_col, badge_txt) = if !fusion.is_fresh(moving) {
                 (
                     Color32::from_rgb(122, 140, 156),
-                    "Live fusion: stale / waiting".to_owned(),
+                    "Front fusion: stale / waiting".to_owned(),
                 )
             } else {
                 let low_str = match fusion.nearest_tof_low_m {
@@ -4060,7 +4070,7 @@ impl MouseApp {
                 (
                     col,
                     format!(
-                        "Live fusion: {low_str} · {drop_str} · {} tracked · {tilt_mode}",
+                        "Front fusion: {low_str} · {drop_str} · {} tracked · {tilt_mode}",
                         fusion.tracked_low_obstacles
                     ),
                 )
@@ -4070,71 +4080,91 @@ impl MouseApp {
                     .font(FontId::monospace(10.0))
                     .color(badge_col),
             );
-        }
-
-        // 8x8 ToF depth heatmap with cell-class border overlays.
-        ui.add_space(4.0);
-        let grid_side = ui.available_width().clamp(160.0, 276.0);
-        let (rect, _) = ui.allocate_exact_size(vec2(grid_side, grid_side), Sense::hover());
-        let painter = ui.painter_at(rect);
-        painter.rect(
-            rect,
-            CornerRadius::same(6),
-            Color32::from_rgb(11, 19, 28),
-            Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66)),
-            StrokeKind::Inside,
-        );
-        let inner = rect.shrink(4.0);
-        let cell_w = inner.width() / 8.0;
-        let cell_h = inner.height() / 8.0;
-        for r in 0..8usize {
-            for c in 0..8usize {
-                let mm = t.raw_mm[r][c];
-                let kind = t.cell_kinds[r][c];
-                let cr = Rect::from_min_size(
-                    pos2(
-                        inner.left() + c as f32 * cell_w,
-                        inner.top() + r as f32 * cell_h,
-                    ),
-                    vec2(cell_w - 1.5, cell_h - 1.5),
-                );
-                let fill = depth_cell_color(mm);
-                let stroke = match kind {
-                    TerrainCellKind::Low => Stroke::new(1.8_f32, Color32::from_rgb(255, 187, 82)),
-                    TerrainCellKind::Drop => Stroke::new(1.8_f32, Color32::from_rgb(245, 86, 86)),
-                    TerrainCellKind::Raised => {
-                        Stroke::new(1.4_f32, Color32::from_rgb(214, 232, 248))
-                    }
-                    TerrainCellKind::Floor => Stroke::new(1.0_f32, Color32::from_rgb(66, 176, 160)),
-                    TerrainCellKind::None => Stroke::new(0.6_f32, Color32::from_rgb(28, 42, 56)),
-                };
-                painter.rect(cr, CornerRadius::same(2), fill, stroke, StrokeKind::Inside);
-                let label = if mm == 0 || mm >= 3900 {
-                    "—".to_owned()
-                } else if mm >= 1000 {
-                    format!("{:.1}m", f64::from(mm) / 1000.0)
+            if fusion.rear_tof_available
+                || self.live.rear_terrain.as_ref().is_some_and(|r| r.available)
+            {
+                let (r_col, r_txt) = if !fusion.is_rear_fresh(moving) {
+                    (
+                        Color32::from_rgb(122, 140, 156),
+                        "Rear fusion: stale / waiting".to_owned(),
+                    )
                 } else {
-                    format!("{mm}")
+                    let low_str = match fusion.nearest_rear_tof_low_m {
+                        Some(d) => format!("{} low @ {:.2}m", fusion.rear_tof_low_points, d),
+                        None => format!("{} low", fusion.rear_tof_low_points),
+                    };
+                    let drop_str = match fusion.nearest_rear_tof_drop_m {
+                        Some(d) => format!("{} drop @ {:.2}m", fusion.rear_tof_drop_points, d),
+                        None => format!("{} drop", fusion.rear_tof_drop_points),
+                    };
+                    let tilt_mode = if fusion.rear_tof_tilt_applied {
+                        "tilt live"
+                    } else {
+                        "tilt fallback"
+                    };
+                    let col = if fusion.rear_tof_drop_points > 0 {
+                        Color32::from_rgb(255, 112, 112)
+                    } else if fusion.rear_tof_low_points > 0 {
+                        Color32::from_rgb(255, 192, 92)
+                    } else {
+                        Color32::from_rgb(105, 212, 232)
+                    };
+                    (
+                        col,
+                        format!("Rear fusion: {low_str} · {drop_str} · {tilt_mode}"),
+                    )
                 };
-                let txt_col = if mm == 0 || mm >= 3900 {
-                    Color32::from_rgb(86, 104, 120)
-                } else {
-                    Color32::from_rgb(232, 242, 248)
-                };
-                painter.text(
-                    cr.center(),
-                    Align2::CENTER_CENTER,
-                    label,
-                    FontId::monospace(8.5),
-                    txt_col,
+                ui.label(
+                    RichText::new(r_txt)
+                        .font(FontId::monospace(10.0))
+                        .color(r_col),
                 );
             }
         }
+
+        // Front 8x8 ToF depth heatmap with cell-class border overlays.
+        ui.add_space(4.0);
+        draw_tof_heatmap_grid(ui, &t.raw_mm, &t.cell_kinds, 276.0);
         ui.label(
             RichText::new("Borders: teal floor · amber low · ice raised · red drop (mm)")
                 .font(FontId::monospace(9.5))
                 .color(Color32::from_rgb(112, 134, 152)),
         );
+
+        // Optional Rear 8x8 ToF heatmap when a rear ToF sensor is active on moused.
+        if let Some(rt) = self.live.rear_terrain.as_ref().filter(|r| r.available) {
+            ui.add_space(6.0);
+            let moving = self.live.is_actively_moving();
+            let eff_age = rt.effective_age_ms().unwrap_or(0);
+            let fresh = rt.is_fresh(moving);
+            let (lbl, lbl_col) = if !rt.valid {
+                (
+                    format!("Rear 8×8 ToF · INVALID ({eff_age}ms)"),
+                    Color32::from_rgb(255, 187, 105),
+                )
+            } else if !fresh {
+                (
+                    format!("Rear 8×8 ToF · STALE ({eff_age}ms)"),
+                    Color32::from_rgb(142, 160, 176),
+                )
+            } else {
+                (
+                    format!("Rear 8×8 ToF · #{} ({eff_age}ms)", rt.seq.unwrap_or(0)),
+                    Color32::from_rgb(122, 206, 224),
+                )
+            };
+            ui.label(
+                RichText::new(lbl)
+                    .font(FontId::monospace(10.0))
+                    .color(lbl_col),
+            );
+            let kinds = if fresh {
+                rt.cell_kinds
+            } else {
+                [[TerrainCellKind::None; 8]; 8]
+            };
+            draw_tof_heatmap_grid(ui, &rt.raw_mm, &kinds, 236.0);
+        }
     }
 
     fn render_card_live_camera(&mut self, ui: &mut Ui) {
@@ -4409,14 +4439,19 @@ impl MouseApp {
                 ),
             );
             let moving = self.live.is_actively_moving();
-            let live_pts = self
-                .live
-                .fusion
-                .as_ref()
-                .filter(|f| f.is_fresh(moving))
-                .map_or(0, |f| {
+            let live_pts = self.live.fusion.as_ref().map_or(0, |f| {
+                let front = if f.is_fresh(moving) {
                     f.low_points_body_m.len() + f.drop_points_body_m.len()
-                });
+                } else {
+                    0
+                };
+                let rear = if f.is_rear_fresh(moving) {
+                    f.rear_low_points_body_m.len() + f.rear_drop_points_body_m.len()
+                } else {
+                    0
+                };
+                front + rear
+            });
             ui.checkbox(
                 &mut self.show_fusion,
                 format!(
@@ -4909,6 +4944,7 @@ impl MouseApp {
                     samples,
                     laser_height_m,
                     tof: None,
+                    rear_tof: None,
                     landmarks: &[],
                     fusion_points: &[],
                     candidates: &self.cached_candidates,
@@ -4935,6 +4971,18 @@ impl MouseApp {
                     raw_mm: t.raw_mm,
                     cell_kinds: t.cell_kinds,
                 });
+            let moving = self.live.is_actively_moving();
+            let rear_tof = self.live.rear_depth_mount().and_then(|rear_mount| {
+                self.live
+                    .rear_terrain
+                    .as_ref()
+                    .filter(|t| t.is_fresh(moving))
+                    .map(|t| SensorTofView {
+                        mount: rear_mount,
+                        raw_mm: t.raw_mm,
+                        cell_kinds: t.cell_kinds,
+                    })
+            });
             let mut landmarks: Vec<SensorLandmark> = self
                 .live
                 .landmarks
@@ -4963,24 +5011,46 @@ impl MouseApp {
                     });
                 }
                 let moving = self.live.is_actively_moving();
-                if let Some(fusion) = self.live.fusion.as_ref().filter(|f| f.is_fresh(moving)) {
-                    for &[rx, fy, z] in &fusion.low_points_body_m {
-                        let (x_m, y_m) = self.live.fusion_point_desktop_xy(fusion, rx, fy);
-                        fusion_points.push(SensorFusionPoint {
-                            x_m,
-                            y_m,
-                            z_m: z,
-                            is_drop: false,
-                        });
+                if let Some(fusion) = self.live.fusion.as_ref() {
+                    if fusion.is_fresh(moving) {
+                        for &[rx, fy, z] in &fusion.low_points_body_m {
+                            let (x_m, y_m) = self.live.fusion_point_desktop_xy(fusion, rx, fy);
+                            fusion_points.push(SensorFusionPoint {
+                                x_m,
+                                y_m,
+                                z_m: z,
+                                is_drop: false,
+                            });
+                        }
+                        for &[rx, fy, z] in &fusion.drop_points_body_m {
+                            let (x_m, y_m) = self.live.fusion_point_desktop_xy(fusion, rx, fy);
+                            fusion_points.push(SensorFusionPoint {
+                                x_m,
+                                y_m,
+                                z_m: z,
+                                is_drop: true,
+                            });
+                        }
                     }
-                    for &[rx, fy, z] in &fusion.drop_points_body_m {
-                        let (x_m, y_m) = self.live.fusion_point_desktop_xy(fusion, rx, fy);
-                        fusion_points.push(SensorFusionPoint {
-                            x_m,
-                            y_m,
-                            z_m: z,
-                            is_drop: true,
-                        });
+                    if fusion.is_rear_fresh(moving) {
+                        for &[rx, fy, z] in &fusion.rear_low_points_body_m {
+                            let (x_m, y_m) = self.live.fusion_point_desktop_xy(fusion, rx, fy);
+                            fusion_points.push(SensorFusionPoint {
+                                x_m,
+                                y_m,
+                                z_m: z,
+                                is_drop: false,
+                            });
+                        }
+                        for &[rx, fy, z] in &fusion.rear_drop_points_body_m {
+                            let (x_m, y_m) = self.live.fusion_point_desktop_xy(fusion, rx, fy);
+                            fusion_points.push(SensorFusionPoint {
+                                x_m,
+                                y_m,
+                                z_m: z,
+                                is_drop: true,
+                            });
+                        }
                     }
                 }
             }
@@ -5037,6 +5107,7 @@ impl MouseApp {
                 samples: self.live.last_samples(),
                 laser_height_m: rig.laser_height_mm() / 1000.0,
                 tof,
+                rear_tof,
                 landmarks: &landmarks,
                 fusion_points: &fusion_points,
                 candidates: &self.cached_candidates,
@@ -5861,6 +5932,74 @@ impl MouseApp {
 
                 // Live corroborated floor-drop brink points (crimson warning triangles, anchored at observation pose).
                 for &[rx, fy, _z] in &fusion.drop_points_body_m {
+                    let (wx, wy) = self.live.fusion_point_desktop_xy(fusion, rx, fy);
+                    let pt = to_screen(wx, wy);
+                    if !map_rect.expand(16.0).contains(pt) {
+                        continue;
+                    }
+                    let r = 5.5_f32;
+                    let tri = vec![
+                        pos2(pt.x, pt.y - r),
+                        pos2(pt.x - r * 0.9, pt.y + r * 0.75),
+                        pos2(pt.x + r * 0.9, pt.y + r * 0.75),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        tri,
+                        Color32::from_rgba_unmultiplied(245, 72, 72, 240),
+                        Stroke::new(1.2_f32, Color32::from_rgb(255, 226, 226)),
+                    ));
+                }
+            }
+
+            // Rear ToF corridor polygon (cool cyan-teal) + anchored live rear low/drop hits.
+            if let Some(fusion) = self
+                .live
+                .fusion
+                .as_ref()
+                .filter(|f| f.is_rear_fresh(moving))
+            {
+                if let Some(rear_mount) = self.live.rear_depth_mount() {
+                    let scanner_fwd = self.live.sensor_rig().lidar().forward_offset_m;
+                    let poly = crate::live::tof_corridor_body_polygon(rear_mount, scanner_fwd);
+                    let wedge_stroke =
+                        Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(92, 206, 218, 76));
+                    if poly.len() >= 3 {
+                        let screen_pts: Vec<Pos2> = poly
+                            .iter()
+                            .map(|&(rx, fy)| {
+                                let (wx, wy) = self.live.body_xy_to_desktop_xy(rx, fy);
+                                to_screen(wx, wy)
+                            })
+                            .collect();
+                        for seg in screen_pts.windows(2) {
+                            painter.line_segment([seg[0], seg[1]], wedge_stroke);
+                        }
+                        painter.line_segment(
+                            [*screen_pts.last().unwrap(), screen_pts[0]],
+                            wedge_stroke,
+                        );
+                    }
+                }
+                for &[rx, fy, _z] in &fusion.rear_low_points_body_m {
+                    let (wx, wy) = self.live.fusion_point_desktop_xy(fusion, rx, fy);
+                    let pt = to_screen(wx, wy);
+                    if !map_rect.expand(16.0).contains(pt) {
+                        continue;
+                    }
+                    let r = 4.5_f32;
+                    let diamond = vec![
+                        pos2(pt.x, pt.y - r),
+                        pos2(pt.x + r, pt.y),
+                        pos2(pt.x, pt.y + r),
+                        pos2(pt.x - r, pt.y),
+                    ];
+                    painter.add(egui::Shape::convex_polygon(
+                        diamond,
+                        Color32::from_rgba_unmultiplied(255, 168, 44, 235),
+                        Stroke::new(1.2_f32, Color32::from_rgb(92, 206, 218)),
+                    ));
+                }
+                for &[rx, fy, _z] in &fusion.rear_drop_points_body_m {
                     let (wx, wy) = self.live.fusion_point_desktop_xy(fusion, rx, fy);
                     let pt = to_screen(wx, wy);
                     if !map_rect.expand(16.0).contains(pt) {
@@ -6740,5 +6879,67 @@ fn depth_cell_color(mm: u16) -> Color32 {
             (68.0 - 30.0 * t) as u8,
             (98.0 - 42.0 * t) as u8,
         )
+    }
+}
+
+fn draw_tof_heatmap_grid(
+    ui: &mut Ui,
+    raw_mm: &[[u16; 8]; 8],
+    cell_kinds: &[[TerrainCellKind; 8]; 8],
+    max_side: f32,
+) {
+    let grid_side = ui.available_width().clamp(160.0, max_side);
+    let (rect, _) = ui.allocate_exact_size(vec2(grid_side, grid_side), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect(
+        rect,
+        CornerRadius::same(6),
+        Color32::from_rgb(11, 19, 28),
+        Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66)),
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink(4.0);
+    let cell_w = inner.width() / 8.0;
+    let cell_h = inner.height() / 8.0;
+    for r in 0..8usize {
+        for c in 0..8usize {
+            let mm = raw_mm[r][c];
+            let kind = cell_kinds[r][c];
+            let cr = Rect::from_min_size(
+                pos2(
+                    inner.left() + c as f32 * cell_w,
+                    inner.top() + r as f32 * cell_h,
+                ),
+                vec2(cell_w - 1.5, cell_h - 1.5),
+            );
+            let fill = depth_cell_color(mm);
+            let stroke = match kind {
+                TerrainCellKind::Low => Stroke::new(1.8_f32, Color32::from_rgb(255, 187, 82)),
+                TerrainCellKind::Drop => Stroke::new(1.8_f32, Color32::from_rgb(245, 86, 86)),
+                TerrainCellKind::Raised => Stroke::new(1.4_f32, Color32::from_rgb(214, 232, 248)),
+                TerrainCellKind::Floor => Stroke::new(1.0_f32, Color32::from_rgb(66, 176, 160)),
+                TerrainCellKind::None => Stroke::new(0.6_f32, Color32::from_rgb(28, 42, 56)),
+            };
+            painter.rect(cr, CornerRadius::same(2), fill, stroke, StrokeKind::Inside);
+            let label = if mm == 0 || mm >= 3900 {
+                "—".to_owned()
+            } else if mm >= 1000 {
+                format!("{:.1}m", f64::from(mm) / 1000.0)
+            } else {
+                format!("{mm}")
+            };
+            let txt_col = if mm == 0 || mm >= 3900 {
+                Color32::from_rgb(86, 104, 120)
+            } else {
+                Color32::from_rgb(232, 242, 248)
+            };
+            painter.text(
+                cr.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::monospace(8.5),
+                txt_col,
+            );
+        }
     }
 }

@@ -10,7 +10,7 @@ use std::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -22,6 +22,41 @@ use std::{
 const PORTS: &str = "/dev/serial/by-id";
 const ROW_LIMIT: usize = 56;
 
+/// Lexically normalize an absolute device path by collapsing `.` and duplicate
+/// separators while rejecting relative paths or `..` traversal components.
+fn normalize_device_path(raw: &str) -> Option<PathBuf> {
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::RootDir => out.push("/"),
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn same_device_identity(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(na), Some(nb)) = (normalize_device_path(a), normalize_device_path(b)) else {
+        return false;
+    };
+    if na == nb {
+        return true;
+    }
+    match (fs::canonicalize(&na), fs::canonicalize(&nb)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 fn pico(path: &Path) -> bool {
     path.parent() == Some(Path::new(PORTS))
         && path
@@ -30,28 +65,84 @@ fn pico(path: &Path) -> bool {
             .is_some_and(|s| s.starts_with("usb-Raspberry_Pi_Pico_") && s.ends_with("-if00"))
 }
 
-fn simulated(path: &str) -> bool {
-    path.strip_prefix("/dev/pts/")
+fn simulated(path: &Path) -> bool {
+    path.to_str()
+        .and_then(|s| s.strip_prefix("/dev/pts/"))
         .is_some_and(|n| n.parse::<u32>().is_ok())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DepthRole {
+    Front,
+    Rear,
+}
+
+impl DepthRole {
+    fn log_tag(self) -> &'static str {
+        match self {
+            Self::Front => "tof",
+            Self::Rear => "rear_tof",
+        }
+    }
+}
+
 pub(super) fn validate_config(c: &DaemonConfig) -> io::Result<()> {
-    let Some(path) = c.tof_dev.as_deref() else {
-        return Ok(());
+    let lidar_norm = normalize_device_path(&c.lidar_dev);
+    let uart_norm = c.uart_dev.as_deref().and_then(normalize_device_path);
+    let check_dev = |path: &str, allow_auto: bool| -> io::Result<()> {
+        if allow_auto && path == "auto" {
+            return Ok(());
+        }
+        let Some(norm) = normalize_device_path(path) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                if allow_auto {
+                    "expected a dedicated Pico by-id device or auto"
+                } else {
+                    "expected a dedicated Pico by-id device (auto disallowed when pairing rear ToF)"
+                },
+            ));
+        };
+        // A pseudoterminal is for an entirely synthetic read-only bench.
+        let mock = simulated(&norm)
+            && !c.enable_motion
+            && lidar_norm.as_deref().is_some_and(simulated)
+            && c.uart_dev
+                .as_deref()
+                .is_none_or(|_| uart_norm.as_deref().is_some_and(simulated));
+        let valid_path = mock || pico(&norm);
+        if same_device_identity(path, &c.lidar_dev)
+            || c.uart_dev
+                .as_deref()
+                .is_some_and(|u| same_device_identity(path, u))
+            || !valid_path
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                if allow_auto {
+                    "expected a dedicated Pico by-id device or auto"
+                } else {
+                    "expected a dedicated Pico by-id device (auto disallowed when pairing rear ToF)"
+                },
+            ));
+        }
+        Ok(())
     };
-    // A pseudoterminal is for an entirely synthetic read-only bench.
-    let mock = simulated(path)
-        && !c.enable_motion
-        && simulated(&c.lidar_dev)
-        && c.uart_dev.as_deref().is_none_or(simulated);
-    if path == c.lidar_dev
-        || c.uart_dev.as_deref() == Some(path)
-        || (!mock && path != "auto" && !pico(Path::new(path)))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a dedicated Pico by-id device or auto",
-        ));
+    let dual = c.tof_dev.is_some() && c.rear_tof_dev.is_some();
+    if let Some(front) = c.tof_dev.as_deref() {
+        check_dev(front, !dual)?;
+    }
+    if let Some(rear) = c.rear_tof_dev.as_deref() {
+        check_dev(rear, false)?;
+        if c.tof_dev
+            .as_deref()
+            .is_some_and(|front| same_device_identity(front, rear))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "front and rear ToF devices must be distinct",
+            ));
+        }
     }
     Ok(())
 }
@@ -87,7 +178,10 @@ impl Port {
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(resolve(name)?)?;
-        if !simulated(name) {
+        if !normalize_device_path(name)
+            .as_deref()
+            .is_some_and(simulated)
+        {
             // Check the open file, not just its symlink, before configuring it.
             let dev = file.metadata()?.rdev();
             let sys = fs::canonicalize(format!(
@@ -240,7 +334,7 @@ impl Pending {
         }
     }
 
-    fn flush(&mut self, hub: &Mutex<HubState>) {
+    fn flush(&mut self, role: DepthRole, hub: &Mutex<HubState>) {
         if self.0.is_empty() {
             return;
         }
@@ -248,8 +342,12 @@ impl Pending {
             let available_ms = g.mono_ms();
             let mut updated = false;
             for (receipt_ms, frame) in self.0.drain(..) {
-                if let Err(e) = g.world.depth(receipt_ms, available_ms, frame) {
-                    log::warn("tof", &e.to_string());
+                let res = match role {
+                    DepthRole::Front => g.world.depth(receipt_ms, available_ms, frame),
+                    DepthRole::Rear => g.world.rear_depth(receipt_ms, available_ms, frame),
+                };
+                if let Err(e) = res {
+                    log::warn(role.log_tag(), &e.to_string());
                 } else {
                     updated = true;
                 }
@@ -263,6 +361,8 @@ impl Pending {
 
 fn listen(
     port: &mut Port,
+    role: DepthRole,
+    rotate_180: bool,
     started_at: Instant,
     stop: &AtomicBool,
     standby: Option<&crate::standby::StandbyCoordinator>,
@@ -273,7 +373,7 @@ fn listen(
     let mut data = [0u8; 2048];
     let mut last = Instant::now();
     while !stop.load(Ordering::Relaxed) && !standby.is_some_and(|s| s.is_standby()) {
-        pending.flush(hub);
+        pending.flush(role, hub);
         match port.file.read(&mut data) {
             Ok(0) => return Err(io::Error::other("depth port disconnected")),
             Ok(n) => {
@@ -286,7 +386,16 @@ fn listen(
                     pending.push(ms, None);
                 }
                 last = now;
-                decoder.send(&data[..n], |frame| pending.push(ms, frame));
+                decoder.send(&data[..n], |frame| {
+                    let oriented = frame.map(|g| {
+                        if rotate_180 {
+                            mouse_sim::tof::Mount::rotate_grid_180(g)
+                        } else {
+                            g
+                        }
+                    });
+                    pending.push(ms, oriented);
+                });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(3))
@@ -300,26 +409,47 @@ fn listen(
 
 pub(super) fn run(
     name: &str,
+    role: DepthRole,
+    rotate_180: bool,
     started_at: Instant,
     hub: Arc<Mutex<HubState>>,
     stop: Arc<AtomicBool>,
     standby: Arc<crate::standby::StandbyCoordinator>,
 ) {
+    let set_paused = |paused: bool| match role {
+        DepthRole::Front => standby.set_depth_paused(paused),
+        DepthRole::Rear => standby.set_rear_depth_paused(paused),
+    };
     let mut warned = false;
     while !stop.load(Ordering::Relaxed) {
         if standby.is_standby() {
-            standby.set_depth_paused(true);
+            set_paused(true);
             while !stop.load(Ordering::Relaxed) && standby.is_standby() {
                 thread::sleep(Duration::from_millis(50));
             }
-            standby.set_depth_paused(false);
+            set_paused(false);
             warned = false;
             continue;
         }
         let result = Port::open(name).and_then(|mut port| {
             warned = false;
-            log::info("tof", "opened 8x8 depth bridge read-only");
-            listen(&mut port, started_at, &stop, Some(&standby), &hub)
+            log::info(
+                role.log_tag(),
+                if rotate_180 {
+                    "opened 8x8 depth bridge read-only (rotate_180=true)"
+                } else {
+                    "opened 8x8 depth bridge read-only"
+                },
+            );
+            listen(
+                &mut port,
+                role,
+                rotate_180,
+                started_at,
+                &stop,
+                Some(&standby),
+                &hub,
+            )
         });
         if standby.is_standby() || stop.load(Ordering::Relaxed) {
             continue;
@@ -332,11 +462,15 @@ pub(super) fn run(
             if !warned {
                 if let Ok(mut g) = hub.lock() {
                     let ms = g.mono_ms();
-                    if let Err(e) = g.world.depth(ms, ms, None) {
-                        log::warn("tof", &e.to_string());
+                    let res = match role {
+                        DepthRole::Front => g.world.depth(ms, ms, None),
+                        DepthRole::Rear => g.world.rear_depth(ms, ms, None),
+                    };
+                    if let Err(e) = res {
+                        log::warn(role.log_tag(), &e.to_string());
                     }
                 }
-                log::warn("tof", &format!("depth unavailable, retrying: {e}"));
+                log::warn(role.log_tag(), &format!("depth unavailable, retrying: {e}"));
                 warned = true;
             }
             for _ in 0..20 {
@@ -378,10 +512,10 @@ mod tests {
         let held = hub.lock().unwrap();
         for ms in [600, 667, 734] {
             pending.push(ms, Some([[300; 8]; 8]));
-            pending.flush(&hub);
+            pending.flush(DepthRole::Front, &hub);
         }
         drop(held);
-        pending.flush(&hub);
+        pending.flush(DepthRole::Front, &hub);
         let g = hub.lock().unwrap();
         let point = g.world.point();
         let rows = point
@@ -461,6 +595,18 @@ mod tests {
         c.tof_dev = Some("/dev/ttyACM0".into());
         assert!(validate_config(&c).is_err());
         c.tof_dev = Some("auto".into());
+        validate_config(&c).unwrap();
+        // Pairing rear ToF disallows `auto` on either sensor and requires distinct normalized by-id paths.
+        c.rear_tof_dev = Some("/dev/serial/by-id/usb-Raspberry_Pi_Pico_TEST_REAR-if00".into());
+        assert!(validate_config(&c).is_err());
+        c.tof_dev = Some("/dev/serial/by-id/usb-Raspberry_Pi_Pico_TEST_REAR-if00".into());
+        assert!(validate_config(&c).is_err());
+        // Path alias with `/./` or `//` must still be rejected as the same physical device.
+        c.tof_dev = Some("/dev/serial/by-id/./usb-Raspberry_Pi_Pico_TEST_REAR-if00".into());
+        assert!(validate_config(&c).is_err());
+        c.tof_dev = Some("/dev/serial//by-id/usb-Raspberry_Pi_Pico_TEST_REAR-if00".into());
+        assert!(validate_config(&c).is_err());
+        c.tof_dev = Some("/dev/serial/by-id/usb-Raspberry_Pi_Pico_TEST_FRONT-if00".into());
         validate_config(&c).unwrap();
     }
 }

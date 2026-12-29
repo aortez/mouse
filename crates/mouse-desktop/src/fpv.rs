@@ -138,6 +138,7 @@ pub struct SensorWorldScene<'a> {
     pub samples: &'a [Sample],
     pub laser_height_m: f64,
     pub tof: Option<SensorTofView>,
+    pub rear_tof: Option<SensorTofView>,
     pub landmarks: &'a [SensorLandmark],
     pub fusion_points: &'a [SensorFusionPoint],
     pub candidates: &'a [CandidateView],
@@ -1554,10 +1555,14 @@ pub fn render_sensor_fpv_3d(
         }
     }
 
-    // 4. 3D 8×8 front ToF depth cloud (floor / low obstacle / raised / drop).
+    // 4. 3D 8×8 front & rear ToF depth clouds (floor / low obstacle / raised / drop).
     if let Some(tof_view) = scene.tof {
         let scanner = scene.mount.scanner_pose(overlay.pose);
         draw_tof_cloud_3d(&p, rect, &cam, scanner, tof_view, &depth_buf, col_w);
+    }
+    if let Some(rear_view) = scene.rear_tof {
+        let scanner = scene.mount.scanner_pose(overlay.pose);
+        draw_tof_cloud_3d(&p, rect, &cam, scanner, rear_view, &depth_buf, col_w);
     }
 
     // 5. Depth-buffered live 360° LiDAR scan hits at true laser mount height.
@@ -2555,6 +2560,7 @@ mod tests {
                             samples: &[],
                             laser_height_m: 0.15,
                             tof: None,
+                            rear_tof: None,
                             landmarks: &[],
                             fusion_points: &near_drop,
                             candidates: &[],
@@ -2601,6 +2607,7 @@ mod tests {
                             samples: &[],
                             laser_height_m: 0.15,
                             tof: None,
+                            rear_tof: None,
                             landmarks: &[],
                             fusion_points: &occluded_drop,
                             candidates: &[],

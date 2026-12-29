@@ -401,6 +401,7 @@ impl Run {
             || (stamp.sensor == WHEELS && !any.is::<Wheels>())
             || (stamp.sensor == IMU && !any.is::<Imu>())
             || (stamp.sensor == sensors::FRONT_DEPTH && !any.is::<sensors::DepthFrame>())
+            || (stamp.sensor == sensors::REAR_DEPTH && !any.is::<sensors::DepthFrame>())
         {
             return Err(Error::TypeMismatch);
         }
