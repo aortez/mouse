@@ -100,6 +100,18 @@ bool mouse_tx_queue_enqueue(struct mouse_tx_queue *tx, enum mouse_tx_prio prio, 
 		return true;
 	}
 
+	if (prio == MOUSE_TX_PRIO_MED) {
+		if (tx->med_count >= MOUSE_LINK_TX_MED_SLOTS) {
+			return false;
+		}
+		const uint8_t idx =
+			(uint8_t)((tx->med_head + tx->med_count) % MOUSE_LINK_TX_MED_SLOTS);
+		memcpy(tx->med[idx].data, data, len);
+		tx->med[idx].len = (uint16_t)len;
+		tx->med_count++;
+		return true;
+	}
+
 	if (tx->lo_count >= MOUSE_LINK_TX_LO_SLOTS) {
 		return false;
 	}
@@ -116,6 +128,14 @@ static bool pop_next_frame(struct mouse_tx_queue *tx)
 		tx->active = tx->hi[tx->hi_head];
 		tx->hi_head = (uint8_t)((tx->hi_head + 1U) % MOUSE_LINK_TX_HI_SLOTS);
 		tx->hi_count--;
+		tx->active_off = 0U;
+		tx->has_active = true;
+		return true;
+	}
+	if (tx->med_count > 0U) {
+		tx->active = tx->med[tx->med_head];
+		tx->med_head = (uint8_t)((tx->med_head + 1U) % MOUSE_LINK_TX_MED_SLOTS);
+		tx->med_count--;
 		tx->active_off = 0U;
 		tx->has_active = true;
 		return true;
@@ -169,5 +189,5 @@ bool mouse_tx_queue_has_pending(const struct mouse_tx_queue *tx)
 	if (tx == NULL) {
 		return false;
 	}
-	return tx->has_active || (tx->hi_count > 0U) || (tx->lo_count > 0U);
+	return tx->has_active || (tx->hi_count > 0U) || (tx->med_count > 0U) || (tx->lo_count > 0U);
 }

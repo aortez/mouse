@@ -15,7 +15,7 @@ This directory is intentionally isolated from Mouse's Rust Cargo workspace.
   3. **Touch Controls**: Thumb-friendly `STOP`, `UNPLUGGED`, `CRUISE`, and a hold-2s `HOLD: PWR OFF` button with live progress fill and honest TX status feedback.
   4. **Last Thought**: Mood badge + auto-wrapping card for Playtime's latest thought/caption (tap card to hear Mouse babble the thought!).
   5. **IMU Lab**: Avionics-style tilting artificial horizon (`P:` / `R:` + yaw-rate bar + gyro `CAL` lock indicator), 48-sample scrolling 250 Hz vibration seismograph, surface classifier (`STILL` / `SMOOTH` / `ROUGH`), and directional bump / lift banner.
-- **250 Hz QMI8658 fixed-point DSP thread (`imu_filter.c`)**: auto-zeroing gyro bias, 98/2 complementary attitude filter, 250 Hz high-pass vibration RMS, directional impact detection (`front`/`rear`/`left`/`right`/`vert`), and sustained low-g lift detection.
+- **250 Hz QMI8658 fixed-point DSP thread (`imu_filter.c`)**: QMI8658 configured at 448 Hz 6-DoF ODR (fresh every 4 ms poll), validated stationary auto-zeroing gyro bias, 3D normalized gravity-vector complementary filter (~99.2%/0.8% gyro/accel, gimbal-lock-free), ~2.5 Hz high-pass vibration RMS, directional impact detection (`front`/`rear`/`left`/`right`/`vert` up to 8 g), and sustained low-g lift detection.
 - **Dual-mode piezo audio engine (`GP2`)**:
   - **200 Hz modulated voice synth** (`voice_synth.c`): pitch glides, vibrato, duty-cycle envelopes, built-in Mouse voices (`squeak`, `happy`, `curious`, `thinking`, `whoa`, `alert`, `uh_oh`, `sleepy`, `charging`, `boot`, `error`, `tick`), procedural text-to-babble (`speak`), and raw `chirp` parameters.
   - **62.5 kHz ultrasonic PWM-DAC** (`chiptune.c` + `mod_player.c`): 1-channel loud C64 arpeggio (`arp`), 4-channel NES polyphonic (`poly`), and a standard 4-channel Amiga ProTracker `M.K.` `.MOD` player (`mod`, ~8.7% Core-0 CPU) with piezo high-pass pre-emphasis and soft-clipping. Swap in any 4-channel `.mod` file with `./scripts/embed-mod.py song.mod src/mod_demo_data.h`.
@@ -71,6 +71,6 @@ Moods: `ready`, `happy`, `thinking`, `exploring`, `alert`, `drop`, `charging`, `
 - `{"ev":"pong","ms":...,"mood":"...","page":"...","bl":75,"imu":true,"audio_cpu_pct10":...}`
 - `{"ev":"action","act":"stop"|"unplugged"|"cruise"|"power_off"|"pet","x":...,"y":...,"ms":...}`
 - `{"ev":"page","page":"face"|"radar"|"controls"|"thought"|"imu","ms":...}`
-- `{"ev":"imu","p":...,"r":...,"yr":...,"vib":...,"surf":"still"|"smooth"|"rough"|"bump"|"lifted","cal":true,"ax":...,"ay":...,"az":...,"ms":...}` (~5 Hz while DTR is open)
-- `{"ev":"bump","dir":"front"|"rear"|"left"|"right"|"vert","mg":...,"ms":...}` (immediate high-priority impact event)
-- `{"ev":"lift","ms":...}` (immediate high-priority pickup/freefall event)
+- `{"ev":"imu","p":...,"r":...,"yr":...,"vib":...,"surf":"still"|"smooth"|"rough"|"bump"|"lifted","cal":true,"ax":...,"ay":...,"az":...,"gx":...,"gy":...,"gz":...,"ms":...}` (~5 Hz fresh samples while DTR is open)
+- `{"ev":"bump","dir":"front"|"rear"|"left"|"right"|"vert","mg":...,"ms":...}` (medium-priority impact event — cannot starve control actions)
+- `{"ev":"lift","ms":...}` (medium-priority pickup/freefall event — cannot starve control actions)

@@ -84,6 +84,9 @@ static void imu_thread_entry(void *p1, void *p2, void *p3)
 				atomic_set(&imu_hw_ready, ok ? 1 : 0);
 				next_retry_ms = now_ms + IMU_RETRY_BACKOFF_MS;
 				if (ok) {
+					(void)k_mutex_lock(&imu_mutex, K_FOREVER);
+					mouse_imu_filter_reset_session(&imu_filter);
+					(void)k_mutex_unlock(&imu_mutex);
 					last_ok_ms = now_ms;
 					prev_ms = now_ms;
 					next_tick_ms = k_uptime_get() + IMU_PERIOD_MS;
@@ -118,6 +121,9 @@ static void imu_thread_entry(void *p1, void *p2, void *p3)
 		} else if ((uint32_t)(now_ms - last_ok_ms) >= IMU_REINIT_STALE_MS) {
 			ok = false;
 			atomic_set(&imu_hw_ready, 0);
+			(void)k_mutex_lock(&imu_mutex, K_FOREVER);
+			mouse_imu_filter_reset_session(&imu_filter);
+			(void)k_mutex_unlock(&imu_mutex);
 			next_retry_ms = now_ms + IMU_RETRY_BACKOFF_MS;
 		}
 
@@ -482,12 +488,21 @@ static void drain_input_events(struct mouse_console_state *state, uint32_t now_m
 	}
 }
 
-static void sync_imu_state(struct mouse_console_state *state, uint32_t now_ms, bool dtr,
-			   uint32_t *last_imu_tx_ms)
+struct imu_tx_tracker {
+	bool has_sent;
+	uint32_t last_sample_ms;
+	uint32_t last_session_id;
+	uint32_t last_tx_ms;
+};
+
+static void sync_imu_state(struct mouse_console_state *state, bool dtr,
+			   struct imu_tx_tracker *imu_tx)
 {
+	/* Read clock while holding imu_mutex so snap_ms is always >= snap.last_sample_ms. */
 	struct mouse_imu_snapshot snap;
 	(void)k_mutex_lock(&imu_mutex, K_FOREVER);
-	mouse_imu_filter_snapshot(&imu_filter, now_ms, &snap);
+	const uint32_t snap_ms = (uint32_t)k_uptime_get();
+	mouse_imu_filter_snapshot(&imu_filter, snap_ms, &snap);
 	(void)k_mutex_unlock(&imu_mutex);
 
 	bool had_event = false;
@@ -504,24 +519,36 @@ static void sync_imu_state(struct mouse_console_state *state, uint32_t now_ms, b
 				const size_t n = mouse_proto_fmt_bump(tx, sizeof(tx),
 								      qev.ev.bump_dir,
 								      qev.ev.bump_mg, qev.ms);
-				(void)usb_enqueue_frame(MOUSE_TX_PRIO_HIGH, tx, n);
+				(void)usb_enqueue_frame(MOUSE_TX_PRIO_MED, tx, n);
 			}
 			if (qev.ev.lift_detected) {
 				const size_t n = mouse_proto_fmt_lift(tx, sizeof(tx), qev.ms);
-				(void)usb_enqueue_frame(MOUSE_TX_PRIO_HIGH, tx, n);
+				(void)usb_enqueue_frame(MOUSE_TX_PRIO_MED, tx, n);
 			}
 		}
 	}
 
 	if (!had_event) {
-		mouse_ui_apply_imu_snapshot(state, &snap, NULL, now_ms, NULL);
+		mouse_ui_apply_imu_snapshot(state, &snap, NULL, snap_ms, NULL);
 	}
 
-	if (dtr && snap.valid && ((uint32_t)(now_ms - *last_imu_tx_ms) >= IMU_TX_PERIOD_MS)) {
-		char imu_tx[MOUSE_LINK_TX_FRAME_MAX];
-		const size_t n = mouse_proto_fmt_imu(imu_tx, sizeof(imu_tx), state, now_ms);
-		if (usb_enqueue_frame(MOUSE_TX_PRIO_LOW, imu_tx, n)) {
-			*last_imu_tx_ms = now_ms;
+	/* Only transmit IMU telemetry when a genuinely new sample has been acquired. */
+	const bool sample_is_new = !imu_tx->has_sent ||
+				   (snap.last_sample_ms != imu_tx->last_sample_ms) ||
+				   (snap.session_id != imu_tx->last_session_id);
+	const bool tx_due = !imu_tx->has_sent ||
+			    ((uint32_t)(snap.last_sample_ms - imu_tx->last_tx_ms) >=
+			     IMU_TX_PERIOD_MS);
+	if (dtr && snap.valid && sample_is_new && tx_due) {
+		char imu_tx_buf[MOUSE_LINK_TX_FRAME_MAX];
+		const size_t n =
+			mouse_proto_fmt_imu(imu_tx_buf, sizeof(imu_tx_buf), state,
+					    snap.last_sample_ms);
+		if (usb_enqueue_frame(MOUSE_TX_PRIO_LOW, imu_tx_buf, n)) {
+			imu_tx->has_sent = true;
+			imu_tx->last_sample_ms = snap.last_sample_ms;
+			imu_tx->last_session_id = snap.session_id;
+			imu_tx->last_tx_ms = snap.last_sample_ms;
 		}
 	}
 }
@@ -572,7 +599,7 @@ int main(void)
 	}
 
 	bool prev_dtr = false;
-	uint32_t last_imu_tx_ms = 0U;
+	struct imu_tx_tracker imu_tx = {0};
 
 	for (;;) {
 		const uint32_t now_ms = (uint32_t)k_uptime_get();
@@ -581,13 +608,15 @@ int main(void)
 		/* Manage USB-CDC DTR transitions cleanly. */
 		const bool dtr = usb_dtr_high();
 		if (dtr && !prev_dtr) {
+			const uint8_t imu_addr = mouse_qmi8658_addr();
 			char boot_tx[MOUSE_LINK_TX_FRAME_MAX];
 			const size_t n = mouse_proto_fmt_boot(boot_tx, sizeof(boot_tx),
-							      atomic_get(&imu_hw_ready) != 0,
-							      mouse_qmi8658_addr());
+							      imu_addr != 0U, imu_addr);
 			(void)usb_enqueue_frame(MOUSE_TX_PRIO_HIGH, boot_tx, n);
+			imu_tx.has_sent = false;
 		} else if (!dtr && prev_dtr) {
 			usb_clear_tx_queue();
+			imu_tx.has_sent = false;
 		}
 		prev_dtr = dtr;
 
@@ -598,12 +627,13 @@ int main(void)
 		drain_input_events(&state, now_ms);
 
 		/* Pull latest 250 Hz QMI8658 DSP snapshot & emit bump/lift/IMU telemetry. */
-		sync_imu_state(&state, now_ms, dtr, &last_imu_tx_ms);
+		sync_imu_state(&state, dtr, &imu_tx);
 
-		/* Advance timers (deferred taps, 2s hold, IMU/host staleness, 30s idle home). */
+		/* Advance timers with a fresh post-snapshot clock so preemption never stales IMU. */
+		const uint32_t tick_ms = (uint32_t)k_uptime_get();
 		struct mouse_ui_events tick_ev = {0};
-		mouse_ui_tick(&state, now_ms, &tick_ev);
-		handle_ui_events(&tick_ev, &state, now_ms);
+		mouse_ui_tick(&state, tick_ms, &tick_ev);
+		handle_ui_events(&tick_ev, &state, tick_ms);
 
 		/* Render and push full frame over SPI1 DMA. */
 		if (gfx_ok) {

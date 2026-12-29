@@ -111,6 +111,7 @@ struct mouse_console_state {
 	int16_t imu_gy_ddps;
 	int16_t imu_gz_ddps;
 	bool imu_valid;
+	uint32_t imu_session_id;
 	uint32_t last_imu_ok_ms;
 	int16_t imu_base_ax_mg;
 	int32_t imu_base_pitch_q8;

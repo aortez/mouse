@@ -71,33 +71,6 @@ static int16_t cos64(int idx)
 	return sin64(idx + 16);
 }
 
-/* Smooth interpolated sin(ddeg) in Q8 (-256..+256) for sub-degree horizon rotation. */
-static int16_t sin_ddeg_q8(int16_t ddeg)
-{
-	int32_t a = ((int32_t)ddeg % 3600 + 3600) % 3600;
-	int32_t sign = 1;
-	if (a >= 1800) {
-		a -= 1800;
-		sign = -1;
-	}
-	if (a > 900) {
-		a = 1800 - a;
-	}
-	/* Map 0..900 ddeg onto 0..16 LUT indices with linear interpolation. */
-	const int32_t scaled = a * 16;
-	const int32_t idx = scaled / 900;
-	const int32_t rem = scaled % 900;
-	const int32_t v0 = (int32_t)qsin_lut[idx];
-	const int32_t v1 = (idx < 16) ? (int32_t)qsin_lut[idx + 1] : v0;
-	const int32_t val = v0 + (((v1 - v0) * rem) / 900);
-	return (int16_t)(sign * val);
-}
-
-static int16_t cos_ddeg_q8(int16_t ddeg)
-{
-	return sin_ddeg_q8((int16_t)(ddeg + 900));
-}
-
 /* Smooth 0..255 triangle pulse with given period_ms. */
 static uint8_t pulse_u8(uint32_t now_ms, uint32_t period_ms)
 {
@@ -656,7 +629,13 @@ void mouse_ui_apply_imu_snapshot(struct mouse_console_state *state,
 	state->imu_gy_ddps = snap->gy_ddps;
 	state->imu_gz_ddps = snap->gz_ddps;
 	state->imu_valid = snap->valid;
-	if (snap->valid) {
+	if (!snap->valid) {
+		state->imu_base_pitch_valid = false;
+	} else {
+		if (snap->session_id != state->imu_session_id) {
+			state->imu_session_id = snap->session_id;
+			state->imu_base_pitch_valid = false;
+		}
 		state->last_imu_ok_ms = snap->last_sample_ms;
 
 		/* Gyro-stabilized complementary roll & baseline-centered pitch for buttery eye parallax. */
@@ -702,10 +681,14 @@ void mouse_ui_apply_imu_snapshot(struct mouse_console_state *state,
 		state->host_linked && ((state->mood == MOUSE_MOOD_DROP) ||
 				       (state->mood == MOUSE_MOOD_ALERT) || state->front_drop ||
 				       state->rear_drop);
+	const bool error_toast_active =
+		state->toast_is_error && time_before(now_ms, state->toast_until_ms);
 
 	if (imu_ev->lift_detected && !hazard_active) {
 		state->surprise_until_ms = make_deadline(now_ms, UI_SURPRISE_DUR_MS);
-		set_toast(state, "LIFTED!", false, now_ms);
+		if (!error_toast_active) {
+			set_toast(state, "LIFTED!", false, now_ms);
+		}
 		emit_voice(ev, MOUSE_VOICE_WHOA);
 	} else if (imu_ev->bump_detected) {
 		if (state->page == MOUSE_PAGE_IMU) {
@@ -713,7 +696,9 @@ void mouse_ui_apply_imu_snapshot(struct mouse_console_state *state,
 			emit_voice(ev, MOUSE_VOICE_TICK);
 		} else if ((imu_ev->bump_mg >= 520U) && !hazard_active) {
 			state->surprise_until_ms = make_deadline(now_ms, UI_SURPRISE_DUR_MS);
-			set_toast(state, "WHOA!", false, now_ms);
+			if (!error_toast_active) {
+				set_toast(state, "WHOA!", false, now_ms);
+			}
 			emit_voice(ev, MOUSE_VOICE_WHOA);
 		}
 	}
@@ -763,10 +748,12 @@ void mouse_ui_tick(struct mouse_console_state *state, uint32_t now_ms, struct mo
 		state->rear_drop = false;
 	}
 
-	/* Invalidate stale IMU and relax visual tilt back toward neutral. */
-	if (state->imu_valid && ((uint32_t)(now_ms - state->last_imu_ok_ms) > UI_IMU_STALE_MS)) {
+	/* Invalidate stale IMU (signed age avoids 1 ms worker preemption skew) & relax tilt. */
+	if (state->imu_valid &&
+	    ((int32_t)(now_ms - state->last_imu_ok_ms) > (int32_t)UI_IMU_STALE_MS)) {
 		state->imu_valid = false;
 		state->imu.valid = false;
+		state->imu_base_pitch_valid = false;
 	}
 	if (!state->imu_valid) {
 		state->tilt_eye_x = (int16_t)((state->tilt_eye_x * 3) / 4);
@@ -1644,29 +1631,51 @@ static void draw_page_imu(const struct mouse_console_state *state)
 		mouse_gfx_draw_circle_ring(cx, cy, (uint16_t)(r + 2), 2U, amber);
 		mouse_gfx_draw_text_centered(cx, (int16_t)(cy - 7), "NO IMU", 2U, amber);
 	} else {
-		const int32_t sin_r = sin_ddeg_q8(im->roll_ddeg);
-		const int32_t cos_r = cos_ddeg_q8(im->roll_ddeg);
-		const int32_t pitch_px = MOUSE_CLAMP(((int32_t)im->pitch_ddeg * 32) / 450, -34, 34);
+		/*
+		 * 3D singularity-free ADI projection directly from the Q14 unit world-UP vector
+		 * (ux=+nose/top, uy=+starboard/right, uz=+belly/into-screen).
+		 * Continuous across roll +/-90 deg and inverted pitch +/-180 deg with zero trig.
+		 */
+		int32_t ux = im->grav_x_q14;
+		int32_t uy = im->grav_y_q14;
+		int32_t uz = im->grav_z_q14;
+		if ((ux == 0) && (uy == 0) && (uz == 0)) {
+			uz = -MOUSE_IMU_GRAV_ONE;
+		}
+		const int32_t df = 40; /* Perspective focal depth (~45 deg at dial rim) */
+		const uint32_t grad_sq = (uint32_t)((int64_t)uy * uy + (int64_t)uz * uz);
+		const int32_t grad = (int32_t)mouse_imu_isqrt32(grad_sq);
+		const bool draw_lines = (grad >= 4096);
+		const int32_t horiz_half = (grad * 3) / 2;
+		const int32_t tick_center = grad * 11; /* ~15 deg pitch ladder bars */
+		const int32_t tick_half = grad / 2;
+		const int32_t lat_limit = grad * 12;
 
 		for (int16_t dy = -r; dy <= r; ++dy) {
 			const int32_t dy2 = (int32_t)dy * dy;
+			const int32_t base_elev = (df * ux) + ((int32_t)dy * uz);
+			const int32_t base_lat = (int32_t)dy * uy;
 			for (int16_t dx = -r; dx <= r; ++dx) {
 				if (((int32_t)dx * dx + dy2) > r2) {
 					continue;
 				}
-				const int32_t rot_x = (((int32_t)dx * cos_r) +
-						       ((int32_t)dy * sin_r)) >>
-						      8;
-				const int32_t rot_y = ((-(int32_t)dx * sin_r) +
-						       ((int32_t)dy * cos_r)) >>
-						      8;
-				const int32_t dist = rot_y - pitch_px;
-				mouse_color_t c = (dist < 0) ? sky_col : earth_col;
-				if ((dist >= -1) && (dist <= 1)) {
-					c = horizon_col;
-				} else if (((dist == -14) || (dist == 14)) &&
-					   (abs((int)rot_x) <= 12)) {
-					c = mouse_blend_color(c, white, 140U);
+				const int32_t elev = base_elev + ((int32_t)dx * uy);
+				mouse_color_t c = (elev >= 0) ? sky_col : earth_col;
+				if (draw_lines) {
+					const int32_t ae = (elev < 0) ? -elev : elev;
+					if (ae <= horiz_half) {
+						c = horizon_col;
+					} else {
+						const int32_t td = abs(ae - tick_center);
+						if (td <= tick_half) {
+							const int32_t lat =
+								base_lat - ((int32_t)dx * uz);
+							if (abs(lat) <= lat_limit) {
+								c = mouse_blend_color(c, white,
+										      140U);
+							}
+						}
+					}
 				}
 				mouse_gfx_draw_pixel((int16_t)(cx + dx), (int16_t)(cy + dy), c);
 			}

@@ -28,81 +28,86 @@
 #define QMI_REG_CTRL7    0x08U
 #define QMI_REG_AX_L     0x35U
 
-/* +/-8g range -> 4096 LSB/g; +/-512 dps -> 64 LSB/dps; ODR = 250 Hz (0x05). */
+/*
+ * +/-8g range -> 4096 LSB/g; +/-512 dps -> 64 LSB/dps.
+ * ODR code 0x04 = 448 Hz effective in 6-DoF mode (ensures every 250 Hz / 4 ms poll is fresh).
+ */
 #define QMI_CTRL1_ADDR_AI   0x60U
-#define QMI_CTRL2_ACC_8G    0x25U
-#define QMI_CTRL3_GYR_512   0x55U
+#define QMI_CTRL2_ACC_8G    0x24U
+#define QMI_CTRL3_GYR_512   0x54U
 #define QMI_CTRL7_ACC_GYR   0x03U
 #define QMI_ACC_LSB_PER_G   4096
 #define QMI_GYR_LSB_PER_DPS 64
 
 static const struct device *const i2c_bus = DEVICE_DT_GET(DT_NODELABEL(i2c1));
-static atomic_t imu_addr = ATOMIC_INIT(0);
-static bool imu_ready;
 
-static int write_reg(uint8_t reg, uint8_t val)
+/* Single atomic source of truth: 0 when uninitialized/unavailable, else confirmed 7-bit I2C addr. */
+static atomic_t imu_confirmed_addr = ATOMIC_INIT(0);
+
+static int write_reg_addr(uint8_t addr, uint8_t reg, uint8_t val)
 {
 	const uint8_t buf[2] = {reg, val};
-	return i2c_write(i2c_bus, buf, sizeof(buf), (uint8_t)atomic_get(&imu_addr));
+	return i2c_write(i2c_bus, buf, sizeof(buf), addr);
 }
 
-static int read_regs(uint8_t reg, uint8_t *buf, size_t len)
+static int read_regs_addr(uint8_t addr, uint8_t reg, uint8_t *buf, size_t len)
 {
-	return i2c_write_read(i2c_bus, (uint8_t)atomic_get(&imu_addr), &reg, 1U, buf, len);
+	return i2c_write_read(i2c_bus, addr, &reg, 1U, buf, len);
 }
 
 uint8_t mouse_qmi8658_addr(void)
 {
-	return (uint8_t)atomic_get(&imu_addr);
+	return (uint8_t)atomic_get(&imu_confirmed_addr);
 }
 
 int mouse_qmi8658_init(void)
 {
-	imu_ready = false;
-	atomic_set(&imu_addr, 0);
+	atomic_set(&imu_confirmed_addr, 0);
 
 	if (!device_is_ready(i2c_bus)) {
 		return -ENODEV;
 	}
 
 	const uint8_t candidates[2] = {QMI8658_ADDR_H, QMI8658_ADDR_L};
+	uint8_t found_addr = 0U;
 	uint8_t whoami = 0U;
 	for (size_t i = 0U; i < 2U; ++i) {
-		atomic_set(&imu_addr, candidates[i]);
+		const uint8_t cand = candidates[i];
 		for (int tries = 0; tries < 3; ++tries) {
-			if ((read_regs(QMI_REG_WHO_AM_I, &whoami, 1U) == 0) &&
+			if ((read_regs_addr(cand, QMI_REG_WHO_AM_I, &whoami, 1U) == 0) &&
 			    (whoami == QMI8658_WHOAMI)) {
+				found_addr = cand;
 				break;
 			}
 			k_msleep(5);
 		}
-		if (whoami == QMI8658_WHOAMI) {
+		if (found_addr != 0U) {
 			break;
 		}
 	}
-	if (whoami != QMI8658_WHOAMI) {
-		atomic_set(&imu_addr, 0);
+	if (found_addr == 0U) {
 		return -ENODEV;
 	}
 
-	int err = write_reg(QMI_REG_CTRL1, QMI_CTRL1_ADDR_AI);
+	int err = write_reg_addr(found_addr, QMI_REG_CTRL1, QMI_CTRL1_ADDR_AI);
 	if (err == 0) {
-		err = write_reg(QMI_REG_CTRL2, QMI_CTRL2_ACC_8G);
+		err = write_reg_addr(found_addr, QMI_REG_CTRL2, QMI_CTRL2_ACC_8G);
 	}
 	if (err == 0) {
-		err = write_reg(QMI_REG_CTRL3, QMI_CTRL3_GYR_512);
+		err = write_reg_addr(found_addr, QMI_REG_CTRL3, QMI_CTRL3_GYR_512);
 	}
 	if (err == 0) {
-		err = write_reg(QMI_REG_CTRL5, 0x00U);
+		err = write_reg_addr(found_addr, QMI_REG_CTRL5, 0x00U);
 	}
 	if (err == 0) {
-		err = write_reg(QMI_REG_CTRL7, QMI_CTRL7_ACC_GYR);
+		err = write_reg_addr(found_addr, QMI_REG_CTRL7, QMI_CTRL7_ACC_GYR);
 	}
 	if (err != 0) {
 		return err;
 	}
 
-	imu_ready = true;
+	/* Publish confirmed address only after full configuration succeeds. */
+	atomic_set(&imu_confirmed_addr, found_addr);
 	return 0;
 }
 
@@ -123,12 +128,13 @@ int mouse_qmi8658_read(struct mouse_imu_sample *out)
 		return -EINVAL;
 	}
 	out->valid = false;
-	if (!imu_ready) {
+	const uint8_t addr = (uint8_t)atomic_get(&imu_confirmed_addr);
+	if (addr == 0U) {
 		return -ENODEV;
 	}
 
 	uint8_t raw[12];
-	const int err = read_regs(QMI_REG_AX_L, raw, sizeof(raw));
+	const int err = read_regs_addr(addr, QMI_REG_AX_L, raw, sizeof(raw));
 	if (err != 0) {
 		return err;
 	}

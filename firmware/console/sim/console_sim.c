@@ -649,12 +649,12 @@ static void test_imu_and_link_framing(void)
 	/* 250 Hz fixed-point IMU DSP filter tests. */
 	assert(mouse_imu_isqrt32(0U) == 0U);
 	assert(mouse_imu_isqrt32(1000000U) == 1000U);
-	assert(abs(mouse_imu_atan2_ddeg(0, 1000)) <= 2);
-	assert(abs(mouse_imu_atan2_ddeg(1000, 1000) - 450) <= 4);
-	assert(abs(mouse_imu_atan2_ddeg(-1000, 1000) + 450) <= 4);
-	assert(abs(mouse_imu_atan2_ddeg(1000, 0) - 900) <= 2);
-	assert(abs(mouse_imu_atan2_ddeg(-1000, 0) + 900) <= 2);
-	assert(abs(mouse_imu_atan2_ddeg(0, -1000) - 1800) <= 2);
+	assert(abs(mouse_imu_atan2_ddeg(0, 1000)) <= 1);
+	assert(abs(mouse_imu_atan2_ddeg(1000, 1000) - 450) <= 1);
+	assert(abs(mouse_imu_atan2_ddeg(-1000, 1000) + 450) <= 1);
+	assert(abs(mouse_imu_atan2_ddeg(1000, 0) - 900) <= 1);
+	assert(abs(mouse_imu_atan2_ddeg(-1000, 0) + 900) <= 1);
+	assert(abs(mouse_imu_atan2_ddeg(0, -1000) - 1800) <= 1);
 
 	struct mouse_imu_filter f;
 	struct mouse_imu_events iev;
@@ -670,28 +670,99 @@ static void test_imu_and_link_framing(void)
 	mouse_imu_filter_snapshot(&f, t_ms, &snap);
 	assert(snap.valid && snap.gyro_cal_locked);
 	assert((abs(snap.pitch_ddeg) <= 10) && (abs(snap.roll_ddeg) <= 10));
-	assert(abs(snap.yaw_ddps) <= 15);
+	assert(abs(snap.yaw_ddps) <= 10);
 	assert(snap.surface == MOUSE_SURF_STILL);
 
-	/* 2) Linear acceleration surge (~0.5 g, no rotation) must be rejected by gyro complementary filter. */
+	/* B1.1: Startup while spinning (+30 dps on Y/Z, or +90 dps on Z) MUST NOT lock onto motion. */
+	mouse_imu_filter_init(&f);
+	t_ms = 100U;
+	for (int i = 0; i < 150; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, -1000, 0, 0, 900, 4U, t_ms, &iev);
+	}
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	assert(!snap.gyro_cal_locked && (abs(snap.yaw_ddps - 900) <= 10));
+	/* Sitting stationary afterward must cleanly recover & lock to true resting bias (+25 ddps). */
+	for (int i = 0; i < 120; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, -1000, 25, 25, 25, 4U, t_ms, &iev);
+	}
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	assert(snap.gyro_cal_locked && (abs(snap.yaw_ddps) <= 5));
+
+	/* B1.2: Sustained slow +10 dps (100 ddps) yaw for 3 s MUST NOT be absorbed into bias. */
+	for (int i = 0; i < 750; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, -1000, 25, 25, 125, 4U, t_ms, &iev);
+	}
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	assert(snap.gyro_cal_locked && (abs(snap.yaw_ddps - 100) <= 10));
+
+	/* 2) Linear acceleration surge (~0.5 g, no rotation) must be rejected by gyro filter. */
+	mouse_imu_filter_init(&f);
+	t_ms = 100U;
+	for (int i = 0; i < 100; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, -1000, 45, 45, 45, 4U, t_ms, &iev);
+	}
 	for (int i = 0; i < 15; ++i, t_ms += 4U) {
 		mouse_imu_filter_update(&f, 500, 0, -1000, 45, 45, 45, 4U, t_ms, &iev);
 	}
 	mouse_imu_filter_snapshot(&f, t_ms, &snap);
-	assert(abs(snap.pitch_ddeg) <= 20); /* Does not jump to atan2(500, 1000) = 26.6 deg! */
+	assert(abs(snap.pitch_ddeg) <= 15); /* Does not jump toward atan2(500, 1000) = 26.6 deg! */
 
-	/* 3) Real 30 deg pitch-up rotation via +gy (300 ddps for 1.0 s -> +30.0 deg) tracks smoothly. */
-	for (int i = 0; i < 50; ++i, t_ms += 4U) {
-		mouse_imu_filter_update(&f, 0, 0, -1000, 45, 45, 45, 4U, t_ms, &iev);
-	}
+	/* 3) B2 3D attitude integration across all orientations (face-up, upright, face-down). */
+	/* 3a: Face-up +Y at 30 dps for 1.0 s -> pitch +30 deg. */
+	mouse_imu_filter_init(&f);
+	t_ms = 100U;
+	mouse_imu_filter_update(&f, 0, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	t_ms += 4U;
 	for (int i = 0; i < 250; ++i, t_ms += 4U) {
-		/* Ramp gravity slowly while rotating at +30 dps (300 ddps + 45 bias). */
-		const int16_t ax_cur = (int16_t)((500 * i) / 250);
-		const int16_t az_cur = (int16_t)(-1000 + ((134 * i) / 250));
-		mouse_imu_filter_update(&f, ax_cur, 0, az_cur, 45, 345, 45, 4U, t_ms, &iev);
+		/* Use accel > 1.2 g to test pure 3D gyro integration without gravity pull. */
+		mouse_imu_filter_update(&f, 0, 0, -1500, 0, 300, 0, 4U, t_ms, &iev);
 	}
 	mouse_imu_filter_snapshot(&f, t_ms, &snap);
-	assert((snap.pitch_ddeg >= 260) && (snap.pitch_ddeg <= 340));
+	assert(abs(snap.pitch_ddeg - 300) <= 15);
+
+	/* 3b: Upright (+X = world UP), spin around +X at +90 dps for 1.0 s -> gravity unchanged, roll stays 0. */
+	mouse_imu_filter_init(&f);
+	t_ms = 100U;
+	mouse_imu_filter_update(&f, 1000, 0, 0, 0, 0, 0, 4U, t_ms, &iev);
+	t_ms += 4U;
+	for (int i = 0; i < 250; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 1000, 0, 0, 900, 0, 0, 4U, t_ms, &iev);
+	}
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	assert((abs(snap.pitch_ddeg - 900) <= 15) && (abs(snap.roll_ddeg) <= 15));
+
+	/* 3c: Upright (+X = world UP), +Z at +90 dps for 0.5 s -> roll -45 deg. */
+	mouse_imu_filter_init(&f);
+	t_ms = 100U;
+	mouse_imu_filter_update(&f, 1000, 0, 0, 0, 0, 0, 4U, t_ms, &iev);
+	t_ms += 4U;
+	for (int i = 0; i < 125; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 1500, 0, 0, 0, 0, 900, 4U, t_ms, &iev);
+	}
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	assert(abs(snap.roll_ddeg + 450) <= 20);
+
+	/* 3d: Face-down (+Z = world UP), +X at +90 dps for 0.5 s -> roll +45 deg. */
+	mouse_imu_filter_init(&f);
+	t_ms = 100U;
+	mouse_imu_filter_update(&f, 0, 0, 1000, 0, 0, 0, 4U, t_ms, &iev);
+	t_ms += 4U;
+	for (int i = 0; i < 125; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, 1500, 900, 0, 0, 4U, t_ms, &iev);
+	}
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	assert(abs(snap.roll_ddeg - 450) <= 20);
+
+	/* 3e: Roll through 90 deg singularity (+120 deg from face-up) -> pitch ~180 deg, roll ~60 deg. */
+	mouse_imu_filter_init(&f);
+	t_ms = 100U;
+	mouse_imu_filter_update(&f, 0, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	t_ms += 4U;
+	for (int i = 0; i < 333; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, -1500, -900, 0, 0, 4U, t_ms, &iev);
+	}
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	assert((abs(abs(snap.pitch_ddeg) - 1800) <= 30) && (abs(snap.roll_ddeg - 600) <= 30));
 
 	/* 4) Broadband rug vibration (~140 mg alternating) classifies as ROUGH. */
 	mouse_imu_filter_init(&f);
@@ -704,7 +775,7 @@ static void test_imu_and_link_framing(void)
 	mouse_imu_filter_snapshot(&f, t_ms, &snap);
 	assert((snap.vib_rms_mg >= 100U) && (snap.surface == MOUSE_SURF_ROUGH));
 
-	/* 5) Directional bump detection (impact from LEFT pushes +Y) + cooldown debounce. */
+	/* 5) Directional bump detection (impact from LEFT pushes +Y) + cooldown + 4 g full-scale (N4). */
 	mouse_imu_filter_init(&f);
 	t_ms = 10000U;
 	for (int i = 0; i < 30; ++i, t_ms += 4U) {
@@ -716,19 +787,30 @@ static void test_imu_and_link_framing(void)
 	t_ms += 4U;
 	mouse_imu_filter_update(&f, 0, 500, -1000, 0, 0, 0, 4U, t_ms, &iev);
 	assert(!iev.bump_detected);
+	/* N4: 4 g impact after cooldown must report > 3000 mg (not silently clamp at 2000 mg). */
+	for (int i = 0; i < 130; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	}
+	mouse_imu_filter_update(&f, -4000, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	assert(iev.bump_detected && (iev.bump_dir == MOUSE_BUMP_FRONT) && (iev.bump_mg > 3000U));
 
-	/* 6) Sustained low-g (~50 ms at 0.3 g) detects LIFTED; single low-g glitch does NOT. */
+	/* 6) N3: Full pickup/freefall -> LIFT -> 3.5 g landing -> BUMP sequence (zero pre-lift bump!). */
 	mouse_imu_filter_init(&f);
 	t_ms = 20000U;
-	mouse_imu_filter_update(&f, 0, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
-	t_ms += 4U;
+	for (int i = 0; i < 30; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	}
+	/* Single low-g glitch must NOT trigger lift OR bump. */
 	mouse_imu_filter_update(&f, 0, 0, -300, 0, 0, 0, 4U, t_ms, &iev);
-	assert(!iev.lift_detected);
+	assert(!iev.lift_detected && !iev.bump_detected);
 	t_ms += 4U;
 	mouse_imu_filter_update(&f, 0, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	t_ms += 4U;
+	/* Sustained 0.3 g freefall (~64 ms): fires LIFT cleanly with ZERO false pre-lift bump. */
 	bool lifted = false;
 	for (int i = 0; i < 16; ++i, t_ms += 4U) {
 		mouse_imu_filter_update(&f, 0, 0, -300, 0, 0, 0, 4U, t_ms, &iev);
+		assert(!iev.bump_detected);
 		if (iev.lift_detected) {
 			lifted = true;
 		}
@@ -736,21 +818,92 @@ static void test_imu_and_link_framing(void)
 	assert(lifted);
 	mouse_imu_filter_snapshot(&f, t_ms, &snap);
 	assert(snap.surface == MOUSE_SURF_LIFTED);
+	/* 3.5 g landing immediately afterward MUST still fire a vertical bump (cooldown unused!). */
+	mouse_imu_filter_update(&f, 0, 0, -3500, 0, 0, 0, 4U, t_ms, &iev);
+	assert(iev.bump_detected && (iev.bump_dir == MOUSE_BUMP_VERT) && (iev.bump_mg > 2500U));
 
-	/* 7) Enriched IMU/bump/lift NDJSON formatting & PAGE_IMU parsing. */
-	char ibuf[160];
-	st.imu = snap;
-	const size_t ni = mouse_proto_fmt_imu(ibuf, sizeof(ibuf), &st, t_ms);
-	assert((ni > 20U) && (strstr(ibuf, "\"vib\":") != NULL) &&
-	       (strstr(ibuf, "\"surf\":\"lifted\"") != NULL));
+	/* 7) B3: Long gap / session reset after outage must NOT fire false bump or stale lift streak. */
+	mouse_imu_filter_init(&f);
+	t_ms = 30000U;
+	for (int i = 0; i < 20; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	}
+	for (int i = 0; i < 11; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, -300, 0, 0, 0, 4U, t_ms, &iev);
+		assert(!iev.lift_detected);
+	}
+	/* 3 second outage while moved upright -> reseed must produce ZERO false bump & ZERO lift. */
+	t_ms += 3000U;
+	mouse_imu_filter_update(&f, 1000, 0, 0, 0, 0, 0, 4U, t_ms, &iev);
+	assert(!iev.bump_detected && !iev.lift_detected);
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	assert(abs(snap.pitch_ddeg - 900) <= 15);
+	/* Explicit hardware recovery reset increments session_id cleanly. */
+	const uint32_t old_sess = snap.session_id;
+	mouse_imu_filter_reset_session(&f);
+	t_ms += 4U;
+	mouse_imu_filter_update(&f, 0, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	assert(!iev.bump_detected && !iev.lift_detected);
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	assert(snap.session_id != old_sess);
+
+	/* 8) N1: Snapshot preemption skew (now_ms 1 ms behind last_sample_ms) remains valid. */
+	mouse_imu_filter_snapshot(&f, t_ms - 1U, &snap);
+	assert(snap.valid);
+
+	/* 9) B4: Saturated MED bump queue MUST NEVER block HIGH STOP command; HIGH dequeues first. */
+	struct mouse_tx_queue txq;
+	mouse_tx_queue_init(&txq);
+	const char *bump_f = "{\"ev\":\"bump\",\"dir\":\"left\",\"mg\":500,\"ms\":1}\n";
+	for (size_t i = 0U; i < MOUSE_LINK_TX_MED_SLOTS; ++i) {
+		assert(mouse_tx_queue_enqueue(&txq, MOUSE_TX_PRIO_MED, bump_f, strlen(bump_f)));
+	}
+	assert(!mouse_tx_queue_enqueue(&txq, MOUSE_TX_PRIO_MED, bump_f, strlen(bump_f)));
+	const char *stop_f = "{\"ev\":\"action\",\"act\":\"stop\",\"x\":120,\"y\":70,\"ms\":2}\n";
+	assert(mouse_tx_queue_enqueue(&txq, MOUSE_TX_PRIO_HIGH, stop_f, strlen(stop_f)));
+	assert(mouse_tx_queue_peek(&txq, &ptr, &len));
+	assert((len == strlen(stop_f)) && (memcmp(ptr, stop_f, len) == 0));
+
+	/* 10) Production UI path via mouse_ui_apply_imu_snapshot(): parallax, session reset, error toast. */
+	struct mouse_console_state ust;
+	struct mouse_ui_events uev;
+	mouse_ui_init(&ust);
+	mouse_imu_filter_init(&f);
+	t_ms = 40000U;
+	mouse_imu_filter_update(&f, 0, 500, -866, 0, 0, 0, 4U, t_ms, &iev);
+	mouse_imu_filter_snapshot(&f, t_ms, &snap);
+	mouse_ui_apply_imu_snapshot(&ust, &snap, NULL, t_ms, &uev);
+	assert(ust.imu_valid && (ust.tilt_eye_x > 0));
+	/* Active error toast ("NO USB LINK") must NOT be overwritten by a WHOA! bump toast. */
+	mouse_ui_report_tx_result(&ust, MOUSE_ACT_STOP, false, t_ms, &uev);
+	assert(ust.toast_is_error && (strcmp(ust.toast, "NO USB LINK") == 0));
+	struct mouse_imu_events big_bump = {
+		.bump_detected = true,
+		.bump_dir = MOUSE_BUMP_FRONT,
+		.bump_mg = 700U,
+	};
+	mouse_ui_apply_imu_snapshot(&ust, &snap, &big_bump, t_ms + 20U, &uev);
+	assert(ust.toast_is_error && (strcmp(ust.toast, "NO USB LINK") == 0));
+	assert(uev.voice == MOUSE_VOICE_WHOA);
+	/* N1 UI tick with 1 ms preemption skew must keep IMU valid. */
+	mouse_ui_tick(&ust, t_ms - 1U, &uev);
+	assert(ust.imu_valid);
+
+	/* 11) Backwards-compatible enriched IMU/bump/lift NDJSON formatting & PAGE_IMU parsing. */
+	char ibuf[MOUSE_LINK_TX_FRAME_MAX];
+	ust.imu = snap;
+	const size_t ni = mouse_proto_fmt_imu(ibuf, sizeof(ibuf), &ust, t_ms);
+	assert((ni > 20U) && (ni < MOUSE_LINK_TX_FRAME_MAX) &&
+	       (strstr(ibuf, "\"vib\":") != NULL) && (strstr(ibuf, "\"gx\":") != NULL) &&
+	       (strstr(ibuf, "\"gy\":") != NULL) && (strstr(ibuf, "\"gz\":") != NULL));
 	const size_t nb = mouse_proto_fmt_bump(ibuf, sizeof(ibuf), MOUSE_BUMP_FRONT, 520U, t_ms);
 	assert((nb > 15U) && (strstr(ibuf, "\"dir\":\"front\"") != NULL));
 	const size_t nl = mouse_proto_fmt_lift(ibuf, sizeof(ibuf), t_ms);
 	assert((nl > 10U) && (strstr(ibuf, "\"ev\":\"lift\"") != NULL));
 
 	struct mouse_proto_result ires;
-	assert(mouse_proto_apply_line(&st, "{\"page\":\"imu\"}", t_ms, &ires));
-	assert(ires.has_page && (st.page == MOUSE_PAGE_IMU));
+	assert(mouse_proto_apply_line(&ust, "{\"page\":\"imu\"}", t_ms, &ires));
+	assert(ires.has_page && (ust.page == MOUSE_PAGE_IMU));
 }
 
 static void test_render_and_stale_radar(void)
@@ -791,6 +944,9 @@ static void test_render_and_stale_radar(void)
 	st.page = MOUSE_PAGE_IMU;
 	st.imu.valid = true;
 	st.imu.gyro_cal_locked = true;
+	st.imu.grav_x_q14 = 3811;
+	st.imu.grav_y_q14 = -5199;
+	st.imu.grav_z_q14 = -15062;
 	st.imu.pitch_ddeg = 145;
 	st.imu.roll_ddeg = -185;
 	st.imu.yaw_ddps = 620;
@@ -798,6 +954,26 @@ static void test_render_and_stale_radar(void)
 	st.imu.surface = MOUSE_SURF_SMOOTH;
 	mouse_ui_render(&st);
 	const uint32_t crc_imu = framebuffer_checksum();
+
+	/* N5: Horizon must be continuous across the +/-180 deg inverted pitch wrap (no flip). */
+	st.imu.grav_x_q14 = 29;
+	st.imu.grav_y_q14 = 0;
+	st.imu.grav_z_q14 = 16384;
+	st.imu.pitch_ddeg = 1799;
+	st.imu.roll_ddeg = 0;
+	mouse_ui_render(&st);
+	const mouse_color_t top_plus = mouse_gfx_raster_get_pixel(120, 70);
+	const mouse_color_t bot_plus = mouse_gfx_raster_get_pixel(120, 122);
+
+	st.imu.grav_x_q14 = -29;
+	st.imu.grav_y_q14 = 0;
+	st.imu.grav_z_q14 = 16384;
+	st.imu.pitch_ddeg = -1799;
+	st.imu.roll_ddeg = 0;
+	mouse_ui_render(&st);
+	const mouse_color_t top_minus = mouse_gfx_raster_get_pixel(120, 70);
+	const mouse_color_t bot_minus = mouse_gfx_raster_get_pixel(120, 122);
+	assert((top_plus == top_minus) && (bot_plus == bot_minus) && (top_plus != bot_plus));
 
 	mouse_ui_render_bootloader();
 	const uint32_t crc_boot = framebuffer_checksum();
@@ -951,6 +1127,9 @@ static void setup_imu_lab(struct mouse_console_state *st)
 	st->page = MOUSE_PAGE_IMU;
 	st->imu.valid = true;
 	st->imu.gyro_cal_locked = true;
+	st->imu.grav_x_q14 = 3811;
+	st->imu.grav_y_q14 = -5199;
+	st->imu.grav_z_q14 = -15062;
 	st->imu.pitch_ddeg = 142;  /* +14.2 deg */
 	st->imu.roll_ddeg = -185;  /* -18.5 deg */
 	st->imu.yaw_ddps = 720;    /* +72 dps clockwise */

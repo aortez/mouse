@@ -916,11 +916,13 @@ size_t mouse_proto_fmt_imu(char *buf, size_t cap, const struct mouse_console_sta
 	const int n = snprintf(
 		buf, cap,
 		"{\"ev\":\"imu\",\"p\":%d,\"r\":%d,\"yr\":%d,\"vib\":%u,\"surf\":\"%s\","
-		"\"cal\":%s,\"ax\":%d,\"ay\":%d,\"az\":%d,\"ms\":%lu}\n",
+		"\"cal\":%s,\"ax\":%d,\"ay\":%d,\"az\":%d,\"gx\":%d,\"gy\":%d,\"gz\":%d,"
+		"\"ms\":%lu}\n",
 		(int)state->imu.pitch_ddeg, (int)state->imu.roll_ddeg, (int)state->imu.yaw_ddps,
 		(unsigned int)state->imu.vib_rms_mg, mouse_surface_name(state->imu.surface),
 		state->imu.gyro_cal_locked ? "true" : "false", (int)state->imu_ax_mg,
-		(int)state->imu_ay_mg, (int)state->imu_az_mg, (unsigned long)now_ms);
+		(int)state->imu_ay_mg, (int)state->imu_az_mg, (int)state->imu_gx_ddps,
+		(int)state->imu_gy_ddps, (int)state->imu_gz_ddps, (unsigned long)now_ms);
 	return clamp_written(n, cap);
 }
 
