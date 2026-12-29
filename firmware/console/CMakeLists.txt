@@ -7,14 +7,17 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(mouse_console)
 
 target_sources(app PRIVATE
+	src/chiptune.c
 	src/console_link.c
 	src/console_proto.c
 	src/console_ui.c
 	src/graphics.c
 	src/graphics_raster.c
 	src/main.c
+	src/mod_player.c
 	src/piezo.c
 	src/qmi8658.c
+	src/voice_synth.c
 )
 
 if(CONFIG_SOC_SERIES_RP2040)

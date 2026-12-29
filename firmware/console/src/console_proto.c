@@ -744,6 +744,58 @@ bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data
 				res.has_beep = true;
 				res.beep_hz = (uint32_t)MOUSE_CLAMP(arr[0], 150, 5000);
 				res.beep_ms = (uint32_t)MOUSE_CLAMP(arr[1], 10, 500);
+			} else if (strcmp(key, "voice") == 0) {
+				char vname[24];
+				enum mouse_voice_id vid = MOUSE_VOICE_NONE;
+				if (!parse_string(&cur, vname, sizeof(vname), false)) {
+					goto parse_fail;
+				}
+				if (mouse_voice_from_name(vname, &vid)) {
+					res.has_voice = true;
+					res.voice = vid;
+				}
+			} else if (strcmp(key, "speak") == 0) {
+				if (!parse_string(&cur, res.speak, sizeof(res.speak), false)) {
+					goto parse_fail;
+				}
+				if (res.speak[0] != '\0') {
+					res.has_speak = true;
+				}
+			} else if (strcmp(key, "chirp") == 0) {
+				/* [start_hz, end_hz, dur_ms] or [start, end, dur, duty, vib_hz, vib_pct] */
+				int32_t arr[6] = {1000, 1800, 80, 22, 0, 0};
+				size_t cnt = 0U;
+				if (!parse_int_array(&cur, arr, 6U, &cnt) || (cnt < 3U)) {
+					goto parse_fail;
+				}
+				res.has_chirp = true;
+				res.chirp.start_hz = (uint16_t)MOUSE_CLAMP(arr[0], 150, 5000);
+				res.chirp.end_hz = (uint16_t)MOUSE_CLAMP(arr[1], 150, 5000);
+				res.chirp.duration_ms = (uint16_t)MOUSE_CLAMP(arr[2], 10, 600);
+				res.chirp.pause_ms = 0U;
+				res.chirp.duty_pct =
+					(cnt >= 4U) ? (uint8_t)MOUSE_CLAMP(arr[3], 2, 45) : 22U;
+				res.chirp.vibrato_hz =
+					(cnt >= 5U) ? (uint8_t)MOUSE_CLAMP(arr[4], 0, 60) : 0U;
+				res.chirp.vibrato_pct =
+					(cnt >= 6U) ? (uint8_t)MOUSE_CLAMP(arr[5], 0, 25) : 0U;
+			} else if (strcmp(key, "vol") == 0) {
+				int32_t v = 0;
+				if (!parse_int(&cur, &v)) {
+					goto parse_fail;
+				}
+				res.has_volume = true;
+				res.volume_pct = (uint8_t)MOUSE_CLAMP(v, 0, 100);
+			} else if (strcmp(key, "song") == 0) {
+				char sname[16];
+				enum mouse_song_id sid = MOUSE_SONG_NONE;
+				if (!parse_string(&cur, sname, sizeof(sname), false)) {
+					goto parse_fail;
+				}
+				if (mouse_song_from_name(sname, &sid)) {
+					res.has_song = true;
+					res.song = sid;
+				}
 			} else if (strcmp(key, "cmd") == 0) {
 				char cmd[24];
 				if (!parse_string(&cur, cmd, sizeof(cmd), false)) {
@@ -833,10 +885,10 @@ size_t mouse_proto_fmt_pong(char *buf, size_t cap, const struct mouse_console_st
 	const int n = snprintf(
 		buf, cap,
 		"{\"ev\":\"pong\",\"ms\":%lu,\"mood\":\"%s\",\"page\":\"%s\","
-		"\"bl\":%u,\"imu\":%s}\n",
+		"\"bl\":%u,\"imu\":%s,\"audio_cpu_pct10\":%u}\n",
 		(unsigned long)state->now_ms, mouse_mood_name(state->mood),
 		mouse_page_name(state->page), (unsigned int)state->backlight_pct,
-		state->imu_valid ? "true" : "false");
+		state->imu_valid ? "true" : "false", (unsigned int)state->audio_cpu_pct10);
 	return clamp_written(n, cap);
 }
 

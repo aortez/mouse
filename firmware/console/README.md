@@ -10,11 +10,14 @@ This directory is intentionally isolated from Mouse's Rust Cargo workspace.
 ## Features
 
 - **4 swipeable pages** (plus side `PWR` key fallback and 30 s idle return to Face):
-  1. **Face & Sentiment**: Expressive animated Mouse character with rounded-bezel mood glow, gaze tracking, IMU tilt lean, tap-to-pet reaction, pickup/bump surprise, and bottom status pill.
+  1. **Face & Sentiment**: Expressive animated Mouse character with rounded-bezel mood glow, gaze tracking, IMU roll/pitch parallax, tap-to-pet squeak & blush, and pickup/bump surprise.
   2. **Live Condition & Mini-Radar**: 8-octant LiDAR clearance arcs, front (amber) & rear (cyan) 4-band ToF obstacle/drop indicators, battery voltage/SoC, Pi temperature, and tether status.
-  3. **Touch Controls**: Thumb-friendly `STOP`, `UNPLUGGED`, `CRUISE`, and a hold-2s `HOLD: PWR OFF` button with live progress fill.
-  4. **Last Thought**: Mood badge + auto-wrapping card for Playtime's latest thought/caption.
-- **Hands-free UF2 updates**: Sending `{"cmd":"bootloader"}\n` over USB-CDC reboots directly into the RP2040 `RPI-RP2` UF2 bootloader.
+  3. **Touch Controls**: Thumb-friendly `STOP`, `UNPLUGGED`, `CRUISE`, and a hold-2s `HOLD: PWR OFF` button with live progress fill and honest TX status feedback.
+  4. **Last Thought**: Mood badge + auto-wrapping card for Playtime's latest thought/caption (tap card to hear Mouse babble the thought!).
+- **Dual-mode piezo audio engine (`GP2`)**:
+  - **200 Hz modulated voice synth** (`voice_synth.c`): pitch glides, vibrato, duty-cycle envelopes, built-in Mouse voices (`squeak`, `happy`, `curious`, `thinking`, `whoa`, `alert`, `uh_oh`, `sleepy`, `charging`, `boot`, `error`, `tick`), procedural text-to-babble (`speak`), and raw `chirp` parameters.
+  - **62.5 kHz ultrasonic PWM-DAC** (`chiptune.c` + `mod_player.c`): 1-channel loud C64 arpeggio (`arp`), 4-channel NES polyphonic (`poly`), and a standard 4-channel Amiga ProTracker `M.K.` `.MOD` player (`mod`, ~8.7% Core-0 CPU) with piezo high-pass pre-emphasis and soft-clipping. Swap in any 4-channel `.mod` file with `./scripts/embed-mod.py song.mod src/mod_demo_data.h`.
+- **Hands-free UF2 updates**: Sending `{"cmd":"bootloader"}\n` over USB-CDC reboots directly into the RP2040 `RPI-RP2` UF2 bootloader; `make reboot-flash` matches the exact USB port topology before flashing.
 - **Distinct USB identity**: Enumerates as `Mouse` / `Mouse Console 1.69` so it never collides with Mouse's ToF Picos under `/dev/serial/by-id/`.
 
 ## Quick Start
@@ -49,16 +52,21 @@ All fields are optional per line (send full telemetry frames or small deltas):
 {"mood":"exploring","pill":"CRUISING","txt":"Checking behind the box","batt_mv":11840,"soc":76,"chg":0,"tether":0,"temp_c":46,"gaze":[40,-15],"f_mm":420,"f_drop":0,"r_mm":290,"r_drop":0,"oct":[680,440,920,1350,310,880,220,520],"ftof":[740,420,460,820],"rtof":[610,290,330,580],"bl":75,"beep":[1320,55],"page":"face"}
 ```
 
-Commands:
-- `{"cmd":"ping"}` → replies with `{"ev":"pong",...}`
+Commands & audio keys:
+- `{"cmd":"ping"}` → replies with `{"ev":"pong",...,"audio_cpu_pct10":...}`
 - `{"cmd":"bootloader"}` → displays `USB UF2 BOOTLOADER` and reboots to `RPI-RP2`
+- `{"voice":"squeak"|"happy"|"curious"|"thinking"|"whoa"|"alert"|"uh_oh"|"sleepy"|"charging"|"boot"|"error"|"tick"}`
+- `{"speak":"Found a cozy box!"}` → deterministic Mouse/R2-D2 babble (inflected by `?`/`!`/`.`)
+- `{"chirp":[start_hz,end_hz,dur_ms,duty_pct,vib_hz,vib_pct]}` → raw single-syllable sweep
+- `{"song":"arp"|"poly"|"mod"|"stop"}` → 1-ch C64 arp, 4-ch NES poly, or 4-ch ProTracker `.MOD`
+- `{"vol":0..100}` → master piezo volume (`0` mutes)
 
 Moods: `ready`, `happy`, `thinking`, `exploring`, `alert`, `drop`, `charging`, `low_batt`, `sleepy`, `petted`, `surprised`.
 
 ### Console → Host
 
 - `{"ev":"boot","fw":"mouse-console-0.1","w":240,"h":280,"imu":true,"imu_addr":107}`
-- `{"ev":"pong","ms":...,"mood":"...","page":"...","bl":75,"imu":true}`
+- `{"ev":"pong","ms":...,"mood":"...","page":"...","bl":75,"imu":true,"audio_cpu_pct10":...}`
 - `{"ev":"action","act":"stop"|"unplugged"|"cruise"|"power_off"|"pet","x":...,"y":...,"ms":...}`
 - `{"ev":"page","page":"face"|"radar"|"controls"|"thought","ms":...}`
 - `{"ev":"imu","ax":...,"ay":...,"az":...,"gx":...,"gy":...,"gz":...,"ms":...}` (~5 Hz while DTR is open)

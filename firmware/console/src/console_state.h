@@ -97,6 +97,7 @@ struct mouse_console_state {
 	bool host_ever_linked;
 	uint32_t last_host_rx_ms;
 	uint8_t backlight_pct;
+	uint16_t audio_cpu_pct10; /* Tenths of Core-0 % used by PWM-DAC audio ISR */
 
 	/* Local QMI8658 IMU sample & health. */
 	int16_t imu_ax_mg;
