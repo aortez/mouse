@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+
+description: PWM-driven buzzer on the Waveshare RP2040-Touch-LCD-1.69
+
+compatible: "waveshare,rp2040-buzzer"
+
+include: base.yaml
+
+properties:
+  pwms:
+    type: phandle-array
+    required: true
+    description: PWM specifier driving the onboard piezo buzzer.

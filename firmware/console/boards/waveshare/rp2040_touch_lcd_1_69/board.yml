@@ -1,0 +1,6 @@
+board:
+  name: rp2040_touch_lcd_1_69
+  full_name: Waveshare RP2040-Touch-LCD-1.69
+  vendor: waveshare
+  socs:
+    - name: rp2040

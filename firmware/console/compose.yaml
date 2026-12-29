@@ -1,0 +1,15 @@
+services:
+  firmware:
+    image: ${MOUSE_CONSOLE_IMAGE:-mouse-console-builder:local}
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    working_dir: /workspace/app
+    init: true
+    volumes:
+      - zephyr-workspace:/workspace
+      - .:/workspace/app
+    command: ./scripts/build.sh
+
+volumes:
+  zephyr-workspace:

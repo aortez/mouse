@@ -1,0 +1,34 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/pinctrl/rpi-pico-rp2040-pinctrl.h>
+
+&pinctrl {
+	touch_lcd_adc_default: touch_lcd_adc_default {
+		group1 {
+			pinmux = <ADC_CH3_P29>;
+			input-enable;
+		};
+	};
+
+	touch_lcd_i2c1_default: touch_lcd_i2c1_default {
+		group1 {
+			pinmux = <I2C1_SDA_P6>, <I2C1_SCL_P7>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	touch_lcd_spi1_default: touch_lcd_spi1_default {
+		group1 {
+			pinmux = <SPI1_SCK_P10>, <SPI1_TX_P11>;
+		};
+	};
+
+	touch_lcd_pwm_default: touch_lcd_pwm_default {
+		group1 {
+			pinmux = <PWM_1A_P2>, <PWM_4B_P25>;
+		};
+	};
+};
