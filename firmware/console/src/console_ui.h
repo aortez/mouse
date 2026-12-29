@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "console_state.h"
+#include "voice_synth.h"
 
 struct mouse_ui_events {
 	enum mouse_touch_action action;
@@ -21,6 +22,7 @@ struct mouse_ui_events {
 	bool play_tone;
 	uint32_t tone_hz;
 	uint32_t tone_ms;
+	enum mouse_voice_id voice;
 };
 
 void mouse_ui_init(struct mouse_console_state *state);

@@ -12,12 +12,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "chiptune.h"
 #include "console_link.h"
 #include "console_proto.h"
 #include "console_state.h"
 #include "console_ui.h"
 #include "graphics.h"
 #include "graphics_raster.h"
+#include "mod_demo_data.h"
+#include "mod_player.h"
+#include "voice_synth.h"
 
 /* --- Minimal Zero-Dependency Uncompressed RGB24 PNG Writer --- */
 
@@ -445,6 +449,138 @@ static void test_imu_and_link_framing(void)
 	mouse_tx_queue_advance(&tx, 19U);
 	assert(mouse_tx_queue_peek(&tx, &ptr, &rem));
 	assert((rem == 13U) && (memcmp(ptr, "{\"ev\":\"imu\"}\n", 13U) == 0));
+	/* Voice synth tests: presets, pitch glides, vibrato, volume mute, babble determinism, protocol. */
+	struct mouse_voice_synth vs;
+	mouse_voice_init(&vs);
+	for (int id = MOUSE_VOICE_BOOT; id < MOUSE_VOICE_COUNT; ++id) {
+		assert(mouse_voice_load_preset(&vs, (enum mouse_voice_id)id));
+		uint32_t hz = 0U;
+		uint8_t duty = 0U;
+		unsigned int steps = 0U;
+		unsigned int audible = 0U;
+		while (steps < 400U) {
+			const bool active = mouse_voice_step(&vs, 5U, &hz, &duty);
+			if (duty > 0U) {
+				assert((hz >= MOUSE_VOICE_MIN_HZ) && (hz <= MOUSE_VOICE_MAX_HZ));
+				++audible;
+			}
+			++steps;
+			if (!active) {
+				break;
+			}
+		}
+		assert((audible > 0U) && (steps < 400U));
+	}
+
+	/* Verify mute (volume = 0) produces strictly zero duty. */
+	mouse_voice_set_volume(&vs, 0U);
+	assert(mouse_voice_load_preset(&vs, MOUSE_VOICE_SQUEAK));
+	for (int i = 0; i < 60; ++i) {
+		uint32_t hz = 0U;
+		uint8_t duty = 99U;
+		const bool active = mouse_voice_step(&vs, 5U, &hz, &duty);
+		assert(duty == 0U);
+		if (!active) {
+			break;
+		}
+	}
+	mouse_voice_set_volume(&vs, 80U);
+
+	/* Verify procedural babble is deterministic and questions end with upward glide. */
+	struct mouse_voice_synth b1, b2;
+	mouse_voice_init(&b1);
+	mouse_voice_init(&b2);
+	assert(mouse_voice_load_babble(&b1, "What is behind that box?"));
+	assert(mouse_voice_load_babble(&b2, "What is behind that box?"));
+	assert(b1.count == b2.count && b1.count >= 3U);
+	assert(b1.queue[b1.count - 1U].end_hz > b1.queue[b1.count - 1U].start_hz);
+	assert(memcmp(b1.queue, b2.queue, sizeof(b1.queue)) == 0);
+
+	/* Verify NDJSON voice / speak / chirp / vol / song parsing. */
+	struct mouse_proto_result vres;
+	assert(mouse_proto_apply_line(
+		&st,
+		"{\"voice\":\"squeak\",\"speak\":\"Hi human!\",\"chirp\":[900,2400,120,25,24,5],\"vol\":65,\"song\":\"poly\"}",
+		2000U, &vres));
+	assert(vres.has_voice && (vres.voice == MOUSE_VOICE_SQUEAK));
+	assert(vres.has_speak && (strcmp(vres.speak, "Hi human!") == 0));
+	assert(vres.has_chirp && (vres.chirp.start_hz == 900U) && (vres.chirp.end_hz == 2400U) &&
+	       (vres.chirp.vibrato_hz == 24U));
+	assert(vres.has_volume && (vres.volume_pct == 65U));
+	assert(vres.has_song && (vres.song == MOUSE_SONG_POLY));
+
+	/* Chiptune engine tests: Track A (arp) and Track B/C (4-channel PWM-DAC). */
+	struct mouse_chiptune chip;
+	mouse_chiptune_init(&chip);
+	assert(mouse_chiptune_start(&chip, MOUSE_SONG_ARP));
+	assert(!mouse_chiptune_is_dac_mode(&chip));
+	unsigned int arp_ticks = 0U;
+	unsigned int arp_audible = 0U;
+	while (arp_ticks < 600U) {
+		uint32_t hz = 0U;
+		uint8_t duty = 0U;
+		const bool active = mouse_chiptune_step_arp(&chip, &hz, &duty);
+		if (duty > 0U) {
+			++arp_audible;
+		}
+		++arp_ticks;
+		if (!active) {
+			break;
+		}
+	}
+	assert((arp_audible > 100U) && (arp_ticks < 600U));
+
+	for (int s = MOUSE_SONG_POLY; s <= MOUSE_SONG_MOD; ++s) {
+		assert(mouse_chiptune_start(&chip, (enum mouse_song_id)s));
+		assert(mouse_chiptune_is_dac_mode(&chip));
+		uint16_t min_lvl = MOUSE_CHIP_PWM_TOP;
+		uint16_t max_lvl = 0U;
+		unsigned int samples = 0U;
+		while (samples < 250000U) {
+			uint16_t lvl = 0U;
+			const bool active = mouse_chiptune_next_dac_sample(&chip, &lvl);
+			assert(lvl <= MOUSE_CHIP_PWM_TOP);
+			if (lvl < min_lvl) {
+				min_lvl = lvl;
+			}
+			if (lvl > max_lvl) {
+				max_lvl = lvl;
+			}
+			++samples;
+			if (!active) {
+				break;
+			}
+		}
+		assert((max_lvl > (min_lvl + 500U)) && (samples < 250000U));
+	}
+
+	/* Real ProTracker 4-channel M.K. .MOD player tests (valid embedded track + malformed rejects). */
+	struct mouse_mod_player mp;
+	mouse_mod_init(&mp);
+	static const uint8_t bad_mod[16] = {0};
+	assert(!mouse_mod_load(&mp, bad_mod, sizeof(bad_mod), false));
+	assert(!mouse_mod_load(&mp, mouse_demo_mod_data, 1084U, false)); /* truncated patterns/samples */
+
+	assert(mouse_mod_load(&mp, mouse_demo_mod_data, mouse_demo_mod_data_len, false));
+	uint16_t m_min = MOUSE_MOD_PWM_TOP;
+	uint16_t m_max = 0U;
+	unsigned int m_samples = 0U;
+	while (m_samples < 400000U) {
+		uint16_t lvl = 0U;
+		const bool active = mouse_mod_next_sample(&mp, &lvl);
+		assert(lvl <= MOUSE_MOD_PWM_TOP);
+		if (lvl < m_min) {
+			m_min = lvl;
+		}
+		if (lvl > m_max) {
+			m_max = lvl;
+		}
+		++m_samples;
+		if (!active) {
+			break;
+		}
+	}
+	assert((m_max > (m_min + 800U)) && (m_samples > 100000U) && (m_samples < 400000U));
 }
 
 static void test_render_and_stale_radar(void)

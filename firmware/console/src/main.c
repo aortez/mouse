@@ -235,23 +235,31 @@ static void usb_clear_tx_queue(void)
 	k_spin_unlock(&usb_tx_lock, key);
 }
 
+static void play_ui_audio(const struct mouse_ui_events *ev, const struct mouse_console_state *st)
+{
+	if ((ev->action == MOUSE_ACT_PET) && (st->page == MOUSE_PAGE_THOUGHT) &&
+	    (st->thought[0] != '\0')) {
+		(void)mouse_piezo_speak(st->thought);
+	} else if (ev->voice != MOUSE_VOICE_NONE) {
+		(void)mouse_piezo_play_voice(ev->voice);
+	} else if (ev->play_tone && (ev->tone_hz > 0U) && (ev->tone_ms > 0U)) {
+		(void)mouse_piezo_play(ev->tone_hz, ev->tone_ms);
+	}
+}
+
 static void handle_ui_events(const struct mouse_ui_events *ev, struct mouse_console_state *st,
 			     uint32_t now_ms)
 {
 	char tx[MOUSE_LINK_TX_FRAME_MAX];
 
-	if (ev->play_tone) {
-		(void)mouse_piezo_play(ev->tone_hz, ev->tone_ms);
-	}
+	play_ui_audio(ev, st);
 	if (ev->action != MOUSE_ACT_NONE) {
 		const size_t n = mouse_proto_fmt_action(tx, sizeof(tx), ev->action, ev->action_x,
 							ev->action_y, now_ms);
 		const bool queued = usb_enqueue_frame(MOUSE_TX_PRIO_HIGH, tx, n);
 		struct mouse_ui_events tx_ev = {0};
 		mouse_ui_report_tx_result(st, ev->action, queued, now_ms, &tx_ev);
-		if (tx_ev.play_tone) {
-			(void)mouse_piezo_play(tx_ev.tone_hz, tx_ev.tone_ms);
-		}
+		play_ui_audio(&tx_ev, st);
 	}
 	if (ev->page_changed) {
 		const size_t n = mouse_proto_fmt_page(tx, sizeof(tx), st->page, now_ms);
@@ -302,10 +310,22 @@ static void drain_usb_rx(struct mouse_console_state *st, uint32_t now_ms,
 				if (res.has_backlight) {
 					(void)mouse_gfx_set_backlight(res.backlight_pct);
 				}
-				if (res.has_beep) {
+				if (res.has_volume) {
+					mouse_piezo_set_volume(res.volume_pct);
+				}
+				if (res.has_song) {
+					(void)mouse_piezo_play_song(res.song);
+				} else if (res.has_speak) {
+					(void)mouse_piezo_speak(res.speak);
+				} else if (res.has_voice) {
+					(void)mouse_piezo_play_voice(res.voice);
+				} else if (res.has_chirp) {
+					(void)mouse_piezo_play_chirp(&res.chirp);
+				} else if (res.has_beep) {
 					(void)mouse_piezo_play(res.beep_hz, res.beep_ms);
 				}
 				if (res.req_ping) {
+					st->audio_cpu_pct10 = mouse_piezo_audio_cpu_pct10();
 					const size_t n = mouse_proto_fmt_pong(tx, sizeof(tx), st);
 					(void)usb_enqueue_frame(MOUSE_TX_PRIO_LOW, tx, n);
 				}
@@ -400,9 +420,7 @@ int main(void)
 	}
 
 	if (mouse_piezo_init() == 0) {
-		(void)mouse_piezo_play(880U, 45U);
-		k_msleep(55U);
-		(void)mouse_piezo_play(1320U, 55U);
+		(void)mouse_piezo_play_voice(MOUSE_VOICE_BOOT);
 	}
 
 	bool imu_ok = (mouse_qmi8658_init() == 0);

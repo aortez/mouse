@@ -12,7 +12,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "chiptune.h"
 #include "console_state.h"
+#include "voice_synth.h"
+
+#define MOUSE_PROTO_SPEAK_MAX 96U
 
 struct mouse_proto_result {
 	bool parsed_ok;
@@ -22,6 +26,16 @@ struct mouse_proto_result {
 	bool has_beep;
 	uint32_t beep_hz;
 	uint32_t beep_ms;
+	bool has_voice;
+	enum mouse_voice_id voice;
+	bool has_chirp;
+	struct mouse_voice_syllable chirp;
+	bool has_speak;
+	char speak[MOUSE_PROTO_SPEAK_MAX];
+	bool has_song;
+	enum mouse_song_id song;
+	bool has_volume;
+	uint8_t volume_pct;
 	bool has_backlight;
 	uint8_t backlight_pct;
 	bool has_page;

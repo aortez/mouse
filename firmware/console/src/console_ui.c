@@ -107,12 +107,11 @@ static void set_toast(struct mouse_console_state *state, const char *msg, bool i
 	state->toast_until_ms = make_deadline(now_ms, UI_TOAST_DURATION_MS);
 }
 
-static void emit_tone(struct mouse_ui_events *ev, uint32_t hz, uint32_t ms)
+static void emit_voice(struct mouse_ui_events *ev, enum mouse_voice_id voice)
 {
 	if (ev != NULL) {
-		ev->play_tone = true;
-		ev->tone_hz = hz;
-		ev->tone_ms = ms;
+		ev->voice = voice;
+		ev->play_tone = (voice != MOUSE_VOICE_NONE);
 	}
 }
 
@@ -248,7 +247,7 @@ void mouse_ui_cycle_page(struct mouse_console_state *state, int8_t delta, uint32
 	if (ev != NULL) {
 		ev->page_changed = true;
 	}
-	emit_tone(ev, 1380U, 20U);
+	emit_voice(ev, MOUSE_VOICE_TICK);
 }
 
 static void trigger_swipe(struct mouse_console_state *state, int8_t delta, uint32_t now_ms,
@@ -466,7 +465,7 @@ static void commit_pending_tap(struct mouse_console_state *state, uint32_t now_m
 			ev->action_x = tap_x;
 			ev->action_y = tap_y;
 		}
-		emit_tone(ev, 1760U, 45U);
+		emit_voice(ev, MOUSE_VOICE_SQUEAK);
 		break;
 	case MOUSE_CTRL_THOUGHT_CARD:
 		state->pet_until_ms = make_deadline(now_ms, UI_PET_DURATION_MS);
@@ -476,7 +475,7 @@ static void commit_pending_tap(struct mouse_console_state *state, uint32_t now_m
 			ev->action_x = tap_x;
 			ev->action_y = tap_y;
 		}
-		emit_tone(ev, 1660U, 40U);
+		emit_voice(ev, MOUSE_VOICE_HAPPY);
 		break;
 	case MOUSE_CTRL_STOP:
 		if (ev != NULL) {
@@ -501,7 +500,7 @@ static void commit_pending_tap(struct mouse_console_state *state, uint32_t now_m
 		break;
 	case MOUSE_CTRL_POWER_OFF:
 		set_toast(state, "HOLD 2S", false, now_ms);
-		emit_tone(ev, 520U, 30U);
+		emit_voice(ev, MOUSE_VOICE_TICK);
 		break;
 	case MOUSE_CTRL_NONE:
 	default:
@@ -521,26 +520,26 @@ void mouse_ui_report_tx_result(struct mouse_console_state *state, enum mouse_tou
 
 	if (!queued) {
 		set_toast(state, state->host_linked ? "TX BUSY!" : "NO USB LINK", true, now_ms);
-		emit_tone(ev, 310U, 110U);
+		emit_voice(ev, MOUSE_VOICE_ERROR);
 		return;
 	}
 
 	switch (action) {
 	case MOUSE_ACT_STOP:
 		set_toast(state, "STOP QUEUED", false, now_ms);
-		emit_tone(ev, 620U, 80U);
+		emit_voice(ev, MOUSE_VOICE_ALERT);
 		break;
 	case MOUSE_ACT_UNPLUGGED:
 		set_toast(state, "UNPLUG SENT", false, now_ms);
-		emit_tone(ev, 1180U, 50U);
+		emit_voice(ev, MOUSE_VOICE_HAPPY);
 		break;
 	case MOUSE_ACT_CRUISE:
 		set_toast(state, "CRUISE SENT", false, now_ms);
-		emit_tone(ev, 1480U, 55U);
+		emit_voice(ev, MOUSE_VOICE_CURIOUS);
 		break;
 	case MOUSE_ACT_POWER_OFF:
 		set_toast(state, "PWR OFF SENT", false, now_ms);
-		emit_tone(ev, 440U, 180U);
+		emit_voice(ev, MOUSE_VOICE_SLEEPY);
 		break;
 	default:
 		break;
@@ -606,7 +605,7 @@ void mouse_ui_apply_imu(struct mouse_console_state *state, int16_t ax_mg, int16_
 		state->last_imu_spike_ms = (now_ms == 0U) ? 1U : now_ms;
 		state->surprise_until_ms = make_deadline(now_ms, UI_SURPRISE_DUR_MS);
 		set_toast(state, "WHOA!", false, now_ms);
-		emit_tone(ev, 980U, 55U);
+		emit_voice(ev, MOUSE_VOICE_WHOA);
 	}
 }
 
