@@ -437,13 +437,15 @@ impl Navigation {
         dir: &str,
         peak_mg: u16,
     ) -> Option<TactileObstacle> {
-        // Place tactile disk center just outside Mouse's ±0.105 m × ±0.125 m chassis box so
-        // driving further into the collision is vetoed while backing/pivoting away stays unblocked.
+        // Place front/rear disks just outside Mouse's ±0.125 m bumper so forward/reverse motion
+        // into contact is vetoed (while Cruise retreats straight away), and place side disks just
+        // outside the swept-corner pivot clearance radius (~0.198 m + 0.06 m disk = 0.258 m) so
+        // lateral contacts do not deadlock an in-place escape pivot.
         let (bx_right_m, by_fwd_m) = match dir {
             "front" => (0.0_f64, 0.19_f64),
             "rear" => (0.0_f64, -0.19_f64),
-            "left" => (-0.17_f64, 0.02_f64),
-            "right" => (0.17_f64, 0.02_f64),
+            "left" => (-0.265_f64, 0.02_f64),
+            "right" => (0.265_f64, 0.02_f64),
             _ => return None,
         };
         self.tactile_obstacles
