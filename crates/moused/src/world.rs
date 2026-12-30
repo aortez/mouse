@@ -35,6 +35,10 @@ const WORLD_HALF_EXTENT_M: f64 = 4.0;
 const WORLD_HISTORY_LEN: usize = 256;
 pub const MAX_TRAIL_POINTS: usize = 500;
 const MAX_LANDMARKS: usize = 128;
+const MAX_TACTILE_OBSTACLES: usize = 16;
+const TACTILE_OBSTACLE_TTL_MS: u64 = 90_000;
+const TACTILE_OBSTACLE_RADIUS_M: f64 = 0.06;
+const TACTILE_OBSTACLE_MERGE_DIST_M: f64 = 0.15;
 const VIRTUAL_RING_POINTS: usize = 12;
 pub const MIN_LANDMARK_RADIUS_M: f64 = 0.025;
 pub const MAX_LANDMARK_RADIUS_M: f64 = 0.50;
@@ -74,6 +78,22 @@ pub struct TrackedLowObstacle {
     pub state: String,
     pub hits: usize,
     pub last_seen_ms: u64,
+}
+
+/// Short-lived world-frame obstacle stamped from a physical console IMU bump during active motion.
+/// Expires automatically after `TACTILE_OBSTACLE_TTL_MS` or on `/map/reset` so unseen low/glass
+/// obstacles route Cruise & A* safely without permanently blocking cleared paths.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TactileObstacle {
+    pub id: u64,
+    pub x_m: f64,
+    pub y_m: f64,
+    pub radius_m: f64,
+    pub dir: String,
+    pub peak_mg: u16,
+    pub created_mono_ms: u64,
+    pub expires_mono_ms: u64,
+    pub hits: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -262,6 +282,12 @@ pub struct Navigation {
     terrain_tracker: Option<TerrainTracker>,
     last_steady_up_body: Option<[f64; 3]>,
     tracked_low_obstacles: Vec<TrackedLowObstacle>,
+    tactile_obstacles: Vec<TactileObstacle>,
+    next_tactile_id: u64,
+    pose_uncertain: bool,
+    pose_uncertain_reason: Option<String>,
+    pose_uncertain_mono_ms: Option<u64>,
+    lift_relocations: u64,
     trail: VecDeque<PoseDto>,
     landmarks_path: Option<PathBuf>,
     landmarks: Vec<Landmark>,
@@ -304,6 +330,12 @@ impl Navigation {
             terrain_tracker: None,
             last_steady_up_body: None,
             tracked_low_obstacles: Vec::new(),
+            tactile_obstacles: Vec::new(),
+            next_tactile_id: 1,
+            pose_uncertain: false,
+            pose_uncertain_reason: None,
+            pose_uncertain_mono_ms: None,
+            lift_relocations: 0,
             trail,
             landmarks_path,
             landmarks,
@@ -393,6 +425,97 @@ impl Navigation {
                 tr
             })
             .collect()
+    }
+
+    /// Record a directional chassis bumper impact in world coordinates with a 90 s TTL.
+    /// Vertical bumps (e.g. carpet seams) return `None` and do not stamp impassable walls.
+    pub fn record_tactile_bump(
+        &mut self,
+        now_ms: u64,
+        dir: &str,
+        peak_mg: u16,
+    ) -> Option<TactileObstacle> {
+        // Place tactile disk center just outside Mouse's ±0.105 m × ±0.125 m chassis box so
+        // driving further into the collision is vetoed while backing/pivoting away stays unblocked.
+        let (bx_right_m, by_fwd_m) = match dir {
+            "front" => (0.0_f64, 0.19_f64),
+            "rear" => (0.0_f64, -0.19_f64),
+            "left" => (-0.17_f64, 0.02_f64),
+            "right" => (0.17_f64, 0.02_f64),
+            _ => return None,
+        };
+        self.tactile_obstacles
+            .retain(|o| o.expires_mono_ms > now_ms);
+        let pose = self.pose();
+        let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
+        let wx = ((pose.x_m + by_fwd_m * sin_h + bx_right_m * cos_h) * 1000.0).round() / 1000.0;
+        let wy = ((pose.y_m + by_fwd_m * cos_h - bx_right_m * sin_h) * 1000.0).round() / 1000.0;
+        let expires = now_ms.saturating_add(TACTILE_OBSTACLE_TTL_MS);
+
+        if let Some(existing) = self
+            .tactile_obstacles
+            .iter_mut()
+            .find(|o| (o.x_m - wx).hypot(o.y_m - wy) <= TACTILE_OBSTACLE_MERGE_DIST_M)
+        {
+            existing.expires_mono_ms = expires;
+            existing.peak_mg = existing.peak_mg.max(peak_mg);
+            existing.hits = existing.hits.saturating_add(1);
+            existing.dir = dir.to_owned();
+            return Some(existing.clone());
+        }
+
+        if self.tactile_obstacles.len() >= MAX_TACTILE_OBSTACLES {
+            self.tactile_obstacles.remove(0);
+        }
+        let obs = TactileObstacle {
+            id: self.next_tactile_id,
+            x_m: wx,
+            y_m: wy,
+            radius_m: TACTILE_OBSTACLE_RADIUS_M,
+            dir: dir.to_owned(),
+            peak_mg,
+            created_mono_ms: now_ms,
+            expires_mono_ms: expires,
+            hits: 1,
+        };
+        self.next_tactile_id = self.next_tactile_id.saturating_add(1);
+        self.tactile_obstacles.push(obs.clone());
+        Some(obs)
+    }
+
+    pub fn tactile_obstacles_at(&self, now_ms: u64) -> Vec<TactileObstacle> {
+        self.tactile_obstacles
+            .iter()
+            .filter(|o| o.expires_mono_ms > now_ms)
+            .cloned()
+            .collect()
+    }
+
+    /// Flag that the rover's physical world pose is uncertain (e.g. after being lifted off the
+    /// floor) until the map epoch is reset.
+    pub fn note_pose_uncertain(&mut self, now_ms: u64, reason: &str) {
+        self.pose_uncertain = true;
+        self.pose_uncertain_reason = Some(reason.to_owned());
+        self.pose_uncertain_mono_ms = Some(now_ms);
+        if reason.contains("lift") {
+            self.lift_relocations = self.lift_relocations.saturating_add(1);
+        }
+    }
+
+    pub fn pose_uncertain(&self) -> bool {
+        self.pose_uncertain
+    }
+
+    pub fn pose_uncertain_reason(&self) -> Option<&str> {
+        self.pose_uncertain_reason.as_deref()
+    }
+
+    pub fn pose_uncertain_mono_ms(&self) -> Option<u64> {
+        self.pose_uncertain_mono_ms
+    }
+
+    pub fn lift_relocations(&self) -> u64 {
+        self.lift_relocations
     }
 
     pub fn map_epoch(&self) -> u64 {
@@ -663,6 +786,10 @@ impl Navigation {
         let reset_ms = now_ms.max(self.point().decision_ms());
         self.run.reset_map(reset_ms).expect("monotonic reset clock");
         self.tracked_low_obstacles.clear();
+        self.tactile_obstacles.clear();
+        self.pose_uncertain = false;
+        self.pose_uncertain_reason = None;
+        self.pose_uncertain_mono_ms = None;
         self.sync_terrain_tracker();
         self.trail.clear();
         self.trail.push_back(PoseDto::from(Pose::default()));
@@ -722,6 +849,11 @@ impl Navigation {
         for track in &self.tracked_low_obstacles {
             push_world_disk(track.x_m, track.y_m, track.radius_m);
         }
+        for obs in &self.tactile_obstacles {
+            if obs.expires_mono_ms > now_ms {
+                push_world_disk(obs.x_m, obs.y_m, obs.radius_m);
+            }
+        }
         let live = self.live_front_hazard(now_ms);
         pts.extend(live.body_points());
         let live_rear = self.live_rear_hazard(now_ms);
@@ -753,6 +885,10 @@ impl Navigation {
     pub fn has_low_obstacles_at(&self, now_ms: u64) -> bool {
         self.landmarks.iter().any(|lm| lm.low_obstacle)
             || !self.tracked_low_obstacles.is_empty()
+            || self
+                .tactile_obstacles
+                .iter()
+                .any(|o| o.expires_mono_ms > now_ms)
             || !self.live_front_hazard(now_ms).body_points().is_empty()
             || !self.live_rear_hazard(now_ms).body_points().is_empty()
     }
@@ -779,6 +915,10 @@ impl Navigation {
         live_pts.extend(self.live_rear_hazard(now_ms).body_points());
         let has_any = self.landmarks.iter().any(|lm| lm.low_obstacle)
             || !self.tracked_low_obstacles.is_empty()
+            || self
+                .tactile_obstacles
+                .iter()
+                .any(|o| o.expires_mono_ms > now_ms)
             || !live_pts.is_empty();
         if !has_any {
             return g;
@@ -816,6 +956,11 @@ impl Navigation {
         }
         for track in &self.tracked_low_obstacles {
             stamp_disk(track.x_m, track.y_m, track.radius_m);
+        }
+        for obs in &self.tactile_obstacles {
+            if obs.expires_mono_ms > now_ms {
+                stamp_disk(obs.x_m, obs.y_m, obs.radius_m);
+            }
         }
         if !live_pts.is_empty() {
             let pose = self.pose();
@@ -1131,6 +1276,11 @@ impl Navigation {
     }
 
     pub fn map_json(&self, include_cells: bool) -> Value {
+        self.map_json_at(self.point().decision_ms(), include_cells)
+    }
+
+    pub fn map_json_at(&self, now_ms: u64, include_cells: bool) -> Value {
+        let ref_ms = now_ms.max(self.point().decision_ms());
         let grid = self.point().grid();
         let counts = grid.counts();
         let cell_area = grid.cell_m() * grid.cell_m();
@@ -1174,7 +1324,10 @@ impl Navigation {
             "trail_saved_to_disk": false,
             "trail": self.trail,
             "landmarks": self.landmarks,
-            "tracked_low_obstacles": self.tracked_low_obstacles_at(self.point().decision_ms()),
+            "tracked_low_obstacles": self.tracked_low_obstacles_at(ref_ms),
+            "tactile_obstacles": self.tactile_obstacles_at(ref_ms),
+            "pose_uncertain": self.pose_uncertain,
+            "pose_uncertain_reason": self.pose_uncertain_reason,
             "grid": grid_obj,
         })
     }
@@ -2156,5 +2309,74 @@ mod tests {
             },
         )
         .expect("forward escape away from rear drop must stay allowed");
+    }
+
+    #[test]
+    fn tactile_bump_stamps_world_obstacle_merges_expires_and_clears_on_reset() {
+        let mut world = Navigation::with_source(None, Source::Replay);
+        // Pose facing +90° CW (+X is forward, -Y is right).
+        world.set_pose_for_test(Pose {
+            x_m: 1.0,
+            y_m: 2.0,
+            heading_deg: 90.0,
+        });
+
+        // Vertical bumps (carpet lip) never stamp impassable wall obstacles.
+        assert!(world.record_tactile_bump(1_000, "vert", 600).is_none());
+        assert!(world.tactile_obstacles_at(1_000).is_empty());
+
+        // Front bump stamps a tactile disk 0.19 m ahead (+X in world frame at 90°).
+        let front = world
+            .record_tactile_bump(1_000, "front", 520)
+            .expect("front bump stamps obstacle");
+        assert!((front.x_m - 1.19).abs() < 1e-3, "got {}", front.x_m);
+        assert!((front.y_m - 2.0).abs() < 1e-3, "got {}", front.y_m);
+        assert_eq!(front.hits, 1);
+
+        // Nearby repeated bump merges, refreshes TTL, and keeps max peak_mg.
+        let merged = world
+            .record_tactile_bump(5_000, "front", 710)
+            .expect("merged obstacle");
+        assert_eq!(merged.id, front.id);
+        assert_eq!(merged.hits, 2);
+        assert_eq!(merged.peak_mg, 710);
+        assert_eq!(world.tactile_obstacles_at(5_000).len(), 1);
+
+        // Tactile obstacle appears in low_obstacle_body_points_at AND stamps occupied cells on planning_grid_at.
+        assert!(world.has_low_obstacles_at(5_000));
+        let body_pts = world.low_obstacle_body_points_at(5_000);
+        assert!(!body_pts.is_empty());
+        assert!(
+            body_pts.iter().any(|&(_, by)| by > 0.12 && by < 0.26),
+            "expected front tactile ring outside chassis bumper: {body_pts:?}"
+        );
+        let grid = world.planning_grid_at(5_000);
+        assert!(
+            grid.counts().occupied > 0,
+            "tactile obstacle must stamp occupied cells into planning grid"
+        );
+
+        // Obstacle expires cleanly after 90 s TTL.
+        assert!(
+            world
+                .tactile_obstacles_at(5_000 + TACTILE_OBSTACLE_TTL_MS)
+                .is_empty()
+        );
+        assert!(!world.has_low_obstacles_at(5_000 + TACTILE_OBSTACLE_TTL_MS));
+
+        // Lift pose uncertainty flags map_json and clears along with tactile obstacles on reset_map_at.
+        let _ = world.record_tactile_bump(100_000, "left", 480);
+        world.note_pose_uncertain(100_000, "console_lift");
+        assert!(world.pose_uncertain());
+        assert_eq!(world.pose_uncertain_reason(), Some("console_lift"));
+        assert_eq!(world.lift_relocations(), 1);
+        let mj = world.map_json_at(100_000, false);
+        assert_eq!(mj["pose_uncertain"], true);
+        assert_eq!(mj["tactile_obstacles"].as_array().unwrap().len(), 1);
+
+        world.reset_map_at(101_000, true);
+        assert!(!world.pose_uncertain());
+        assert!(world.pose_uncertain_reason().is_none());
+        assert!(world.tactile_obstacles_at(101_000).is_empty());
     }
 }

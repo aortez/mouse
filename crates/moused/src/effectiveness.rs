@@ -197,7 +197,39 @@ pub struct EffectivenessEvent {
     pub possible_causes: Vec<String>,
     pub sensor_freshness: SensorFreshness,
     pub outcome: EffectivenessOutcome,
+    /// Optional live console IMU surface classification when fresh (`<= 1.5 s`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    /// Optional live console IMU high-pass vibration RMS (`mg`) when fresh (`<= 1.5 s`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vib_rms_mg: Option<u16>,
     pub detail: String,
+}
+
+impl EffectivenessEvent {
+    /// Attach fresh console IMU surface/vibration telemetry to an emitted fault event and
+    /// highlight rough-surface / carpet-edge resistance as a possible cause when applicable.
+    pub fn annotate_surface(&mut self, surface: &str, vib_rms_mg: u16, rough_active: bool) {
+        self.surface = Some(surface.to_owned());
+        self.vib_rms_mg = Some(vib_rms_mg);
+        let rough_hint = rough_active || matches!(surface, "rough" | "bump");
+        if rough_hint
+            && matches!(
+                self.kind,
+                EffectivenessFaultKind::LowTranslation
+                    | EffectivenessFaultKind::HighEffort
+                    | EffectivenessFaultKind::WeakTurn
+                    | EffectivenessFaultKind::NoEncoderProgress
+                    | EffectivenessFaultKind::UnexpectedYaw
+            )
+        {
+            let cause = format!("rough_surface_or_carpet_edge(surf={surface},vib={vib_rms_mg}mg)");
+            if !self.possible_causes.contains(&cause) {
+                self.possible_causes.push(cause);
+            }
+            self.detail = format!("{} [surface={surface} vib={vib_rms_mg}mg]", self.detail);
+        }
+    }
 }
 
 /// Input frame for `EffectivenessTracker::observe`.
@@ -642,6 +674,8 @@ impl EffectivenessTracker {
             possible_causes,
             sensor_freshness,
             outcome,
+            surface: None,
+            vib_rms_mg: None,
             detail,
         }
     }

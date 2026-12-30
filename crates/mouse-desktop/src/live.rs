@@ -467,6 +467,7 @@ enum WorkerMsg {
     Effectiveness(EffectivenessEvent),
     ConsoleStop {
         reason: String,
+        send_stop_http: bool,
     },
     Acoustic {
         mono_ms: u64,
@@ -4864,9 +4865,12 @@ impl LiveRoverState {
                     self.motion_diag.push_effectiveness(ev);
                     self.request_diagnostics_refresh();
                 }
-                WorkerMsg::ConsoleStop { reason } => {
+                WorkerMsg::ConsoleStop {
+                    reason,
+                    send_stop_http,
+                } => {
                     // Cancel any active glide, tour, roam, or held drive and require deliberate
-                    // re-arming before Desktop can renew motion after a physical touchscreen STOP.
+                    // re-arming before Desktop can renew motion after a physical STOP, LIFT, or BUMP.
                     self.live_drive_active = false;
                     self.last_drive_cmd = (0.0, 0.0);
                     self.last_drive_sent = None;
@@ -4878,11 +4882,13 @@ impl LiveRoverState {
                         r.target_xy = None;
                     }
                     self.cancel_auto_steps();
-                    if let Some(udp) = &self.teleop_udp {
-                        let _ = udp.tx.send(TeleopClientCmd::Stop);
-                    }
-                    if let Some(client) = &self.stage2_client {
-                        let _ = client.tx.send(Stage2Cmd::Stop);
+                    if send_stop_http {
+                        if let Some(udp) = &self.teleop_udp {
+                            let _ = udp.tx.send(TeleopClientCmd::Stop);
+                        }
+                        if let Some(client) = &self.stage2_client {
+                            let _ = client.tx.send(Stage2Cmd::Stop);
+                        }
                     }
                     self.saved_notice = Some(reason);
                     self.request_diagnostics_refresh();
@@ -5560,7 +5566,37 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
                 } else {
                     "Halted by console STOP — controls disarmed".to_owned()
                 };
-                let _ = tx.send(WorkerMsg::ConsoleStop { reason });
+                let _ = tx.send(WorkerMsg::ConsoleStop {
+                    reason,
+                    send_stop_http: true,
+                });
+            } else if event.kind == "lift"
+                && event
+                    .detail
+                    .get("cutout_triggered")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+            {
+                // Disarm client-side motion drivers without sending POST /stop so a latched
+                // lift cutout in moused stays latched until explicit human acknowledgement.
+                let _ = tx.send(WorkerMsg::ConsoleStop {
+                    reason: "Halted by console LIFT cutout — controls disarmed".to_owned(),
+                    send_stop_http: false,
+                });
+            } else if event.kind == "bump"
+                && event
+                    .detail
+                    .get("reflex_triggered")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                && event.detail.get("roam_escaping").and_then(|v| v.as_bool()) != Some(true)
+            {
+                // Cancel Desktop glides/manual drive on physical bump without interfering
+                // with server-side Cruise escape maneuvers.
+                let _ = tx.send(WorkerMsg::ConsoleStop {
+                    reason: "Halted by tactile BUMP reflex — controls disarmed".to_owned(),
+                    send_stop_http: false,
+                });
             }
         }
         StreamEvent::Acoustic {
@@ -7915,6 +7951,116 @@ mod tests {
         assert!(
             !seen_drive.load(Ordering::SeqCst),
             "Desktop renewed /drive after Console STOP"
+        );
+
+        done.store(true, Ordering::SeqCst);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn console_lift_and_bump_events_disarm_desktop_without_clearing_server_latch() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _ = listener.set_nonblocking(true);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let seen_stop = Arc::new(AtomicBool::new(false));
+        let seen_stop_bg = Arc::clone(&seen_stop);
+        let server = thread::spawn(move || {
+            while !done_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /stop") {
+                    seen_stop_bg.store(true, Ordering::SeqCst);
+                }
+                let resp = r#"{"ok":true}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(6.0, DEFAULT_CELL_M, None);
+        let tx = attach_mock_worker(&mut live);
+        live.stage2_client = Some(Stage2Client::spawn(addr.to_string()));
+        live.stage2_motion_enabled = true;
+        live.step_armed = true;
+        live.last_tel_received_at = Some(Instant::now());
+        live.last_scan_received_at = Some(Instant::now());
+        live.active_glide = Some(ActiveGlide {
+            follower: ArcFollower::new(vec![(0.0, 0.0), (0.0, 0.8)], Some(0.0)),
+            label: "Test Glide".to_owned(),
+            explore_remaining: 0,
+            policy: ExplorePolicy::Geometry,
+            started_at: Instant::now(),
+            last_drive_sent: None,
+            cooldown_until: None,
+        });
+
+        // A bump during server-side Cruise escape must NOT disarm a watching Desktop.
+        let roam_bump = StreamEvent::Console {
+            mono_ms: 100,
+            event: moused::daemon::ConsoleEventRecord {
+                seq: 1,
+                unix_s: 1,
+                mono_ms: 100,
+                device_ms: 100,
+                kind: "bump".to_owned(),
+                detail: serde_json::json!({"dir": "front", "mg": 500, "reflex_triggered": true, "roam_escaping": true}),
+            },
+        };
+        process_ndjson_line(&serde_json::to_string(&roam_bump).unwrap(), &tx);
+        live.poll(&mount);
+        assert!(live.step_armed);
+
+        // Lift cutout MUST cancel glide and disarm Desktop WITHOUT sending POST /stop
+        // (so moused's lift_latched stays latched awaiting explicit human acknowledgement).
+        let lift_ev = StreamEvent::Console {
+            mono_ms: 120,
+            event: moused::daemon::ConsoleEventRecord {
+                seq: 2,
+                unix_s: 1,
+                mono_ms: 120,
+                device_ms: 120,
+                kind: "lift".to_owned(),
+                detail: serde_json::json!({"cutout_triggered": true, "lift_latched": true}),
+            },
+        };
+        process_ndjson_line(&serde_json::to_string(&lift_ev).unwrap(), &tx);
+        live.poll(&mount);
+        assert!(live.active_glide.is_none());
+        assert!(!live.step_armed);
+
+        // Non-roam tactile bump reflex also disarms Desktop without sending POST /stop.
+        live.step_armed = true;
+        let bump_ev = StreamEvent::Console {
+            mono_ms: 140,
+            event: moused::daemon::ConsoleEventRecord {
+                seq: 3,
+                unix_s: 1,
+                mono_ms: 140,
+                device_ms: 140,
+                kind: "bump".to_owned(),
+                detail: serde_json::json!({"dir": "front", "mg": 520, "reflex_triggered": true, "roam_escaping": false}),
+            },
+        };
+        process_ndjson_line(&serde_json::to_string(&bump_ev).unwrap(), &tx);
+        live.poll(&mount);
+        assert!(!live.step_armed);
+
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            !seen_stop.load(Ordering::SeqCst),
+            "Desktop must not auto-POST /stop on lift/bump (would clear server lift latch)"
         );
 
         done.store(true, Ordering::SeqCst);

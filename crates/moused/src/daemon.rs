@@ -1202,6 +1202,12 @@ impl HubState {
         let mut val = serde_json::to_value(self.motion.status(now_ms)).unwrap_or_default();
         if let Some(obj) = val.as_object_mut() {
             obj.insert("roam".into(), json!(self.roam_status(now_ms)));
+            if let Some(ref c) = self.console {
+                obj.insert("lift_latched".into(), json!(c.lift_latched));
+                if let Some(surf) = c.surface_snapshot(now_ms) {
+                    obj.insert("surface".into(), json!(surf));
+                }
+            }
         }
         val
     }
@@ -1282,7 +1288,38 @@ impl HubState {
         if self.standby.is_standby() {
             return Some("low-power standby active".to_owned());
         }
+        if let Some(reason) = self
+            .console
+            .as_ref()
+            .and_then(|c| c.lift_block_reason_at(now_ms))
+        {
+            return Some(reason);
+        }
         self.power.motion_block_reason_at(now_ms)
+    }
+
+    /// Clear any latched console lift cutout once wheels are idle and stationary on an explicit operator STOP.
+    pub(super) fn clear_lift_interlock_if_idle(&mut self) {
+        let now_ms = self.mono_ms();
+        let wheels_stationary = !self.motion.is_enabled()
+            || self.last_telemetry.as_ref().is_none_or(|ev| match ev {
+                StreamEvent::Telemetry {
+                    mono_ms,
+                    l_mps,
+                    r_mps,
+                    ..
+                } => {
+                    now_ms.saturating_sub(*mono_ms) > 1_000
+                        || (l_mps.abs() <= 0.01 && r_mps.abs() <= 0.01)
+                }
+                _ => true,
+            });
+        if self.motion.is_idle()
+            && wheels_stationary
+            && let Some(ref mut c) = self.console
+        {
+            c.clear_lift_interlock();
+        }
     }
 
     /// Shared operator shutdown entry used by both `POST /shutdown` and Console `power_off`.
@@ -1469,6 +1506,14 @@ impl HubState {
             self.finish_roam(now_ms, "standby", Some(StopReason::OperatorStop));
             return;
         }
+        if self
+            .console
+            .as_ref()
+            .is_some_and(|c| c.lift_block_reason_at(now_ms).is_some())
+        {
+            self.finish_roam(now_ms, "console_lift", Some(StopReason::LiftDetected));
+            return;
+        }
         if self.motion_block_reason_at(now_ms).is_some() {
             self.finish_roam(now_ms, "tether_blocked", Some(StopReason::TetherBlocked));
             return;
@@ -1540,11 +1585,22 @@ impl HubState {
             return;
         }
 
+        let rough_surface = self
+            .console
+            .as_ref()
+            .and_then(|c| c.surface_snapshot(now_ms))
+            .is_some_and(|s| s.rough_active);
+        let eff_speed_cap = if rough_surface && !out.escaping {
+            // Moderate speed gently on rough/carpet surfaces without dropping below breakaway torque.
+            (speed_cap * 0.80).max(0.12_f64.min(speed_cap))
+        } else {
+            speed_cap
+        };
         let raw_v = 0.5 * (out.left_mps + out.right_mps);
         let (v_mps, allow_reverse) = if out.escaping && raw_v < -1e-4 {
             (raw_v.clamp(-0.09, 0.0), true)
         } else {
-            (raw_v.clamp(0.0, speed_cap), false)
+            (raw_v.clamp(0.0, eff_speed_cap), false)
         };
         let omega_rps = ((out.left_mps - out.right_mps) / mouse_sim::patrol::TRACK_WIDTH_M)
             .clamp(-omega_cap, omega_cap);
@@ -1651,7 +1707,14 @@ impl HubState {
         for line in out.uart_lines {
             self.queue_uart_line(line);
         }
-        for ev in out.effectiveness_events {
+        let surface_ctx = self
+            .console
+            .as_ref()
+            .and_then(|c| c.surface_snapshot(mono_ms));
+        for mut ev in out.effectiveness_events {
+            if let Some(ref s) = surface_ctx {
+                ev.annotate_surface(&s.surface, s.vib_rms_mg, s.rough_active);
+            }
             let lvl = match ev.action {
                 crate::effectiveness::EffectivenessAction::ProtectiveStop => LogLevel::Error,
                 crate::effectiveness::EffectivenessAction::Observe => LogLevel::Warn,
@@ -2690,21 +2753,31 @@ impl HubState {
     }
 
     fn observe_scan_raw(&mut self, seq: u64, mono_ms: u64, crc_errors: u64, raw: &[u8]) {
-        let perception = match self.world.lidar(seq, mono_ms, raw, !self.motion.is_idle()) {
-            Ok(()) => {
-                let point = self.world.point();
-                Some(crate::ScanEstimate {
-                    started_unix_s: self.started_unix_s,
-                    cursor: point.cursor().index(),
-                    map_epoch: point.map_epoch(),
-                    map_revision: point.map_revision(),
-                    pose: point.pose(),
-                    integrated: point.last_event().is_some_and(|e| e.integrated.is_some()),
-                })
-            }
-            Err(e) => {
-                log::warn("perception", &format!("scan {seq} rejected: {e}"));
-                None
+        // Pause 2D SLAM map integration while airborne after a lift so tilted mid-air scans
+        // cannot smear floor/ceiling returns onto the occupancy map.
+        let airborne = self
+            .console
+            .as_ref()
+            .is_some_and(|c| c.is_airborne_at(mono_ms));
+        let perception = if airborne {
+            None
+        } else {
+            match self.world.lidar(seq, mono_ms, raw, !self.motion.is_idle()) {
+                Ok(()) => {
+                    let point = self.world.point();
+                    Some(crate::ScanEstimate {
+                        started_unix_s: self.started_unix_s,
+                        cursor: point.cursor().index(),
+                        map_epoch: point.map_epoch(),
+                        map_revision: point.map_revision(),
+                        pose: point.pose(),
+                        integrated: point.last_event().is_some_and(|e| e.integrated.is_some()),
+                    })
+                }
+                Err(e) => {
+                    log::warn("perception", &format!("scan {seq} rejected: {e}"));
+                    None
+                }
             }
         };
         self.sync_world_to_motion();
@@ -3278,6 +3351,42 @@ impl HubState {
         let rear_drop_points_body_m = encode_pts(&live_rear.drop_points);
         let recent_events: Vec<PowerEvent> =
             self.power.events().into_iter().rev().take(20).collect();
+        let tactile_obstacles = self.world.tactile_obstacles_at(now_ms);
+        let world_json = json!({
+            "revision": self.world.map_revision(),
+            "map_epoch": self.world.map_epoch(),
+            "mono_ms": now_ms,
+            "pose": PoseDto::from(self.world.pose()),
+            "pose_uncertain": self.world.pose_uncertain(),
+            "pose_uncertain_reason": self.world.pose_uncertain_reason(),
+            "lift_relocations": self.world.lift_relocations(),
+            "trail_points": self.world.trail_len(),
+            "trail_capacity": MAX_TRAIL_POINTS,
+            "trail_saved_to_disk": false,
+            "tactile_obstacles": tactile_obstacles,
+            "fusion": {
+                "live_tof_available": live_hazard.available,
+                "live_tof_age_ms": live_hazard.age_ms,
+                "live_tof_tilt_applied": live_hazard.tilt_applied,
+                "live_tof_low_points": live_hazard.low_points.len(),
+                "live_tof_drop_points": live_hazard.drop_points.len(),
+                "nearest_tof_low_m": live_hazard.nearest_low_m,
+                "nearest_tof_drop_m": live_hazard.nearest_drop_m,
+                "tracked_low_obstacles": self.world.tracked_low_obstacles().len(),
+                "tactile_obstacles_count": tactile_obstacles.len(),
+                "low_points_body_m": low_points_body_m,
+                "drop_points_body_m": drop_points_body_m,
+                "rear_tof_available": live_rear.available,
+                "rear_tof_age_ms": live_rear.age_ms,
+                "rear_tof_tilt_applied": live_rear.tilt_applied,
+                "rear_tof_low_points": live_rear.low_points.len(),
+                "rear_tof_drop_points": live_rear.drop_points.len(),
+                "nearest_rear_tof_low_m": live_rear.nearest_low_m,
+                "nearest_rear_tof_drop_m": live_rear.nearest_drop_m,
+                "rear_low_points_body_m": rear_low_points_body_m,
+                "rear_drop_points_body_m": rear_drop_points_body_m,
+            },
+        });
         let mut out = json!({
             "version": PROTOCOL_VERSION,
             "source": self.source,
@@ -3290,36 +3399,7 @@ impl HubState {
             "servo_errors_total": self.servo_errors_total,
             "standby": standby,
             "motion": motion,
-            "world": {
-                "revision": self.world.map_revision(),
-                "map_epoch": self.world.map_epoch(),
-                "mono_ms": now_ms,
-                "pose": PoseDto::from(self.world.pose()),
-                "trail_points": self.world.trail_len(),
-                "trail_capacity": MAX_TRAIL_POINTS,
-                "trail_saved_to_disk": false,
-                "fusion": {
-                    "live_tof_available": live_hazard.available,
-                    "live_tof_age_ms": live_hazard.age_ms,
-                    "live_tof_tilt_applied": live_hazard.tilt_applied,
-                    "live_tof_low_points": live_hazard.low_points.len(),
-                    "live_tof_drop_points": live_hazard.drop_points.len(),
-                    "nearest_tof_low_m": live_hazard.nearest_low_m,
-                    "nearest_tof_drop_m": live_hazard.nearest_drop_m,
-                    "tracked_low_obstacles": self.world.tracked_low_obstacles().len(),
-                    "low_points_body_m": low_points_body_m,
-                    "drop_points_body_m": drop_points_body_m,
-                    "rear_tof_available": live_rear.available,
-                    "rear_tof_age_ms": live_rear.age_ms,
-                    "rear_tof_tilt_applied": live_rear.tilt_applied,
-                    "rear_tof_low_points": live_rear.low_points.len(),
-                    "rear_tof_drop_points": live_rear.drop_points.len(),
-                    "nearest_rear_tof_low_m": live_rear.nearest_low_m,
-                    "nearest_rear_tof_drop_m": live_rear.nearest_drop_m,
-                    "rear_low_points_body_m": rear_low_points_body_m,
-                    "rear_drop_points_body_m": rear_drop_points_body_m,
-                },
-            },
+            "world": world_json,
             "power": p,
             "shutting_down": self.operator_shutdown_initiated,
             "host": host,
@@ -3486,6 +3566,89 @@ impl HubState {
             "mouse_motion_fault_latched {}",
             if motion.motion_fault.is_some() { 1 } else { 0 }
         );
+        let now_ms_metrics = self.mono_ms();
+        let _ = writeln!(
+            out,
+            "# HELP mouse_world_pose_uncertain 1 when world pose is flagged uncertain after a lift/relocation awaiting map reset."
+        );
+        let _ = writeln!(out, "# TYPE mouse_world_pose_uncertain gauge");
+        let _ = writeln!(
+            out,
+            "mouse_world_pose_uncertain {}",
+            if self.world.pose_uncertain() { 1 } else { 0 }
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mouse_world_tactile_obstacles Active non-expired tactile bump obstacles in world memory."
+        );
+        let _ = writeln!(out, "# TYPE mouse_world_tactile_obstacles gauge");
+        let _ = writeln!(
+            out,
+            "mouse_world_tactile_obstacles {}",
+            self.world.tactile_obstacles_at(now_ms_metrics).len()
+        );
+        if let Some(ref c) = self.console {
+            let _ = writeln!(
+                out,
+                "# HELP mouse_console_connected 1 when RP2040 USB-CDC console link is open."
+            );
+            let _ = writeln!(out, "# TYPE mouse_console_connected gauge");
+            let _ = writeln!(
+                out,
+                "mouse_console_connected {}",
+                if c.connected { 1 } else { 0 }
+            );
+            let _ = writeln!(
+                out,
+                "# HELP mouse_console_lift_latched 1 when a motion lift cutout is latched awaiting POST /stop acknowledgement."
+            );
+            let _ = writeln!(out, "# TYPE mouse_console_lift_latched gauge");
+            let _ = writeln!(
+                out,
+                "mouse_console_lift_latched {}",
+                if c.lift_latched { 1 } else { 0 }
+            );
+            let _ = writeln!(
+                out,
+                "# HELP mouse_console_bumps_total Total console IMU bump events received."
+            );
+            let _ = writeln!(out, "# TYPE mouse_console_bumps_total counter");
+            let _ = writeln!(out, "mouse_console_bumps_total {}", c.bump_count);
+            let _ = writeln!(
+                out,
+                "# HELP mouse_console_bump_reflexes_total Total driving tactile bump reflex stops triggered."
+            );
+            let _ = writeln!(out, "# TYPE mouse_console_bump_reflexes_total counter");
+            let _ = writeln!(
+                out,
+                "mouse_console_bump_reflexes_total {}",
+                c.bump_reflex_count
+            );
+            let _ = writeln!(
+                out,
+                "# HELP mouse_console_lifts_total Total console IMU lift cutouts triggered."
+            );
+            let _ = writeln!(out, "# TYPE mouse_console_lifts_total counter");
+            let _ = writeln!(out, "mouse_console_lifts_total {}", c.lift_count);
+            if let Some(surf) = c.surface_snapshot(now_ms_metrics) {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_console_vib_rms_mg Latest fresh console IMU high-pass vibration RMS in mg."
+                );
+                let _ = writeln!(out, "# TYPE mouse_console_vib_rms_mg gauge");
+                let _ = writeln!(out, "mouse_console_vib_rms_mg {}", surf.vib_rms_mg);
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_console_surface_rough 1 when fresh console IMU indicates sustained rough surface / carpet vibration."
+                );
+                let _ = writeln!(out, "# TYPE mouse_console_surface_rough gauge");
+                let _ = writeln!(
+                    out,
+                    "mouse_console_surface_rough {}",
+                    if surf.rough_active { 1 } else { 0 }
+                );
+            }
+        }
         let eff_counts = self.motion.effectiveness_counts();
         if !eff_counts.is_empty() {
             let _ = writeln!(
@@ -5616,6 +5779,7 @@ fn handle_teleop_packet(
                 g.finish_roam(now_ms, "operator_stop", None);
                 let out = g.motion.operator_stop_at_us(now_ms, req_us);
                 g.apply_motion_outputs(now_ms, out);
+                g.clear_lift_interlock_if_idle();
                 make_snapshot_reply(&g, true, 200, false, None)
             }
             Err(_) => TeleopReply {
@@ -6914,6 +7078,7 @@ fn handle_http_conn(
                         g.finish_roam(now_ms, "operator_stop", None);
                         let out = g.motion.operator_stop_at_us(now_ms, req_us);
                         g.apply_motion_outputs(now_ms, out);
+                        g.clear_lift_interlock_if_idle();
                         let status = g.motion_status_json(now_ms);
                         log::info("motion", "POST /stop -> immediate zero-stop");
                         (
@@ -7659,7 +7824,8 @@ fn handle_http_conn(
                         );
                         (
                             200u16,
-                            serde_json::to_vec(&g.world.map_json(false)).unwrap_or_default(),
+                            serde_json::to_vec(&g.world.map_json_at(reset_ms, false))
+                                .unwrap_or_default(),
                         )
                     }
                     Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
@@ -8021,7 +8187,10 @@ fn handle_http_conn(
             let include_cells = query_param(&query, "cells") == Some("1");
             let body = hub
                 .lock()
-                .map(|g| serde_json::to_vec(&g.world.map_json(include_cells)).unwrap_or_default())
+                .map(|g| {
+                    serde_json::to_vec(&g.world.map_json_at(g.mono_ms(), include_cells))
+                        .unwrap_or_default()
+                })
                 .unwrap_or_else(|_| br#"{"ok":false}"#.to_vec());
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
         }
