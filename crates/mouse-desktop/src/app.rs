@@ -1040,7 +1040,7 @@ impl MouseApp {
                 .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
             let wants_kb = ctx.egui_wants_keyboard_input();
             let focused = ctx.input(|i| i.focused);
-            if self.live.is_lift_locked() {
+            if self.live.is_motion_locked() {
                 self.live.step_armed = false;
             }
             if pad_active && focused {
@@ -1053,7 +1053,7 @@ impl MouseApp {
                     }
                 }
                 if d_arm > 0 && self.live.stage2_motion_enabled {
-                    if self.live.is_lift_locked() {
+                    if self.live.is_motion_locked() {
                         self.live.step_armed = false;
                     } else {
                         self.live.step_armed = !self.live.step_armed;
@@ -2461,10 +2461,40 @@ impl MouseApp {
                     );
                 }
             }
-            if ui.button("Clear map").clicked() {
-                self.live.clear_map();
-                self.candidates_key = None;
-                self.refresh_candidates();
+            ui.push_id("toolbar_clear_local_map", |ui| {
+                if ui
+                    .button("Clear map")
+                    .on_hover_text("Clear local Desktop occupancy map and trail only")
+                    .clicked()
+                {
+                    self.live.clear_map();
+                    self.candidates_key = None;
+                    self.refresh_candidates();
+                }
+            });
+            if self.live.stage2_http_online()
+                && let Some(http_addr) = self.live.stage2_http_addr().map(str::to_owned)
+            {
+                ui.push_id(
+                    (
+                        "toolbar_clean_start_pi",
+                        self.live.connection_seq(),
+                        http_addr,
+                    ),
+                    |ui| {
+                        if ui
+                            .button("Clean Start (Pi)")
+                            .on_hover_text(
+                                "Clean start: stops active motion and resets Pi + local occupancy maps, ToF/tactile tracks, and saved landmarks (POST /map/reset?keep_landmarks=0)",
+                            )
+                            .clicked()
+                        {
+                            self.live.reset_server_map_clean();
+                            self.candidates_key = None;
+                            self.refresh_candidates();
+                        }
+                    },
+                );
             }
             if self.live.is_recording() {
                 let dur = crate::live::format_recording_duration(self.live.recording_elapsed_s());
@@ -2620,15 +2650,17 @@ impl MouseApp {
                     );
                 }
 
-                let lift_locked = self.live.is_lift_locked();
-                if lift_locked {
+                let motion_locked = self.live.is_motion_locked();
+                if motion_locked {
                     self.live.step_armed = false;
                 }
                 ui.add_enabled(
-                    !lift_locked,
+                    !motion_locked,
                     egui::Checkbox::new(&mut self.live.step_armed, "Arm motion (WASD + glide)"),
                 )
-                .on_hover_text(if lift_locked {
+                .on_hover_text(if self.live.is_map_reset_pending() {
+                    "Motion arming is locked while a server map reset is in progress"
+                } else if motion_locked {
                     "Motion arming is locked while a lift cutout or ground-rest hold is active"
                 } else {
                     "Enable Pi-supervised moves (0.16 m/s fwd, gyro pivot, 10 Hz LiDAR Reflex, 300 ms ESP32 watchdog; Stage 2 also unlocks smooth WASD/Arrow driving & waypoint gliding)"
@@ -3598,18 +3630,35 @@ impl MouseApp {
                         .font(FontId::monospace(9.8))
                         .color(Color32::from_rgb(232, 214, 178)),
                     );
-                    if self.live.stage2_http_addr().is_some() {
+                    if let Some(http_addr) = self.live.stage2_http_addr().map(str::to_owned) {
+                        let conn_seq = self.live.connection_seq();
                         ui.add_space(3.0);
-                        ui.push_id("live_reset_server_map", |ui| {
-                            if ui
-                                .small_button("Reset Map (Keep Landmarks)")
-                                .on_hover_text(
-                                    "Reset the Pi occupancy map (POST /map/reset?keep_landmarks=1) and clear pose_uncertain; verify retained landmarks after relocation",
-                                )
-                                .clicked()
-                            {
-                                self.live.reset_server_map();
-                            }
+                        ui.horizontal(|ui| {
+                            ui.push_id(
+                                ("live_reset_server_map_clean", conn_seq, &http_addr),
+                                |ui| {
+                                    if ui
+                                        .small_button("Clean Start (Clear All)")
+                                        .on_hover_text(
+                                            "Reset the Pi and local occupancy maps, clear ToF/tactile tracks and saved landmarks (POST /map/reset?keep_landmarks=0)",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.live.reset_server_map_clean();
+                                    }
+                                },
+                            );
+                            ui.push_id(("live_reset_server_map", conn_seq, &http_addr), |ui| {
+                                if ui
+                                    .small_button("Reset Map (Keep Landmarks)")
+                                    .on_hover_text(
+                                        "Reset the Pi occupancy map (POST /map/reset?keep_landmarks=1) and clear pose_uncertain; verify retained landmarks after relocation",
+                                    )
+                                    .clicked()
+                                {
+                                    self.live.reset_server_map();
+                                }
+                            });
                         });
                     }
                 });
@@ -5001,20 +5050,46 @@ impl MouseApp {
                 .as_ref()
                 .filter(|f| f.width > 0 && f.height > 0)
                 .map_or(4.0 / 3.0, |f| f.width as f64 / f.height as f64);
+            let lidar_fwd_clr = self
+                .live
+                .last_lidar_clearance
+                .and_then(|c| c.forward_clearance_m);
+            let ts_fresh = ts.is_fresh();
+            let eff_fwd_clr = if ts_fresh && ts.forward_clearance_m.is_some() {
+                ts.forward_clearance_m
+            } else {
+                self.live
+                    .motion_diag
+                    .effective_forward_clearance_m
+                    .or(lidar_fwd_clr)
+            };
+            let reflex_scale = if ts_fresh { reflex_scale } else { 1.0 };
+            let reflex_veto = (ts_fresh && ts.reflex_veto)
+                || self
+                    .live
+                    .last_lidar_clearance
+                    .is_some_and(|c| c.reflex_veto);
+            let server_blocker = if ts_fresh {
+                ts.reflex_blocker.as_deref()
+            } else {
+                self.live.motion_diag.reflex_blocker.as_deref()
+            };
+            let reflex_blocker_label = match server_blocker {
+                Some("low_tof") => Some("low/ToF"),
+                Some("rear") => Some("rear"),
+                Some("rear_drop") => Some("rear drop"),
+                Some("arc") => Some("arc"),
+                Some("blind") => Some("blind"),
+                _ => None,
+            };
             FpvOverlayState {
                 pose: self.live.pose(),
                 v_mps,
                 omega_rps,
-                forward_clearance_m: self
-                    .live
-                    .last_lidar_clearance
-                    .and_then(|c| c.forward_clearance_m),
+                forward_clearance_m: eff_fwd_clr,
                 reflex_scale,
-                reflex_veto: ts.reflex_veto
-                    || self
-                        .live
-                        .last_lidar_clearance
-                        .is_some_and(|c| c.reflex_veto),
+                reflex_veto,
+                reflex_blocker_label,
                 gimbal_pan_deg,
                 gimbal_tilt_deg,
                 camera_geom: self.live.camera_geometry().rotated_deg_with_aspect(
@@ -5049,6 +5124,7 @@ impl MouseApp {
                 forward_clearance_m: None,
                 reflex_scale: 1.0,
                 reflex_veto: false,
+                reflex_blocker_label: None,
                 gimbal_pan_deg: self.sim_gimbal_pan_deg,
                 gimbal_tilt_deg: self.sim_gimbal_tilt_deg,
                 camera_geom: FpvCameraGeometry::for_rig(rec_rig),
@@ -5087,6 +5163,7 @@ impl MouseApp {
                 forward_clearance_m: self.playground_fwd_clearance_m,
                 reflex_scale: self.playground_reflex_scale,
                 reflex_veto: self.playground_reflex_scale <= 0.01 || snap.last_veto.is_some(),
+                reflex_blocker_label: None,
                 gimbal_pan_deg: self.sim_gimbal_pan_deg,
                 gimbal_tilt_deg: self.sim_gimbal_tilt_deg,
                 camera_geom: FpvCameraGeometry::ORIGINAL,

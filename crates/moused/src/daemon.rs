@@ -1211,6 +1211,15 @@ impl HubState {
         let mut val = serde_json::to_value(self.motion.status(now_ms)).unwrap_or_default();
         if let Some(obj) = val.as_object_mut() {
             obj.insert("roam".into(), json!(self.roam_status(now_ms)));
+            obj.insert(
+                "effective_forward_clearance_m".into(),
+                json!(self.motion.effective_forward_clearance_m()),
+            );
+            obj.insert(
+                "virtual_forward_clearance_m".into(),
+                json!(self.motion.virtual_forward_clearance_m()),
+            );
+            obj.insert("reflex_blocker".into(), json!(self.motion.reflex_blocker()));
             obj.insert("lift_latched".into(), json!(self.lift.latched));
             obj.insert(
                 "lift_hold_active".into(),
@@ -3017,6 +3026,7 @@ impl HubState {
         self.sync_world_to_motion();
         if !airborne {
             let out = self.motion.observe_lidar_on(mono_ms, raw, self.world.rig);
+            self.motion.refresh_idle_reflex_feedback();
             self.apply_motion_outputs(mono_ms, out);
         }
         self.scans_total += 1;
@@ -5949,6 +5959,7 @@ fn serve_teleop_udp(
                 reflex_scale: 1.0,
                 forward_clearance_m: None,
                 reflex_veto: false,
+                reflex_blocker: None,
                 mode: "unknown".to_owned(),
                 waking: false,
                 error: Some("invalid teleop JSON packet".to_owned()),
@@ -5991,6 +6002,16 @@ fn handle_teleop_packet(
             let now_ms = g.mono_ms();
             let st = g.motion.status(now_ms);
             let (applied_v, applied_w, reflex_scale) = g.motion.drive_feedback();
+            let reflex_veto = st.lidar.is_some_and(|l| l.reflex_veto) || reflex_scale <= 0.0;
+            let reflex_blocker = g.motion.reflex_blocker().map(str::to_owned).or_else(|| {
+                if st.lidar.is_some_and(|l| !l.forward_coverage_ok) {
+                    Some("blind".to_owned())
+                } else if st.lidar.is_some_and(|l| l.reflex_veto) {
+                    Some("lidar".to_owned())
+                } else {
+                    None
+                }
+            });
             let mode = if standby.is_standby() {
                 "standby".to_owned()
             } else {
@@ -6003,8 +6024,9 @@ fn handle_teleop_packet(
                 applied_v_mps: applied_v,
                 applied_omega_rps: applied_w,
                 reflex_scale,
-                forward_clearance_m: st.lidar.and_then(|l| l.forward_clearance_m),
-                reflex_veto: st.lidar.is_some_and(|l| l.reflex_veto) || reflex_scale <= 0.0,
+                forward_clearance_m: g.motion.effective_forward_clearance_m(),
+                reflex_veto,
+                reflex_blocker,
                 mode,
                 waking,
                 error: err,
@@ -6013,7 +6035,10 @@ fn handle_teleop_packet(
 
     match pkt.op {
         TeleopOp::Ping => match hub.lock() {
-            Ok(g) => make_snapshot_reply(&g, true, 200, false, None),
+            Ok(mut g) => {
+                g.motion.refresh_idle_reflex_feedback();
+                make_snapshot_reply(&g, true, 200, false, None)
+            }
             Err(_) => TeleopReply {
                 seq: pkt.seq,
                 ok: false,
@@ -6023,6 +6048,7 @@ fn handle_teleop_packet(
                 reflex_scale: 1.0,
                 forward_clearance_m: None,
                 reflex_veto: false,
+                reflex_blocker: None,
                 mode: "error".to_owned(),
                 waking: false,
                 error: Some("hub lock poisoned".to_owned()),
@@ -6049,6 +6075,7 @@ fn handle_teleop_packet(
                 reflex_scale: 1.0,
                 forward_clearance_m: None,
                 reflex_veto: false,
+                reflex_blocker: None,
                 mode: "error".to_owned(),
                 waking: false,
                 error: Some("hub lock poisoned".to_owned()),
@@ -6072,6 +6099,7 @@ fn handle_teleop_packet(
                     reflex_scale: 0.0,
                     forward_clearance_m: None,
                     reflex_veto: false,
+                    reflex_blocker: None,
                     mode: "standby".to_owned(),
                     waking: true,
                     error: Some("rover waking from low-power standby; retry in ~3s".to_owned()),
@@ -6111,6 +6139,7 @@ fn handle_teleop_packet(
                     reflex_scale: 1.0,
                     forward_clearance_m: None,
                     reflex_veto: false,
+                    reflex_blocker: None,
                     mode: "error".to_owned(),
                     waking: false,
                     error: Some("hub lock poisoned".to_owned()),
@@ -6135,6 +6164,7 @@ fn handle_teleop_packet(
                     reflex_scale: 0.0,
                     forward_clearance_m: None,
                     reflex_veto: false,
+                    reflex_blocker: None,
                     mode: "standby".to_owned(),
                     waking: true,
                     error: Some("rover waking from low-power standby; retry in ~3s".to_owned()),
@@ -6180,6 +6210,7 @@ fn handle_teleop_packet(
                     reflex_scale: 1.0,
                     forward_clearance_m: None,
                     reflex_veto: false,
+                    reflex_blocker: None,
                     mode: "error".to_owned(),
                     waking: false,
                     error: Some("hub lock poisoned".to_owned()),
@@ -8102,18 +8133,56 @@ fn handle_http_conn(
                 let (code, body) = match hub.lock() {
                     Ok(mut g) => {
                         let reset_ms = g.mono_ms();
-                        g.finish_roam(reset_ms, "map_reset", Some(StopReason::OperatorStop));
-                        g.world.reset_map_at(reset_ms, keep_landmarks);
-                        g.sync_world_to_motion();
-                        log::info(
-                            "world",
-                            &format!("POST /map/reset (keep_landmarks={keep_landmarks})"),
-                        );
-                        (
-                            200u16,
-                            serde_json::to_vec(&g.world.map_json_at(reset_ms, false))
-                                .unwrap_or_default(),
-                        )
+                        let wheels_rolling = g.motion.is_enabled()
+                            && g.last_telemetry.as_ref().is_some_and(|ev| match ev {
+                                StreamEvent::Telemetry {
+                                    mono_ms,
+                                    l_mps,
+                                    r_mps,
+                                    ..
+                                } => {
+                                    reset_ms.saturating_sub(*mono_ms)
+                                        <= crate::motion::MAX_TELEMETRY_AGE_MS
+                                        && (l_mps.abs() > 0.02 || r_mps.abs() > 0.02)
+                                }
+                                _ => false,
+                            });
+                        if !keep_landmarks
+                            && (!g.motion.is_idle()
+                                || g.active_roam.is_some()
+                                || g.pending_replan.is_some()
+                                || wheels_rolling)
+                        {
+                            // B4: Never clear virtual/landmark barriers out from under an active
+                            // step, drive, roam, or rolling wheels; issue an immediate stop and
+                            // return 409 so callers retry once stationary.
+                            g.pending_replan = None;
+                            g.finish_roam(reset_ms, "map_reset", None);
+                            let out = g.motion.stop(reset_ms, StopReason::OperatorStop);
+                            g.apply_motion_outputs(reset_ms, out);
+                            (
+                                409u16,
+                                json!({
+                                    "error": "cannot perform clean map reset while motion is active; wheels stopped — retry once stationary"
+                                })
+                                .to_string()
+                                .into_bytes(),
+                            )
+                        } else {
+                            g.finish_roam(reset_ms, "map_reset", Some(StopReason::OperatorStop));
+                            g.world.reset_map_at(reset_ms, keep_landmarks);
+                            g.sync_world_to_motion();
+                            g.motion.refresh_idle_reflex_feedback();
+                            log::info(
+                                "world",
+                                &format!("POST /map/reset (keep_landmarks={keep_landmarks})"),
+                            );
+                            let mut payload = g.world.map_json_at(reset_ms, false);
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.insert("started_unix_s".into(), json!(g.started_unix_s));
+                            }
+                            (200u16, serde_json::to_vec(&payload).unwrap_or_default())
+                        }
                     }
                     Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
                 };
@@ -13780,5 +13849,131 @@ mod tests {
             serde_json::from_str(r_dup.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(dup_json["already_shutting_down"], true);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn clean_map_reset_rejects_active_motion_stops_wheels_and_includes_frame_metadata() {
+        // B4 + B5 regression: POST /map/reset?keep_landmarks=0 during an active drive/step must
+        // stop motion and return 409 without stripping barriers, then return 200 with
+        // started_unix_s + map_epoch once stationary.
+        let hub = Arc::new(Mutex::new(HubState::new(
+            "replay".to_owned(),
+            Instant::now() - Duration::from_secs(5),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            None,
+        )));
+        let standby = hub.lock().unwrap().standby.clone();
+        let camera = Arc::new(CameraStream::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let send_http = |method: &str, path: &str, body: &str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hub_bg = Arc::clone(&hub);
+            let standby_bg = Arc::clone(&standby);
+            let camera_bg = Arc::clone(&camera);
+            let stop_bg = Arc::clone(&stop);
+            let srv = thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_http_conn(stream, &hub_bg, &camera_bg, &standby_bg, &stop_bg);
+                }
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            client.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = client.read_to_string(&mut resp);
+            let _ = srv.join();
+            resp
+        };
+
+        {
+            let mut g = hub.lock().unwrap();
+            let t0 = g.mono_ms();
+            g.world
+                .upsert_landmark(
+                    crate::world::LandmarkUpsert {
+                        name: "floor_box".into(),
+                        kind: "box".into(),
+                        x_m: Some(0.0),
+                        y_m: Some(0.7),
+                        dx_m: None,
+                        dy_m: None,
+                        range_m: None,
+                        bearing_deg: None,
+                        radius_m: 0.12,
+                        low_obstacle: true,
+                        note: String::new(),
+                    },
+                    1_700_000_000,
+                )
+                .unwrap();
+            g.sync_world_to_motion();
+            g.observe_event(StreamEvent::Telemetry {
+                mono_ms: t0,
+                v_volts: 12.0,
+                pan_deg: None,
+                tilt_deg: None,
+                odl_cm: 0.0,
+                odr_cm: 0.0,
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                l_mps: 0.0,
+                r_mps: 0.0,
+                gz_raw: 0,
+                raw_esp32: Some(
+                    "{\"T\":1001,\"L\":0.0,\"R\":0.0,\"v\":1200,\"fw\":8,\"ms\":10000}\r\n"
+                        .to_owned(),
+                ),
+            });
+            g.observe_scan_raw(1, t0, 0, &crate::motion::tests_helper_clear_scan());
+            let out = g
+                .motion
+                .set_drive(
+                    t0,
+                    crate::motion::DriveRequest {
+                        v_mps: 0.12,
+                        omega_rps: 0.0,
+                        lease_ms: 500,
+                        allow_reverse: false,
+                    },
+                )
+                .unwrap();
+            g.apply_motion_outputs(t0, out);
+            assert!(!g.motion.is_idle());
+        }
+
+        // 1. Clean reset while driving -> 409 Conflict, stops wheels, keeps landmark barrier intact.
+        let r_busy = send_http("POST", "/map/reset?keep_landmarks=0", "{}");
+        assert!(r_busy.starts_with("HTTP/1.1 409"), "{r_busy}");
+        {
+            let g = hub.lock().unwrap();
+            assert!(g.motion.is_idle(), "409 clean reset must stop active drive");
+            assert_eq!(
+                g.world.landmarks().len(),
+                1,
+                "409 clean reset must NOT strip barriers while motion was active"
+            );
+        }
+
+        let epoch_before = hub.lock().unwrap().world.map_epoch();
+
+        // 2. Now stationary -> clean reset succeeds with 200 OK, clears landmarks, includes frame metadata.
+        let r_ok = send_http("POST", "/map/reset?keep_landmarks=0", "{}");
+        assert!(r_ok.starts_with("HTTP/1.1 200"), "{r_ok}");
+        let ok_json: Value = serde_json::from_str(r_ok.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(ok_json["map_epoch"], epoch_before + 1);
+        assert!(ok_json["started_unix_s"].as_u64().is_some());
+        assert!(hub.lock().unwrap().world.landmarks().is_empty());
     }
 }

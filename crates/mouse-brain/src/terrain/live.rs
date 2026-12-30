@@ -102,6 +102,8 @@ pub struct LiveFrontHazard {
     pub latest_ms: Option<u64>,
     #[serde(skip)]
     pub floor_points: usize,
+    #[serde(skip)]
+    pub floor_cell_body_xy_m: Vec<[f32; 2]>,
     pub low_points: Vec<HazardPoint>,
     pub drop_points: Vec<HazardPoint>,
     pub nearest_low_m: Option<f32>,
@@ -281,8 +283,9 @@ impl LiveFrontHazard {
         // Measure outward reach along the sensor's facing axis (+Y for front, -Y for rear).
         let facing_sign = if mount.is_rear_facing() { -1.0 } else { 1.0 };
 
+        type FloorCandidate = (f64, [f32; 2]);
         let mut candidates: [[Option<HazardPoint>; 8]; 8] = [[None; 8]; 8];
-        let mut floor_candidates: [[Option<f64>; 8]; 8] = [[None; 8]; 8];
+        let mut floor_candidates: [[Option<FloorCandidate>; 8]; 8] = [[None; 8]; 8];
         for (row, cand_row) in candidates.iter_mut().enumerate() {
             for (col, slot) in cand_row.iter_mut().enumerate() {
                 let Some(depth_mm) = median_depth(rows, row, col) else {
@@ -356,7 +359,10 @@ impl LiveFrontHazard {
                     && reach_from_window <= LIVE_DROP_MAX_Y_MM
                     && bz_mm.abs() <= LIVE_FLOOR_MAX_ABS_Z_MM + drop_quant_mm
                 {
-                    floor_candidates[row][col] = Some(reach_from_window);
+                    floor_candidates[row][col] = Some((
+                        reach_from_window,
+                        [(bx_mm / 1000.0) as f32, (by_mm / 1000.0) as f32],
+                    ));
                 }
             }
         }
@@ -369,13 +375,15 @@ impl LiveFrontHazard {
         let mut low_points = Vec::new();
         let mut drop_points = Vec::new();
         let mut row_reaches: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut floor_cells_xy: Vec<[f32; 2]> = Vec::new();
         for row in 0..8 {
             for col in 0..8 {
                 if row >= 5
-                    && let Some(reach) = floor_candidates[row][col]
+                    && let Some((reach, xy_m)) = floor_candidates[row][col]
                     && has_adjacent_some(&floor_candidates, row, col)
                 {
                     row_reaches[row - 5].push(reach);
+                    floor_cells_xy.push(xy_m);
                 }
                 let Some(pt) = candidates[row][col] else {
                     continue;
@@ -404,10 +412,10 @@ impl LiveFrontHazard {
                     matches!((row_med[hi], row_med[lo]), (Some(r_hi), Some(r_lo))
                     if (r_hi - r_lo) >= LIVE_FLOOR_MIN_ROW_REACH_STEP_MM * (lo - hi) as f64)
                 });
-        let floor_points = if horizontal_floor_confirmed {
-            row_reaches.iter().map(Vec::len).sum()
+        let (floor_points, floor_cell_body_xy_m) = if horizontal_floor_confirmed {
+            (row_reaches.iter().map(Vec::len).sum(), floor_cells_xy)
         } else {
-            0
+            (0, Vec::new())
         };
 
         let nearest_low_m = low_points
@@ -427,6 +435,7 @@ impl LiveFrontHazard {
             burst_start_ms: Some(start),
             latest_ms: Some(end),
             floor_points,
+            floor_cell_body_xy_m,
             low_points,
             drop_points,
             nearest_low_m,
@@ -484,7 +493,7 @@ fn median_depth(rows: &[crate::Reading<'_, DepthFrame>], row: usize, col: usize)
     (consistent >= 2).then_some(mid)
 }
 
-fn has_adjacent_some(grid: &[[Option<f64>; 8]; 8], row: usize, col: usize) -> bool {
+fn has_adjacent_some<T>(grid: &[[Option<T>; 8]; 8], row: usize, col: usize) -> bool {
     let r0 = row.saturating_sub(1);
     let r1 = (row + 1).min(7);
     let c0 = col.saturating_sub(1);

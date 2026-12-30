@@ -269,6 +269,7 @@ pub struct FpvOverlayState {
     pub forward_clearance_m: Option<f64>,
     pub reflex_scale: f64,
     pub reflex_veto: bool,
+    pub reflex_blocker_label: Option<&'static str>,
     pub gimbal_pan_deg: f32,
     pub gimbal_tilt_deg: f32,
     pub camera_geom: FpvCameraGeometry,
@@ -1966,6 +1967,43 @@ pub fn render_live_camera_fpv(
     draw_fpv_ar_overlay(&p, img_rect, &cam, overlay);
 }
 
+fn reflex_callout_badge(overlay: &FpvOverlayState) -> Option<(String, Color32)> {
+    if !(overlay.reflex_veto
+        || overlay.reflex_scale < 0.98
+        || overlay.forward_clearance_m.is_some_and(|clr| clr < 0.65))
+    {
+        return None;
+    }
+    if overlay.reflex_veto || overlay.reflex_scale <= 0.01 {
+        let label = match (overlay.reflex_blocker_label, overlay.forward_clearance_m) {
+            (Some(tag), Some(clr)) if clr <= 0.40 && tag == "low/ToF" => {
+                format!("REFLEX STOP · {clr:.2}m ({tag})")
+            }
+            (Some(tag), _) => format!("REFLEX STOP · {tag}"),
+            (None, Some(clr)) if clr > 0.35 => "REFLEX STOP".to_owned(),
+            (None, Some(clr)) => format!("REFLEX STOP · {clr:.2}m"),
+            (None, None) => "REFLEX STOP · blind".to_owned(),
+        };
+        Some((label, Color32::from_rgb(245, 102, 102)))
+    } else if overlay.reflex_scale < 0.98 {
+        let label = match (overlay.reflex_blocker_label, overlay.forward_clearance_m) {
+            (Some(tag), Some(clr)) if tag == "low/ToF" => format!(
+                "SOFT WALL {:.0}% · {clr:.2}m ({tag})",
+                overlay.reflex_scale * 100.0
+            ),
+            (Some(tag), _) => format!("SOFT WALL {:.0}% ({tag})", overlay.reflex_scale * 100.0),
+            (None, Some(clr)) => {
+                format!("SOFT WALL {:.0}% · {clr:.2}m", overlay.reflex_scale * 100.0)
+            }
+            (None, None) => format!("SOFT WALL {:.0}%", overlay.reflex_scale * 100.0),
+        };
+        Some((label, Color32::from_rgb(255, 192, 96)))
+    } else {
+        let clr = overlay.forward_clearance_m.unwrap_or(0.0);
+        Some((format!("CLR {clr:.2}m"), Color32::from_rgb(142, 226, 208)))
+    }
+}
+
 fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOverlayState) {
     // 1. Dynamic curved chassis-width trajectory ribbon on floor plane (z = 0.005 m).
     // Note: projected in the rover's body frame (independent of gimbal pan, so panning
@@ -2217,22 +2255,7 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
             FontId::monospace(10.5),
             col,
         );
-    } else if let Some(clr) = overlay.forward_clearance_m
-        && (clr < 0.65 || overlay.reflex_scale < 0.98 || overlay.reflex_veto)
-    {
-        let (msg, col) = if overlay.reflex_veto || overlay.reflex_scale <= 0.01 {
-            (
-                format!("REFLEX STOP · {clr:.2}m"),
-                Color32::from_rgb(245, 102, 102),
-            )
-        } else if overlay.reflex_scale < 0.98 {
-            (
-                format!("SOFT WALL {:.0}% · {clr:.2}m", overlay.reflex_scale * 100.0),
-                Color32::from_rgb(255, 192, 96),
-            )
-        } else {
-            (format!("CLR {clr:.2}m"), Color32::from_rgb(142, 226, 208))
-        };
+    } else if let Some((msg, col)) = reflex_callout_badge(overlay) {
         let box_w = msg.len() as f32 * 7.0 + 18.0;
         let box_rect = Rect::from_center_size(
             pos2(rect.center().x, callout_center_y(box_w)),
@@ -2520,6 +2543,7 @@ mod tests {
             forward_clearance_m: Some(1.0),
             reflex_scale: 1.0,
             reflex_veto: false,
+            reflex_blocker_label: None,
             gimbal_pan_deg: 0.0,
             gimbal_tilt_deg: 0.0,
             camera_geom: FpvCameraGeometry::CENTERED_CSI,
@@ -2623,6 +2647,84 @@ mod tests {
         assert!(
             !has_red_triangle(&out_wall.shapes),
             "drop behind an occupied wall must stay occluded"
+        );
+    }
+
+    #[test]
+    fn reflex_callout_reports_low_tof_and_arc_rear_honestly_instead_of_distant_lidar() {
+        let base = FpvOverlayState {
+            pose: Pose::default(),
+            v_mps: 0.0,
+            omega_rps: 0.0,
+            forward_clearance_m: Some(0.14),
+            reflex_scale: 0.0,
+            reflex_veto: true,
+            reflex_blocker_label: Some("low/ToF"),
+            gimbal_pan_deg: 0.0,
+            gimbal_tilt_deg: 0.0,
+            camera_geom: FpvCameraGeometry::CENTERED_CSI,
+            camera_view: SensorCameraView::Chase,
+            gear_label: "G1",
+            clutch_label: "DRIVE",
+            mode_badge: "TEST".into(),
+            fps: None,
+            drive_lockout: None,
+        };
+        assert_eq!(
+            reflex_callout_badge(&base).unwrap().0,
+            "REFLEX STOP · 0.14m (low/ToF)"
+        );
+
+        let distant_unknown = FpvOverlayState {
+            forward_clearance_m: Some(0.61),
+            reflex_blocker_label: None,
+            ..base.clone()
+        };
+        assert_eq!(
+            reflex_callout_badge(&distant_unknown).unwrap().0,
+            "REFLEX STOP"
+        );
+
+        let rear_stop = FpvOverlayState {
+            forward_clearance_m: Some(0.34),
+            reflex_blocker_label: Some("rear"),
+            ..base.clone()
+        };
+        assert_eq!(
+            reflex_callout_badge(&rear_stop).unwrap().0,
+            "REFLEX STOP · rear"
+        );
+
+        let close_lidar = FpvOverlayState {
+            forward_clearance_m: Some(0.18),
+            reflex_blocker_label: None,
+            ..base.clone()
+        };
+        assert_eq!(
+            reflex_callout_badge(&close_lidar).unwrap().0,
+            "REFLEX STOP · 0.18m"
+        );
+
+        let blind = FpvOverlayState {
+            forward_clearance_m: None,
+            reflex_blocker_label: None,
+            ..base.clone()
+        };
+        assert_eq!(
+            reflex_callout_badge(&blind).unwrap().0,
+            "REFLEX STOP · blind"
+        );
+
+        let soft_low = FpvOverlayState {
+            forward_clearance_m: Some(0.26),
+            reflex_scale: 0.5,
+            reflex_veto: false,
+            reflex_blocker_label: Some("low/ToF"),
+            ..base
+        };
+        assert_eq!(
+            reflex_callout_badge(&soft_low).unwrap().0,
+            "SOFT WALL 50% · 0.26m (low/ToF)"
         );
     }
 }
