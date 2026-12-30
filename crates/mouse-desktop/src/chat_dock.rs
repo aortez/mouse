@@ -6,16 +6,21 @@
 //! `run-strata.py --hold` immediately.
 
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::{self, JoinHandle};
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, Stroke, Ui,
 };
 use playtime_chat_ui::{
     BehaviorId, ChatBackend, ChatCommand, ChatConfigView, ChatEvent, ChatPanel, ChatPreset,
-    ChatSessionSummary, ChatTheme, ChatTurn, EndpointSource, MissionSnapshot, MotionMode,
-    MouseRunnerConfig, MouseSpatialAnnotation, PlaytimeRunner, ProposalStatus, RunnerConfig,
-    SurveyStopAnnotation, ToolStatus, TurnStatus, default_state_dir, derive_lock_label,
-    resolve_launcher, resolve_playtime_chat_bin,
+    ChatSessionSummary, ChatTheme, ChatTurn, EndpointSource, MissionSnapshot, MissionStatus,
+    MotionMode, MouseRunnerConfig, MouseSpatialAnnotation, PlaytimeRunner, ProposalStatus,
+    RunnerConfig, SurveyStopAnnotation, ToolStatus, TurnStatus, default_state_dir,
+    derive_lock_label, resolve_launcher, resolve_playtime_chat_bin,
 };
 use serde_json::{Value, json};
 
@@ -110,6 +115,8 @@ pub struct ChatDock {
     theme: ChatTheme,
     panel: ChatPanel,
     runner: Option<PlaytimeRunner>,
+    disconnect_worker: Option<JoinHandle<()>>,
+    disconnecting: Arc<AtomicBool>,
     active_target_label: Option<String>,
     connect_error: Option<String>,
     pending_prompt: Option<String>,
@@ -117,6 +124,7 @@ pub struct ChatDock {
     show_overlays: bool,
     // Mirrored read-only view of backend events for external UI Control API queries.
     config_received: bool,
+    mirrored_session_id: Option<String>,
     sessions: Vec<ChatSessionSummary>,
     active_turn_id: Option<String>,
     status_banner: Option<String>,
@@ -125,6 +133,14 @@ pub struct ChatDock {
     mission: MissionSnapshot,
     rover_tether_state: Option<String>,
     needs_recovery: bool,
+}
+
+impl Drop for ChatDock {
+    fn drop(&mut self) {
+        if let Some(handle) = self.disconnect_worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl ChatDock {
@@ -142,12 +158,15 @@ impl ChatDock {
             theme,
             panel: ChatPanel::new(ChatConfigView::default()).with_theme(theme),
             runner: None,
+            disconnect_worker: None,
+            disconnecting: Arc::new(AtomicBool::new(false)),
             active_target_label: None,
             connect_error: None,
             pending_prompt: None,
             map_pin: None,
             show_overlays: true,
             config_received: false,
+            mirrored_session_id: None,
             sessions: Vec::new(),
             active_turn_id: None,
             status_banner: None,
@@ -164,6 +183,11 @@ impl ChatDock {
         self.runner.is_some()
     }
 
+    /// True while an asynchronous runner disconnect/hold-release worker is still running.
+    pub fn is_disconnecting(&self) -> bool {
+        self.disconnecting.load(Ordering::SeqCst)
+    }
+
     /// True once a runner has delivered its initial config and enabled interactive controls.
     pub fn is_ready(&self) -> bool {
         self.runner.is_some() && self.config_received && self.panel.config.controls_enabled
@@ -171,7 +195,8 @@ impl ChatDock {
 
     /// True while a turn is actively streaming or a backend is connected and polling.
     pub fn is_busy(&self) -> bool {
-        self.runner.is_some() && (self.panel.is_busy() || !self.config_received)
+        self.is_disconnecting()
+            || (self.runner.is_some() && (self.panel.is_busy() || !self.config_received))
     }
 
     /// Short live activity label (e.g. `thinking`, `tool:survey_from_here`) while a
@@ -284,6 +309,7 @@ impl ChatDock {
 
     fn reset_observed_state(&mut self) {
         self.config_received = false;
+        self.mirrored_session_id = None;
         self.sessions.clear();
         self.active_turn_id = None;
         self.status_banner = None;
@@ -294,13 +320,41 @@ impl ChatDock {
         self.needs_recovery = false;
     }
 
+    fn reap_disconnect_worker(&mut self) {
+        if !self.disconnecting.load(Ordering::SeqCst)
+            && let Some(handle) = self.disconnect_worker.take()
+        {
+            let _ = handle.join();
+        }
+    }
+
     fn observe_event(&mut self, event: &ChatEvent) {
         match event {
             ChatEvent::ConfigUpdated(_) => {
                 self.config_received = true;
             }
-            ChatEvent::SessionsListed { sessions, .. } => {
+            ChatEvent::SessionsListed { sessions, selected } => {
                 self.sessions = sessions.clone();
+                if let Some(sel) = selected {
+                    if self.mirrored_session_id.as_deref() != Some(sel.as_str()) {
+                        self.notes_content.clear();
+                        self.mission = MissionSnapshot::default();
+                        self.rover_tether_state = None;
+                        self.mirrored_session_id = Some(sel.clone());
+                    }
+                } else if self
+                    .mirrored_session_id
+                    .as_ref()
+                    .is_none_or(|cur| !self.sessions.iter().any(|s| s.id == *cur))
+                {
+                    let next = self.sessions.first().map(|s| s.id.clone());
+                    if self.mirrored_session_id != next {
+                        self.notes_content.clear();
+                        self.mission = MissionSnapshot::default();
+                        self.rover_tether_state = None;
+                        self.mirrored_session_id = next;
+                    }
+                }
             }
             ChatEvent::HistoryLoaded {
                 session_id,
@@ -309,23 +363,28 @@ impl ChatDock {
                 active_turn,
                 ..
             } => {
-                if self.panel.selected_session() != Some(session_id.as_str()) {
+                if self.mirrored_session_id.as_deref() != Some(session_id.as_str()) {
                     self.notes_content.clear();
                     self.mission = MissionSnapshot::default();
-                    self.rover_tether_state = None;
+                    self.mirrored_session_id = Some(session_id.clone());
                 }
-                if let Some(tether) = turns
+                // Always derive historical tether state explicitly from the loaded turns
+                // so switching to a session with no tether telemetry clears stale state.
+                self.rover_tether_state = turns
                     .iter()
                     .rev()
                     .find_map(|t| t.telemetry.as_ref()?.tether_state.as_ref())
-                {
-                    self.rover_tether_state = Some(tether.clone());
-                }
+                    .cloned();
                 self.active_turn_id = active_turn.clone();
                 self.needs_recovery = *needs_recovery;
                 self.last_error = None;
             }
-            ChatEvent::TurnUpdated { turn, .. } => {
+            ChatEvent::TurnUpdated {
+                session_id, turn, ..
+            } => {
+                if self.mirrored_session_id.as_deref() != Some(session_id.as_str()) {
+                    self.mirrored_session_id = Some(session_id.clone());
+                }
                 if turn.status == TurnStatus::Running {
                     self.active_turn_id = Some(turn.id.clone());
                 }
@@ -340,7 +399,7 @@ impl ChatDock {
             ChatEvent::TurnFinished {
                 session_id, turn, ..
             } => {
-                if self.panel.selected_session() == Some(session_id.as_str()) {
+                if self.mirrored_session_id.as_deref() == Some(session_id.as_str()) {
                     if self.active_turn_id.as_deref() == Some(turn.id.as_str()) {
                         self.active_turn_id = None;
                     }
@@ -361,12 +420,12 @@ impl ChatDock {
                 session_id,
                 content,
             } => {
-                if self.panel.selected_session() == Some(session_id.as_str()) {
+                if self.mirrored_session_id.as_deref() == Some(session_id.as_str()) {
                     self.notes_content = content.clone();
                 }
             }
             ChatEvent::MissionUpdated(mission) => {
-                if self.panel.selected_session() == Some(mission.session_id.as_str())
+                if self.mirrored_session_id.as_deref() == Some(mission.session_id.as_str())
                     || mission.session_id.is_empty()
                 {
                     self.mission = mission.clone();
@@ -385,20 +444,23 @@ impl ChatDock {
         }
     }
 
-    fn poll_runner(&mut self, ctx: &egui::Context) {
+    fn poll_runner(&mut self, ctx: &egui::Context) -> Vec<ChatEvent> {
+        self.reap_disconnect_worker();
         let events = match self.runner.as_mut() {
             Some(runner) => runner.poll(ctx),
-            None => return,
+            None => return Vec::new(),
         };
-        for ev in events {
-            self.observe_event(&ev);
-            self.panel.apply_event(ev);
+        for ev in &events {
+            self.observe_event(ev);
+            self.panel.apply_event(ev.clone());
         }
+        events
     }
 
     /// Start offline Demo mode if configured via `--chat-demo`.
     pub fn maybe_autostart(&mut self, ctx: &egui::Context) {
-        if self.autostart_demo && self.runner.is_none() {
+        self.reap_disconnect_worker();
+        if self.autostart_demo && self.runner.is_none() && !self.is_disconnecting() {
             self.autostart_demo = false;
             self.connect_demo(ctx);
         }
@@ -407,12 +469,40 @@ impl ChatDock {
     /// Keep draining runner events while the drawer is collapsed so an in-flight
     /// turn or hold startup finishes cleanly without dropping the GPU hold.
     pub fn poll_background(&mut self, ctx: &egui::Context) {
-        self.poll_runner(ctx);
+        let _ = self.poll_runner(ctx);
     }
 
-    /// Drop the active runner, immediately releasing any `run-strata.py --hold`.
+    /// Detach the active runner and release any `run-strata.py --hold` on a
+    /// background thread so UI frames and emergency controls are never blocked.
     pub fn disconnect(&mut self) {
-        self.runner = None;
+        self.reap_disconnect_worker();
+        if let Some(old_runner) = self.runner.take() {
+            let flag = Arc::clone(&self.disconnecting);
+            flag.store(true, Ordering::SeqCst);
+            let spawn_res = thread::Builder::new()
+                .name("mouse-chat-disconnect".into())
+                .spawn(move || {
+                    struct ResetFlag(Arc<AtomicBool>);
+                    impl Drop for ResetFlag {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = ResetFlag(flag);
+                    drop(old_runner);
+                });
+            match spawn_res {
+                Ok(handle) => {
+                    if let Some(prev) = self.disconnect_worker.replace(handle) {
+                        let _ = prev.join();
+                    }
+                }
+                Err(_) => {
+                    // Fallback to synchronous drop if thread creation fails.
+                    self.disconnecting.store(false, Ordering::SeqCst);
+                }
+            }
+        }
         self.active_target_label = None;
         self.connect_error = None;
         self.reset_observed_state();
@@ -424,6 +514,7 @@ impl ChatDock {
         json!({
             "open": self.open,
             "connected": self.is_connected(),
+            "disconnecting": self.is_disconnecting(),
             "ready": self.is_ready(),
             "busy": self.panel.is_busy(),
             "live_status": self.live_status(),
@@ -480,9 +571,11 @@ impl ChatDock {
         let mut out = json!({
             "open": self.open,
             "connected": self.is_connected(),
+            "disconnecting": self.is_disconnecting(),
             "ready": self.is_ready(),
             "busy": self.panel.is_busy(),
             "controls_enabled": self.config_received && self.panel.config.controls_enabled,
+            "emergency_stop_available": self.config_received && self.panel.config.emergency_stop_available,
             "live_status": self.live_status(),
             "active_turn_id": self.active_turn_id,
             "profile": self.panel.config.profile_label.as_deref().or_else(|| {
@@ -531,6 +624,47 @@ impl ChatDock {
         self.open = open;
     }
 
+    pub fn api_turn(&self, session_id: &str, turn_id: &str) -> Value {
+        if !self.is_connected() {
+            return json!({
+                "connected": false,
+                "found": false,
+                "session_changed": false,
+            });
+        }
+        let selected = self.panel.selected_session();
+        if selected != Some(session_id) {
+            return json!({
+                "connected": true,
+                "found": false,
+                "session_changed": true,
+                "selected_session": selected,
+                "busy": self.panel.is_busy(),
+                "live_status": self.live_status(),
+            });
+        }
+        if let Some(turn) = self.panel.turns().iter().find(|t| t.id == turn_id) {
+            json!({
+                "connected": true,
+                "found": true,
+                "session_changed": false,
+                "session_id": session_id,
+                "busy": self.panel.is_busy(),
+                "live_status": self.live_status(),
+                "turn": turn_to_json(turn),
+            })
+        } else {
+            json!({
+                "connected": true,
+                "found": false,
+                "session_changed": false,
+                "session_id": session_id,
+                "busy": self.panel.is_busy(),
+                "live_status": self.live_status(),
+            })
+        }
+    }
+
     pub fn api_connect(
         &mut self,
         ctx: &egui::Context,
@@ -538,6 +672,12 @@ impl ChatDock {
         demo: bool,
         live_http_url: Option<&str>,
     ) -> Result<Value, String> {
+        self.reap_disconnect_worker();
+        if self.is_disconnecting() {
+            return Err(
+                "previous Operator Chat session is still disconnecting; retry shortly".into(),
+            );
+        }
         self.open = true;
         if self.runner.is_some() {
             if demo || profile.is_some() {
@@ -561,7 +701,7 @@ impl ChatDock {
         if let Some(err) = self.connect_error.clone() {
             return Err(err);
         }
-        self.poll_runner(ctx);
+        let _ = self.poll_runner(ctx);
         ctx.request_repaint();
         Ok(self.api_state(false))
     }
@@ -584,15 +724,28 @@ impl ChatDock {
         Ok(())
     }
 
-    fn dispatch_and_poll(&mut self, ctx: &egui::Context, cmd: ChatCommand) -> Result<(), String> {
+    fn dispatch_and_poll(
+        &mut self,
+        ctx: &egui::Context,
+        cmd: ChatCommand,
+    ) -> Result<Vec<ChatEvent>, String> {
+        // Drain any pre-existing events before dispatching so stale errors never
+        // get blamed on this command.
+        let _ = self.poll_runner(ctx);
         let runner = self
             .runner
             .as_mut()
             .ok_or_else(|| "Operator Chat is not connected".to_owned())?;
         runner.dispatch(ctx, cmd);
-        self.poll_runner(ctx);
+        let events = self.poll_runner(ctx);
         ctx.request_repaint();
-        Ok(())
+        if let Some(err) = events.iter().rev().find_map(|ev| match ev {
+            ChatEvent::Error(Some(msg)) => Some(msg.clone()),
+            _ => None,
+        }) {
+            return Err(err);
+        }
+        Ok(events)
     }
 
     pub fn api_new_session(&mut self, ctx: &egui::Context) -> Result<Value, String> {
@@ -637,30 +790,48 @@ impl ChatDock {
             return Err("prompt cannot be empty".into());
         }
         self.require_ready_idle()?;
-        self.open = true;
+        if self.needs_recovery {
+            return Err("active chat session needs recovery before sending another prompt".into());
+        }
+        // B2: Require the target session to already be the selected session so
+        // PlaytimeRunner's loaded motion_mode and transcript stay in lockstep.
+        let selected = self.panel.selected_session().map(ToOwned::to_owned);
         let target_session = match session_id {
             Some(sid) => {
-                if !self.sessions.iter().any(|s| s.id == sid) {
-                    return Err(format!("unknown chat session id '{sid}'"));
+                if selected.as_deref() != Some(sid.as_str()) {
+                    return Err(format!(
+                        "session '{sid}' is not currently selected; call chat.select_session first"
+                    ));
                 }
                 Some(sid)
             }
-            None => self.panel.selected_session().map(ToOwned::to_owned),
+            None => selected,
         };
-        let prev_turns_count = self.panel.turns().len();
-        let prev_last_turn_id = self.panel.turns().last().map(|t| t.id.clone());
-        self.dispatch_and_poll(
+        self.open = true;
+        let events = self.dispatch_and_poll(
             ctx,
             ChatCommand::SendPrompt {
                 session_id: target_session.clone(),
                 prompt: trimmed.to_owned(),
             },
         )?;
+        let dispatched = events.iter().rev().find_map(|ev| match ev {
+            ChatEvent::TurnUpdated {
+                session_id, turn, ..
+            }
+            | ChatEvent::TurnFinished {
+                session_id, turn, ..
+            } => Some((session_id.clone(), turn.id.clone(), turn.status.as_str())),
+            _ => None,
+        });
+        let Some((dispatched_sid, dispatched_tid, turn_status)) = dispatched else {
+            return Err("chat backend did not start a turn".into());
+        };
         Ok(json!({
             "dispatched": true,
-            "session_id": self.panel.selected_session().map(ToOwned::to_owned).or(target_session),
-            "prev_turns_count": prev_turns_count,
-            "prev_last_turn_id": prev_last_turn_id,
+            "session_id": dispatched_sid,
+            "turn_id": dispatched_tid,
+            "turn_status": turn_status,
             "busy": self.panel.is_busy(),
             "live_status": self.live_status(),
         }))
@@ -677,8 +848,9 @@ impl ChatDock {
             .selected_session()
             .map(ToOwned::to_owned)
             .ok_or_else(|| "no active chat session".to_owned())?;
-        let turn_id = turn_id
-            .or_else(|| self.active_turn_id.clone())
+        let active_id = self
+            .active_turn_id
+            .clone()
             .or_else(|| {
                 self.panel
                     .turns()
@@ -688,14 +860,25 @@ impl ChatDock {
                     .map(|t| t.id.clone())
             })
             .ok_or_else(|| "no running chat turn to stop".to_owned())?;
+        if let Some(requested) = turn_id
+            && requested != active_id
+        {
+            return Err(format!(
+                "turn '{requested}' is not the currently running turn (active turn: '{active_id}')"
+            ));
+        }
         self.dispatch_and_poll(
             ctx,
             ChatCommand::StopTurn {
                 session_id: session_id.clone(),
-                turn_id: turn_id.clone(),
+                turn_id: active_id.clone(),
             },
         )?;
-        Ok(json!({ "stopped": true, "session_id": session_id, "turn_id": turn_id }))
+        Ok(json!({
+            "stop_requested": true,
+            "session_id": session_id,
+            "turn_id": active_id,
+        }))
     }
 
     pub fn api_start_behavior(
@@ -706,8 +889,19 @@ impl ChatDock {
         return_home: bool,
     ) -> Result<Value, String> {
         self.require_ready_idle()?;
+        if self.needs_recovery {
+            return Err(
+                "active chat session needs recovery before starting an autonomous behavior".into(),
+            );
+        }
         if !self.panel.config.behaviors_available {
             return Err("autonomous behaviors are not available in this chat session".into());
+        }
+        if self.mission.active {
+            return Err(format!(
+                "an autonomous behavior is already active (status: {})",
+                self.mission.status.label()
+            ));
         }
         if max_stops == 0 {
             return Err("max_stops must be >= 1".into());
@@ -737,11 +931,58 @@ impl ChatDock {
             .selected_session()
             .map(ToOwned::to_owned)
             .ok_or_else(|| "no active chat session".to_owned())?;
+        if !self.mission.active {
+            return Err("no active autonomous behavior in the selected session".into());
+        }
+        let status = self.mission.status;
         let cmd = match action {
-            "pause" => ChatCommand::PauseBehavior { session_id },
-            "resume" => ChatCommand::ResumeBehavior { session_id },
-            "stop" => ChatCommand::StopBehavior { session_id },
-            "dismiss" => ChatCommand::DismissBehavior { session_id },
+            "pause" => {
+                if !matches!(
+                    status,
+                    MissionStatus::Running | MissionStatus::WaitingConfirmation
+                ) {
+                    return Err(format!(
+                        "cannot pause autonomous behavior in status '{}'",
+                        status.label()
+                    ));
+                }
+                ChatCommand::PauseBehavior { session_id }
+            }
+            "resume" => {
+                if status != MissionStatus::Paused {
+                    return Err(format!(
+                        "cannot resume autonomous behavior in status '{}'",
+                        status.label()
+                    ));
+                }
+                if !self.is_ready() || self.panel.is_busy() {
+                    return Err(
+                        "Operator Chat must be ready and idle before resuming behavior".into(),
+                    );
+                }
+                ChatCommand::ResumeBehavior { session_id }
+            }
+            "stop" => {
+                if matches!(
+                    status,
+                    MissionStatus::Idle | MissionStatus::Completed | MissionStatus::Stopped
+                ) {
+                    return Err(format!(
+                        "cannot stop autonomous behavior in status '{}'",
+                        status.label()
+                    ));
+                }
+                ChatCommand::StopBehavior { session_id }
+            }
+            "dismiss" => {
+                if !matches!(status, MissionStatus::Completed | MissionStatus::Stopped) {
+                    return Err(format!(
+                        "cannot dismiss autonomous behavior in status '{}' (stop it first)",
+                        status.label()
+                    ));
+                }
+                ChatCommand::DismissBehavior { session_id }
+            }
             other => {
                 return Err(format!(
                     "unknown behavior action '{other}' (expected pause, resume, stop, or dismiss)"
@@ -765,32 +1006,57 @@ impl ChatDock {
             .selected_session()
             .map(ToOwned::to_owned)
             .ok_or_else(|| "no active chat session".to_owned())?;
-        let card_exists = self
+        let card = self
             .panel
             .turns()
             .iter()
-            .any(|t| t.id == turn_id && t.proposals.iter().any(|c| c.id == card_id));
-        if !card_exists {
+            .find(|t| t.id == turn_id)
+            .and_then(|t| t.proposals.iter().find(|c| c.id == card_id))
+            .cloned()
+            .ok_or_else(|| format!("proposal card '{card_id}' not found in turn '{turn_id}'"))?;
+        if card.status != ProposalStatus::Pending {
             return Err(format!(
-                "proposal card '{card_id}' not found in turn '{turn_id}'"
+                "proposal card '{card_id}' is not pending (status: {})",
+                card.status.label()
             ));
         }
+        let allow_offline = matches!(card.action.as_str(), "memory_remember" | "memory_forget");
         let cmd = match action {
-            "confirm" => ChatCommand::ConfirmProposal {
-                session_id,
-                turn_id,
-                card_id,
-            },
-            "refresh" => ChatCommand::RefreshProposal {
-                session_id,
-                turn_id,
-                card_id,
-            },
-            "discard" => ChatCommand::DiscardProposal {
-                session_id,
-                turn_id,
-                card_id,
-            },
+            "confirm" => {
+                if !self.is_ready() && !allow_offline {
+                    return Err("Operator Chat controls are not ready yet".into());
+                }
+                ChatCommand::ConfirmProposal {
+                    session_id,
+                    turn_id,
+                    card_id,
+                }
+            }
+            "refresh" => {
+                if !self.is_ready() {
+                    return Err("Operator Chat controls are not ready yet".into());
+                }
+                if !card.can_refresh {
+                    return Err(format!(
+                        "proposal card '{card_id}' does not support refresh"
+                    ));
+                }
+                ChatCommand::RefreshProposal {
+                    session_id,
+                    turn_id,
+                    card_id,
+                }
+            }
+            "discard" => {
+                if !self.is_ready() {
+                    return Err("Operator Chat controls are not ready yet".into());
+                }
+                ChatCommand::DiscardProposal {
+                    session_id,
+                    turn_id,
+                    card_id,
+                }
+            }
             other => {
                 return Err(format!(
                     "unknown proposal action '{other}' (expected confirm, refresh, or discard)"
@@ -807,42 +1073,74 @@ impl ChatDock {
         content: String,
     ) -> Result<Value, String> {
         self.require_ready_idle()?;
+        if !self.panel.config.notes_available {
+            return Err("notes are not available in this chat session".into());
+        }
         let session_id = self
             .panel
             .selected_session()
             .map(ToOwned::to_owned)
             .ok_or_else(|| "no active chat session".to_owned())?;
-        self.dispatch_and_poll(
+        let events = self.dispatch_and_poll(
             ctx,
             ChatCommand::SaveNotes {
                 session_id,
                 content,
             },
         )?;
+        if !events
+            .iter()
+            .any(|ev| matches!(ev, ChatEvent::NotesUpdated { .. }))
+        {
+            return Err("notes update was not acknowledged by chat backend".into());
+        }
         Ok(self.api_notes())
     }
 
     pub fn api_clear_notes(&mut self, ctx: &egui::Context) -> Result<Value, String> {
         self.require_ready_idle()?;
+        if !self.panel.config.notes_available {
+            return Err("notes are not available in this chat session".into());
+        }
         let session_id = self
             .panel
             .selected_session()
             .map(ToOwned::to_owned)
             .ok_or_else(|| "no active chat session".to_owned())?;
-        self.dispatch_and_poll(ctx, ChatCommand::ClearNotes { session_id })?;
+        let events = self.dispatch_and_poll(ctx, ChatCommand::ClearNotes { session_id })?;
+        if !events
+            .iter()
+            .any(|ev| matches!(ev, ChatEvent::NotesUpdated { .. }))
+        {
+            return Err("notes clear was not acknowledged by chat backend".into());
+        }
         Ok(self.api_notes())
     }
 
     pub fn api_emergency_stop(&mut self, ctx: &egui::Context) -> Result<Value, String> {
         self.require_connected()?;
+        if !self.config_received || !self.panel.config.emergency_stop_available {
+            return Err(
+                "chat rover emergency stop is unavailable (no live rover HTTP target configured)"
+                    .into(),
+            );
+        }
         self.dispatch_and_poll(ctx, ChatCommand::EmergencyStopRover)?;
-        Ok(json!({ "dispatched": true }))
+        Ok(json!({ "queued": true, "acknowledged": false }))
     }
 
     pub fn api_confirm_unplugged(&mut self, ctx: &egui::Context) -> Result<Value, String> {
         self.require_connected()?;
+        if !self.is_ready() {
+            return Err("Operator Chat controls are not ready yet".into());
+        }
+        if !self.panel.config.emergency_stop_available {
+            return Err(
+                "confirm-unplugged is unavailable (no live rover HTTP target configured)".into(),
+            );
+        }
         self.dispatch_and_poll(ctx, ChatCommand::ConfirmRoverUnplugged)?;
-        Ok(json!({ "dispatched": true }))
+        Ok(json!({ "queued": true, "acknowledged": false }))
     }
 
     fn connect_demo(&mut self, ctx: &egui::Context) {
@@ -1106,9 +1404,19 @@ impl ChatDock {
                 );
 
                 ui.add_space(10.0);
+                let disconnecting = self.is_disconnecting();
+                if disconnecting {
+                    ui.label(
+                        RichText::new("Releasing previous model hold…")
+                            .size(11.5)
+                            .color(self.theme.amber),
+                    );
+                    ui.add_space(6.0);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
                 ui.horizontal(|ui| {
-                    let can_connect =
-                        self.direct_endpoint.is_some() || !self.profile.trim().is_empty();
+                    let can_connect = !disconnecting
+                        && (self.direct_endpoint.is_some() || !self.profile.trim().is_empty());
                     let connect_btn = egui::Button::new(
                         RichText::new("Connect")
                             .strong()
@@ -1125,7 +1433,7 @@ impl ChatDock {
                         want_connect = true;
                     }
                     if ui
-                        .button("Demo")
+                        .add_enabled(!disconnecting, egui::Button::new("Demo"))
                         .on_hover_text("Open an offline preview conversation without any GPU hold")
                         .clicked()
                     {

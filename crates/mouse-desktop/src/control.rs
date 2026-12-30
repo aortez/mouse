@@ -1,21 +1,20 @@
 //! Local Unix-socket UI Control API server, client, and CLI (`mouse-desktop ctl`).
 //!
-//! Provides a same-user (`0600`) NDJSON request/response channel so external CLI
-//! callers, automated functional tests, and operators can inspect and drive every
-//! `mouse-desktop` mode, viewport, layer, inspector card, simulator/live control,
-//! live screenshot capture, and docked Operator Chat session through the same
-//! state transitions as interactive UI controls.
+//! Provides a same-user (`0600`) NDJSON request/response channel (one request line
+//! per connection) so external CLI callers, automated functional tests, and operators
+//! can inspect and drive every `mouse-desktop` mode, viewport, layer, inspector card,
+//! simulator/live control, live screenshot capture, and docked Operator Chat session.
 
 use std::collections::VecDeque;
 use std::env;
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -27,12 +26,22 @@ const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PENDING_REQUESTS: usize = 32;
 const MAX_CONCURRENT_CLIENTS: usize = 8;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
-const UI_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_UI_DISPATCH_TIMEOUT: Duration = Duration::from_secs(15);
+const MIN_UI_DISPATCH_TIMEOUT_MS: u64 = 50;
+const MAX_UI_DISPATCH_TIMEOUT_MS: u64 = 30_000;
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// Default user-private control socket path (`$XDG_STATE_HOME/mouse-desktop/control.sock`
-/// or `$HOME/.local/state/mouse-desktop/control.sock`).
+const REQ_PENDING: u8 = 0;
+const REQ_CLAIMED: u8 = 1;
+const REQ_EXPIRED: u8 = 2;
+
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Default user-private control socket path (`$MOUSE_DESKTOP_CONTROL_SOCKET`,
+/// `$XDG_STATE_HOME/mouse-desktop/control.sock`, or
+/// `$HOME/.local/state/mouse-desktop/control.sock`).
 pub fn default_control_socket_path() -> Option<PathBuf> {
     if let Some(env_path) = env::var_os("MOUSE_DESKTOP_CONTROL_SOCKET").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(env_path));
@@ -63,7 +72,7 @@ impl std::fmt::Display for BindError {
         match self {
             Self::AlreadyInUse(p) => write!(
                 f,
-                "control socket {} is already in use by another mouse-desktop instance",
+                "control socket {} is already in use by another process",
                 p.display()
             ),
             Self::Other(msg) => f.write_str(msg),
@@ -74,10 +83,31 @@ impl std::fmt::Display for BindError {
 /// One validated control request queued for execution on the `egui` UI thread.
 pub struct PendingControlRequest {
     pub request: Value,
+    pub deadline: Instant,
+    state: Arc<AtomicU8>,
     reply_tx: mpsc::SyncSender<Value>,
 }
 
 impl PendingControlRequest {
+    /// Atomically claim this request before execution.
+    ///
+    /// Returns `false` if the waiting client already timed out and cancelled it,
+    /// guaranteeing timed-out requests never mutate state after expiration.
+    pub fn try_claim(&self) -> bool {
+        if Instant::now() >= self.deadline {
+            let _ = self.state.compare_exchange(
+                REQ_PENDING,
+                REQ_EXPIRED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            return false;
+        }
+        self.state
+            .compare_exchange(REQ_PENDING, REQ_CLAIMED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
     pub fn respond_ok(self, result: Value) {
         let _ = self.reply_tx.send(json!({ "ok": true, "result": result }));
     }
@@ -88,8 +118,8 @@ impl PendingControlRequest {
             .send(json!({ "ok": false, "error": error.into() }));
     }
 
-    pub fn into_reply_sender(self) -> (Value, mpsc::SyncSender<Value>) {
-        (self.request, self.reply_tx)
+    pub fn into_async_parts(self) -> (Value, Instant, mpsc::SyncSender<Value>) {
+        (self.request, self.deadline, self.reply_tx)
     }
 }
 
@@ -97,6 +127,8 @@ struct ServerShared {
     queue: Mutex<VecDeque<PendingControlRequest>>,
     egui_ctx: Mutex<Option<egui::Context>>,
     stop: AtomicBool,
+    stop_lock: Mutex<()>,
+    stop_cvar: Condvar,
     active_clients: AtomicUsize,
 }
 
@@ -110,9 +142,137 @@ impl ServerShared {
     }
 }
 
+fn current_uid() -> Result<u32, BindError> {
+    fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .map_err(|e| BindError::Other(format!("cannot determine current uid: {e}")))
+}
+
+fn lock_path_for(socket_path: &Path) -> PathBuf {
+    let name = socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("control.sock");
+    let lock_name = format!(".{name}.lock");
+    match socket_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(lock_name),
+        _ => PathBuf::from(lock_name),
+    }
+}
+
+fn acquire_socket_lock(socket_path: &Path, my_uid: u32) -> Result<File, BindError> {
+    let lock_path = lock_path_for(socket_path);
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if !meta.file_type().is_file() {
+            return Err(BindError::Other(format!(
+                "refusing to use non-regular lock path {}",
+                lock_path.display()
+            )));
+        }
+        if meta.uid() != my_uid {
+            return Err(BindError::Other(format!(
+                "lock file {} is owned by uid {}, expected {}",
+                lock_path.display(),
+                meta.uid(),
+                my_uid
+            )));
+        }
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| {
+            BindError::Other(format!(
+                "cannot open control socket lock {}: {e}",
+                lock_path.display()
+            ))
+        })?;
+    let meta = file.metadata().map_err(|e| {
+        BindError::Other(format!(
+            "cannot stat control socket lock {}: {e}",
+            lock_path.display()
+        ))
+    })?;
+    if !meta.file_type().is_file() || meta.uid() != my_uid {
+        return Err(BindError::Other(format!(
+            "unexpected control socket lock metadata at {}",
+            lock_path.display()
+        )));
+    }
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    file.lock().map_err(|e| {
+        BindError::Other(format!(
+            "cannot lock control socket lock {}: {e}",
+            lock_path.display()
+        ))
+    })?;
+    Ok(file)
+}
+
+fn validate_or_create_parent_dir(parent: &Path, my_uid: u32) -> Result<(), BindError> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let existed = fs::symlink_metadata(parent).is_ok();
+    if !existed {
+        fs::create_dir_all(parent).map_err(|e| {
+            BindError::Other(format!(
+                "cannot create control socket directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            BindError::Other(format!(
+                "cannot chmod control socket directory {} to 0700: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let meta = fs::symlink_metadata(parent).map_err(|e| {
+        BindError::Other(format!(
+            "cannot stat control socket directory {}: {e}",
+            parent.display()
+        ))
+    })?;
+    if !meta.file_type().is_dir() {
+        return Err(BindError::Other(format!(
+            "control socket parent {} must be a real directory (not a symlink)",
+            parent.display()
+        )));
+    }
+    let mode = meta.permissions().mode();
+    let owned_by_me = meta.uid() == my_uid;
+    let sticky_tmp = meta.uid() == 0 && (mode & 0o1000) != 0;
+    if !owned_by_me && !sticky_tmp {
+        return Err(BindError::Other(format!(
+            "control socket directory {} is owned by uid {}, not current user {}",
+            parent.display(),
+            meta.uid(),
+            my_uid
+        )));
+    }
+    // Enforce private permissions on our dedicated `mouse-desktop` directory.
+    if owned_by_me
+        && parent.file_name().and_then(|n| n.to_str()) == Some("mouse-desktop")
+        && (mode & 0o077) != 0
+    {
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            BindError::Other(format!(
+                "cannot tighten permissions on {} to 0700: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// Background Unix-domain socket listener forwarding NDJSON control requests to `MouseApp`.
 pub struct ControlServer {
     path: PathBuf,
+    uid: u32,
     inode: Option<(u64, u64)>,
     shared: Arc<ServerShared>,
     accept_thread: Option<JoinHandle<()>>,
@@ -121,31 +281,26 @@ pub struct ControlServer {
 impl ControlServer {
     /// Bind a user-private (`0600`) Unix socket at `path` and spawn the listener thread.
     ///
-    /// If `path` already exists:
-    /// - Refuses to overwrite non-socket files or symlinks.
-    /// - Returns [`BindError::AlreadyInUse`] if another live process is accepting connections.
-    /// - Removes stale dead sockets left behind by an unclean crash before binding.
+    /// Safety guarantees:
+    /// - Validates parent directory ownership and refuses symlinked parent/target paths.
+    /// - Serializes bind and cleanup with a per-socket advisory lock file.
+    /// - Recovers an existing socket ONLY when owned by the current user and a stream
+    ///   connect returns `ECONNREFUSED` (never unlinks live stream or datagram sockets).
+    /// - Stages the new socket with `0600` permissions before publishing it at `path`.
     pub fn bind(path: PathBuf) -> Result<Self, BindError> {
         if path.as_os_str().is_empty() {
             return Err(BindError::Other(
                 "control socket path cannot be empty".into(),
             ));
         }
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let existed = parent.exists();
-            fs::create_dir_all(parent).map_err(|e| {
-                BindError::Other(format!(
-                    "cannot create control socket directory {}: {e}",
-                    parent.display()
-                ))
-            })?;
-            if !existed {
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
+        let my_uid = current_uid()?;
+        if let Some(parent) = path.parent() {
+            validate_or_create_parent_dir(parent, my_uid)?;
         }
 
+        let _lock = acquire_socket_lock(&path, my_uid)?;
+
+        let mut stale_to_replace = false;
         if let Ok(meta) = fs::symlink_metadata(&path) {
             if !meta.file_type().is_socket() {
                 return Err(BindError::Other(format!(
@@ -153,36 +308,93 @@ impl ControlServer {
                     path.display()
                 )));
             }
-            if UnixStream::connect(&path).is_ok() {
-                return Err(BindError::AlreadyInUse(path));
+            if meta.uid() != my_uid {
+                return Err(BindError::Other(format!(
+                    "refusing to touch control socket {} owned by uid {}",
+                    path.display(),
+                    meta.uid()
+                )));
             }
-            fs::remove_file(&path).map_err(|e| {
-                BindError::Other(format!(
-                    "cannot remove stale control socket {}: {e}",
-                    path.display()
-                ))
-            })?;
+            match UnixStream::connect(&path) {
+                Ok(_) => return Err(BindError::AlreadyInUse(path)),
+                Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
+                    stale_to_replace = true;
+                }
+                Err(err) => {
+                    // Live SOCK_DGRAM sockets return EPROTOTYPE, saturated listeners
+                    // return EAGAIN, and other errors are not proof of a dead endpoint.
+                    let raw = err.raw_os_error();
+                    if raw == Some(91) || err.kind() == ErrorKind::WouldBlock {
+                        return Err(BindError::AlreadyInUse(path));
+                    }
+                    return Err(BindError::Other(format!(
+                        "existing socket {} could not be verified stale: {err}",
+                        path.display()
+                    )));
+                }
+            }
         }
 
-        let listener = UnixListener::bind(&path).map_err(|e| {
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let staging_name = format!(".mdctl-{}-{seq}", std::process::id());
+        let staging_path = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(staging_name),
+            _ => PathBuf::from(staging_name),
+        };
+        let _ = fs::remove_file(&staging_path);
+
+        let listener = UnixListener::bind(&staging_path).map_err(|e| {
             BindError::Other(format!(
                 "cannot bind control socket {}: {e}",
                 path.display()
             ))
         })?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-            let _ = fs::remove_file(&path);
-            BindError::Other(format!(
+        if let Err(e) = fs::set_permissions(&staging_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(BindError::Other(format!(
                 "cannot chmod control socket {}: {e}",
                 path.display()
-            ))
-        })?;
-        let inode = fs::symlink_metadata(&path).ok().map(|m| (m.dev(), m.ino()));
+            )));
+        }
+        if let Err(e) = listener.set_nonblocking(true) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(BindError::Other(format!(
+                "cannot set nonblocking mode on control socket {}: {e}",
+                path.display()
+            )));
+        }
+
+        let inode = fs::symlink_metadata(&staging_path)
+            .ok()
+            .map(|m| (m.dev(), m.ino()));
+
+        if stale_to_replace {
+            // Re-verify before atomic rename replacement.
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && (!meta.file_type().is_socket() || meta.uid() != my_uid)
+            {
+                let _ = fs::remove_file(&staging_path);
+                return Err(BindError::Other(format!(
+                    "path {} changed before socket publication",
+                    path.display()
+                )));
+            }
+        }
+
+        if let Err(e) = fs::rename(&staging_path, &path) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(BindError::Other(format!(
+                "cannot publish control socket {}: {e}",
+                path.display()
+            )));
+        }
 
         let shared = Arc::new(ServerShared {
             queue: Mutex::new(VecDeque::new()),
             egui_ctx: Mutex::new(None),
             stop: AtomicBool::new(false),
+            stop_lock: Mutex::new(()),
+            stop_cvar: Condvar::new(),
             active_clients: AtomicUsize::new(0),
         });
 
@@ -191,12 +403,19 @@ impl ControlServer {
             .name("mouse-desktop-ctl".into())
             .spawn(move || accept_loop(listener, thread_shared))
             .map_err(|e| {
-                let _ = fs::remove_file(&path);
+                if let Some(expected) = inode
+                    && let Ok(meta) = fs::symlink_metadata(&path)
+                    && meta.file_type().is_socket()
+                    && (meta.dev(), meta.ino()) == expected
+                {
+                    let _ = fs::remove_file(&path);
+                }
                 BindError::Other(format!("cannot spawn control socket thread: {e}"))
             })?;
 
         Ok(Self {
             path,
+            uid: my_uid,
             inode,
             shared,
             accept_thread: Some(accept_thread),
@@ -212,7 +431,6 @@ impl ControlServer {
         if let Ok(mut guard) = self.shared.egui_ctx.lock() {
             *guard = Some(ctx);
         }
-        // If requests arrived before the first frame registered the context, wake immediately.
         let has_pending = self
             .shared
             .queue
@@ -236,20 +454,27 @@ impl ControlServer {
 impl Drop for ControlServer {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
-        // Connect once to unblock the blocking `accept()` immediately.
-        let _ = UnixStream::connect(&self.path);
+        {
+            let _guard = self.shared.stop_lock.lock();
+            self.shared.stop_cvar.notify_all();
+        }
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
         if let Ok(mut q) = self.shared.queue.lock() {
             while let Some(req) = q.pop_front() {
-                req.respond_err("mouse-desktop is shutting down");
+                if req.try_claim() {
+                    req.respond_err("mouse-desktop is shutting down");
+                }
             }
         }
-        // Only remove the socket file if it still refers to our own bound inode.
+        // Only remove the socket file if it still refers to our own bound inode,
+        // serialized with concurrent bind attempts via the lock file.
+        let _lock = acquire_socket_lock(&self.path, self.uid).ok();
         if let Some(expected) = self.inode
             && let Ok(meta) = fs::symlink_metadata(&self.path)
             && meta.file_type().is_socket()
+            && meta.uid() == self.uid
             && (meta.dev(), meta.ino()) == expected
         {
             let _ = fs::remove_file(&self.path);
@@ -266,47 +491,59 @@ impl Drop for ActiveClientGuard<'_> {
 }
 
 fn accept_loop(listener: UnixListener, shared: Arc<ServerShared>) {
-    for incoming in listener.incoming() {
+    loop {
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
-        let stream = match incoming {
-            Ok(s) => s,
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if shared.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let prev = shared.active_clients.fetch_add(1, Ordering::SeqCst);
+                if prev >= MAX_CONCURRENT_CLIENTS {
+                    shared.active_clients.fetch_sub(1, Ordering::SeqCst);
+                    let mut stream = stream;
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+                    let _ = write_json_line(
+                        &mut stream,
+                        &json!({"ok": false, "error": "too many concurrent control connections"}),
+                    );
+                    continue;
+                }
+                let client_shared = Arc::clone(&shared);
+                let spawn_res = thread::Builder::new()
+                    .name("mouse-desktop-ctl-client".into())
+                    .spawn(move || {
+                        let _guard = ActiveClientGuard(&client_shared.active_clients);
+                        handle_client(stream, &client_shared);
+                    });
+                if spawn_res.is_err() {
+                    shared.active_clients.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let Ok(guard) = shared.stop_lock.lock() else {
+                    break;
+                };
+                if shared.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = shared.stop_cvar.wait_timeout(guard, ACCEPT_POLL_INTERVAL);
+            }
             Err(_) => {
                 if shared.stop.load(Ordering::SeqCst) {
                     break;
                 }
-                continue;
+                thread::sleep(ACCEPT_POLL_INTERVAL);
             }
-        };
-        if shared.stop.load(Ordering::SeqCst) {
-            break;
-        }
-        let prev = shared.active_clients.fetch_add(1, Ordering::SeqCst);
-        if prev >= MAX_CONCURRENT_CLIENTS {
-            shared.active_clients.fetch_sub(1, Ordering::SeqCst);
-            let mut stream = stream;
-            let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-            let _ = write_json_line(
-                &mut stream,
-                &json!({"ok": false, "error": "too many concurrent control connections"}),
-            );
-            continue;
-        }
-        let client_shared = Arc::clone(&shared);
-        let spawn_res = thread::Builder::new()
-            .name("mouse-desktop-ctl-client".into())
-            .spawn(move || {
-                let _guard = ActiveClientGuard(&client_shared.active_clients);
-                handle_client(stream, &client_shared);
-            });
-        if spawn_res.is_err() {
-            shared.active_clients.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
 
 fn handle_client(mut stream: UnixStream, shared: &ServerShared) {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
 
@@ -345,6 +582,15 @@ fn handle_client(mut stream: UnixStream, shared: &ServerShared) {
         return;
     }
 
+    let timeout = request
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .map(|ms| {
+            Duration::from_millis(ms.clamp(MIN_UI_DISPATCH_TIMEOUT_MS, MAX_UI_DISPATCH_TIMEOUT_MS))
+        })
+        .unwrap_or(DEFAULT_UI_DISPATCH_TIMEOUT);
+    let deadline = Instant::now() + timeout;
+    let state = Arc::new(AtomicU8::new(REQ_PENDING));
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     {
         let Ok(mut q) = shared.queue.lock() else {
@@ -361,14 +607,39 @@ fn handle_client(mut stream: UnixStream, shared: &ServerShared) {
             );
             return;
         }
-        q.push_back(PendingControlRequest { request, reply_tx });
+        q.push_back(PendingControlRequest {
+            request,
+            deadline,
+            state: Arc::clone(&state),
+            reply_tx,
+        });
     }
     shared.wake_ui();
 
-    let response = match reply_rx.recv_timeout(UI_DISPATCH_TIMEOUT) {
+    let wait_dur = deadline.saturating_duration_since(Instant::now());
+    let response = match reply_rx.recv_timeout(wait_dur) {
         Ok(resp) => resp,
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            json!({"ok": false, "error": "timed out waiting for mouse-desktop UI thread"})
+            match state.compare_exchange(
+                REQ_PENDING,
+                REQ_EXPIRED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => json!({
+                    "ok": false,
+                    "error": "timed out waiting for mouse-desktop UI thread (cancelled before execution)",
+                    "cancelled": true,
+                }),
+                Err(_) => match reply_rx.try_recv() {
+                    Ok(resp) => resp,
+                    Err(_) => json!({
+                        "ok": false,
+                        "error": "timed out after mouse-desktop started executing request (outcome indeterminate)",
+                        "indeterminate": true,
+                    }),
+                },
+            }
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             json!({"ok": false, "error": "mouse-desktop closed before answering request"})
@@ -435,7 +706,8 @@ const CTL_HELP: &str = "Usage: mouse-desktop ctl [OPTIONS] <COMMAND> [ARGS...]
 Control and inspect a running mouse-desktop window over its local UI control socket.
 
 Global options:
-  --socket PATH          Control socket path (default: $MOUSE_DESKTOP_CONTROL_SOCKET or
+  --socket PATH          Control socket path (default: $MOUSE_DESKTOP_CONTROL_SOCKET,
+                         $XDG_STATE_HOME/mouse-desktop/control.sock, or
                          ~/.local/state/mouse-desktop/control.sock)
   --timeout SECS         Request / wait timeout in seconds
   --raw                  Print the raw {\"ok\":...} JSON envelope instead of unwrapped result
@@ -558,7 +830,6 @@ fn run_ctl_inner(args: &[String]) -> Result<Option<String>, (u8, String)> {
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_WAIT_TIMEOUT);
 
-    // Special `--wait` flows for asynchronous chat actions.
     if rest[0] == "chat" && rest.len() >= 2 && rest[1] == "connect" {
         return run_chat_connect_cli(&socket, &rest[2..], req_timeout, wait_timeout, raw_output);
     }
@@ -591,6 +862,14 @@ fn format_cli_response(resp: &Value, raw_output: bool) -> Result<Option<String>,
             .unwrap_or("control request failed");
         Err((1, format!("error: {err}")))
     }
+}
+
+fn remaining_before(deadline: Instant, msg: &str) -> Result<Duration, (u8, String)> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err((1, msg.to_owned()));
+    }
+    Ok(deadline.saturating_duration_since(now))
 }
 
 fn run_chat_connect_cli(
@@ -641,24 +920,59 @@ fn run_chat_connect_cli(
         }
     }
 
-    let mut req = json!({ "cmd": "chat.connect", "demo": demo });
+    let deadline = Instant::now() + if wait { wait_timeout } else { req_timeout };
+    let initial_timeout = if wait {
+        remaining_before(deadline, "timed out waiting for Operator Chat to connect")?
+            .min(req_timeout)
+    } else {
+        req_timeout
+    };
+
+    let mut req = json!({
+        "cmd": "chat.connect",
+        "demo": demo,
+        "timeout_ms": (initial_timeout.as_millis() as u64).max(MIN_UI_DISPATCH_TIMEOUT_MS),
+    });
     if let Some(p) = profile {
         req["profile"] = Value::String(p);
     }
-    let resp = send_request(socket, &req, req_timeout).map_err(|e| (1, e))?;
+    let resp = send_request(socket, &req, initial_timeout).map_err(|e| (1, e))?;
     if !resp.get("ok").and_then(Value::as_bool).unwrap_or(false) || !wait {
         return format_cli_response(&resp, raw_output);
     }
+    if Instant::now() >= deadline {
+        return Err((
+            1,
+            "timed out waiting for Operator Chat to become ready".into(),
+        ));
+    }
+    if resp["result"].get("ready").and_then(Value::as_bool) == Some(true) {
+        return format_cli_response(&resp, raw_output);
+    }
 
-    let deadline = Instant::now() + wait_timeout;
     let mut last_banner = String::new();
     loop {
+        let timeout_msg = format!(
+            "timed out waiting for Operator Chat to become ready (last status: {})",
+            if last_banner.is_empty() {
+                "connecting"
+            } else {
+                &last_banner
+            }
+        );
+        let rem = remaining_before(deadline, &timeout_msg)?;
+        let io_timeout = rem.min(req_timeout);
         let state_resp = send_request(
             socket,
-            &json!({"cmd": "chat.state", "include_turns": false}),
-            req_timeout,
+            &json!({
+                "cmd": "chat.state",
+                "include_turns": false,
+                "timeout_ms": (io_timeout.as_millis() as u64).max(MIN_UI_DISPATCH_TIMEOUT_MS),
+            }),
+            io_timeout,
         )
         .map_err(|e| (1, e))?;
+        remaining_before(deadline, &timeout_msg)?;
         if !state_resp
             .get("ok")
             .and_then(Value::as_bool)
@@ -679,27 +993,11 @@ fn run_chat_connect_cli(
             eprintln!("[chat] {banner}");
             last_banner = banner.to_owned();
         }
-        let ready = result
-            .get("ready")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if ready {
+        if result.get("ready").and_then(Value::as_bool) == Some(true) {
             return format_cli_response(&state_resp, raw_output);
         }
-        if Instant::now() >= deadline {
-            return Err((
-                1,
-                format!(
-                    "timed out waiting for Operator Chat to become ready (last status: {})",
-                    if last_banner.is_empty() {
-                        "connecting"
-                    } else {
-                        &last_banner
-                    }
-                ),
-            ));
-        }
-        thread::sleep(Duration::from_millis(150));
+        let sleep_dur = remaining_before(deadline, &timeout_msg)?.min(Duration::from_millis(150));
+        thread::sleep(sleep_dur);
     }
 }
 
@@ -752,83 +1050,145 @@ fn run_chat_send_cli(
         return Err((2, "chat send requires a non-empty prompt".to_owned()));
     }
 
-    let mut req = json!({ "cmd": "chat.send", "prompt": prompt });
+    let deadline = Instant::now() + if wait { wait_timeout } else { req_timeout };
+    let initial_timeout = if wait {
+        remaining_before(deadline, "timed out sending chat prompt")?.min(req_timeout)
+    } else {
+        req_timeout
+    };
+
+    let mut req = json!({
+        "cmd": "chat.send",
+        "prompt": prompt,
+        "timeout_ms": (initial_timeout.as_millis() as u64).max(MIN_UI_DISPATCH_TIMEOUT_MS),
+    });
     if let Some(sid) = session_id {
         req["session_id"] = Value::String(sid);
     }
-    let resp = send_request(socket, &req, req_timeout).map_err(|e| (1, e))?;
+    let resp = send_request(socket, &req, initial_timeout).map_err(|e| (1, e))?;
     if !resp.get("ok").and_then(Value::as_bool).unwrap_or(false) || !wait {
         return format_cli_response(&resp, raw_output);
     }
 
-    let prev_turns_count = resp["result"]["prev_turns_count"].as_u64().unwrap_or(0) as usize;
-    let prev_last_id = resp["result"]["prev_last_turn_id"]
-        .as_str()
-        .map(ToOwned::to_owned);
-    let deadline = Instant::now() + wait_timeout;
-    let mut last_status = String::new();
-    let mut saw_new_turn = false;
+    let timeout_msg = "timed out waiting for chat turn to finish";
+    remaining_before(deadline, timeout_msg)?;
 
+    let dispatched_sid = resp["result"]["session_id"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            (
+                1,
+                "chat.send did not return a session_id to track".to_owned(),
+            )
+        })?;
+    let dispatched_tid = resp["result"]["turn_id"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| (1, "chat.send did not return a turn_id to track".to_owned()))?;
+
+    let mut last_status = String::new();
     loop {
-        let state_resp = send_request(
+        let rem = remaining_before(deadline, timeout_msg)?;
+        let io_timeout = rem.min(req_timeout);
+        let turn_resp = send_request(
             socket,
-            &json!({"cmd": "chat.state", "include_turns": true}),
-            req_timeout,
+            &json!({
+                "cmd": "chat.turn",
+                "session_id": dispatched_sid,
+                "turn_id": dispatched_tid,
+                "timeout_ms": (io_timeout.as_millis() as u64).max(MIN_UI_DISPATCH_TIMEOUT_MS),
+            }),
+            io_timeout,
         )
         .map_err(|e| (1, e))?;
-        if !state_resp
+        remaining_before(deadline, timeout_msg)?;
+
+        if !turn_resp
             .get("ok")
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            return format_cli_response(&state_resp, raw_output);
+            return format_cli_response(&turn_resp, raw_output);
         }
-        let result = &state_resp["result"];
+
+        let result = &turn_resp["result"];
         if let Some(status) = result.get("live_status").and_then(Value::as_str)
             && status != last_status
         {
             eprintln!("[chat] {status}");
             last_status = status.to_owned();
         }
-        let busy = result.get("busy").and_then(Value::as_bool).unwrap_or(false);
-        let turns = result.get("turns").and_then(Value::as_array);
-        let new_turn = turns.and_then(|arr| {
-            let last = arr.last()?;
-            let id = last.get("id").and_then(Value::as_str);
-            if arr.len() > prev_turns_count || id != prev_last_id.as_deref() {
-                Some(last.clone())
-            } else {
-                None
-            }
-        });
-        if let Some(turn) = new_turn {
-            saw_new_turn = true;
+
+        if result.get("found").and_then(Value::as_bool) == Some(true) {
+            let turn = &result["turn"];
             let status = turn
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("running");
-            if status != "running" && !busy {
-                let envelope = json!({
-                    "ok": true,
-                    "result": {
-                        "session_id": result.get("selected_session").cloned().unwrap_or(Value::Null),
-                        "turn": turn,
-                    }
-                });
-                return format_cli_response(&envelope, raw_output);
+            match status {
+                "running" => {}
+                "completed" => {
+                    let envelope = json!({
+                        "ok": true,
+                        "result": {
+                            "session_id": dispatched_sid,
+                            "turn": turn,
+                        }
+                    });
+                    return format_cli_response(&envelope, raw_output);
+                }
+                "failed" => {
+                    let detail = turn
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .or_else(|| turn.get("stop_reason").and_then(Value::as_str))
+                        .unwrap_or("chat turn failed");
+                    let envelope = json!({
+                        "ok": false,
+                        "error": format!("chat turn failed: {detail}"),
+                        "result": {
+                            "session_id": dispatched_sid,
+                            "turn": turn,
+                        }
+                    });
+                    return format_cli_response(&envelope, raw_output);
+                }
+                "stopped" => {
+                    let detail = turn
+                        .get("stop_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("stopped");
+                    let envelope = json!({
+                        "ok": false,
+                        "error": format!("chat turn stopped ({detail})"),
+                        "result": {
+                            "session_id": dispatched_sid,
+                            "turn": turn,
+                        }
+                    });
+                    return format_cli_response(&envelope, raw_output);
+                }
+                other => {
+                    return Err((1, format!("unexpected chat turn status '{other}'")));
+                }
             }
-        } else if saw_new_turn && !busy {
-            return format_cli_response(&state_resp, raw_output);
-        } else if let Some(err) = result.get("error").and_then(Value::as_str)
-            && !busy
-        {
-            return Err((1, format!("chat error: {err}")));
+        } else if result.get("session_changed").and_then(Value::as_bool) == Some(true) {
+            return Err((
+                1,
+                format!(
+                    "chat session switched away from '{dispatched_sid}' while waiting for turn '{dispatched_tid}'"
+                ),
+            ));
+        } else if result.get("connected").and_then(Value::as_bool) == Some(false) {
+            return Err((
+                1,
+                "Operator Chat disconnected while waiting for turn".into(),
+            ));
         }
 
-        if Instant::now() >= deadline {
-            return Err((1, "timed out waiting for chat turn to finish".to_owned()));
-        }
-        thread::sleep(Duration::from_millis(250));
+        let sleep_dur = remaining_before(deadline, timeout_msg)?.min(Duration::from_millis(200));
+        thread::sleep(sleep_dur);
     }
 }
 
@@ -1283,16 +1643,17 @@ fn parse_chat_ctl_request(rest: &[String]) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixDatagram;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn unique_sock_path(label: &str) -> PathBuf {
+    fn unique_sock_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        std::env::temp_dir().join(format!(
-            "mouse-desktop-ctl-{label}-{}-{nanos}.sock",
-            std::process::id()
-        ))
+        let dir =
+            std::env::temp_dir().join(format!("mdctl-{label}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
@@ -1341,13 +1702,13 @@ mod tests {
 
     #[test]
     fn server_roundtrip_permissions_and_duplicate_guard() {
-        let path = unique_sock_path("roundtrip");
+        let dir = unique_sock_dir("rt");
+        let path = dir.join("control.sock");
         let server = ControlServer::bind(path.clone()).unwrap();
 
         let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "control socket must be owner-only");
 
-        // Binding a second server on the active socket must report AlreadyInUse and not clobber it.
         assert_eq!(
             ControlServer::bind(path.clone()).err(),
             Some(BindError::AlreadyInUse(path.clone()))
@@ -1362,12 +1723,12 @@ mod tests {
             )
         });
 
-        // Wait briefly for request to enter queue, then answer it like the UI thread.
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut answered = false;
         while Instant::now() < deadline {
             let mut reqs = server.drain_requests();
             if let Some(req) = reqs.pop() {
+                assert!(req.try_claim());
                 assert_eq!(req.request["cmd"], "ping");
                 req.respond_ok(json!({"pong": true}));
                 answered = true;
@@ -1385,21 +1746,32 @@ mod tests {
             !path.exists(),
             "dropping owned ControlServer must unlink socket file"
         );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn server_refuses_non_socket_file_and_recovers_stale_socket() {
-        let regular = unique_sock_path("regular");
+    fn server_refuses_non_socket_and_live_datagram_and_recovers_stale_stream() {
+        let dir = unique_sock_dir("stale");
+
+        let regular = dir.join("regular.sock");
         fs::write(&regular, b"not a socket").unwrap();
         assert!(matches!(
             ControlServer::bind(regular.clone()),
             Err(BindError::Other(_))
         ));
         assert_eq!(fs::read(&regular).unwrap(), b"not a socket");
-        let _ = fs::remove_file(&regular);
 
-        // Create a real stale socket (bound listener immediately dropped without unlinking).
-        let stale = unique_sock_path("stale");
+        // Live Unix datagram socket must NEVER be unlinked as "stale" (B5).
+        let dgram_path = dir.join("dgram.sock");
+        let _live_dgram = UnixDatagram::bind(&dgram_path).unwrap();
+        assert_eq!(
+            ControlServer::bind(dgram_path.clone()).err(),
+            Some(BindError::AlreadyInUse(dgram_path.clone()))
+        );
+        assert!(dgram_path.exists(), "live datagram socket must stay intact");
+
+        // Dead stream socket (ECONNREFUSED) IS safely replaced.
+        let stale = dir.join("dead.sock");
         {
             let _dead = UnixListener::bind(&stale).unwrap();
         }
@@ -1407,5 +1779,96 @@ mod tests {
         let server = ControlServer::bind(stale.clone()).unwrap();
         drop(server);
         assert!(!stale.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_completes_promptly_after_socket_is_renamed_or_unlinked() {
+        // B4: shutdown must not hang when pathname was renamed or removed.
+        let dir = unique_sock_dir("drop");
+        let path = dir.join("control.sock");
+        let renamed = dir.join("moved.sock");
+        let server = ControlServer::bind(path.clone()).unwrap();
+        fs::rename(&path, &renamed).unwrap();
+
+        let started = Instant::now();
+        drop(server);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown hung after socket rename"
+        );
+        assert!(
+            renamed.exists(),
+            "drop must not remove a renamed path it no longer tracks"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_request_is_cancelled_and_cannot_be_claimed_later() {
+        // B3: a timed-out client request must refuse late execution when UI later drains it.
+        let dir = unique_sock_dir("exp");
+        let path = dir.join("control.sock");
+        let server = ControlServer::bind(path.clone()).unwrap();
+
+        let resp = send_request(
+            &path,
+            &json!({"cmd": "set_mode", "mode": "playground", "timeout_ms": 80}),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["cancelled"], true);
+
+        // Now UI wakes up later and drains: try_claim() must return false.
+        let reqs = server.drain_requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(
+            !reqs[0].try_claim(),
+            "cancelled timed-out request must never be claimed for late execution"
+        );
+
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_connect_wait_enforces_single_monotonic_deadline() {
+        // N5: slow socket server must not let `--wait --timeout 1` succeed past deadline.
+        let dir = unique_sock_dir("wait");
+        let path = dir.join("slow.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let srv = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = read_capped_line(&s, MAX_REQUEST_BYTES);
+                thread::sleep(Duration::from_millis(1250));
+                let _ = write_json_line(
+                    &mut s,
+                    &json!({"ok": true, "result": {"ready": true, "connected": true}}),
+                );
+            }
+        });
+
+        let started = Instant::now();
+        let res = run_chat_connect_cli(
+            &path,
+            &[
+                "--demo".into(),
+                "--wait".into(),
+                "--timeout".into(),
+                "1".into(),
+            ],
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            false,
+        );
+        let elapsed = started.elapsed();
+        assert!(res.is_err(), "late reply past 1s deadline must fail");
+        assert!(
+            elapsed < Duration::from_millis(1400),
+            "wait exceeded bounded 1s deadline: {elapsed:?}"
+        );
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

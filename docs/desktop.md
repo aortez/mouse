@@ -250,19 +250,31 @@ python3 scripts/export-mouse-d03.py work/cad/mouse-deck-d03-console \
 ## Live UI Control API and CLI (`mouse-desktop ctl`)
 
 When running interactively, `mouse-desktop` binds a user-private (`0600`) Unix
-domain socket at `~/.local/state/mouse-desktop/control.sock` (override with
-`--control-socket PATH` or `MOUSE_DESKTOP_CONTROL_SOCKET`, or disable with
-`--no-control-socket`). Headless `--screenshot` runs and unit tests keep the
-socket disabled by default unless `--control-socket` is passed explicitly. If
-the default socket is already served by another active `mouse-desktop` window,
-a second interactive instance leaves the primary socket untouched and skips
-binding its own.
+domain socket at `$MOUSE_DESKTOP_CONTROL_SOCKET`,
+`$XDG_STATE_HOME/mouse-desktop/control.sock`, or
+`$HOME/.local/state/mouse-desktop/control.sock` (override with
+`--control-socket PATH`, or disable with `--no-control-socket`). Headless
+`--screenshot` runs and unit tests keep the socket disabled by default unless
+`--control-socket` is passed explicitly. If the default socket is already served
+by another active process, a second interactive instance leaves the primary
+socket untouched and skips binding its own. Stale-socket recovery only replaces
+owned sockets whose connect returns `ECONNREFUSED`.
 
-The socket speaks newline-delimited JSON (`1` request object line -> `1`
-response envelope `{"ok": true, "result": ...}` or `{"ok": false, "error": "..."}`).
-Every mutating control request runs on the `egui` UI thread through the same
-state transitions as the interactive buttons and records a `control_api` event
-in `desktop.jsonl`.
+The wire protocol is one newline-delimited JSON request object per connection
+followed by one JSON response envelope (`{"ok": true, "result": ...}` or
+`{"ok": false, "error": "..."}`). Non-rendering control commands are serviced
+during `eframe::App::logic`, so the API remains responsive even while the window
+is occluded. Each queued request carries a deadline and atomic claim guard: if
+the server times out before execution starts, the request is cancelled
+(`"cancelled": true`) and will not execute later; if execution already started,
+the timeout explicitly reports `"indeterminate": true`. Mutating control
+requests enforce the same readiness/session/proposal/motion guards as the
+interactive UI and log `control_api` events to `desktop.jsonl`. Asynchronous
+actions distinguish queued dispatch from completion (`live.stop` disarms local
+motion controls immediately and reports queued transport status; `chat.send`
+returns the dispatched `(session_id, turn_id)` and `ctl chat send --wait` polls
+`chat.turn` against one monotonic deadline, returning non-zero exit codes on
+stopped, failed, or session-switched turns).
 
 Use the built-in `ctl` subcommand to inspect or drive a running window:
 

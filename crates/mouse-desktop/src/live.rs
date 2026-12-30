@@ -3582,6 +3582,19 @@ pub struct LiveRoverState {
     last_drive_cmd: (f64, f64),
 }
 
+/// Transport-level dispatch outcome from [`LiveRoverState::emergency_stop_with_dispatch`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EmergencyStopDispatch {
+    pub stage2_http_queued: bool,
+    pub teleop_udp_queued: bool,
+}
+
+impl EmergencyStopDispatch {
+    pub fn any_queued(self) -> bool {
+        self.stage2_http_queued || self.teleop_udp_queued
+    }
+}
+
 impl LiveRoverState {
     pub fn new(extent_m: f64, cell_m: f64, initial_target: Option<String>) -> Self {
         let cell_m = cell_m.max(0.01);
@@ -3864,8 +3877,15 @@ impl LiveRoverState {
     }
 
     /// Global immediate STOP: halts Stage 2 motion (`POST /stop`), cancels any Auto-Step tour,
-    /// smooth glide, or live WASD driving.
+    /// smooth glide, or live WASD driving, and disarms local motion controls.
     pub fn emergency_stop(&mut self) {
+        let _ = self.emergency_stop_with_dispatch();
+    }
+
+    /// Like [`Self::emergency_stop`], returning which live rover motion transports
+    /// had a STOP command queued (note: queued locally, not yet acknowledged by the Pi).
+    pub fn emergency_stop_with_dispatch(&mut self) -> EmergencyStopDispatch {
+        self.step_armed = false;
         self.live_drive_active = false;
         self.last_drive_cmd = (0.0, 0.0);
         self.last_drive_sent = None;
@@ -3876,16 +3896,22 @@ impl LiveRoverState {
             r.escaping = false;
             r.target_xy = None;
         }
-        if let Some(udp) = &self.teleop_udp {
-            let _ = udp.tx.send(TeleopClientCmd::Stop);
-        }
-        if let Some(client) = &self.stage2_client {
-            let _ = client.tx.send(Stage2Cmd::Stop);
-        }
+        let teleop_udp_queued = self
+            .teleop_udp
+            .as_ref()
+            .is_some_and(|udp| udp.tx.send(TeleopClientCmd::Stop).is_ok());
+        let stage2_http_queued = self
+            .stage2_client
+            .as_ref()
+            .is_some_and(|client| client.tx.send(Stage2Cmd::Stop).is_ok());
         let had_stage2_step = self.stage2_active_step.is_some();
         self.cancel_auto_steps();
         if had_glide || had_roam || had_stage2_step || self.stage2_motion_enabled {
             self.saved_notice = Some("STOP sent to Mouse".into());
+        }
+        EmergencyStopDispatch {
+            stage2_http_queued,
+            teleop_udp_queued,
         }
     }
 

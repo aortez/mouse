@@ -151,10 +151,17 @@ impl Default for DesktopConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeadlessScreenshotTag;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ApiScreenshotTag(u64);
+
 struct PendingApiScreenshot {
+    id: u64,
     path: PathBuf,
+    deadline: Instant,
     reply_tx: mpsc::SyncSender<Value>,
-    requested_at: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,6 +278,9 @@ pub struct MouseApp {
     screenshot_requested: bool,
     control_server: Option<ControlServer>,
     pending_api_screenshot: Option<PendingApiScreenshot>,
+    next_api_screenshot_id: u64,
+    last_control_pass_nr: Option<u64>,
+    suppress_live_drive_pass: Option<u64>,
     rendered_frames: u32,
     logger: Logger,
 
@@ -471,6 +481,9 @@ impl MouseApp {
             screenshot_requested: false,
             control_server,
             pending_api_screenshot: None,
+            next_api_screenshot_id: 1,
+            last_control_pass_nr: None,
+            suppress_live_drive_pass: None,
             rendered_frames: 0,
             logger: config.logger,
             gamepad: GamepadMonitor::spawn(),
@@ -905,6 +918,32 @@ impl MouseApp {
         }
     }
 
+    /// Drain live telemetry, Operator Chat events, and UI Control API requests
+    /// once per `egui` pass so occluded windows (`App::logic`) and visible frames
+    /// (`App::ui` / headless `egui_kittest` harnesses) stay responsive without
+    /// double-polling in the same frame.
+    pub fn pump_background_and_control(&mut self, ctx: &Context) {
+        let pass = ctx.cumulative_pass_nr();
+        if self.last_control_pass_nr == Some(pass) {
+            return;
+        }
+        self.last_control_pass_nr = Some(pass);
+        if self.live.poll(&self.mount) {
+            for (label, report_json) in self.live.captured_step_reports.drain(..) {
+                self.motion_lab.ingest_live_report(label, &report_json);
+            }
+            if self.mode == WorkbenchMode::Live {
+                self.refresh_candidates();
+            }
+        }
+        self.chat_dock.poll_background(ctx);
+        self.expire_api_screenshot();
+        self.poll_control_requests(ctx);
+        if self.chat_dock.is_busy() || self.pending_api_screenshot.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
     fn tick(&mut self, ctx: &Context) {
         if let Some((_, at, _)) = &self.last_stop {
             let remaining = Duration::from_secs(3).saturating_sub(at.elapsed());
@@ -914,14 +953,7 @@ impl MouseApp {
                 ctx.request_repaint_after(remaining);
             }
         }
-        if self.live.poll(&self.mount) {
-            for (label, report_json) in self.live.captured_step_reports.drain(..) {
-                self.motion_lab.ingest_live_report(label, &report_json);
-            }
-            if self.mode == WorkbenchMode::Live {
-                self.refresh_candidates();
-            }
-        }
+        self.pump_background_and_control(ctx);
         let live_sensor_fpv = self.mode == WorkbenchMode::Live
             && self.viewport_mode != ViewportMode::Map
             && self.live_fpv_source == LiveFpvSource::Sensors3d;
@@ -971,11 +1003,6 @@ impl MouseApp {
         } else if self.live.is_connected() || self.chat_dock.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(66));
         }
-        // Always drain background Operator Chat events before answering UI Control API
-        // queries so `chat.state` reflects the freshest turn/tool/session status even
-        // when the drawer is collapsed or in Zen mode.
-        self.chat_dock.poll_background(ctx);
-        self.poll_control_requests(ctx);
         let cam_rot = self.inspector_layout.camera_rotation_deg;
         if (self.live.camera_frame_gen != self.live_camera_texture_gen
             || cam_rot != self.live_camera_texture_rot)
@@ -1273,12 +1300,14 @@ impl MouseApp {
                 });
                 let kb_active = fwd || back || left || right;
 
-                if self.live.step_armed && pad_wheel_intent {
+                let drive_suppressed =
+                    self.suppress_live_drive_pass == Some(ctx.cumulative_pass_nr());
+                if !drive_suppressed && self.live.step_armed && pad_wheel_intent {
                     self.cockpit_input = pad_input;
                     self.cockpit_cmd = pad_cmd;
                     self.gamepad_was_driving = true;
                     self.live.update_cockpit_drive(pad_cmd);
-                } else if self.live.step_armed && kb_active {
+                } else if !drive_suppressed && self.live.step_armed && kb_active {
                     self.gamepad_was_driving = false;
                     let v = if fwd {
                         0.15
@@ -7123,15 +7152,27 @@ impl MouseApp {
         let Some(path) = self.screenshot_path.clone() else {
             return;
         };
-        let captured = ctx.input(|i| {
-            i.events.iter().find_map(|e| {
-                if let egui::Event::Screenshot { image, .. } = e {
-                    Some(image.clone())
-                } else {
-                    None
-                }
+        let captured = if self.screenshot_requested {
+            ctx.input(|i| {
+                i.events.iter().find_map(|e| {
+                    if let egui::Event::Screenshot {
+                        user_data, image, ..
+                    } = e
+                        && user_data
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.downcast_ref::<HeadlessScreenshotTag>())
+                            .is_some()
+                    {
+                        Some(image.clone())
+                    } else {
+                        None
+                    }
+                })
             })
-        });
+        } else {
+            None
+        };
         if let Some(img) = captured {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -7169,18 +7210,45 @@ impl MouseApp {
             || self.rendered_frames >= 90;
         if self.rendered_frames >= 3 && live_ready && !self.screenshot_requested {
             self.screenshot_requested = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
+                HeadlessScreenshotTag,
+            )));
         }
         ctx.request_repaint();
     }
 
+    fn expire_api_screenshot(&mut self) {
+        if let Some(pending) = self.pending_api_screenshot.take() {
+            if Instant::now() >= pending.deadline {
+                let msg = "timed out waiting for viewport screenshot event";
+                self.logger.record(
+                    "control_screenshot_failed",
+                    json!({"path": pending.path.display().to_string(), "error": msg}),
+                );
+                let _ = pending.reply_tx.send(json!({ "ok": false, "error": msg }));
+            } else {
+                self.pending_api_screenshot = Some(pending);
+            }
+        }
+    }
+
     fn handle_api_screenshot(&mut self, ctx: &Context) {
+        self.expire_api_screenshot();
         let Some(pending) = self.pending_api_screenshot.take() else {
             return;
         };
+        let expected_tag = ApiScreenshotTag(pending.id);
         let captured = ctx.input(|i| {
             i.events.iter().find_map(|e| {
-                if let egui::Event::Screenshot { image, .. } = e {
+                if let egui::Event::Screenshot {
+                    user_data, image, ..
+                } = e
+                    && user_data
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.downcast_ref::<ApiScreenshotTag>())
+                        == Some(&expected_tag)
+                {
                     Some(image.clone())
                 } else {
                     None
@@ -7235,16 +7303,6 @@ impl MouseApp {
             return;
         }
 
-        if pending.requested_at.elapsed() >= Duration::from_secs(10) {
-            let msg = "timed out waiting for viewport screenshot event";
-            self.logger.record(
-                "control_screenshot_failed",
-                json!({"path": pending.path.display().to_string(), "error": msg}),
-            );
-            let _ = pending.reply_tx.send(json!({ "ok": false, "error": msg }));
-            return;
-        }
-
         self.pending_api_screenshot = Some(pending);
         ctx.request_repaint();
     }
@@ -7258,6 +7316,10 @@ impl MouseApp {
             return;
         }
         for pending in requests {
+            if !pending.try_claim() {
+                // Waiting client already timed out and cancelled this request.
+                continue;
+            }
             let cmd_name = pending
                 .request
                 .get("cmd")
@@ -7281,17 +7343,23 @@ impl MouseApp {
                     continue;
                 }
                 let path = PathBuf::from(path_str);
-                let (_req, reply_tx) = pending.into_reply_sender();
+                let (_req, req_deadline, reply_tx) = pending.into_async_parts();
+                let id = self.next_api_screenshot_id;
+                self.next_api_screenshot_id = self.next_api_screenshot_id.wrapping_add(1);
+                let deadline = req_deadline.min(Instant::now() + Duration::from_secs(10));
                 self.pending_api_screenshot = Some(PendingApiScreenshot {
+                    id,
                     path: path.clone(),
+                    deadline,
                     reply_tx,
-                    requested_at: Instant::now(),
                 });
                 self.logger.record(
                     "control_api",
                     json!({"cmd": "screenshot", "path": path.display().to_string()}),
                 );
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
+                    ApiScreenshotTag(id),
+                )));
                 ctx.request_repaint();
                 continue;
             }
@@ -7306,7 +7374,11 @@ impl MouseApp {
 
             match self.execute_control_request(ctx, &pending.request) {
                 Ok(result) => {
-                    if cmd_name != "ping" && cmd_name != "state" && cmd_name != "chat.state" {
+                    if cmd_name != "ping"
+                        && cmd_name != "state"
+                        && cmd_name != "chat.state"
+                        && cmd_name != "chat.turn"
+                    {
                         self.logger
                             .record("control_api", json!({"cmd": cmd_name, "ok": true}));
                     }
@@ -7382,32 +7454,49 @@ impl MouseApp {
                 Ok(json!({ "viewport": viewport_mode_slug(self.viewport_mode) }))
             }
             "set_live_fpv" => {
-                if let Some(src_raw) = req.get("source").and_then(Value::as_str) {
-                    let src = match src_raw {
-                        "camera" => LiveFpvSource::Camera,
-                        "sensors_3d" | "sensors3d" => LiveFpvSource::Sensors3d,
-                        other => {
-                            return Err(format!(
-                                "unknown source '{other}' (expected camera or sensors_3d)"
-                            ));
+                // Validate all fields before mutating state (N6).
+                let next_src = match req.get("source") {
+                    None => None,
+                    Some(v) => match v.as_str() {
+                        Some("camera") => Some(LiveFpvSource::Camera),
+                        Some("sensors_3d" | "sensors3d") => Some(LiveFpvSource::Sensors3d),
+                        _ => {
+                            return Err(
+                                "invalid 'source' (expected 'camera' or 'sensors_3d')".into()
+                            );
                         }
-                    };
+                    },
+                };
+                let next_cam = match req.get("camera_view") {
+                    None => None,
+                    Some(v) => match v.as_str() {
+                        Some("first_person" | "1st_person" | "fpv") => {
+                            Some(SensorCameraView::FirstPerson)
+                        }
+                        Some("chase") => Some(SensorCameraView::Chase),
+                        Some("orbit") => Some(SensorCameraView::Orbit),
+                        _ => {
+                            return Err(
+                                "invalid 'camera_view' (expected 'first_person', 'chase', or 'orbit')"
+                                    .into(),
+                            );
+                        }
+                    },
+                };
+                let next_pip = match req.get("pip") {
+                    None => None,
+                    Some(v) => Some(
+                        v.as_bool()
+                            .ok_or_else(|| "set_live_fpv 'pip' must be a boolean".to_owned())?,
+                    ),
+                };
+                if let Some(src) = next_src {
                     self.set_live_fpv_source(src);
                 }
-                if let Some(cam_raw) = req.get("camera_view").and_then(Value::as_str) {
-                    let cam = match cam_raw {
-                        "first_person" | "1st_person" | "fpv" => SensorCameraView::FirstPerson,
-                        "chase" => SensorCameraView::Chase,
-                        "orbit" => SensorCameraView::Orbit,
-                        other => {
-                            return Err(format!(
-                                "unknown camera_view '{other}' (expected first_person, chase, or orbit)"
-                            ));
-                        }
-                    };
+                if let Some(cam) = next_cam {
                     self.set_sensor_camera_view(cam);
                 }
-                if let Some(pip) = req.get("pip").and_then(Value::as_bool) {
+                if let Some(pip) = next_pip {
                     self.inspector_layout.sensor_3d_camera_pip = pip;
                     self.persist_inspector_layout("set_sensor_3d_pip");
                 }
@@ -7465,34 +7554,101 @@ impl MouseApp {
                 Ok(json!({ "layer": layer, "enabled": enabled }))
             }
             "inspector.set" => {
-                if req.get("reset").and_then(Value::as_bool) == Some(true) {
+                // Validate the complete request before mutating inspector layout (N6).
+                let do_reset = match req.get("reset") {
+                    None => false,
+                    Some(v) => v
+                        .as_bool()
+                        .ok_or_else(|| "inspector.set 'reset' must be a boolean".to_owned())?,
+                };
+                let secondary_open = match req.get("secondary_open") {
+                    None => None,
+                    Some(v) => Some(v.as_bool().ok_or_else(|| {
+                        "inspector.set 'secondary_open' must be a boolean".to_owned()
+                    })?),
+                };
+                let collapse = match req.get("collapse") {
+                    None => None,
+                    Some(v) => {
+                        let obj = v.as_object().ok_or_else(|| {
+                            "inspector.set 'collapse' must be an object".to_owned()
+                        })?;
+                        let key = obj.get("card").and_then(Value::as_str).ok_or_else(|| {
+                            "inspector.set collapse requires string 'card'".to_owned()
+                        })?;
+                        let collapsed =
+                            obj.get("collapsed")
+                                .and_then(Value::as_bool)
+                                .ok_or_else(|| {
+                                    "inspector.set collapse requires boolean 'collapsed'".to_owned()
+                                })?;
+                        let card = InspectorCard::from_key(key)
+                            .ok_or_else(|| format!("unknown inspector card '{key}'"))?;
+                        Some((card, collapsed))
+                    }
+                };
+                let move_column = match req.get("move_column") {
+                    None => None,
+                    Some(v) => {
+                        let key = v.as_str().ok_or_else(|| {
+                            "inspector.set 'move_column' must be a string".to_owned()
+                        })?;
+                        Some(
+                            InspectorCard::from_key(key)
+                                .ok_or_else(|| format!("unknown inspector card '{key}'"))?,
+                        )
+                    }
+                };
+                let move_up = match req.get("move_up") {
+                    None => None,
+                    Some(v) => {
+                        let key = v
+                            .as_str()
+                            .ok_or_else(|| "inspector.set 'move_up' must be a string".to_owned())?;
+                        Some(
+                            InspectorCard::from_key(key)
+                                .ok_or_else(|| format!("unknown inspector card '{key}'"))?,
+                        )
+                    }
+                };
+                let move_down = match req.get("move_down") {
+                    None => None,
+                    Some(v) => {
+                        let key = v.as_str().ok_or_else(|| {
+                            "inspector.set 'move_down' must be a string".to_owned()
+                        })?;
+                        Some(
+                            InspectorCard::from_key(key)
+                                .ok_or_else(|| format!("unknown inspector card '{key}'"))?,
+                        )
+                    }
+                };
+                let camera_rot = match req.get("camera_rotation_deg") {
+                    None => None,
+                    Some(v) => {
+                        let rot = v.as_u64().ok_or_else(|| {
+                            "camera_rotation_deg must be 0, 90, 180, or 270".to_owned()
+                        })?;
+                        if !matches!(rot, 0 | 90 | 180 | 270) {
+                            return Err("camera_rotation_deg must be 0, 90, 180, or 270".into());
+                        }
+                        Some(rot as u16)
+                    }
+                };
+
+                if do_reset {
                     self.inspector_layout.reset();
                 }
-                if let Some(open) = req.get("secondary_open").and_then(Value::as_bool) {
+                if let Some(open) = secondary_open {
                     self.inspector_layout.secondary_column_open = open;
                 }
-                if let Some(obj) = req.get("collapse").and_then(Value::as_object) {
-                    let key = obj.get("card").and_then(Value::as_str).ok_or_else(|| {
-                        "inspector.set collapse requires string 'card'".to_owned()
-                    })?;
-                    let collapsed =
-                        obj.get("collapsed")
-                            .and_then(Value::as_bool)
-                            .ok_or_else(|| {
-                                "inspector.set collapse requires boolean 'collapsed'".to_owned()
-                            })?;
-                    let card = InspectorCard::from_key(key)
-                        .ok_or_else(|| format!("unknown inspector card '{key}'"))?;
+                if let Some((card, collapsed)) = collapse {
                     self.inspector_layout.set_collapsed(card, collapsed);
                 }
-                if let Some(key) = req.get("move_column").and_then(Value::as_str) {
-                    let card = InspectorCard::from_key(key)
-                        .ok_or_else(|| format!("unknown inspector card '{key}'"))?;
+                if let Some(card) = move_column {
                     self.inspector_layout.move_to_other_column(card);
                 }
-                if let Some(key) = req.get("move_up").and_then(Value::as_str) {
-                    let card = InspectorCard::from_key(key)
-                        .ok_or_else(|| format!("unknown inspector card '{key}'"))?;
+                if let Some(card) = move_up {
                     let vis: Vec<(InspectorCard, bool)> = InspectorCard::ALL
                         .iter()
                         .map(|&c| (c, self.card_is_visible(c)))
@@ -7500,9 +7656,7 @@ impl MouseApp {
                     self.inspector_layout
                         .move_up(card, |c| vis.iter().any(|&(k, v)| k == c && v));
                 }
-                if let Some(key) = req.get("move_down").and_then(Value::as_str) {
-                    let card = InspectorCard::from_key(key)
-                        .ok_or_else(|| format!("unknown inspector card '{key}'"))?;
+                if let Some(card) = move_down {
                     let vis: Vec<(InspectorCard, bool)> = InspectorCard::ALL
                         .iter()
                         .map(|&c| (c, self.card_is_visible(c)))
@@ -7510,11 +7664,8 @@ impl MouseApp {
                     self.inspector_layout
                         .move_down(card, |c| vis.iter().any(|&(k, v)| k == c && v));
                 }
-                if let Some(rot) = req.get("camera_rotation_deg").and_then(Value::as_u64) {
-                    if !matches!(rot, 0 | 90 | 180 | 270) {
-                        return Err("camera_rotation_deg must be 0, 90, 180, or 270".into());
-                    }
-                    self.inspector_layout.camera_rotation_deg = rot as u16;
+                if let Some(rot) = camera_rot {
+                    self.inspector_layout.camera_rotation_deg = rot;
                 }
                 self.persist_inspector_layout("control_api");
                 Ok(self.inspector_layout.to_json_value())
@@ -7523,31 +7674,59 @@ impl MouseApp {
                 if !matches!(self.mode, WorkbenchMode::Patrol | WorkbenchMode::Recorded) {
                     return Err("timeline.step requires patrol or recorded mode".into());
                 }
-                if let Some(playing) = req.get("playing").and_then(Value::as_bool) {
-                    self.playing = playing;
-                }
-                if let Some(speed) = req.get("speed").and_then(Value::as_f64) {
-                    if !speed.is_finite() || !(0.1..=16.0).contains(&speed) {
-                        return Err("timeline speed must be in 0.1..=16.0".into());
+                // Validate all fields before applying any mutations (N6).
+                let next_playing =
+                    match req.get("playing") {
+                        None => None,
+                        Some(v) => Some(v.as_bool().ok_or_else(|| {
+                            "timeline.step 'playing' must be a boolean".to_owned()
+                        })?),
+                    };
+                let next_speed = match req.get("speed") {
+                    None => None,
+                    Some(v) => {
+                        let sp = v
+                            .as_f64()
+                            .ok_or_else(|| "timeline speed must be in 0.1..=16.0".to_owned())?;
+                        if !sp.is_finite() || !(0.1..=16.0).contains(&sp) {
+                            return Err("timeline speed must be in 0.1..=16.0".into());
+                        }
+                        Some(sp)
                     }
-                    self.speed = speed;
+                };
+                if req.get("step").is_some() && req.get("delta").is_some() {
+                    return Err("timeline.step accepts 'step' or 'delta', not both".into());
                 }
-                let mount = self.mount.clone();
                 let target_step = {
                     let player = self
                         .active_timeline()
                         .ok_or_else(|| "no active timeline".to_owned())?;
                     let len = player.len().max(1);
                     let cur = player.current_step();
-                    if let Some(step) = req.get("step").and_then(Value::as_u64) {
+                    if let Some(v) = req.get("step") {
+                        let step = v
+                            .as_u64()
+                            .filter(|&n| n >= 1)
+                            .ok_or_else(|| "timeline 'step' must be an integer >= 1".to_owned())?;
                         Some((step as usize).clamp(1, len))
-                    } else if let Some(delta) = req.get("delta").and_then(Value::as_i64) {
-                        let next = (cur as i64 + delta).clamp(1, len as i64) as usize;
+                    } else if let Some(v) = req.get("delta") {
+                        let delta = v
+                            .as_i64()
+                            .ok_or_else(|| "timeline 'delta' must be an integer".to_owned())?;
+                        let next = (cur as i128 + i128::from(delta)).clamp(1, len as i128) as usize;
                         Some(next)
                     } else {
                         None
                     }
                 };
+
+                if let Some(playing) = next_playing {
+                    self.playing = playing;
+                }
+                if let Some(speed) = next_speed {
+                    self.speed = speed;
+                }
+                let mount = self.mount.clone();
                 if let Some(step) = target_step {
                     if let Some(player) = self.active_timeline_mut() {
                         player.seek(step, &mount);
@@ -7685,12 +7864,21 @@ impl MouseApp {
                 }))
             }
             "live.connect" => {
-                if let Some(target) = req.get("target").and_then(Value::as_str) {
-                    if self.live.is_connected() {
-                        return Err(
-                            "live rover is already connected; call live.disconnect first".into(),
-                        );
-                    }
+                // Guard regardless of whether a target was supplied so repeated calls
+                // never reset observations or freeze an active recording (N7).
+                if self.live.is_connected() {
+                    return Err(
+                        "live rover is already connected; call live.disconnect first".into(),
+                    );
+                }
+                if let Some(target) = req.get("target") {
+                    let target = target
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "live.connect 'target' must be a non-empty string".to_owned()
+                        })?;
                     self.live.target = target.to_owned();
                 }
                 self.last_stop = None;
@@ -7713,39 +7901,79 @@ impl MouseApp {
                 }))
             }
             "live.stop" => {
-                self.live.emergency_stop();
-                self.logger
-                    .record("live_estop", json!({"source": "control_api"}));
-                Ok(json!({ "stopped": true }))
+                // B1: Disarm motion, clear cockpit commands, and suppress any further
+                // manual drive in this pass before queuing STOP to live transports.
+                let dispatch = self.live.emergency_stop_with_dispatch();
+                self.cockpit_cmd = CockpitCommand::default();
+                self.cockpit_input = CockpitInput::default();
+                self.gamepad_was_driving = false;
+                self.suppress_live_drive_pass = Some(ctx.cumulative_pass_nr());
+                self.logger.record(
+                    "live_estop",
+                    json!({
+                        "source": "control_api",
+                        "disarmed": true,
+                        "stage2_http_queued": dispatch.stage2_http_queued,
+                        "teleop_udp_queued": dispatch.teleop_udp_queued,
+                    }),
+                );
+                if !dispatch.any_queued() {
+                    return Err(
+                        "no live rover motion transport available (local motion controls disarmed)"
+                            .into(),
+                    );
+                }
+                Ok(json!({
+                    "queued": true,
+                    "acknowledged": false,
+                    "transport_available": true,
+                    "stage2_http_queued": dispatch.stage2_http_queued,
+                    "teleop_udp_queued": dispatch.teleop_udp_queued,
+                    "disarmed": true,
+                }))
             }
             "live.set" => {
-                if let Some(integrate) = req.get("integrate_map").and_then(Value::as_bool) {
-                    self.live.integrate_map = integrate;
-                }
-                if let Some(pose_obj) = req.get("pose").and_then(Value::as_object) {
-                    let x_m = pose_obj
-                        .get("x_m")
-                        .and_then(Value::as_f64)
-                        .filter(|v| v.is_finite())
-                        .ok_or_else(|| "pose.x_m must be a finite number".to_owned())?;
-                    let y_m = pose_obj
-                        .get("y_m")
-                        .and_then(Value::as_f64)
-                        .filter(|v| v.is_finite())
-                        .ok_or_else(|| "pose.y_m must be a finite number".to_owned())?;
-                    let heading_deg = pose_obj
-                        .get("heading_deg")
-                        .and_then(Value::as_f64)
-                        .filter(|v| v.is_finite())
-                        .ok_or_else(|| "pose.heading_deg must be a finite number".to_owned())?;
-                    self.live.set_pose_with_label(
-                        Pose {
+                // Validate all fields before mutating state (N6).
+                let next_integrate =
+                    match req.get("integrate_map") {
+                        None => None,
+                        Some(v) => Some(v.as_bool().ok_or_else(|| {
+                            "live.set 'integrate_map' must be a boolean".to_owned()
+                        })?),
+                    };
+                let next_pose = match req.get("pose") {
+                    None => None,
+                    Some(v) => {
+                        let pose_obj = v
+                            .as_object()
+                            .ok_or_else(|| "live.set 'pose' must be an object".to_owned())?;
+                        let x_m = pose_obj
+                            .get("x_m")
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite())
+                            .ok_or_else(|| "pose.x_m must be a finite number".to_owned())?;
+                        let y_m = pose_obj
+                            .get("y_m")
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite())
+                            .ok_or_else(|| "pose.y_m must be a finite number".to_owned())?;
+                        let heading_deg = pose_obj
+                            .get("heading_deg")
+                            .and_then(Value::as_f64)
+                            .filter(|v| v.is_finite())
+                            .ok_or_else(|| "pose.heading_deg must be a finite number".to_owned())?;
+                        Some(Pose {
                             x_m,
                             y_m,
                             heading_deg,
-                        },
-                        "Control API pose",
-                    );
+                        })
+                    }
+                };
+                if let Some(integrate) = next_integrate {
+                    self.live.integrate_map = integrate;
+                }
+                if let Some(pose) = next_pose {
+                    self.live.set_pose_with_label(pose, "Control API pose");
                     self.candidates_key = None;
                     self.refresh_candidates();
                 }
@@ -7761,6 +7989,19 @@ impl MouseApp {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 Ok(self.chat_dock.api_state(include_turns))
+            }
+            "chat.turn" => {
+                let sid = req
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "chat.turn requires non-empty string 'session_id'".to_owned())?;
+                let tid = req
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "chat.turn requires non-empty string 'turn_id'".to_owned())?;
+                Ok(self.chat_dock.api_turn(sid, tid))
             }
             "chat.open" => {
                 let open = req
@@ -8055,6 +8296,10 @@ fn live_status_str(status: &LiveStatus) -> String {
 }
 
 impl eframe::App for MouseApp {
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.pump_background_and_control(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
