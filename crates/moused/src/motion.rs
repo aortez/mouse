@@ -161,16 +161,15 @@ const PIVOT_COAST_TIME_S: f64 = 0.045;
 const PIVOT_ENCODER_LIMIT_FACTOR: f64 = 1.35;
 
 /// Swept-shoulder forward & curved-arc LiDAR Reflex geometry.
-/// Physical chassis half-width (`0.19 m` wide + `1 cm` tolerance) and half-length
-/// (`0.23 m` long + `1 cm` tolerance) for oriented curved-arc Reflex checks.
-const ROVER_HALF_WIDTH_M: f64 = 0.105;
-const ROVER_HALF_LENGTH_M: f64 = 0.125;
+/// Padded half-extents for oriented curved-arc checks, independent of the CAD model.
+pub const ROVER_HALF_WIDTH_M: f64 = 0.105;
+pub const ROVER_HALF_LENGTH_M: f64 = 0.125;
 // Straight-ahead speed and braking limits were calibrated at this reference plane.
-const SCANNER_FORWARD_OFFSET_M: f64 = 0.058;
+pub const SCANNER_FORWARD_OFFSET_M: f64 = 0.058;
 /// Straight swept-shoulder corridor (`3.5 cm` past actual `9.5 cm` outer wheels, `5.5 cm` past `11.5 cm` nose).
-const SWEPT_SHOULDER_HALF_WIDTH_M: f64 = ROVER_HALF_WIDTH_M + 0.025;
+pub const SWEPT_SHOULDER_HALF_WIDTH_M: f64 = ROVER_HALF_WIDTH_M + 0.025;
 const SWEPT_FORWARD_MARGIN_M: f64 = 0.045;
-const SWEPT_SHOULDER_FRONT_M: f64 = ROVER_HALF_LENGTH_M + SWEPT_FORWARD_MARGIN_M;
+pub const SWEPT_SHOULDER_FRONT_M: f64 = ROVER_HALF_LENGTH_M + SWEPT_FORWARD_MARGIN_M;
 const CURVED_ARC_LOOKAHEAD_S: f64 = 0.50;
 /// Minimum outer body clearance along a curved swept arc (covers rectangular corners + braking).
 const CURVED_ARC_MIN_MARGIN_M: f64 = 0.035;
@@ -200,19 +199,19 @@ const CURVED_ARC_OMEGA_THRESHOLD_RPS: f64 = 0.25;
 const CURVED_EMERGENCY_FRONT_M: f64 = 0.165;
 const MIN_FORWARD_CLEARANCE_M: f64 = 0.26;
 const STOP_CLEARANCE_M: f64 = 0.21;
-const MIN_REVERSE_CLEARANCE_M: f64 = 0.24;
+pub const MIN_REVERSE_CLEARANCE_M: f64 = 0.24;
 const REVERSE_STOP_CLEARANCE_M: f64 = 0.20;
 const BRAKING_MARGIN_M: f64 = 0.035;
 /// Teleop soft-wall straight-ahead hard-stop floor (metres from LiDAR; ~14 cm clear of front bumper).
 const SOFT_WALL_HARD_STOP_M: f64 = 0.200;
 /// Soft-wall proportional Reflex starts tapering straight-ahead speed below this corridor clearance.
-const SOFT_WALL_START_M: f64 = 0.36;
+pub const SOFT_WALL_START_M: f64 = 0.36;
 /// Soft-wall front bumper taper start while actively steering/curving (`|omega| >= 0.25 rad/s`).
 const SOFT_WALL_CURVED_FRONT_START_M: f64 = 0.24;
 /// Soft-wall curved-arc margin taper begins below this clearance margin.
-const SOFT_WALL_ARC_START_M: f64 = 0.085;
+pub const SOFT_WALL_ARC_START_M: f64 = 0.085;
 /// Minimum LD19 return confidence accepted for obstacle Reflex (rejects weak glass/multipath glints).
-const MIN_LIDAR_CONFIDENCE: u8 = 15;
+pub const MIN_LIDAR_CONFIDENCE: u8 = 15;
 #[cfg(test)]
 const FORWARD_DEG: f64 = 270.0;
 
@@ -947,6 +946,36 @@ pub fn curved_arc_min_margin_m(
     curved_arc_margin_detail(near_points, v_mps, omega_rps, scan_age_s, 1, false).map(|(m, _, _)| m)
 }
 
+/// Signed motion is applied separately to this braking-inclusive horizon.
+pub fn curved_arc_length_m(v_mps: f64, scan_age_s: f64) -> f64 {
+    let lookahead_s = (scan_age_s.max(0.0) + CURVED_ARC_LOOKAHEAD_S).clamp(0.25, 0.70);
+    (v_mps.abs() * lookahead_s + BRAKING_MARGIN_M).clamp(0.08, 0.22)
+}
+
+/// Reflex body poses (right, forward, cos, sin) along a nonzero translation.
+pub fn curved_arc_stations(
+    v_mps: f64,
+    omega_rps: f64,
+    arc_len_m: f64,
+) -> [(f64, f64, f64, f64); 8] {
+    let dir = if v_mps >= 0.0 { 1.0 } else { -1.0 };
+    const SAMPLES: usize = 8;
+    let mut stations = [(0.0_f64, 0.0_f64, 1.0_f64, 0.0_f64); SAMPLES];
+    for (idx, slot) in stations.iter_mut().enumerate() {
+        let s = dir * arc_len_m * ((idx + 1) as f64 / SAMPLES as f64);
+        *slot = if omega_rps.abs() < 0.02 {
+            (0.0, s, 1.0, 0.0)
+        } else {
+            let r_turn = v_mps / omega_rps;
+            let th = s / r_turn;
+            let (sin_th, cos_th) = th.sin_cos();
+            (r_turn * (1.0 - cos_th), r_turn * sin_th, cos_th, sin_th)
+        };
+    }
+
+    stations
+}
+
 fn curved_arc_margin_detail(
     near_points: &[(f32, f32)],
     v_mps: f64,
@@ -955,8 +984,7 @@ fn curved_arc_margin_detail(
     min_corroborating: usize,
     allow_escape_penetration: bool,
 ) -> Option<(f64, f32, f32)> {
-    let lookahead_s = (scan_age_s.max(0.0) + CURVED_ARC_LOOKAHEAD_S).clamp(0.25, 0.70);
-    let arc_len_m = (v_mps.abs() * lookahead_s + BRAKING_MARGIN_M).clamp(0.08, 0.22);
+    let arc_len_m = curved_arc_length_m(v_mps, scan_age_s);
     curved_arc_margin_horizon(
         near_points,
         v_mps,
@@ -978,20 +1006,7 @@ fn curved_arc_margin_horizon(
     if v_mps.abs() <= 1e-4 || near_points.is_empty() {
         return None;
     }
-    let dir = if v_mps >= 0.0 { 1.0 } else { -1.0 };
-    const SAMPLES: usize = 8;
-    let mut stations = [(0.0_f64, 0.0_f64, 1.0_f64, 0.0_f64); SAMPLES];
-    for (idx, slot) in stations.iter_mut().enumerate() {
-        let s = dir * arc_len_m * ((idx + 1) as f64 / SAMPLES as f64);
-        *slot = if omega_rps.abs() < 0.02 {
-            (0.0, s, 1.0, 0.0)
-        } else {
-            let r_turn = v_mps / omega_rps;
-            let th = s / r_turn;
-            let (sin_th, cos_th) = th.sin_cos();
-            (r_turn * (1.0 - cos_th), r_turn * sin_th, cos_th, sin_th)
-        };
-    }
+    let stations = curved_arc_stations(v_mps, omega_rps, arc_len_m);
 
     let mut min1: Option<(f64, f32, f32)> = None;
     let mut min2: Option<(f64, f32, f32)> = None;
@@ -1112,7 +1127,7 @@ fn alignment_pivot_sweep_deg(err_deg: f64, align_exit_deg: f64) -> f64 {
     sign * mag
 }
 
-fn drive_pivot_sweep_deg(omega_rps: f64) -> f64 {
+pub fn drive_pivot_sweep_deg(omega_rps: f64) -> f64 {
     if omega_rps.abs() <= 1e-4 {
         return 0.0;
     }

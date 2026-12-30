@@ -463,6 +463,7 @@ pub struct LiveHostHealth {
 pub struct LiveMotionDiagnostics {
     pub effectiveness_policy: Option<String>,
     pub last_stop_reason: Option<String>,
+    pub status_received_at: Option<Instant>,
     pub effective_forward_clearance_m: Option<f64>,
     pub reflex_blocker: Option<String>,
     pub motion_fault: Option<EffectivenessEvent>,
@@ -478,6 +479,10 @@ pub struct LiveMotionDiagnostics {
 }
 
 impl LiveMotionDiagnostics {
+    pub(crate) fn fresh_reflex(&self) -> Option<&Self> {
+        (self.status_received_at?.elapsed() <= Duration::from_millis(1500)).then_some(self)
+    }
+
     pub fn push_effectiveness(&mut self, ev: EffectivenessEvent) {
         if ev.action == EffectivenessAction::ProtectiveStop {
             self.motion_fault = Some(ev.clone());
@@ -2966,6 +2971,18 @@ fn parse_hardware_camera_geometry(cam: &serde_json::Value) -> Option<FpvCameraGe
         forward_offset_m: forward_mm * 0.001,
         right_offset_m: right_mm * 0.001,
         hfov_deg,
+        vfov_deg: cam
+            .get("vertical_fov_deg")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| (1.0..=175.0).contains(v)),
+        yaw_deg: pose
+            .get("yaw_deg")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.),
+        roll_deg: pose
+            .get("roll_deg")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.),
         base_pitch_deg: pitch_deg,
     })
 }
@@ -3310,7 +3327,7 @@ pub fn can_continue_auto_step(
 }
 
 /// Transform a chassis body-frame `(right_m, forward_m)` point into world coordinates using `pose`.
-fn pose_body_to_world(pose: Pose, right_m: f64, forward_m: f64) -> (f64, f64) {
+pub(crate) fn pose_body_to_world(pose: Pose, right_m: f64, forward_m: f64) -> (f64, f64) {
     let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
     (
         pose.x_m + forward_m * sin_h + right_m * cos_h,
@@ -4722,6 +4739,15 @@ impl LiveRoverState {
         self.point().grid()
     }
 
+    /// Lower bound from local receipt and progress of the Pi stream clock.
+    pub(crate) fn lidar_age_ms(&self) -> Option<u64> {
+        let local = self.last_scan_received_at?.elapsed().as_millis() as u64;
+        let stream = self
+            .last_stream_mono_ms
+            .saturating_sub(self.point().scan()?.captured_ms);
+        Some(local.max(stream))
+    }
+
     pub fn last_samples(&self) -> &[Sample] {
         self.point()
             .scan()
@@ -5512,6 +5538,7 @@ impl LiveRoverState {
                             self.motion_diag.effectiveness_policy = motion_policy;
                         }
                         self.motion_diag.last_stop_reason = last_stop_reason;
+                        self.motion_diag.status_received_at = Some(Instant::now());
                         self.motion_diag.effective_forward_clearance_m =
                             effective_forward_clearance_m;
                         self.motion_diag.reflex_blocker = reflex_blocker;
@@ -7225,6 +7252,82 @@ mod tests {
     }
 
     #[test]
+    fn reflex_matches_only_fresh_depth_contacts_from_the_reported_source() {
+        use crate::inspection::Explanation;
+        let mut live = LiveRoverState::new(3.5, DEFAULT_CELL_M, None);
+        let _tx = attach_mock_worker(&mut live);
+        live.status = LiveStatus::Connecting;
+        let mut fusion = parse_fusion_state(
+            &serde_json::json!({
+                "live_tof_available": true, "live_tof_age_ms": 35,
+                "low_points_body_m": [[0.0,0.21,0.06]],
+                "rear_tof_available": true, "rear_tof_age_ms": 65,
+                "rear_drop_points_body_m": [[0.01,-0.22,-0.07]],
+            }),
+            None,
+        );
+        fusion.obs_desktop_pose = Some(Pose {
+            x_m: 0.6,
+            y_m: 0.2,
+            heading_deg: 90.,
+        });
+        live.fusion = Some(fusion);
+        live.teleop_status = LiveTeleopStatus {
+            udp_active: true,
+            updated_at: Some(Instant::now()),
+            reflex_scale: 0.,
+            reflex_veto: true,
+            reflex_blocker: Some("low_tof".into()),
+            ..Default::default()
+        };
+        let front = Explanation::live(&live, Some(0.152), (0.1, 0.)).unwrap();
+        assert!(front.veto && front.detail.starts_with("Possible ToF"));
+        assert!((front.point.unwrap()[0] - 0.81).abs() < 1e-6);
+        assert!(
+            Explanation::live(&live, Some(1.4), (0.1, 0.))
+                .unwrap()
+                .point
+                .is_none()
+        );
+        live.teleop_status.reflex_blocker = Some("rear_drop".into());
+        let rear = Explanation::live(&live, None, (-0.1, 0.)).unwrap();
+        assert!(rear.detail.contains("brink"));
+        assert!((rear.point.unwrap()[0] - 0.38).abs() < 1e-6);
+        live.fusion.as_mut().unwrap().rear_age_ms = Some(2200);
+        assert!(
+            Explanation::live(&live, None, (-0.1, 0.))
+                .unwrap()
+                .point
+                .is_none()
+        );
+        let stale = Instant::now() - Duration::from_secs(3);
+        live.teleop_status.updated_at = Some(stale);
+        live.motion_diag.status_received_at = Some(stale);
+        live.motion_diag.reflex_blocker = Some("low_tof".into());
+        assert!(Explanation::live(&live, Some(0.152), (0.1, 0.)).is_none());
+    }
+
+    #[test]
+    fn fresh_forward_veto_alone_is_not_a_stop_during_reverse() {
+        use crate::inspection::Explanation;
+        let mut live = LiveRoverState::new(3.5, DEFAULT_CELL_M, None);
+        let _tx = attach_mock_worker(&mut live);
+        live.status = LiveStatus::Connecting;
+        live.teleop_status = LiveTeleopStatus {
+            updated_at: Some(Instant::now()),
+            udp_active: true,
+            applied_v_mps: -0.1,
+            reflex_scale: 1.,
+            reflex_veto: true,
+            reflex_blocker: Some("lidar".into()),
+            ..Default::default()
+        };
+        let report = Explanation::live(&live, Some(0.16), (-0.1, 0.)).unwrap();
+        assert!(report.title.starts_with("FRONT BLOCKED"));
+        assert!(!report.veto && report.point.is_none());
+    }
+
+    #[test]
     fn backlog_scans_coalesce_to_latest_without_dropping_telemetry() {
         let mount = Mount::mouse();
         let mut live = LiveRoverState::new(3.5, DEFAULT_CELL_M, None);
@@ -7258,6 +7361,9 @@ mod tests {
 
         assert!(live.poll(&mount));
         assert_eq!(live.scans_received, 15);
+        assert!(live.lidar_age_ms().is_some());
+        live.last_stream_mono_ms += 450;
+        assert!(live.lidar_age_ms().unwrap() >= 450);
         assert_eq!(
             live.grid().epoch(),
             1,

@@ -3,7 +3,7 @@
 //! whichever navigation or learned controller produced the desired wheel speeds.
 
 use crate::patrol::{ROVER_RADIUS_M, TRACK_WIDTH_M};
-use crate::polar::PolarObservation;
+use crate::polar::{PolarBin, PolarObservation};
 
 pub const MAX_SCAN_AGE_S: f64 = 0.35;
 pub const STOP_CLEARANCE_M: f32 = 0.21;
@@ -28,6 +28,8 @@ pub struct SupervisedCommand {
     pub left_mps: f64,
     pub right_mps: f64,
     pub veto: Option<ReflexVeto>,
+    /// First sector that tripped the gate, absent for a stale scan.
+    pub blocking_bin: Option<PolarBin>,
 }
 
 /// Gate `(desired_left_mps, desired_right_mps)` against current ego-centric polar coverage.
@@ -61,6 +63,7 @@ pub fn supervise_with_motion(
             left_mps: 0.0,
             right_mps: 0.0,
             veto: Some(ReflexVeto::MissingOrStaleScan),
+            blocking_bin: None,
         };
     }
     let Some(obs) =
@@ -70,17 +73,19 @@ pub fn supervise_with_motion(
             left_mps: 0.0,
             right_mps: 0.0,
             veto: Some(ReflexVeto::MissingOrStaleScan),
+            blocking_bin: None,
         };
     };
 
     let linear = 0.5 * (desired_left_mps + desired_right_mps);
     let omega = (desired_left_mps - desired_right_mps) / TRACK_WIDTH_M;
-    let pivot_only = |veto: ReflexVeto| {
+    let pivot_only = |veto: ReflexVeto, bin: &PolarBin| {
         let half_diff = 0.5 * omega * TRACK_WIDTH_M;
         SupervisedCommand {
             left_mps: half_diff,
             right_mps: -half_diff,
             veto: Some(veto),
+            blocking_bin: Some(*bin),
         }
     };
 
@@ -96,14 +101,14 @@ pub fn supervise_with_motion(
             .bins
             .iter()
             .filter(|b| (-25.0..=25.0).contains(&b.bearing_deg))
-            .any(|b| b.masked || b.missing || b.range_m.is_none());
-        if forward_blind {
-            return pivot_only(ReflexVeto::InsufficientForwardCoverage);
+            .find(|b| b.masked || b.missing || b.range_m.is_none());
+        if let Some(bin) = forward_blind {
+            return pivot_only(ReflexVeto::InsufficientForwardCoverage, bin);
         }
 
         // Preserve the original braking envelope when the laser moves aft.
         let setback_m = (SCANNER_FORWARD_OFFSET_M - obs.scanner_forward_m).max(0.0);
-        let forward_blocked = obs.bins.iter().any(|b| {
+        let forward_blocked = obs.bins.iter().find(|b| {
             let Some(r) = b.range_m else {
                 return false;
             };
@@ -129,31 +134,31 @@ pub fn supervise_with_motion(
             }
             false
         });
-        if forward_blocked {
-            return pivot_only(ReflexVeto::ForwardObstacle);
+        if let Some(bin) = forward_blocked {
+            return pivot_only(ReflexVeto::ForwardObstacle, bin);
         }
     } else if linear < -1e-4 {
         let rear_blind = obs
             .bins
             .iter()
             .filter(|b| b.bearing_deg.abs() >= 155.0)
-            .any(|b| b.masked || b.missing || b.range_m.is_none());
-        if rear_blind {
-            return pivot_only(ReflexVeto::InsufficientReverseCoverage);
+            .find(|b| b.masked || b.missing || b.range_m.is_none());
+        if let Some(bin) = rear_blind {
+            return pivot_only(ReflexVeto::InsufficientReverseCoverage, bin);
         }
 
         let rear_blocked = obs
             .bins
             .iter()
             .filter(|b| b.bearing_deg.abs() >= 145.0)
-            .any(|b| {
+            .find(|b| {
                 b.range_m.is_some_and(|r| {
                     let eff_r = (r - clearance_loss_m).max(0.0);
                     r < STOP_CLEARANCE_M || eff_r < MIN_EFFECTIVE_RANGE_M
                 })
             });
-        if rear_blocked {
-            return pivot_only(ReflexVeto::ReverseObstacle);
+        if let Some(bin) = rear_blocked {
+            return pivot_only(ReflexVeto::ReverseObstacle, bin);
         }
     }
 
@@ -161,6 +166,7 @@ pub fn supervise_with_motion(
         left_mps: desired_left_mps,
         right_mps: desired_right_mps,
         veto: None,
+        blocking_bin: None,
     }
 }
 

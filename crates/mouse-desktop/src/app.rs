@@ -18,6 +18,7 @@ use mouse_sim::{
     occupancy::{CellState, DEFAULT_CELL_M, Mount, OccupancyGrid, Pose, RayKind},
     patrol::{ROVER_RADIUS_M, RoomLayout, SCAN_DT_S, TRACK_WIDTH_M},
     polar::PolarObservation,
+    rig::SensorRig,
     runtime::{
         ExperimentRuntime, GoalOutcome, NavControllerKind, RuntimeCheckpoint, RuntimeCommand,
         RuntimeConfig,
@@ -36,10 +37,12 @@ use crate::fpv::{
     self, FpvCameraGeometry, FpvOverlayState, LiveFpvSource, SensorCameraView, SensorFusionPoint,
     SensorLandmark, SensorTofView, SensorWorldScene,
 };
+use crate::inspection::{Explanation, Inspection, Layers, Optics, Orbit};
 pub use crate::inspector::{InspectorCard, InspectorColumn, InspectorLayout};
 use crate::live::{LiveRoverState, LiveStatus, TerrainCellKind, next_step_spec_for_candidate};
 use crate::log::Logger;
 use crate::motion_lab::MotionLabState;
+use crate::rover;
 use crate::timeline::{RecordingInput, TimelinePlayer};
 use crate::views::{draw_candidates_on_map, render_candidates_panel, render_polar_ring};
 
@@ -195,10 +198,14 @@ pub struct MouseApp {
     viewport_mode: ViewportMode,
     live_fpv_source: LiveFpvSource,
     sensor_camera_view: SensorCameraView,
+    layers: Layers,
+    orbit: Orbit,
+    orbit_started: bool,
+    last_stop: Option<(WorkbenchMode, Instant, Explanation)>,
+    soft_limit: Option<(Pose, mouse_sim::polar::PolarBin, f64)>,
     zen_cockpit: bool,
     os_fullscreen: bool,
     mount: Mount,
-    mask_enabled: bool,
     saved_mask: Vec<(f64, f64)>,
     patrol: TimelinePlayer,
     recorded: Option<TimelinePlayer>,
@@ -331,10 +338,18 @@ impl MouseApp {
         } else {
             config.mount.masked_raw_deg.clone()
         };
-        let mask_enabled = !config.mount.masked_raw_deg.is_empty();
+        // Untagged captures and the scripted patrol retain their original rig.
+        // Explicit physical/estimated pairs still support miscalibration experiments.
+        let (physical_mount, estimated_mount) =
+            if config.physical_mount == Mount::mouse() && config.mount == Mount::mouse() {
+                let d03 = SensorRig::Centered.lidar();
+                (d03.clone(), d03)
+            } else {
+                (config.physical_mount, config.mount.clone())
+            };
         let runtime = ExperimentRuntime::new(RuntimeConfig {
-            physical_mount: config.physical_mount,
-            estimated_mount: config.mount.clone(),
+            physical_mount,
+            estimated_mount,
             extent_m: sim_extent,
             cell_m: config.cell_m,
             controller: config.controller,
@@ -362,10 +377,14 @@ impl MouseApp {
             viewport_mode: config.viewport_mode,
             live_fpv_source: LiveFpvSource::Camera,
             sensor_camera_view: SensorCameraView::FirstPerson,
+            layers: Layers::default(),
+            orbit: Orbit::default(),
+            orbit_started: false,
+            last_stop: None,
+            soft_limit: None,
             zen_cockpit: false,
             os_fullscreen: false,
             mount: config.mount,
-            mask_enabled,
             saved_mask,
             patrol,
             recorded,
@@ -556,6 +575,31 @@ impl MouseApp {
 
     pub fn set_sensor_camera_view(&mut self, view: SensorCameraView) {
         self.sensor_camera_view = view;
+        if view == SensorCameraView::Orbit && !self.orbit_started {
+            self.orbit_started = true;
+            self.layers.lidar = true;
+            self.layers.depth = true;
+            self.layers.camera = true;
+            self.layers.clearance = true;
+        }
+    }
+
+    fn reset_virtual_camera(&mut self) {
+        if self.sensor_camera_view == SensorCameraView::Orbit {
+            self.orbit = Orbit::default();
+        } else {
+            self.sim_gimbal_pan_deg = 0.;
+            self.sim_gimbal_tilt_deg = 0.;
+        }
+    }
+
+    fn turn_virtual_camera(&mut self, pan: f32, tilt: f32) {
+        if self.sensor_camera_view == SensorCameraView::Orbit {
+            self.orbit.adjust(pan, -tilt, 0.);
+        } else {
+            (self.sim_gimbal_pan_deg, self.sim_gimbal_tilt_deg) =
+                apply_gimbal_deltas(self.sim_gimbal_pan_deg, self.sim_gimbal_tilt_deg, pan, tilt);
+        }
     }
 
     pub fn zen_cockpit(&self) -> bool {
@@ -654,6 +698,9 @@ impl MouseApp {
     }
 
     pub fn active_mount(&self) -> &Mount {
+        if self.mode == WorkbenchMode::Playground {
+            return self.runtime.estimated_mount();
+        }
         if self.mode == WorkbenchMode::Live
             && let Some(scan) = self.live.point().scan()
         {
@@ -668,8 +715,14 @@ impl MouseApp {
     }
 
     pub fn set_estimated_mount(&mut self, mount: Mount) {
-        self.mask_enabled = !mount.masked_raw_deg.is_empty();
-        if self.mask_enabled {
+        if self.mode == WorkbenchMode::Playground {
+            self.runtime
+                .execute(RuntimeCommand::SetEstimatedMount(mount));
+            self.candidates_key = None;
+            self.refresh_candidates();
+            return;
+        }
+        if !mount.masked_raw_deg.is_empty() {
             self.saved_mask = mount.masked_raw_deg.clone();
         }
         self.mount = mount;
@@ -796,6 +849,14 @@ impl MouseApp {
     }
 
     fn tick(&mut self, ctx: &Context) {
+        if let Some((_, at, _)) = &self.last_stop {
+            let remaining = Duration::from_secs(3).saturating_sub(at.elapsed());
+            if remaining.is_zero() {
+                self.last_stop = None;
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+        }
         if self.live.poll(&self.mount) {
             for (label, report_json) in self.live.captured_step_reports.drain(..) {
                 self.motion_lab.ingest_live_report(label, &report_json);
@@ -990,7 +1051,7 @@ impl MouseApp {
                 );
             }
             if self.showing_3d_world() && ctx.input(|i| i.key_pressed(Key::T)) {
-                self.sensor_camera_view = self.sensor_camera_view.toggle();
+                self.set_sensor_camera_view(self.sensor_camera_view.toggle());
                 self.logger.record(
                     "sensor_camera_view_change",
                     json!({"camera_view": format!("{:?}", self.sensor_camera_view)}),
@@ -1016,20 +1077,12 @@ impl MouseApp {
                 )
             });
             if glance_center {
-                self.sim_gimbal_pan_deg = 0.0;
-                self.sim_gimbal_tilt_deg = 0.0;
+                self.reset_virtual_camera();
             }
             let d_pan =
                 (if glance_r { 95.0 } else { 0.0 } - if glance_l { 95.0 } else { 0.0 }) * dt_f32;
             if d_pan.abs() > 0.05 {
-                let (new_pan, new_tilt) = apply_gimbal_deltas(
-                    self.sim_gimbal_pan_deg,
-                    self.sim_gimbal_tilt_deg,
-                    d_pan,
-                    0.0,
-                );
-                self.sim_gimbal_pan_deg = new_pan;
-                self.sim_gimbal_tilt_deg = new_tilt;
+                self.turn_virtual_camera(d_pan, 0.0);
                 ctx.request_repaint();
             }
         }
@@ -1046,8 +1099,7 @@ impl MouseApp {
             if pad_active && focused {
                 if d_gcenter > 0 {
                     if self.showing_3d_world() {
-                        self.sim_gimbal_pan_deg = 0.0;
-                        self.sim_gimbal_tilt_deg = 0.0;
+                        self.reset_virtual_camera();
                     } else if self.live.stage2_motion_enabled && self.live.has_gimbal() {
                         self.live.center_gimbal();
                     }
@@ -1123,14 +1175,10 @@ impl MouseApp {
                         || pad_cmd.gimbal_delta_tilt_deg.abs() > 0.05)
                 {
                     if self.showing_3d_world() {
-                        let (new_pan, new_tilt) = apply_gimbal_deltas(
-                            self.sim_gimbal_pan_deg,
-                            self.sim_gimbal_tilt_deg,
+                        self.turn_virtual_camera(
                             pad_cmd.gimbal_delta_pan_deg,
                             pad_cmd.gimbal_delta_tilt_deg,
                         );
-                        self.sim_gimbal_pan_deg = new_pan;
-                        self.sim_gimbal_tilt_deg = new_tilt;
                     } else if self.live.has_gimbal() {
                         let (new_pan, new_tilt) = apply_gimbal_deltas(
                             self.live.gimbal_pan_deg,
@@ -1268,8 +1316,7 @@ impl MouseApp {
 
             // Virtual FPV gimbal look-around in Playground (gamepad D-Pad/Stick/R3 or Q/E/C).
             if (pad_active && d_gcenter > 0) || glance_center {
-                self.sim_gimbal_pan_deg = 0.0;
-                self.sim_gimbal_tilt_deg = 0.0;
+                self.reset_virtual_camera();
             }
             let mut d_pan = if pad_active {
                 pad_cmd.gimbal_delta_pan_deg
@@ -1288,14 +1335,7 @@ impl MouseApp {
                 d_pan += 95.0 * dt_f32;
             }
             if d_pan.abs() > 0.05 || d_tilt.abs() > 0.05 {
-                let (new_pan, new_tilt) = apply_gimbal_deltas(
-                    self.sim_gimbal_pan_deg,
-                    self.sim_gimbal_tilt_deg,
-                    d_pan,
-                    d_tilt,
-                );
-                self.sim_gimbal_pan_deg = new_pan;
-                self.sim_gimbal_tilt_deg = new_tilt;
+                self.turn_virtual_camera(d_pan, d_tilt);
                 ctx.request_repaint();
             }
 
@@ -1355,12 +1395,14 @@ impl MouseApp {
             // Preview soft-wall proportional Reflex in Playground so desk testing feels like real Mouse!
             let snap_before = self.runtime.snapshot();
             let polar = self.runtime.polar_observation(None);
-            let fwd_clr = polar
+            let limiting = polar
                 .bins
-                .iter()
+                .into_iter()
                 .filter(|b| b.bearing_deg.abs() <= 20.0 && !b.masked && !b.missing)
-                .filter_map(|b| b.range_m.map(f64::from))
-                .fold(f64::INFINITY, f64::min);
+                .filter_map(|b| Some((f64::from(b.range_m?), b)))
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            let fwd_clr = limiting.map_or(f64::INFINITY, |(r, _)| r);
+            self.soft_limit = None;
             self.playground_fwd_clearance_m = fwd_clr.is_finite().then_some(fwd_clr);
             if lin > 0.0 && fwd_clr.is_finite() {
                 let scale = if fwd_clr <= 0.200 {
@@ -1371,6 +1413,17 @@ impl MouseApp {
                     ((fwd_clr - 0.200) / (0.36 - 0.200)).clamp(0.0, 1.0).sqrt()
                 };
                 self.playground_reflex_scale = scale;
+                if scale < 0.98
+                    && let Some((_, bin)) = limiting
+                {
+                    self.soft_limit = Some((
+                        self.runtime
+                            .estimated_mount()
+                            .scanner_pose(self.runtime.last_scan_pose()),
+                        bin,
+                        snap_before.scan_age_s,
+                    ));
+                }
                 lin *= scale;
                 self.cockpit_cmd.v_mps = lin;
             } else {
@@ -1446,6 +1499,33 @@ impl MouseApp {
         self.refresh_candidates();
     }
 
+    fn clear_playground_reflex(&mut self) {
+        self.playground_reflex_scale = 1.0;
+        self.playground_fwd_clearance_m = None;
+        self.soft_limit = None;
+        self.last_stop = None;
+    }
+
+    fn set_playground_rig(&mut self, rig: SensorRig) {
+        let snap = self.runtime.snapshot();
+        let grid = self.runtime.grid();
+        self.runtime = ExperimentRuntime::new(RuntimeConfig {
+            physical_mount: rig.lidar(),
+            estimated_mount: rig.lidar(),
+            extent_m: grid.cols() as f64 * grid.cell_m() * 0.5,
+            cell_m: grid.cell_m(),
+            controller: snap.controller,
+            policy: snap.policy,
+            live_scanning: snap.live_scanning,
+            ..RuntimeConfig::for_layout(snap.layout)
+        });
+        self.clear_playground_reflex();
+        self.saved_checkpoint = None;
+        self.candidates_key = None;
+        self.texture_key = None;
+        self.refresh_candidates();
+    }
+
     fn rebuild_after_calibration_change(&mut self) {
         // Re-interpret fixed simulated and recorded raw observations with the new belief mount
         // without changing the underlying physical world or raw sensor sweeps.
@@ -1457,8 +1537,6 @@ impl MouseApp {
             rec.rebuild(&self.mount, step);
         }
         self.live.record_calibration(&self.mount);
-        self.runtime
-            .execute(RuntimeCommand::SetEstimatedMount(self.mount.clone()));
         self.candidates_key = None;
         self.texture_key = None;
         self.refresh_candidates();
@@ -1466,7 +1544,7 @@ impl MouseApp {
             "calibration_change",
             json!({
                 "forward_offset_cm": self.mount.forward_offset_m * 100.0,
-                "mask_enabled": self.mask_enabled,
+                "mask_enabled": !self.mount.masked_raw_deg.is_empty(),
             }),
         );
     }
@@ -2042,8 +2120,7 @@ impl MouseApp {
                     if ui.button("Fit view").clicked() {
                         self.zoom = 1.0;
                         self.pan_px = Vec2::ZERO;
-                        self.sim_gimbal_pan_deg = 0.0;
-                        self.sim_gimbal_tilt_deg = 0.0;
+                        self.reset_virtual_camera();
                     }
                     if ui
                         .selectable_label(self.inspector_layout.secondary_column_open, "2nd Column")
@@ -2150,6 +2227,7 @@ impl MouseApp {
                     && ui.button("Restore").clicked()
                 {
                     self.runtime.restore(ckpt);
+self.clear_playground_reflex();
                     self.candidates_key = None;
                     self.refresh_candidates();
                     let restored = self.runtime.snapshot();
@@ -2160,6 +2238,7 @@ impl MouseApp {
                 }
                 if ui.button("Reset playground").clicked() {
                     self.runtime.execute(RuntimeCommand::Reset);
+self.clear_playground_reflex();
                     self.candidates_key = None;
                     self.refresh_candidates();
                 }
@@ -2184,6 +2263,7 @@ impl MouseApp {
                         .clicked()
                     {
                         self.runtime.execute(RuntimeCommand::SetLayout(layout));
+self.clear_playground_reflex();
                         self.saved_checkpoint = None;
                         self.candidates_key = None;
                         self.refresh_candidates();
@@ -2205,6 +2285,16 @@ impl MouseApp {
                         self.runtime.execute(RuntimeCommand::SetController(ctrl));
                         self.logger
                             .record("controller_change", json!({"controller": ctrl.slug()}));
+                    }
+                }
+                ui.separator();
+                ui.label("Rig");
+                for (rig, name) in [(SensorRig::Centered, "D03"), (SensorRig::Original, "Original")] {
+                    let selected = self.runtime.physical_mount() == &rig.lidar();
+                    if ui.selectable_label(selected, name)
+                        .on_hover_text("Switch simulated hardware and reset this playground, including its checkpoint.")
+                        .clicked() && !selected {
+                        self.set_playground_rig(rig);
                     }
                 }
             });
@@ -4682,6 +4772,10 @@ impl MouseApp {
     }
 
     fn render_card_layers(&mut self, ui: &mut Ui) {
+        if !self.showing_3d_world() || self.sensor_camera_view == SensorCameraView::FirstPerson {
+            self.layers.controls(ui);
+            ui.separator();
+        }
         ui.checkbox(&mut self.show_candidates, "Candidate viewpoints (A/B/C)");
         ui.checkbox(&mut self.show_changes, "Highlight recent & cleared changes");
         ui.checkbox(&mut self.show_frontiers, "Frontier cells (amber)");
@@ -4742,31 +4836,51 @@ impl MouseApp {
             ui.label("Forward 90° · no gimbal mask");
             return;
         }
-        let mut cal_changed = false;
-        if ui
-            .checkbox(&mut self.mask_enabled, "Mask rear gimbal [66°, 148°)")
-            .changed()
-        {
-            if self.mask_enabled {
-                self.mount.masked_raw_deg = self.saved_mask.clone();
-            } else {
-                self.mount.masked_raw_deg.clear();
+        let playground = self.mode == WorkbenchMode::Playground;
+        let mut mount = if playground {
+            self.runtime.estimated_mount().clone()
+        } else {
+            self.mount.clone()
+        };
+        let mut changed = false;
+        if playground && self.runtime.physical_mount() == &SensorRig::Centered.lidar() {
+            ui.label("D03 · 90° forward · 360° scan");
+        } else {
+            let mut masked = !mount.masked_raw_deg.is_empty();
+            if ui
+                .checkbox(&mut masked, "Mask rear gimbal [66°, 148°)")
+                .changed()
+            {
+                mount.masked_raw_deg = if !masked {
+                    Vec::new()
+                } else if playground {
+                    self.runtime.physical_mount().masked_raw_deg.clone()
+                } else {
+                    self.saved_mask.clone()
+                };
+                changed = true;
             }
-            cal_changed = true;
         }
-        let mut offset_cm = (self.mount.forward_offset_m * 100.0) as f32;
+        let mut offset_cm = (mount.forward_offset_m * 100.0) as f32;
         ui.horizontal(|ui| {
             ui.label("Forward offset:");
             if ui
                 .add(egui::Slider::new(&mut offset_cm, 0.0..=12.0).suffix(" cm"))
                 .changed()
             {
-                self.mount.forward_offset_m = f64::from(offset_cm) / 100.0;
-                cal_changed = true;
+                mount.forward_offset_m = f64::from(offset_cm) / 100.0;
+                changed = true;
             }
         });
-        if cal_changed {
-            self.rebuild_after_calibration_change();
+        if playground
+            && mount != *self.runtime.physical_mount()
+            && ui.small_button("Use physical calibration").clicked()
+        {
+            mount = self.runtime.physical_mount().clone();
+            changed = true;
+        }
+        if changed {
+            self.set_estimated_mount(mount);
         }
     }
 
@@ -4969,7 +5083,112 @@ impl MouseApp {
         }
     }
 
-    fn build_fpv_overlay(&self) -> FpvOverlayState {
+    fn build_fpv_overlay(&mut self) -> FpvOverlayState {
+        let mut overlay = self.base_fpv_overlay();
+        if overlay.camera_view == SensorCameraView::Orbit {
+            overlay.gimbal_pan_deg = self.orbit.azimuth_deg;
+            overlay.gimbal_tilt_deg = -self.orbit.elevation_deg;
+        }
+        let mut inspection = Inspection {
+            layers: self.layers,
+            orbit: self.orbit,
+            motion: (overlay.v_mps, overlay.omega_rps),
+            ..Default::default()
+        };
+        let rig = if *self.active_mount() == SensorRig::Centered.lidar() {
+            SensorRig::Centered
+        } else {
+            SensorRig::Original
+        };
+        let mut optics = Optics::for_rig(rig);
+        optics.laser = self.active_mount().clone();
+        match self.mode {
+            WorkbenchMode::Live => {
+                if self.live.point().scan().is_none() {
+                    optics.laser = self.live.sensor_rig().lidar();
+                }
+                optics.height_m = self.live.sensor_rig().laser_height_mm() * 0.001;
+                optics.front = Some(self.live.depth_mount());
+                optics.rear = self.live.rear_depth_mount();
+                optics.camera = self.live.camera_geometry();
+                if self.live.has_gimbal() {
+                    optics.camera.yaw_deg += f64::from(self.live.gimbal_pan_deg);
+                    optics.camera.base_pitch_deg += f64::from(self.live.gimbal_tilt_deg);
+                }
+                inspection.scan_age_s = self.live.lidar_age_ms().unwrap_or(0) as f64 * 0.001;
+                if self.live.is_live_driving()
+                    || self.cockpit_cmd.v_mps.abs() > 1e-4
+                    || self.cockpit_cmd.omega_rps.abs() > 1e-4
+                {
+                    inspection.motion = (self.cockpit_cmd.v_mps, self.cockpit_cmd.omega_rps);
+                }
+                if self.layers.reflex {
+                    inspection.explanation = Explanation::live(
+                        &self.live,
+                        overlay.forward_clearance_m,
+                        inspection.motion,
+                    );
+                }
+            }
+            WorkbenchMode::Playground => {
+                let snap = self.runtime.snapshot();
+                let physical = self.runtime.physical_mount();
+                optics = if *physical == SensorRig::Centered.lidar() {
+                    Optics::d03()
+                } else {
+                    Optics::for_rig(SensorRig::Original)
+                };
+                optics.laser = physical.clone();
+                overlay.camera_geom = optics.camera;
+                inspection.scan_age_s = snap.scan_age_s;
+                if let Some(stop) = snap.reflex_stop.filter(|_| self.runtime.is_active()) {
+                    let (l, r) = stop.requested_wheels;
+                    inspection.motion = (0.5 * (l + r), (l - r) / TRACK_WIDTH_M);
+                    if self.layers.reflex {
+                        inspection.explanation =
+                            Some(Explanation::simulated(stop, optics.height_m));
+                    }
+                } else if self.layers.reflex
+                    && let Some((pose, bin, age)) = self.soft_limit
+                {
+                    inspection.explanation = Some(Explanation::laser(
+                        "front LiDAR",
+                        pose,
+                        Some(bin),
+                        age,
+                        optics.height_m,
+                        overlay.reflex_veto,
+                    ));
+                }
+            }
+            _ => {
+                inspection.motion = (0., 0.);
+            }
+        }
+        // Keep the cause readable after key-up. A past stop never leaves a
+        // marker attached to a world point that may already have changed.
+        if !self.layers.reflex || (self.mode == WorkbenchMode::Live && !self.live.is_connected()) {
+            self.last_stop = None;
+        } else if let Some(report) = &inspection.explanation {
+            self.last_stop = report
+                .veto
+                .then(|| (self.mode, Instant::now(), report.as_history()));
+        } else if let Some((mode, _, report)) = &self.last_stop {
+            if *mode == self.mode
+                && inspection.motion.0.abs() < 1e-4
+                && inspection.motion.1.abs() < 1e-4
+            {
+                inspection.explanation = Some(report.clone());
+            } else {
+                self.last_stop = None;
+            }
+        }
+        inspection.optics = Some(optics);
+        overlay.inspection = inspection;
+        overlay
+    }
+
+    fn base_fpv_overlay(&self) -> FpvOverlayState {
         if self.mode == WorkbenchMode::Live {
             let ts = &self.live.teleop_status;
             let roaming = self.live.is_roaming();
@@ -4983,7 +5202,7 @@ impl MouseApp {
                     .map_or(0.0, |t| 0.5 * (t.l_mps + t.r_mps));
                 let w = self.live.yaw_rate_dps().to_radians();
                 (v, w, 1.0)
-            } else if ts.udp_active {
+            } else if ts.is_fresh() {
                 (ts.applied_v_mps, ts.applied_omega_rps, ts.reflex_scale)
             } else {
                 (self.cockpit_cmd.v_mps, self.cockpit_cmd.omega_rps, 1.0)
@@ -5050,29 +5269,30 @@ impl MouseApp {
                 .as_ref()
                 .filter(|f| f.width > 0 && f.height > 0)
                 .map_or(4.0 / 3.0, |f| f.width as f64 / f.height as f64);
-            let lidar_fwd_clr = self
-                .live
-                .last_lidar_clearance
-                .and_then(|c| c.forward_clearance_m);
+            let scan = self.live.last_lidar_clearance.filter(|_| {
+                self.live
+                    .lidar_age_ms()
+                    .is_some_and(|ms| ms <= moused::motion::MAX_LIDAR_AGE_MS)
+            });
+            let lidar_fwd_clr = scan.and_then(|c| c.forward_clearance_m);
+            let status = self.live.motion_diag.fresh_reflex();
             let ts_fresh = ts.is_fresh();
             let eff_fwd_clr = if ts_fresh && ts.forward_clearance_m.is_some() {
                 ts.forward_clearance_m
             } else {
-                self.live
-                    .motion_diag
-                    .effective_forward_clearance_m
+                status
+                    .and_then(|s| s.effective_forward_clearance_m)
                     .or(lidar_fwd_clr)
             };
-            let reflex_scale = if ts_fresh { reflex_scale } else { 1.0 };
-            let reflex_veto = (ts_fresh && ts.reflex_veto)
-                || self
-                    .live
-                    .last_lidar_clearance
-                    .is_some_and(|c| c.reflex_veto);
+            let reflex_veto = if ts_fresh {
+                ts.reflex_veto
+            } else {
+                scan.is_some_and(|c| c.reflex_veto)
+            };
             let server_blocker = if ts_fresh {
                 ts.reflex_blocker.as_deref()
             } else {
-                self.live.motion_diag.reflex_blocker.as_deref()
+                status.and_then(|s| s.reflex_blocker.as_deref())
             };
             let reflex_blocker_label = match server_blocker {
                 Some("low_tof") => Some("low/ToF"),
@@ -5083,6 +5303,7 @@ impl MouseApp {
                 _ => None,
             };
             FpvOverlayState {
+                inspection: Inspection::default(),
                 pose: self.live.pose(),
                 v_mps,
                 omega_rps,
@@ -5118,6 +5339,7 @@ impl MouseApp {
                     mouse_sim::rig::SensorRig::Centered
                 });
             FpvOverlayState {
+                inspection: Inspection::default(),
                 pose,
                 v_mps: 0.0,
                 omega_rps: 0.0,
@@ -5157,6 +5379,7 @@ impl MouseApp {
                 self.cockpit_cmd.clutch_role.label()
             };
             FpvOverlayState {
+                inspection: Inspection::default(),
                 pose: self.runtime.pose(),
                 v_mps,
                 omega_rps,
@@ -5200,19 +5423,15 @@ impl MouseApp {
             self.logger
                 .record("live_fpv_source_change", json!({"source": "Camera"}));
         } else if self.showing_3d_world() && !pointer_in_pip {
+            if response.hovered() && self.sensor_camera_view == SensorCameraView::Orbit {
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                self.orbit.adjust(0., 0., scroll);
+            }
             if response.double_clicked() {
-                self.sim_gimbal_pan_deg = 0.0;
-                self.sim_gimbal_tilt_deg = 0.0;
+                self.reset_virtual_camera();
             } else if response.dragged_by(egui::PointerButton::Primary) {
                 let d = response.drag_delta();
-                let (new_pan, new_tilt) = apply_gimbal_deltas(
-                    self.sim_gimbal_pan_deg,
-                    self.sim_gimbal_tilt_deg,
-                    d.x * 0.25,
-                    -d.y * 0.18,
-                );
-                self.sim_gimbal_pan_deg = new_pan;
-                self.sim_gimbal_tilt_deg = new_tilt;
+                self.turn_virtual_camera(d.x * 0.25, -d.y * 0.18);
             }
         }
 
@@ -5547,11 +5766,11 @@ impl MouseApp {
                         if ui
                             .selectable_label(self.sensor_camera_view == cam_view, cam_view.label())
                             .on_hover_text(
-                                "Switch 3D perspective: 1st-Person eye-level vs 3rd-Person Chase Cam showing chassis, 360° LiDAR, and front ToF (shortcut: T)",
+                                "T switches 1st-Person and Chase. Orbit is a free inspection camera. The cyan ring follows the active LiDAR calibration.",
                             )
                             .clicked()
                         {
-                            self.sensor_camera_view = cam_view;
+                            self.set_sensor_camera_view(cam_view);
                             self.logger.record(
                                 "sensor_camera_view_change",
                                 json!({"camera_view": format!("{cam_view:?}")}),
@@ -5573,7 +5792,9 @@ impl MouseApp {
                 }
                 if self.showing_3d_world() {
                     ui.separator();
-                    let hint = if self.mode == WorkbenchMode::Live {
+                    let hint = if self.sensor_camera_view == SensorCameraView::Orbit {
+                        "Drag to orbit · Scroll to zoom · C reset · Z full"
+                    } else if self.mode == WorkbenchMode::Live {
                         "Drag / Q·E glance · C center · F source · P PiP · T view · Z full · F11 screen"
                     } else {
                         "Drag / Q·E glance · C center · T view · Z full · F11 screen"
@@ -5586,6 +5807,13 @@ impl MouseApp {
                 }
             });
             ui.add_space(4.0);
+        }
+        if !zen
+            && self.showing_3d_world()
+            && self.sensor_camera_view != SensorCameraView::FirstPerson
+        {
+            self.layers.controls(ui);
+            ui.add_space(4.);
         }
         let avail = ui.available_rect_before_wrap();
         match effective_view {
@@ -5685,6 +5913,7 @@ impl MouseApp {
     }
 
     fn render_map_in_rect(&mut self, ctx: &Context, ui: &mut Ui, avail: Rect) {
+        let inspection = self.build_fpv_overlay().inspection;
         let response = ui.allocate_rect(avail, Sense::click_and_drag());
 
         // Scroll-wheel zoom inside viewport.
@@ -6599,6 +6828,15 @@ impl MouseApp {
             }
         }
 
+        inspection.paint(
+            &painter,
+            pose,
+            true,
+            |[x, y, _]| Some(to_screen(x, y)),
+            |[x, y, _], [a, b, _], stroke| {
+                painter.line_segment([to_screen(x, y), to_screen(a, b)], stroke);
+            },
+        );
         draw_rover(
             &painter,
             to_screen(pose.x_m, pose.y_m),
@@ -6606,6 +6844,15 @@ impl MouseApp {
             pose.heading_deg,
             px_per_m,
         );
+
+        if let Some(report) = &inspection.explanation {
+            report.paint(
+                &painter,
+                avail,
+                report.point.map(|[x, y, _]| to_screen(x, y)),
+                self.viewport_mode != ViewportMode::Split,
+            );
+        }
 
         // Hover cell inspector badge.
         if let Some(ptr) = response.hover_pos()
@@ -6935,34 +7182,42 @@ fn draw_rover(
     heading_deg: f64,
     px_per_m: f32,
 ) {
-    let (sin, cos) = heading_deg.to_radians().sin_cos();
-    let fwd = vec2(sin as f32, -cos as f32);
-    let right = vec2(cos as f32, sin as f32);
-    let half_w = 0.095 * px_per_m;
-    let half_l = 0.115 * px_per_m;
-
-    let corners = [
-        chassis_pt - right * half_w + fwd * half_l,
-        chassis_pt + right * half_w + fwd * half_l,
-        chassis_pt + right * half_w - fwd * half_l,
-        chassis_pt - right * half_w - fwd * half_l,
-    ];
-    painter.add(egui::Shape::convex_polygon(
-        corners.to_vec(),
-        Color32::from_rgba_unmultiplied(105, 227, 206, 42),
-        Stroke::new(1.8_f32, Color32::from_rgb(105, 227, 206)),
-    ));
+    // The faint simulator clearance circle is independent of the D03 tread.
     painter.circle_stroke(
         chassis_pt,
         ROVER_RADIUS_M * px_per_m,
         Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(162, 182, 199, 45)),
     );
-    let tip = chassis_pt + fwd * (half_l * 1.35);
-    painter.line_segment(
-        [chassis_pt, tip],
-        Stroke::new(2.0_f32, Color32::from_rgb(237, 245, 252)),
+    let heading = heading_deg.to_radians() as f32;
+    rover::draw(
+        painter,
+        rover::View::Map,
+        chassis_pt,
+        px_per_m,
+        heading,
+        rover::project_map,
     );
-    painter.circle_filled(scanner_pt, 3.6, Color32::from_rgb(236, 151, 214));
+
+    // Keep heading and the session's calibrated laser origin legible at room scale.
+    let (sin, cos) = heading.sin_cos();
+    let fwd = vec2(sin, -cos);
+    let right = vec2(cos, sin);
+    // On a zoomed-out split map the whole rover may be only seven pixels
+    // wide. Move the pointer clear of the scanner without scaling the body.
+    let tip = chassis_pt + fwd * (ROVER_RADIUS_M * px_per_m).max(13.0);
+    let size = (0.043 * px_per_m).clamp(5.5, 10.0);
+    let base = tip - fwd * size;
+    painter.add(egui::Shape::convex_polygon(
+        vec![base - right * size, tip, base + right * size],
+        Color32::from_rgb(105, 255, 206),
+        Stroke::new(1.1, Color32::from_rgb(10, 32, 39)),
+    ));
+    painter.circle(
+        scanner_pt,
+        (rover::LASER_RADIUS_M as f32 * px_per_m).clamp(2.0, 3.6),
+        Color32::from_rgb(236, 151, 214),
+        Stroke::new(0.8, Color32::from_rgb(45, 28, 45)),
+    );
 }
 
 fn draw_cockpit_bar(ui: &mut Ui, label: &str, value: f32, fill_color: Color32) {

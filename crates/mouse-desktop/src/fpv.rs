@@ -9,11 +9,15 @@
 //! - Depth-buffered live 3D LiDAR laser hits (at 0.15 m mount height) and floating
 //!   frontier viewpoint pins (`A`, `B`, `C`).
 //! - Shared AR windshield overlay (compass heading tape, gimbal offset tick,
-//!   dynamic curved chassis-width steering trajectory ribbon with Soft-Wall Reflex
+//!   dynamic curved steering trajectory ribbon with Soft-Wall Reflex
 //!   coloring, clearance callout, and FPS/mode pill) rendered on top of both the
 //!   simulated 3D world and the live 30 fps rover MJPEG feed.
 
+mod orbit;
+
+use crate::inspection::{Inspection, Orbit};
 use crate::live::TerrainCellKind;
+use crate::rover;
 use eframe::egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureId, pos2,
 };
@@ -23,14 +27,13 @@ use mouse_sim::{
     occupancy::{CellState, Mount, OccupancyGrid, Pose, RayKind},
     patrol::DynamicRoom,
     rig::SensorRig,
-    terrain::RASPROVER_PT,
     tof,
 };
 
 /// Real LD19 LiDAR plane height above floor (metres).
 const LIDAR_HEIGHT_M: f64 = 0.15;
-/// Half chassis width for front-wheel trajectory guide rails (metres).
-const CHASSIS_HALF_WIDTH_M: f64 = 0.105;
+/// Half the padded driving corridor (metres), independent of the physical tread.
+const GUIDE_HALF_WIDTH_M: f64 = moused::motion::ROVER_HALF_WIDTH_M;
 /// Near clipping plane depth in camera space (metres).
 const NEAR_PLANE_M: f64 = 0.07;
 /// Nominal distance (metres) the 3rd-person Chase Cam trails behind Mouse's turning center.
@@ -84,22 +87,24 @@ pub enum SensorCameraView {
     #[default]
     FirstPerson,
     Chase,
+    Orbit,
 }
 
 impl SensorCameraView {
-    pub const ALL: [Self; 2] = [Self::FirstPerson, Self::Chase];
+    pub const ALL: [Self; 3] = [Self::FirstPerson, Self::Chase, Self::Orbit];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::FirstPerson => "1st-Person",
             Self::Chase => "Chase",
+            Self::Orbit => "Orbit",
         }
     }
 
     pub const fn toggle(self) -> Self {
         match self {
             Self::FirstPerson => Self::Chase,
-            Self::Chase => Self::FirstPerson,
+            Self::Chase | Self::Orbit => Self::FirstPerson,
         }
     }
 }
@@ -155,6 +160,9 @@ pub struct FpvCameraGeometry {
     pub right_offset_m: f64,
     /// Horizontal field of view of the streamed frame (degrees).
     pub hfov_deg: f64,
+    pub vfov_deg: Option<f64>,
+    pub yaw_deg: f64,
+    pub roll_deg: f64,
     /// Fixed lens pitch downward/upward from horizontal (degrees; negative = downward).
     pub base_pitch_deg: f64,
 }
@@ -167,6 +175,9 @@ impl FpvCameraGeometry {
         right_offset_m: 0.0,
         hfov_deg: 74.0,
         base_pitch_deg: -5.0,
+        vfov_deg: None,
+        yaw_deg: 0.,
+        roll_deg: 0.,
     };
 
     /// Provisional fixed front CSI IMX708 (standard FOV) mount on the centered-LiDAR rig:
@@ -178,6 +189,9 @@ impl FpvCameraGeometry {
         right_offset_m: -0.03,
         hfov_deg: 53.0,
         base_pitch_deg: -5.0,
+        vfov_deg: None,
+        yaw_deg: 0.,
+        roll_deg: 0.,
     };
 
     pub const fn for_rig(rig: SensorRig) -> Self {
@@ -263,6 +277,7 @@ pub fn rotate_rgba_cw(rgba: &[u8], w: usize, h: usize, deg: u16) -> ([usize; 2],
 /// Shared cockpit telemetry rendered over both 3D Simulation FPV and Live Camera FPV.
 #[derive(Clone, Debug)]
 pub struct FpvOverlayState {
+    pub inspection: Inspection,
     pub pose: Pose,
     pub v_mps: f64,
     pub omega_rps: f64,
@@ -291,9 +306,9 @@ struct FpvCamera {
     hfov_rad: f64,
     rect: Rect,
     focal_px: f64,
-    /// Synthetic 3D views use cylindrical curved-windshield projection (`true`) so
+    /// First person and Chase use cylindrical curved-windshield projection so
     /// 16:9 through 32:9 ultrawides span up to 210° HFOV with zero edge magnification
-    /// and exact wall/overlay alignment; real camera video AR stays planar (`false`).
+    /// and exact wall/overlay alignment. Video AR and Orbit use perspective.
     cylindrical: bool,
 }
 
@@ -382,6 +397,7 @@ impl FpvCamera {
                     cylindrical: true,
                 }
             }
+            SensorCameraView::Orbit => Self::for_orbit(pose, Orbit::default(), rect),
             SensorCameraView::Chase => {
                 let back_m = rear_clearance_m.map_or(CHASE_CAM_BACK_M, |clr| {
                     (clr - 0.08).clamp(0.06, CHASE_CAM_BACK_M)
@@ -409,6 +425,40 @@ impl FpvCamera {
                 }
             }
         }
+    }
+
+    // Perspective keeps a constant scale at the orbit target, even directly overhead.
+    fn for_orbit(pose: Pose, orbit: Orbit, rect: Rect) -> Self {
+        let yaw_rad = (pose.heading_deg + f64::from(orbit.azimuth_deg)).to_radians();
+        let (sin, cos) = yaw_rad.sin_cos();
+        let elevation = f64::from(orbit.elevation_deg).to_radians();
+        let (rise, run) = elevation.sin_cos();
+        let focal_px = f64::from(rect.height().min(rect.width()).max(1.)) * 0.91;
+        Self {
+            pos_x: pose.x_m - sin * orbit.distance_m * run,
+            pos_y: pose.y_m - cos * orbit.distance_m * run,
+            pos_z: 0.085 + orbit.distance_m * rise,
+            yaw_rad,
+            pitch_rad: -elevation,
+            cylindrical: false,
+            focal_px,
+            hfov_rad: 2. * (f64::from(rect.width()) * 0.5 / focal_px).atan(),
+            rect,
+        }
+    }
+
+    fn for_overlay(overlay: &FpvOverlayState, rear_clearance: Option<f64>, rect: Rect) -> Self {
+        if overlay.camera_view == SensorCameraView::Orbit {
+            return Self::for_orbit(overlay.pose, overlay.inspection.orbit, rect);
+        }
+        Self::for_view(
+            overlay.pose,
+            overlay.gimbal_pan_deg,
+            overlay.gimbal_tilt_deg,
+            overlay.camera_view,
+            rear_clearance,
+            rect,
+        )
     }
 
     /// Transform a world point `(wx, wy, wz)` into planar camera space `(right, up, depth)`.
@@ -1292,8 +1342,55 @@ fn draw_fusion_points_3d(
     }
 }
 
-/// Draw a true-scale 3D wireframe of Mouse's physical chassis, floor footprint,
-/// and LiDAR turret in 3rd-person Chase Cam (using `RASPROVER_PT` STEP dimensions).
+/// Express the virtual camera in rover coordinates at unit focal length.
+/// Cylindrical tilt translates the horizon. Orbit needs the full rotation.
+fn chase_body_camera(cam: &FpvCamera, pose: Pose) -> (FpvCamera, rover::View) {
+    let yaw_rad = cam.yaw_rad - pose.heading_deg.to_radians();
+    let back_m = (cam.pos_x - pose.x_m).hypot(cam.pos_y - pose.y_m);
+    let (sin, cos) = yaw_rad.sin_cos();
+    let local = FpvCamera {
+        pos_x: -sin * back_m,
+        pos_y: -cos * back_m,
+        yaw_rad,
+        pitch_rad: if cam.cylindrical { 0. } else { cam.pitch_rad },
+        focal_px: 1.0,
+        rect: Rect::ZERO,
+        hfov_rad: SYNTH_MAX_HFOV_DEG.to_radians(),
+        ..*cam
+    };
+    let view = rover::View::Chase {
+        yaw_rad: yaw_rad as f32,
+        back_m: back_m as f32,
+        height_m: cam.pos_z as f32,
+        perspective_pitch: (!cam.cylindrical).then_some(cam.pitch_rad as f32),
+    };
+    (local, view)
+}
+
+fn draw_vehicle_layer(
+    p: &Painter,
+    cam: &FpvCamera,
+    overlay: &FpvOverlayState,
+    mount: &Mount,
+    height: f64,
+) {
+    if overlay.camera_view == SensorCameraView::FirstPerson {
+        draw_steering_guides(p, cam, overlay);
+        return;
+    }
+    if !overlay.inspection.layers.clearance && overlay.camera_view != SensorCameraView::Orbit {
+        draw_steering_guides(p, cam, overlay);
+    }
+    overlay.inspection.paint(
+        p,
+        overlay.pose,
+        false,
+        |[x, y, z]| cam.project_world(x, y, z).map(|(pt, _)| pt),
+        |[x, y, z], [a, b, c], stroke| cam.draw_segment(p, (x, y, z), (a, b, c), stroke),
+    );
+    draw_chase_rover_chassis(p, cam, overlay.pose, mount, height);
+}
+
 fn draw_chase_rover_chassis(
     p: &Painter,
     cam: &FpvCamera,
@@ -1301,79 +1398,208 @@ fn draw_chase_rover_chassis(
     mount: &Mount,
     laser_height_m: f64,
 ) {
-    let (sin_b, cos_b) = pose.heading_deg.to_radians().sin_cos();
-    let body = |fwd: f64, right: f64, z: f64| -> (f64, f64, f64) {
+    let (local, view) = chase_body_camera(cam, pose);
+    rover::draw(
+        p,
+        view,
+        if cam.cylindrical {
+            pos2(cam.rect.center().x, cam.horizon_y())
+        } else {
+            cam.rect.center()
+        },
+        cam.focal_px as f32,
+        0.0,
+        |[x, y, z]| local.project_world(x, y, z),
+    );
+
+    // The ring marks the active scan plane, including older recorded mounts.
+    let scanner = mount.scanner_pose(pose);
+    let point = |i: i32| {
+        let angle = f64::from(i) * std::f64::consts::TAU / 24.0;
         (
-            pose.x_m + fwd * sin_b + right * cos_b,
-            pose.y_m + fwd * cos_b - right * sin_b,
-            z,
+            scanner.x_m + rover::LASER_RADIUS_M * angle.cos(),
+            scanner.y_m + rover::LASER_RADIUS_M * angle.sin(),
+            laser_height_m,
         )
     };
-    let draw_edge = |a: (f64, f64, f64), b: (f64, f64, f64), stroke: Stroke| {
-        cam.draw_segment(p, a, b, stroke);
-    };
-
-    // True physical RaspRover outer wheel-to-wheel dimensions (~18.3 cm × 17.2 cm).
-    let hl = RASPROVER_PT.length_mm * 0.0005;
-    let hw = RASPROVER_PT.width_mm * 0.0005;
-    let z_floor = 0.004;
-    let z0 = RASPROVER_PT.chassis_height_mm * 0.001;
-    let z1 = 0.105;
-    let footprint_stroke = Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(71, 210, 186, 115));
-    let lower_stroke = Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(84, 152, 174, 155));
-    let body_stroke = Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(128, 214, 232, 210));
-
-    // Floor footprint + chassis deck rectangles + 4 vertical corner posts.
-    let corners = [(-hl, -hw), (hl, -hw), (hl, hw), (-hl, hw)];
-    for i in 0..4 {
-        let (f0, r0) = corners[i];
-        let (f1, r1) = corners[(i + 1) % 4];
-        draw_edge(
-            body(f0, r0, z_floor),
-            body(f1, r1, z_floor),
-            footprint_stroke,
-        );
-        draw_edge(body(f0, r0, z0), body(f1, r1, z0), lower_stroke);
-        draw_edge(body(f0, r0, z1), body(f1, r1, z1), body_stroke);
-        draw_edge(body(f0, r0, z_floor), body(f0, r0, z1), lower_stroke);
+    let stroke = Stroke::new(1.3, Color32::from_rgb(122, 248, 232));
+    for i in 0..24 {
+        cam.draw_segment(p, point(i), point(i + 1), stroke);
     }
+}
 
-    // Forward nose chevron on top deck.
-    let nose_stroke = Stroke::new(2.0_f32, Color32::from_rgb(71, 240, 166));
-    draw_edge(
-        body(0.015, -0.048, z1 + 0.004),
-        body(hl, 0.0, z1 + 0.004),
-        nose_stroke,
-    );
-    draw_edge(
-        body(0.015, 0.048, z1 + 0.004),
-        body(hl, 0.0, z1 + 0.004),
-        nose_stroke,
-    );
+fn draw_grid_columns(
+    p: &Painter,
+    cam: &FpvCamera,
+    grid: &OccupancyGrid,
+    col_w: f32,
+    depth_buf: &mut [f64],
+) {
+    let rect = cam.rect;
+    let cols = depth_buf.len();
+    for (col, depth_slot) in depth_buf.iter_mut().enumerate() {
+        let theta = (((col as f64 + 0.5) / cols as f64) - 0.5) * cam.hfov_rad;
+        let (ray_dx, ray_dy) = (cam.yaw_rad + theta).sin_cos();
+        let Some(hit) = cast_grid_ray(grid, cam.pos_x, cam.pos_y, ray_dx, ray_dy, 0.04, 5.5) else {
+            continue;
+        };
+        *depth_slot = hit.t;
 
-    // LiDAR turret ring + pedestal stem from top deck so elevation parallax stays readable.
-    let turret_r = 0.026;
-    let turret_stroke = Stroke::new(1.4_f32, Color32::from_rgb(122, 248, 232));
-    draw_edge(
-        body(mount.forward_offset_m, 0.0, z1),
-        body(mount.forward_offset_m, 0.0, laser_height_m),
-        lower_stroke,
-    );
-    let segs = 12usize;
-    for i in 0..segs {
-        let a0 = (i as f64 / segs as f64) * std::f64::consts::TAU;
-        let a1 = ((i + 1) as f64 / segs as f64) * std::f64::consts::TAU;
-        let p0 = body(
-            mount.forward_offset_m + turret_r * a0.cos(),
-            turret_r * a0.sin(),
-            laser_height_m,
+        let Some(y_bot) = cam.project_column_y(hit.t, 0.0) else {
+            continue;
+        };
+        let Some(y_top) = cam.project_column_y(hit.t, SENSOR_WALL_HEIGHT_M) else {
+            continue;
+        };
+        let top = y_top.min(y_bot).max(rect.top());
+        let bot = y_bot.max(y_top).min(rect.bottom());
+        if bot <= top {
+            continue;
+        }
+
+        let face_shade = if hit.hit_x_face { 0.96_f32 } else { 0.78_f32 };
+        let fog = (-0.28 * hit.t).exp().clamp(0.22, 1.0) as f32;
+        let factor = face_shade * (0.32 + 0.68 * fog) * (0.68 + 0.32 * hit.confidence);
+        let (br, bg, bb) = if hit.is_fresh {
+            (72.0_f32, 178.0_f32, 192.0_f32)
+        } else {
+            (66.0_f32, 128.0_f32, 158.0_f32)
+        };
+        let fill = Color32::from_rgb(
+            (12.0 + (br * factor - 12.0).max(0.0)).clamp(0.0, 255.0) as u8,
+            (22.0 + (bg * factor - 22.0).max(0.0)).clamp(0.0, 255.0) as u8,
+            (32.0 + (bb * factor - 32.0).max(0.0)).clamp(0.0, 255.0) as u8,
         );
-        let p1 = body(
-            mount.forward_offset_m + turret_r * a1.cos(),
-            turret_r * a1.sin(),
-            laser_height_m,
+        let x0 = rect.left() + col as f32 * col_w;
+        let x1 = (x0 + col_w + 0.4).min(rect.right());
+        p.rect_filled(
+            Rect::from_min_max(pos2(x0, top), pos2(x1, bot)),
+            0.0_f32,
+            fill,
         );
-        draw_edge(p0, p1, turret_stroke);
+
+        if y_top >= rect.top() && y_top <= rect.bottom() {
+            let trim = if hit.is_fresh {
+                Color32::from_rgb(132, 248, 238)
+            } else {
+                Color32::from_rgb(112, 196, 218)
+            };
+            p.rect_filled(
+                Rect::from_min_max(
+                    pos2(x0, (y_top - 0.8).max(rect.top())),
+                    pos2(x1, (y_top + 0.9).min(rect.bottom())),
+                ),
+                0.0_f32,
+                trim,
+            );
+        }
+        if y_bot >= rect.top() && y_bot <= rect.bottom() {
+            p.rect_filled(
+                Rect::from_min_max(
+                    pos2(x0, (y_bot - 0.8).max(rect.top())),
+                    pos2(x1, (y_bot + 0.4).min(rect.bottom())),
+                ),
+                0.0_f32,
+                Color32::from_rgba_unmultiplied(8, 14, 22, 195),
+            );
+        }
+    }
+}
+
+fn draw_room_columns(
+    p: &Painter,
+    cam: &FpvCamera,
+    segs: &[WallSeg],
+    col_w: f32,
+    any_depth_buf: &mut [f64],
+    tall_depth_buf: &mut [f64],
+) {
+    let rect = cam.rect;
+    let cols = any_depth_buf.len();
+    let mut hits: Vec<(f64, WallSeg)> = Vec::with_capacity(12);
+    let mut visible: Vec<(f64, WallSeg, f32, f32, f32, f32)> = Vec::with_capacity(6);
+
+    for col in 0..cols {
+        let theta = (((col as f64 + 0.5) / cols as f64) - 0.5) * cam.hfov_rad;
+        let (ray_dx, ray_dy) = (cam.yaw_rad + theta).sin_cos();
+        hits.clear();
+        for seg in segs {
+            if let Some(t) = intersect_ray_segment(cam.pos_x, cam.pos_y, ray_dx, ray_dy, seg) {
+                hits.push((t, *seg));
+            }
+        }
+        // Sort near -> far first to cull completely occluded back faces and walls behind taller walls.
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some(&(near_t, _)) = hits.first() {
+            any_depth_buf[col] = near_t;
+        }
+
+        visible.clear();
+        let mut cov_top = f32::INFINITY;
+        let mut cov_bot = f32::NEG_INFINITY;
+        for &(t, seg) in &hits {
+            if seg.height_m >= 0.45 && t < tall_depth_buf[col] {
+                tall_depth_buf[col] = t;
+            }
+            let Some(y_bot) = cam.project_column_y(t, 0.0) else {
+                continue;
+            };
+            let Some(y_top) = cam.project_column_y(t, seg.height_m) else {
+                continue;
+            };
+            let top = y_top.min(y_bot).max(rect.top());
+            let bot = y_bot.max(y_top).min(rect.bottom());
+            if bot <= top {
+                continue;
+            }
+            if top >= cov_top - 0.5 && bot <= cov_bot + 0.5 {
+                continue;
+            }
+            visible.push((t, seg, top, bot, y_top, y_bot));
+            if top < cov_top {
+                cov_top = top;
+            }
+            if bot > cov_bot {
+                cov_bot = bot;
+            }
+            if cov_top <= rect.top() && cov_bot >= rect.bottom() {
+                break;
+            }
+        }
+
+        let x0 = rect.left() + col as f32 * col_w;
+        let x1 = (x0 + col_w + 0.4).min(rect.right());
+        // Draw surviving visible spans far -> near using exact-column rects (zero cap bleed).
+        for &(t, seg, top, bot, y_top, y_bot) in visible.iter().rev() {
+            let fill = shade_wall_color(seg.kind, seg.shade, t);
+            p.rect_filled(
+                Rect::from_min_max(pos2(x0, top), pos2(x1, bot)),
+                0.0_f32,
+                fill,
+            );
+
+            // Crisp top trim highlight & floor baseboard strip for clear 3D readability.
+            if y_top >= rect.top() && y_top <= rect.bottom() {
+                p.rect_filled(
+                    Rect::from_min_max(
+                        pos2(x0, (y_top - 0.8).max(rect.top())),
+                        pos2(x1, (y_top + 0.9).min(rect.bottom())),
+                    ),
+                    0.0_f32,
+                    seg.kind.edge_rgb(),
+                );
+            }
+            if y_bot >= rect.top() && y_bot <= rect.bottom() {
+                p.rect_filled(
+                    Rect::from_min_max(
+                        pos2(x0, (y_bot - 0.8).max(rect.top())),
+                        pos2(x1, (y_bot + 0.4).min(rect.bottom())),
+                    ),
+                    0.0_f32,
+                    Color32::from_rgba_unmultiplied(10, 16, 24, 185),
+                );
+            }
+        }
     }
 }
 
@@ -1404,14 +1630,7 @@ pub fn render_sensor_fpv_3d(
     } else {
         None
     };
-    let cam = FpvCamera::for_view(
-        overlay.pose,
-        overlay.gimbal_pan_deg,
-        overlay.gimbal_tilt_deg,
-        overlay.camera_view,
-        rear_clearance,
-        rect,
-    );
+    let cam = FpvCamera::for_overlay(overlay, rear_clearance, rect);
 
     // 1. Background sky + dark floor split at the perspective horizon.
     let horizon_y = cam.horizon_y().clamp(rect.top(), rect.bottom());
@@ -1487,76 +1706,16 @@ pub fn render_sensor_fpv_3d(
     let col_w = rect.width() / cols as f32;
     let mut depth_buf = vec![f64::INFINITY; cols];
 
-    for (col, depth_slot) in depth_buf.iter_mut().enumerate() {
-        let theta = (((col as f64 + 0.5) / cols as f64) - 0.5) * cam.hfov_rad;
-        let (ray_dx, ray_dy) = (cam.yaw_rad + theta).sin_cos();
-        let Some(hit) = cast_grid_ray(scene.grid, cam.pos_x, cam.pos_y, ray_dx, ray_dy, 0.04, 5.5)
-        else {
-            continue;
-        };
-        *depth_slot = hit.t;
-
-        let Some(y_bot) = cam.project_column_y(hit.t, 0.0) else {
-            continue;
-        };
-        let Some(y_top) = cam.project_column_y(hit.t, SENSOR_WALL_HEIGHT_M) else {
-            continue;
-        };
-        let top = y_top.min(y_bot).max(rect.top());
-        let bot = y_bot.max(y_top).min(rect.bottom());
-        if bot <= top {
-            continue;
-        }
-
-        let face_shade = if hit.hit_x_face { 0.96_f32 } else { 0.78_f32 };
-        let fog = (-0.28 * hit.t).exp().clamp(0.22, 1.0) as f32;
-        let factor = face_shade * (0.32 + 0.68 * fog) * (0.68 + 0.32 * hit.confidence);
-        let (br, bg, bb) = if hit.is_fresh {
-            (72.0_f32, 178.0_f32, 192.0_f32)
-        } else {
-            (66.0_f32, 128.0_f32, 158.0_f32)
-        };
-        let fill = Color32::from_rgb(
-            (12.0 + (br * factor - 12.0).max(0.0)).clamp(0.0, 255.0) as u8,
-            (22.0 + (bg * factor - 22.0).max(0.0)).clamp(0.0, 255.0) as u8,
-            (32.0 + (bb * factor - 32.0).max(0.0)).clamp(0.0, 255.0) as u8,
-        );
-        let x0 = rect.left() + col as f32 * col_w;
-        let x1 = (x0 + col_w + 0.4).min(rect.right());
-        p.rect_filled(
-            Rect::from_min_max(pos2(x0, top), pos2(x1, bot)),
-            0.0_f32,
-            fill,
-        );
-
-        if y_top >= rect.top() && y_top <= rect.bottom() {
-            let trim = if hit.is_fresh {
-                Color32::from_rgb(132, 248, 238)
-            } else {
-                Color32::from_rgb(112, 196, 218)
-            };
-            p.rect_filled(
-                Rect::from_min_max(
-                    pos2(x0, (y_top - 0.8).max(rect.top())),
-                    pos2(x1, (y_top + 0.9).min(rect.bottom())),
-                ),
-                0.0_f32,
-                trim,
-            );
-        }
-        if y_bot >= rect.top() && y_bot <= rect.bottom() {
-            p.rect_filled(
-                Rect::from_min_max(
-                    pos2(x0, (y_bot - 0.8).max(rect.top())),
-                    pos2(x1, (y_bot + 0.4).min(rect.bottom())),
-                ),
-                0.0_f32,
-                Color32::from_rgba_unmultiplied(8, 14, 22, 195),
-            );
-        }
+    if cam.cylindrical {
+        draw_grid_columns(&p, &cam, scene.grid, col_w, &mut depth_buf);
+    } else {
+        orbit::draw_grid(&p, &cam, scene.grid, scene.laser_height_m, &mut depth_buf);
     }
 
-    // 4. 3D 8×8 front & rear ToF depth clouds (floor / low obstacle / raised / drop).
+    // 4. Keep the steering guides on the floor and hazard markers above the body.
+    draw_vehicle_layer(&p, &cam, overlay, scene.mount, scene.laser_height_m);
+
+    // 5. 3D 8×8 front & rear ToF depth clouds (floor / low obstacle / raised / drop).
     if let Some(tof_view) = scene.tof {
         let scanner = scene.mount.scanner_pose(overlay.pose);
         draw_tof_cloud_3d(&p, rect, &cam, scanner, tof_view, &depth_buf, col_w);
@@ -1566,7 +1725,7 @@ pub fn render_sensor_fpv_3d(
         draw_tof_cloud_3d(&p, rect, &cam, scanner, rear_view, &depth_buf, col_w);
     }
 
-    // 5. Depth-buffered live 360° LiDAR scan hits at true laser mount height.
+    // 6. Depth-buffered live 360° LiDAR scan hits at true laser mount height.
     draw_lidar_hits_3d(
         &p,
         &cam,
@@ -1580,11 +1739,11 @@ pub fn render_sensor_fpv_3d(
         &depth_buf,
     );
 
-    // 6. Named landmarks, tracked low obstacles & live fused ToF hazard markers.
+    // 7. Named landmarks, tracked low obstacles & live fused ToF hazard markers.
     draw_landmarks_3d(&p, rect, &cam, scene.landmarks, &depth_buf, col_w);
     draw_fusion_points_3d(&p, rect, &cam, scene.fusion_points, &depth_buf, col_w);
 
-    // 7. Frontier viewpoint beacons (`A`, `B`, `C`).
+    // 8. Frontier viewpoint beacons (`A`, `B`, `C`).
     draw_frontier_beacons_3d(
         &p,
         rect,
@@ -1595,13 +1754,9 @@ pub fn render_sensor_fpv_3d(
         col_w,
     );
 
-    // 8. 3rd-person Chase Cam chassis wireframe (drawn underneath the steering ribbon).
-    if overlay.camera_view == SensorCameraView::Chase {
-        draw_chase_rover_chassis(&p, &cam, overlay.pose, scene.mount, scene.laser_height_m);
-    }
-
-    // 9. Shared AR driving trajectory ribbon + compass + clearance HUD.
-    draw_fpv_ar_overlay(&p, rect, &cam, overlay);
+    // 9. Compass and clearance HUD.
+    draw_reflex_evidence(&p, rect, &cam, overlay);
+    draw_fpv_hud(&p, rect, overlay);
 }
 
 /// Compute the bottom-left corner Picture-in-Picture rect for live camera video inside
@@ -1709,6 +1864,11 @@ pub fn render_sim_fpv_3d(
 ) {
     let p = painter.with_clip_rect(rect);
     let segs = collect_room_segments(room);
+    let laser_height_m = overlay
+        .inspection
+        .optics
+        .as_ref()
+        .map_or(LIDAR_HEIGHT_M, |o| o.height_m);
     let rear_clearance = if overlay.camera_view == SensorCameraView::Chase {
         let yaw_rad = (overlay.pose.heading_deg + f64::from(overlay.gimbal_pan_deg)).to_radians();
         let (sin_y, cos_y) = yaw_rad.sin_cos();
@@ -1722,14 +1882,7 @@ pub fn render_sim_fpv_3d(
     } else {
         None
     };
-    let cam = FpvCamera::for_view(
-        overlay.pose,
-        overlay.gimbal_pan_deg,
-        overlay.gimbal_tilt_deg,
-        overlay.camera_view,
-        rear_clearance,
-        rect,
-    );
+    let cam = FpvCamera::for_overlay(overlay, rear_clearance, rect);
 
     // 1. Background ceiling / sky + floor split at the perspective horizon.
     let horizon_y = cam.horizon_y().clamp(rect.top(), rect.bottom());
@@ -1797,93 +1950,30 @@ pub fn render_sim_fpv_3d(
 
     let mut any_depth_buf = vec![f64::INFINITY; cols];
     let mut tall_depth_buf = vec![f64::INFINITY; cols];
-    let mut hits: Vec<(f64, WallSeg)> = Vec::with_capacity(12);
-    let mut visible: Vec<(f64, WallSeg, f32, f32, f32, f32)> = Vec::with_capacity(6);
-
-    for col in 0..cols {
-        let theta = (((col as f64 + 0.5) / cols as f64) - 0.5) * cam.hfov_rad;
-        let (ray_dx, ray_dy) = (cam.yaw_rad + theta).sin_cos();
-        hits.clear();
-        for seg in &segs {
-            if let Some(t) = intersect_ray_segment(cam.pos_x, cam.pos_y, ray_dx, ray_dy, seg) {
-                hits.push((t, *seg));
-            }
-        }
-        // Sort near -> far first to cull completely occluded back faces and walls behind taller walls.
-        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some(&(near_t, _)) = hits.first() {
-            any_depth_buf[col] = near_t;
-        }
-
-        visible.clear();
-        let mut cov_top = f32::INFINITY;
-        let mut cov_bot = f32::NEG_INFINITY;
-        for &(t, seg) in &hits {
-            if seg.height_m >= 0.45 && t < tall_depth_buf[col] {
-                tall_depth_buf[col] = t;
-            }
-            let Some(y_bot) = cam.project_column_y(t, 0.0) else {
-                continue;
-            };
-            let Some(y_top) = cam.project_column_y(t, seg.height_m) else {
-                continue;
-            };
-            let top = y_top.min(y_bot).max(rect.top());
-            let bot = y_bot.max(y_top).min(rect.bottom());
-            if bot <= top {
-                continue;
-            }
-            if top >= cov_top - 0.5 && bot <= cov_bot + 0.5 {
-                continue;
-            }
-            visible.push((t, seg, top, bot, y_top, y_bot));
-            if top < cov_top {
-                cov_top = top;
-            }
-            if bot > cov_bot {
-                cov_bot = bot;
-            }
-            if cov_top <= rect.top() && cov_bot >= rect.bottom() {
-                break;
-            }
-        }
-
-        let x0 = rect.left() + col as f32 * col_w;
-        let x1 = (x0 + col_w + 0.4).min(rect.right());
-        // Draw surviving visible spans far -> near using exact-column rects (zero cap bleed).
-        for &(t, seg, top, bot, y_top, y_bot) in visible.iter().rev() {
-            let fill = shade_wall_color(seg.kind, seg.shade, t);
-            p.rect_filled(
-                Rect::from_min_max(pos2(x0, top), pos2(x1, bot)),
-                0.0_f32,
-                fill,
-            );
-
-            // Crisp top trim highlight & floor baseboard strip for clear 3D readability.
-            if y_top >= rect.top() && y_top <= rect.bottom() {
-                p.rect_filled(
-                    Rect::from_min_max(
-                        pos2(x0, (y_top - 0.8).max(rect.top())),
-                        pos2(x1, (y_top + 0.9).min(rect.bottom())),
-                    ),
-                    0.0_f32,
-                    seg.kind.edge_rgb(),
-                );
-            }
-            if y_bot >= rect.top() && y_bot <= rect.bottom() {
-                p.rect_filled(
-                    Rect::from_min_max(
-                        pos2(x0, (y_bot - 0.8).max(rect.top())),
-                        pos2(x1, (y_bot + 0.4).min(rect.bottom())),
-                    ),
-                    0.0_f32,
-                    Color32::from_rgba_unmultiplied(10, 16, 24, 185),
-                );
-            }
-        }
+    if cam.cylindrical {
+        draw_room_columns(
+            &p,
+            &cam,
+            &segs,
+            col_w,
+            &mut any_depth_buf,
+            &mut tall_depth_buf,
+        );
+    } else {
+        orbit::draw_room(
+            &p,
+            &cam,
+            &segs,
+            laser_height_m,
+            &mut any_depth_buf,
+            &mut tall_depth_buf,
+        );
     }
 
-    // 4. Depth-buffered 3D LiDAR laser scan ring hits at 0.15 m mount height.
+    // 4. Keep the steering guides on the floor and sensor markers above the body.
+    draw_vehicle_layer(&p, &cam, overlay, mount, laser_height_m);
+
+    // 5. Depth-buffered LiDAR hits at the simulated rig height.
     draw_lidar_hits_3d(
         &p,
         &cam,
@@ -1891,13 +1981,13 @@ pub fn render_sim_fpv_3d(
             mount,
             pose: overlay.pose,
             samples,
-            laser_height_m: LIDAR_HEIGHT_M,
+            laser_height_m,
             draw_drop_stems: false,
         },
         &any_depth_buf,
     );
 
-    // 5. Floating frontier viewpoint beacons (`A`, `B`, `C`) clipped behind walls.
+    // 6. Floating frontier viewpoint beacons (`A`, `B`, `C`) clipped behind walls.
     draw_frontier_beacons_3d(
         &p,
         rect,
@@ -1908,13 +1998,9 @@ pub fn render_sim_fpv_3d(
         col_w,
     );
 
-    // 6. 3rd-person Chase Cam chassis wireframe when Chase view is active.
-    if overlay.camera_view == SensorCameraView::Chase {
-        draw_chase_rover_chassis(&p, &cam, overlay.pose, mount, LIDAR_HEIGHT_M);
-    }
-
-    // 7. Shared AR driving trajectory ribbon + compass + clearance HUD.
-    draw_fpv_ar_overlay(&p, rect, &cam, overlay);
+    // 7. Compass and clearance HUD.
+    draw_reflex_evidence(&p, rect, &cam, overlay);
+    draw_fpv_hud(&p, rect, overlay);
 }
 
 /// Render the live 30 fps rover MJPEG video frame letterboxed cleanly into `rect`,
@@ -1964,7 +2050,9 @@ pub fn render_live_camera_fpv(
         overlay.camera_geom,
         img_rect,
     );
-    draw_fpv_ar_overlay(&p, img_rect, &cam, overlay);
+    draw_steering_guides(&p, &cam, overlay);
+    draw_reflex_evidence(&p, img_rect, &cam, overlay);
+    draw_fpv_hud(&p, img_rect, overlay);
 }
 
 fn reflex_callout_badge(overlay: &FpvOverlayState) -> Option<(String, Color32)> {
@@ -2004,10 +2092,8 @@ fn reflex_callout_badge(overlay: &FpvOverlayState) -> Option<(String, Color32)> 
     }
 }
 
-fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOverlayState) {
-    // 1. Dynamic curved chassis-width trajectory ribbon on floor plane (z = 0.005 m).
-    // Note: projected in the rover's body frame (independent of gimbal pan, so panning
-    // the gimbal lets you look away from your wheels and see where the chassis is going!).
+fn draw_steering_guides(p: &Painter, cam: &FpvCamera, overlay: &FpvOverlayState) {
+    // Project the padded driving corridor in the body frame, independent of pan.
     let ribbon_col = if overlay.reflex_veto || overlay.reflex_scale <= 0.01 {
         Color32::from_rgba_unmultiplied(240, 88, 88, 220)
     } else if overlay.reflex_scale < 0.98 {
@@ -2073,7 +2159,7 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
         let samples_n = 18usize;
         let s_start = 0.105;
         if max_dist > s_start + 0.04 {
-            for &side in &[-CHASSIS_HALF_WIDTH_M, CHASSIS_HALF_WIDTH_M] {
+            for &side in &[-GUIDE_HALF_WIDTH_M, GUIDE_HALF_WIDTH_M] {
                 let mut prev = eval_arc(s_start, side);
                 for i in 1..=samples_n {
                     let s = s_start + (max_dist - s_start) * (i as f64 / samples_n as f64);
@@ -2085,8 +2171,8 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
             // Distance cross-rungs at 0.30 m, 0.60 m, 1.00 m (plus tip bar).
             for &rung_s in &[0.30, 0.60, 1.00, max_dist] {
                 if rung_s > s_start && rung_s <= max_dist + 1e-4 {
-                    let l_pt = eval_arc(rung_s, -CHASSIS_HALF_WIDTH_M);
-                    let r_pt = eval_arc(rung_s, CHASSIS_HALF_WIDTH_M);
+                    let l_pt = eval_arc(rung_s, -GUIDE_HALF_WIDTH_M);
+                    let r_pt = eval_arc(rung_s, GUIDE_HALF_WIDTH_M);
                     let w = if (rung_s - max_dist).abs() < 1e-3 {
                         2.2_f32
                     } else {
@@ -2097,8 +2183,19 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
             }
         }
     }
+}
 
-    // 2. Top compass heading tape + gimbal offset tick.
+fn draw_reflex_evidence(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOverlayState) {
+    if let Some(ref report) = overlay.inspection.explanation {
+        let pin = report
+            .point
+            .and_then(|[x, y, z]| cam.project_world(x, y, z).map(|(pt, _)| pt));
+        report.paint(p, rect, pin, true);
+    }
+}
+
+fn draw_fpv_hud(p: &Painter, rect: Rect, overlay: &FpvOverlayState) {
+    // Top compass heading tape + gimbal offset tick.
     let tape_w = (rect.width() * 0.46).clamp(180.0, 440.0);
     let tape_rect = Rect::from_center_size(
         pos2(rect.center().x, rect.top() + 20.0),
@@ -2153,7 +2250,19 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
         ],
         Stroke::new(2.0_f32, Color32::from_rgb(105, 227, 206)),
     );
-    if overlay.gimbal_pan_deg.abs() > 1.0 || overlay.gimbal_tilt_deg.abs() > 1.0 {
+    if overlay.camera_view == SensorCameraView::Orbit {
+        let orbit = overlay.inspection.orbit;
+        p.text(
+            pos2(rect.center().x, tape_rect.bottom() + 11.),
+            Align2::CENTER_CENTER,
+            format!(
+                "ORBIT  {:+.0}°  /  {:+.0}°  /  {:.2} m",
+                orbit.azimuth_deg, orbit.elevation_deg, orbit.distance_m
+            ),
+            FontId::monospace(10.),
+            Color32::from_rgb(168, 222, 242),
+        );
+    } else if overlay.gimbal_pan_deg.abs() > 1.0 || overlay.gimbal_tilt_deg.abs() > 1.0 {
         p.text(
             pos2(rect.center().x, tape_rect.bottom() + 10.0),
             Align2::CENTER_CENTER,
@@ -2166,7 +2275,7 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
         );
     }
 
-    // 3. Top-left mode / FPS pill (drops neatly below compass tape on narrow panes to avoid overlap).
+    // Top-left mode / FPS pill (drops neatly below compass tape on narrow panes to avoid overlap).
     let badge_text = match overlay.fps {
         Some(fps) if fps > 0.1 => format!("{} · {:.0} FPS", overlay.mode_badge, fps),
         _ => overlay.mode_badge.clone(),
@@ -2194,7 +2303,7 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
         Color32::from_rgb(105, 227, 206),
     );
 
-    // 4. Bottom-right compact telemetry pill (gear, speed, clutch role).
+    // Bottom-right compact telemetry pill (gear, speed, clutch role).
     let right_text = format!(
         "G{} · {:+.2}m/s · {}",
         overlay.gear_label, overlay.v_mps, overlay.clutch_label
@@ -2217,7 +2326,7 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
         Color32::from_rgb(212, 227, 240),
     );
 
-    // 5. Drive lockout or obstacle clearance / Soft-Wall Reflex callout
+    // Drive lockout or obstacle clearance / Soft-Wall Reflex callout
     //    (lifts above the bottom-right telemetry pill on narrow panes so they never collide).
     let callout_center_y = |box_w: f32| -> f32 {
         if rect.center().x + box_w * 0.5 + 8.0 > r_rect.left() {
@@ -2255,7 +2364,9 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
             FontId::monospace(10.5),
             col,
         );
-    } else if let Some((msg, col)) = reflex_callout_badge(overlay) {
+    } else if overlay.inspection.explanation.is_none()
+        && let Some((msg, col)) = reflex_callout_badge(overlay)
+    {
         let box_w = msg.len() as f32 * 7.0 + 18.0;
         let box_rect = Rect::from_center_size(
             pos2(rect.center().x, callout_center_y(box_w)),
@@ -2293,6 +2404,80 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
 mod tests {
     use super::*;
     use mouse_sim::patrol::RoomLayout;
+
+    #[test]
+    fn chase_model_stays_registered_with_the_sensor_world() {
+        let rect = Rect::from_min_max(pos2(12., 130.), pos2(760., 910.));
+        let pose = Pose {
+            x_m: -0.8,
+            y_m: 1.1,
+            heading_deg: 117.,
+        };
+        let (sin, cos) = pose.heading_deg.to_radians().sin_cos();
+        for (pan, tilt, clearance) in [(0., 0., None), (54., -5., None), (-30., -20., Some(0.26))] {
+            let cam =
+                FpvCamera::for_view(pose, pan, tilt, SensorCameraView::Chase, clearance, rect);
+            let (local, _) = chase_body_camera(&cam, pose);
+            let origin = pos2(rect.center().x, cam.horizon_y());
+            for (x, y, z) in [
+                (0., 0., 0.16652),
+                (0.065, -0.0485, 0.),
+                (-0.065, 0.0485, 0.),
+            ] {
+                let world = cam
+                    .project_world(
+                        pose.x_m + x * cos + y * sin,
+                        pose.y_m + y * cos - x * sin,
+                        z,
+                    )
+                    .unwrap()
+                    .0;
+                let (pt, _) = local.project_world(x, y, z).unwrap();
+                let body = origin + pt.to_vec2() * cam.focal_px as f32;
+                assert!(world.distance(body) < 0.001, "{world:?} vs {body:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn orbit_centers_the_body_at_constant_scale_through_overhead() {
+        let rect = Rect::from_min_max(pos2(12., 130.), pos2(760., 910.));
+        let pose = Pose {
+            x_m: -0.8,
+            y_m: 1.1,
+            heading_deg: 117.,
+        };
+        for elevation_deg in [0., 23., 66., 90.] {
+            let orbit = Orbit {
+                elevation_deg,
+                ..Default::default()
+            };
+            let cam = FpvCamera::for_orbit(pose, orbit, rect);
+            let (center, depth) = cam.project_world(pose.x_m, pose.y_m, 0.085).unwrap();
+            assert!(center.distance(rect.center()) < 0.001);
+            assert!((depth - orbit.distance_m).abs() < 1e-6);
+            let (sin, cos) = cam.yaw_rad.sin_cos();
+            let (marker, _) = cam
+                .project_world(pose.x_m + 0.1 * cos, pose.y_m - 0.1 * sin, 0.085)
+                .unwrap();
+            assert!((f64::from(marker.x - center.x) - 0.1 * cam.focal_px / depth).abs() < 0.001);
+
+            let (local, _) = chase_body_camera(&cam, pose);
+            let (sin, cos) = pose.heading_deg.to_radians().sin_cos();
+            for [x, y, z] in [[0., 0., 0.16652], [0.086, 0.1, 0.], [-0.086, -0.1, 0.]] {
+                let (world, _) = cam
+                    .project_world(
+                        pose.x_m + x * cos + y * sin,
+                        pose.y_m + y * cos - x * sin,
+                        z,
+                    )
+                    .unwrap();
+                let (pt, _) = local.project_world(x, y, z).unwrap();
+                let body = rect.center() + pt.to_vec2() * cam.focal_px as f32;
+                assert!(rect.contains(body) && world.distance(body) < 0.001);
+            }
+        }
+    }
 
     #[test]
     fn fpv_camera_projects_forward_center_and_clips_behind_near_plane() {
@@ -2537,6 +2722,7 @@ mod tests {
         let mount = Mount::mouse();
         let pose = Pose::default();
         let overlay = FpvOverlayState {
+            inspection: Inspection::default(),
             pose,
             v_mps: 0.0,
             omega_rps: 0.0,
@@ -2653,6 +2839,7 @@ mod tests {
     #[test]
     fn reflex_callout_reports_low_tof_and_arc_rear_honestly_instead_of_distant_lidar() {
         let base = FpvOverlayState {
+            inspection: Inspection::default(),
             pose: Pose::default(),
             v_mps: 0.0,
             omega_rps: 0.0,

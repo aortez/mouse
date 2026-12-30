@@ -2092,3 +2092,50 @@ fn live_console_lift_pose_uncertain_surface_and_tactile_ui_renders() {
     done.store(true, Ordering::SeqCst);
     let _ = server.join();
 }
+
+#[test]
+fn inspection_layers_and_playground_rigs_leave_patrol_calibration_alone() {
+    use mouse_desktop::fpv::SensorCameraView;
+    use mouse_sim::rig::SensorRig;
+    let app = MouseApp::new(DesktopConfig {
+        mode: WorkbenchMode::Playground,
+        viewport_mode: ViewportMode::Fpv,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut h = Harness::builder()
+        .with_size([1460., 980.])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+    h.step();
+    let d03 = SensorRig::Centered.lidar();
+    assert_eq!(h.state().runtime().physical_mount(), &d03);
+    assert_eq!(h.state().active_mount(), &d03);
+    h.get_by_label("Orbit").click();
+    h.run_steps(2);
+    assert_eq!(h.state().sensor_camera_view(), SensorCameraView::Orbit);
+    for layer in ["LiDAR", "ToF", "Camera FOV", "Clearance", "Reflex"] {
+        // Both the Layers inspector and the FPV toolbar bind to the same flags.
+        let toolbar = h.query_all_by_label(layer).last().unwrap();
+        toolbar.click();
+        h.run_steps(2);
+    }
+    h.state_mut().set_estimated_mount(Mount {
+        forward_offset_m: 0.08,
+        ..d03.clone()
+    });
+    assert_eq!(h.state().runtime().physical_mount(), &d03);
+    assert_eq!(h.state().active_mount().forward_offset_m, 0.08);
+    h.get_by_label("Simulated Patrol").click();
+    h.step();
+    assert_eq!(h.state().active_mount(), &Mount::mouse());
+    h.get_by_label("Live Playground").click();
+    h.step();
+    h.get_by_label("Original").click();
+    h.step();
+    assert_eq!(h.state().runtime().physical_mount(), &Mount::mouse());
+    assert_eq!(h.state().active_mount(), &Mount::mouse());
+    h.get_by_label("D03").click();
+    h.step();
+    assert_eq!(h.state().active_mount(), &d03);
+    assert!(!h.state().runtime().last_samples().is_empty());
+}

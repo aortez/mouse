@@ -124,7 +124,7 @@ gap to prevent extrapolating wheel travel across a lost connection.
     hardware-MJPEG stream (`30 fps` in `FPV`/`Split`, `5 fps` in `2D Map`
     sidebar preview, automatic `404` fallback to `/snapshot.jpg`, pauses
     automatically while Mouse is in low-power standby).
-  - **Shared AR windshield overlay:** Dynamic curved chassis-width steering
+  - **Shared AR windshield overlay:** Dynamic curved 210 mm steering
     trajectory ribbon (color-coded green/amber/red by Soft-Wall Reflex),
     in-place pivot indicator, top compass heading tape with gimbal pan/tilt
     readout, clearance callout, and gear/speed/clutch badge.
@@ -156,6 +156,72 @@ gap to prevent extrapolating wheel travel across a lost connection.
   and ESP32 telemetry verbatim; phase buttons jump straight to each capture
   while live calibration controls (**Mask rear gimbal `[66°, 148°)`** and
   **Forward offset**) let you re-interpret the timeline under alternative mounts.
+
+## Inspect Mouse in the map, Chase and Orbit
+
+Open **Live Playground → FPV → Orbit** for a desktop inspection. Drag to
+rotate and change elevation, scroll to zoom, or use `Q` and `E` to rotate.
+Double-click or press `C` to reset. Use `Z` for the full cockpit. The virtual
+camera also works in **Recorded Captures** and **Live Rover → Sensors 3D**.
+Moving it leaves the physical gimbal alone. `T` switches between first person
+and Chase.
+
+All three views use the assembled D03 display console. The CAD measures
+**172.39 mm wide, 203.75 mm long and 166.52 mm high**, including the front
+USB elbow, rear antenna and LiDAR lid. Its origin is on the floor midway
+between the axles. The front depth carrier sits one row (12 mm) higher than
+in the fitting guide and the rear board faces USB down. The guide models
+only short cable ends.
+
+### Pick a Playground rig
+
+Playground defaults to **D03** with the centered LD19 calibration. Raw 90°
+faces forward, the axis is 3 mm ahead of the turning center and the scan
+plane is 150 mm above the floor. All 360° are available. **Original** places
+the laser 58 mm forward with raw 270° facing forward and a rear gimbal mask
+from raw 66° to 148°. The selector changes the sensor setup on the same CAD
+body. Switching rigs restarts the room and clears the Playground checkpoint.
+
+The calibration slider changes the Playground estimate. **Use physical
+calibration** restores the selected rig. The pink map dot and cyan Chase
+ring follow the estimate. The coverage guides stay on the simulated hardware.
+Patrol and recordings keep their own calibrations. Live guides use the rig
+and sensor mounts reported by Mouse. Older sessions with only a rig identifier
+use its default optics and omit unrecorded rear sensors.
+
+### Read the overlays
+
+Orbit turns on the geometry layers the first time you select it. Toggle them
+in the Chase or Orbit toolbar or in **Layers** on the map.
+
+- **LiDAR** shows the scan plane in cyan, the inner minimum range and any
+  masked bearings in red. The guide extends 40 cm from the scanner.
+- **ToF** shows configured depth fields in orange. **Camera FOV** shows the
+  physical lens in violet. Shading shows where the lower rays meet a flat
+  floor. These guides extend 36 cm and 48 cm respectively for legibility.
+  They show nominal geometry, without occlusion checks or simulated returns.
+- **Clearance** draws the projected CAD hull in white, the 210 × 250 mm
+  padded box used for curved Reflex checks in yellow, and the corners of
+  that box moving along the current forward, reverse or pivot command in
+  green. The path previews the command, even when blocked. The faint 145 mm
+  radius circle on the map belongs to the simulator. Additional braking,
+  coverage and obstacle checks still apply.
+- **Reflex** marks the simulated return that triggered a stop or slowdown.
+  The card gives its range, bearing and scan age. A missing scan or blind
+  sector gets an explanation without a pin. After release, the last stop
+  stays readable for up to three seconds. Live status and sensor samples
+  arrive separately. A **Possible** marker identifies a single matching
+  cluster of fresh observations. Stale or ambiguous data gets no marker.
+  **FRONT BLOCKED** describes the forward corridor alone.
+
+The desktop embeds `crates/mouse-desktop/assets/mouse-d03.mesh`. To regenerate
+it, use the D03 console guide's `Mouse.glb` and `geometry.json` with the CAD
+Python environment (NumPy 2.5.5, trimesh 5.2.6 and VTK 9.3.1).
+
+```sh
+python3 scripts/export-mouse-d03.py work/cad/mouse-deck-d03-console \
+  crates/mouse-desktop/assets/mouse-d03.mesh
+```
 
 ## Next-best viewpoints and polar brain input
 
