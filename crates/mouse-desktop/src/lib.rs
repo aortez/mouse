@@ -1,5 +1,6 @@
 pub mod app;
 pub mod chat_dock;
+pub mod control;
 pub mod fpv;
 pub mod inspection;
 pub mod inspector;
