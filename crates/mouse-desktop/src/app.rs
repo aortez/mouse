@@ -1035,8 +1035,14 @@ impl MouseApp {
         }
 
         if self.mode == WorkbenchMode::Live {
+            let editing_text = ctx
+                .memory(|m| m.focused())
+                .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
             let wants_kb = ctx.egui_wants_keyboard_input();
             let focused = ctx.input(|i| i.focused);
+            if self.live.is_lift_locked() {
+                self.live.step_armed = false;
+            }
             if pad_active && focused {
                 if d_gcenter > 0 {
                     if self.showing_3d_world() {
@@ -1047,7 +1053,11 @@ impl MouseApp {
                     }
                 }
                 if d_arm > 0 && self.live.stage2_motion_enabled {
-                    self.live.step_armed = !self.live.step_armed;
+                    if self.live.is_lift_locked() {
+                        self.live.step_armed = false;
+                    } else {
+                        self.live.step_armed = !self.live.step_armed;
+                    }
                     if !self.live.step_armed {
                         self.live.stop_manual_drive();
                     }
@@ -1061,9 +1071,14 @@ impl MouseApp {
                     }
                 }
             }
-            if !wants_kb
+            // B2: Reserve Space / Escape for emergency STOP whenever not typing in a TextEdit,
+            // consuming the key before any focused button (such as Acknowledge Lift) can activate.
+            if !editing_text
                 && self.live.can_control_motion()
-                && ctx.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Escape))
+                && ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, Key::Space)
+                        || i.consume_key(egui::Modifiers::NONE, Key::Escape)
+                })
             {
                 self.live.emergency_stop();
                 self.logger.record("live_emergency_stop", json!({}));
@@ -1075,6 +1090,7 @@ impl MouseApp {
                 return;
             }
             if self.live.stage2_motion_enabled
+                && !self.live.is_lift_locked()
                 && !self.live.is_stepping()
                 && !self.live.is_auto_stepping()
                 && !self.live.is_gliding()
@@ -1795,6 +1811,10 @@ impl MouseApp {
                     ("WAKING ~3s".to_owned(), Color32::from_rgb(138, 198, 255))
                 } else if !self.live.stage2_motion_enabled {
                     ("READ-ONLY".to_owned(), Color32::from_rgb(142, 162, 180))
+                } else if self.live.motion_diag.lift_latched {
+                    ("LIFT LATCHED".to_owned(), Color32::from_rgb(235, 96, 96))
+                } else if self.live.motion_diag.lift_hold_active {
+                    ("LIFT HOLD".to_owned(), Color32::from_rgb(255, 187, 105))
                 } else if self
                     .live
                     .power
@@ -2600,10 +2620,19 @@ impl MouseApp {
                     );
                 }
 
-                ui.checkbox(&mut self.live.step_armed, "Arm motion (WASD + glide)")
-                    .on_hover_text(
-                        "Enable Pi-supervised moves (0.16 m/s fwd, gyro pivot, 10 Hz LiDAR Reflex, 300 ms ESP32 watchdog; Stage 2 also unlocks smooth WASD/Arrow driving & waypoint gliding)",
-                    );
+                let lift_locked = self.live.is_lift_locked();
+                if lift_locked {
+                    self.live.step_armed = false;
+                }
+                ui.add_enabled(
+                    !lift_locked,
+                    egui::Checkbox::new(&mut self.live.step_armed, "Arm motion (WASD + glide)"),
+                )
+                .on_hover_text(if lift_locked {
+                    "Motion arming is locked while a lift cutout or ground-rest hold is active"
+                } else {
+                    "Enable Pi-supervised moves (0.16 m/s fwd, gyro pivot, 10 Hz LiDAR Reflex, 300 ms ESP32 watchdog; Stage 2 also unlocks smooth WASD/Arrow driving & waypoint gliding)"
+                });
                 if self.live.stage2_motion_enabled {
                     ui.checkbox(&mut self.live.click_to_go_enabled, "Click-to-Go")
                         .on_hover_text(
@@ -3459,6 +3488,133 @@ impl MouseApp {
     }
 
     fn render_live_faults_and_health(&mut self, ui: &mut Ui) {
+        let lift_latched = self.live.motion_diag.lift_latched;
+        let lift_hold_active = self.live.motion_diag.lift_hold_active;
+        let lift_event_id = self.live.motion_diag.lift_event_id;
+        if lift_latched || lift_hold_active {
+            ui.add_space(4.0);
+            let (fill, border, title_col) = if lift_latched {
+                (
+                    Color32::from_rgb(56, 24, 28),
+                    Color32::from_rgb(235, 96, 96),
+                    Color32::from_rgb(255, 146, 146),
+                )
+            } else {
+                (
+                    Color32::from_rgb(54, 40, 18),
+                    Color32::from_rgb(245, 180, 74),
+                    Color32::from_rgb(255, 206, 118),
+                )
+            };
+            egui::Frame::NONE
+                .fill(fill)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 6))
+                .stroke(Stroke::new(1.2_f32, border))
+                .show(ui, |ui| {
+                    if lift_latched {
+                        let id_str = lift_event_id
+                            .map(|id| format!(" (#{id})"))
+                            .unwrap_or_default();
+                        ui.label(
+                            RichText::new(format!("LATCHED LIFT CUTOUT{id_str}"))
+                                .font(FontId::monospace(10.5))
+                                .strong()
+                                .color(title_col),
+                        );
+                        let hold_note = if lift_hold_active {
+                            " Waiting for flat, stationary floor contact."
+                        } else {
+                            ""
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "Motors locked after mid-motion lift. Set Mouse flat on the floor before acknowledging.{hold_note}"
+                            ))
+                            .font(FontId::monospace(9.8))
+                            .color(Color32::from_rgb(232, 194, 194)),
+                        );
+                        if self.live.stage2_motion_enabled
+                            && let Some(id) = lift_event_id
+                        {
+                            ui.add_space(3.0);
+                            // B1: Bind a stable widget identity per lift event ID so a new lift
+                            // arriving mid-press cannot transfer a pointer release from an older
+                            // button or from Reset Map into acknowledging the new event.
+                            ui.push_id(("live_acknowledge_lift", id), |ui| {
+                                if ui
+                                    .small_button(format!("Acknowledge Lift (#{id})"))
+                                    .on_hover_text(
+                                        "Send explicit POST /stop {\"acknowledge_lift\":true,\"lift_event_id\":...} once Mouse is flat and stationary (click or press Enter; Space always issues emergency STOP)",
+                                    )
+                                    .clicked()
+                                {
+                                    self.live.acknowledge_lift(id);
+                                }
+                            });
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("LIFT HOLD ACTIVE")
+                                .font(FontId::monospace(10.5))
+                                .strong()
+                                .color(title_col),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Mouse was picked up while idle — waiting for flat, stationary floor contact before allowing motion.",
+                            )
+                            .font(FontId::monospace(9.8))
+                            .color(Color32::from_rgb(236, 214, 174)),
+                        );
+                    }
+                });
+        }
+
+        if self.live.motion_diag.pose_uncertain {
+            ui.add_space(4.0);
+            let reason_suffix = self
+                .live
+                .motion_diag
+                .pose_uncertain_reason
+                .as_deref()
+                .map_or_else(String::new, |r| format!(" ({r})"));
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(48, 38, 18))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 6))
+                .stroke(Stroke::new(1.1_f32, Color32::from_rgb(238, 178, 72)))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("POSE UNCERTAIN{reason_suffix}"))
+                            .font(FontId::monospace(10.5))
+                            .strong()
+                            .color(Color32::from_rgb(255, 206, 118)),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Mouse was lifted or relocated; occupancy map may be offset until reset. Verify retained landmarks after physical relocation.",
+                        )
+                        .font(FontId::monospace(9.8))
+                        .color(Color32::from_rgb(232, 214, 178)),
+                    );
+                    if self.live.stage2_http_addr().is_some() {
+                        ui.add_space(3.0);
+                        ui.push_id("live_reset_server_map", |ui| {
+                            if ui
+                                .small_button("Reset Map (Keep Landmarks)")
+                                .on_hover_text(
+                                    "Reset the Pi occupancy map (POST /map/reset?keep_landmarks=1) and clear pose_uncertain; verify retained landmarks after relocation",
+                                )
+                                .clicked()
+                            {
+                                self.live.reset_server_map();
+                            }
+                        });
+                    }
+                });
+        }
+
         let has_fault = self.live.motion_diag.motion_fault.is_some();
         let has_stall = self.live.motion_diag.motor_stall.is_some();
         if has_fault || has_stall {
@@ -3517,15 +3673,17 @@ impl MouseApp {
                     }
                     if self.live.stage2_motion_enabled {
                         ui.add_space(3.0);
-                        if ui
-                            .small_button("Acknowledge & Clear (POST /stop)")
-                            .on_hover_text(
-                                "Inspect wheels/encoders first, then send stationary POST /stop to clear the HTTP 409 latch",
-                            )
-                            .clicked()
-                        {
-                            self.live.acknowledge_fault_or_stall();
-                        }
+                        ui.push_id("live_acknowledge_fault_or_stall", |ui| {
+                            if ui
+                                .small_button("Acknowledge & Clear (POST /stop)")
+                                .on_hover_text(
+                                    "Inspect wheels/encoders first, then send stationary POST /stop to clear the HTTP 409 latch",
+                                )
+                                .clicked()
+                            {
+                                self.live.acknowledge_fault_or_stall();
+                            }
+                        });
                     }
                 });
         }
@@ -3570,6 +3728,53 @@ impl MouseApp {
                 .color(col),
             )
             .on_hover_text(&ev.detail);
+        }
+
+        if let Some(surf) = &self.live.motion_diag.console_surface
+            && surf.is_fresh()
+        {
+            let surf_col = if surf.rough_active || matches!(surf.surface.as_str(), "rough" | "bump")
+            {
+                Color32::from_rgb(255, 192, 92)
+            } else if surf.surface == "smooth" {
+                Color32::from_rgb(105, 227, 206)
+            } else {
+                Color32::from_rgb(142, 162, 180)
+            };
+            let edges = if surf.rough_transitions > 0 {
+                format!(" · {} rough edges", surf.rough_transitions)
+            } else {
+                String::new()
+            };
+            let mod_note = if surf.rough_active {
+                " · ROUGH (~0.8× cruise)"
+            } else {
+                ""
+            };
+            ui.label(
+                RichText::new(format!(
+                    "Surface: {} · {} mg (EMA {:.0} mg){edges}{mod_note}",
+                    surf.surface, surf.vib_rms_mg, surf.vib_ema_mg
+                ))
+                .font(FontId::monospace(10.2))
+                .color(surf_col),
+            );
+        } else if self.live.motion_diag.console_connected {
+            ui.label(
+                RichText::new("Surface: console connected · waiting for IMU")
+                    .font(FontId::monospace(10.0))
+                    .color(Color32::from_rgb(122, 140, 156)),
+            );
+        }
+        if !self.live.tactile_obstacles.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "Tactile bumps: {} active on map",
+                    self.live.tactile_obstacles.len()
+                ))
+                .font(FontId::monospace(10.2))
+                .color(Color32::from_rgb(255, 152, 206)),
+            );
         }
 
         if let Some(sb) = self.live.standby.clone() {
@@ -4067,10 +4272,15 @@ impl MouseApp {
                 } else {
                     Color32::from_rgb(105, 227, 206)
                 };
+                let tactile_suffix = if self.live.tactile_obstacles.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {} tactile", self.live.tactile_obstacles.len())
+                };
                 (
                     col,
                     format!(
-                        "Front fusion: {low_str} · {drop_str} · {} tracked · {tilt_mode}",
+                        "Front fusion: {low_str} · {drop_str} · {} tracked{tactile_suffix} · {tilt_mode}",
                         fusion.tracked_low_obstacles
                     ),
                 )
@@ -4452,10 +4662,15 @@ impl MouseApp {
                 };
                 front + rear
             });
+            let tactile_suffix = if self.live.tactile_obstacles.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} tactile", self.live.tactile_obstacles.len())
+            };
             ui.checkbox(
                 &mut self.show_fusion,
                 format!(
-                    "Fused ToF hazards & tracks ({live_pts} live · {} tracked)",
+                    "Fused ToF hazards & tracks ({live_pts} live · {} tracked{tactile_suffix})",
                     self.live.tracked_low_obstacles.len()
                 ),
             );
@@ -4726,17 +4941,27 @@ impl MouseApp {
             };
             let drive_lockout = if !self.live.stage2_motion_enabled || roaming {
                 None
+            } else if self.live.motion_diag.lift_latched {
+                let id_str = self
+                    .live
+                    .motion_diag
+                    .lift_event_id
+                    .map(|id| format!(" (#{id})"))
+                    .unwrap_or_default();
+                Some(format!("LIFT LATCHED{id_str} — set flat & acknowledge"))
+            } else if self.live.motion_diag.lift_hold_active {
+                Some("LIFT HOLD — waiting for flat ground rest".to_owned())
             } else if self
                 .live
                 .power
                 .as_ref()
                 .is_some_and(|p| p.tether_state != moused::power::TetherState::Disconnected)
             {
-                Some("TETHER LOCKED — Confirm Unplugged")
+                Some("TETHER LOCKED — Confirm Unplugged".to_owned())
             } else if !self.live.step_armed {
-                Some("DISARMED — check Arm motion")
+                Some("DISARMED — check Arm motion".to_owned())
             } else if self.cockpit_gear == Gear::Park {
-                Some("IN PARK — shift to G1–G3")
+                Some("IN PARK — shift to G1–G3".to_owned())
             } else {
                 None
             };
@@ -4875,7 +5100,7 @@ impl MouseApp {
                 ),
                 fps: None,
                 drive_lockout: (!autonomous && self.cockpit_gear == Gear::Park)
-                    .then_some("IN PARK — shift to G1–G3"),
+                    .then(|| "IN PARK — shift to G1–G3".to_owned()),
             }
         }
     }
@@ -5007,6 +5232,16 @@ impl MouseApp {
                         x_m,
                         y_m,
                         radius_m: tr.radius_m,
+                        low_obstacle: true,
+                    });
+                }
+                for obs in &self.live.tactile_obstacles {
+                    let (x_m, y_m) = self.live.tactile_obstacle_desktop_xy(obs);
+                    landmarks.push(SensorLandmark {
+                        name: format!("BUMP {} ({}mg)", obs.dir, obs.peak_mg),
+                        x_m,
+                        y_m,
+                        radius_m: obs.radius_m,
                         low_obstacle: true,
                     });
                 }
@@ -6071,6 +6306,59 @@ impl MouseApp {
                     pill,
                     CornerRadius::same(4),
                     Stroke::new(1.0_f32, label_col.gamma_multiply(0.45)),
+                    StrokeKind::Outside,
+                );
+                painter.galley(text_pos, galley, label_col);
+            }
+
+            // Short-lived world-frame tactile bump obstacles from console IMU impacts.
+            for obs in &self.live.tactile_obstacles {
+                let (wx, wy) = self.live.tactile_obstacle_desktop_xy(obs);
+                let pt = to_screen(wx, wy);
+                if !map_rect.expand(24.0).contains(pt) {
+                    continue;
+                }
+                let r_px = (obs.radius_m as f32 * px_per_m).max(8.5);
+                let fill = Color32::from_rgba_unmultiplied(245, 88, 164, 52);
+                let stroke_col = Color32::from_rgb(255, 108, 182);
+                painter.circle_filled(pt, r_px, fill);
+                painter.circle_stroke(pt, r_px, Stroke::new(2.0_f32, stroke_col));
+                let cross = (r_px * 0.45).clamp(3.0, 7.0);
+                painter.line_segment(
+                    [
+                        pos2(pt.x - cross, pt.y - cross),
+                        pos2(pt.x + cross, pt.y + cross),
+                    ],
+                    Stroke::new(1.5_f32, stroke_col),
+                );
+                painter.line_segment(
+                    [
+                        pos2(pt.x - cross, pt.y + cross),
+                        pos2(pt.x + cross, pt.y - cross),
+                    ],
+                    Stroke::new(1.5_f32, stroke_col),
+                );
+
+                let hits_str = if obs.hits > 1 {
+                    format!(" ×{}", obs.hits)
+                } else {
+                    String::new()
+                };
+                let label = format!("BUMP {}{hits_str} · {}mg", obs.dir, obs.peak_mg);
+                let label_col = Color32::from_rgb(255, 152, 206);
+                let galley = painter.layout_no_wrap(label, FontId::monospace(10.0), label_col);
+                let text_pos = pos2(pt.x + r_px + 4.0, pt.y - galley.size().y * 0.5);
+                let pill =
+                    Rect::from_min_size(text_pos - vec2(4.0, 2.0), galley.size() + vec2(8.0, 4.0));
+                painter.rect_filled(
+                    pill,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(18, 12, 20, 220),
+                );
+                painter.rect_stroke(
+                    pill,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0_f32, label_col.gamma_multiply(0.5)),
                     StrokeKind::Outside,
                 );
                 painter.galley(text_pos, galley, label_col);

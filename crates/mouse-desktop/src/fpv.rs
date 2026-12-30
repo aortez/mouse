@@ -277,7 +277,7 @@ pub struct FpvOverlayState {
     pub clutch_label: &'static str,
     pub mode_badge: String,
     pub fps: Option<f32>,
-    pub drive_lockout: Option<&'static str>,
+    pub drive_lockout: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2188,8 +2188,12 @@ fn draw_fpv_ar_overlay(p: &Painter, rect: Rect, cam: &FpvCamera, overlay: &FpvOv
             rect.bottom() - 22.0
         }
     };
-    if let Some(lockout) = overlay.drive_lockout {
-        let col = Color32::from_rgb(255, 192, 96);
+    if let Some(lockout) = overlay.drive_lockout.as_deref() {
+        let col = if lockout.starts_with("LIFT LATCHED") {
+            Color32::from_rgb(255, 118, 118)
+        } else {
+            Color32::from_rgb(255, 192, 96)
+        };
         let box_w = lockout.len() as f32 * 6.8 + 18.0;
         let box_rect = Rect::from_center_size(
             pos2(rect.center().x, callout_center_y(box_w)),
