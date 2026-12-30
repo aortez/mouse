@@ -244,6 +244,22 @@ static void test_protocol(void)
 	assert(mouse_proto_apply_line(&st, "{\"cmd\":\"bootloader\"}", 2600U, &res));
 	assert(res.req_bootloader);
 
+	/* Sensor expiry, unknown-tether flag, and explicit thought/gaze reset. */
+	assert(mouse_proto_apply_line(
+		&st,
+		"{\"chg\":false,\"t_ok\":false,\"tether\":true,\"f_ok\":false,\"r_ok\":false,"
+		"\"l_ok\":false,\"oct\":[0,0,0,0,0,0,0,0],\"txt\":\"\",\"gaze\":[0,0]}",
+		2700U, &res));
+	assert(st.has_tether && st.tether_unknown && st.tether_connected && !st.charging);
+	assert(!st.has_front_tof && st.front_low_mm == 0U && !st.front_drop);
+	assert(!st.has_rear_tof && st.rear_low_mm == 0U && !st.rear_drop);
+	assert(!st.has_lidar && st.lidar_oct_mm[0] == 0U);
+	assert(st.thought[0] == '\0' && st.gaze_x == 0 && st.gaze_y == 0);
+
+	/* Subsequent explicit disconnected tether clears tether_unknown. */
+	assert(mouse_proto_apply_line(&st, "{\"chg\":false,\"tether\":false}", 2800U, &res));
+	assert(st.has_tether && !st.tether_unknown && !st.tether_connected);
+
 	/* Outgoing NDJSON formatters. */
 	char buf[160];
 	const size_t n_boot = mouse_proto_fmt_boot(buf, sizeof(buf), true, 0x6bU);

@@ -211,7 +211,6 @@ fn main() -> ExitCode {
                         console = None;
                     } else {
                         console = Some(arg.to_owned());
-                        daemon_mode = true;
                     }
                 }
                 "--depth-profile" => {

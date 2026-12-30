@@ -465,6 +465,9 @@ enum WorkerMsg {
     Power(LivePowerStatus),
     Motion(Stage2CompletedStep),
     Effectiveness(EffectivenessEvent),
+    ConsoleStop {
+        reason: String,
+    },
     Acoustic {
         mono_ms: u64,
         sensor: String,
@@ -4861,6 +4864,29 @@ impl LiveRoverState {
                     self.motion_diag.push_effectiveness(ev);
                     self.request_diagnostics_refresh();
                 }
+                WorkerMsg::ConsoleStop { reason } => {
+                    // Cancel any active glide, tour, roam, or held drive and require deliberate
+                    // re-arming before Desktop can renew motion after a physical touchscreen STOP.
+                    self.live_drive_active = false;
+                    self.last_drive_cmd = (0.0, 0.0);
+                    self.last_drive_sent = None;
+                    self.active_glide = None;
+                    self.step_armed = false;
+                    if let Some(r) = &mut self.roam {
+                        r.active = false;
+                        r.escaping = false;
+                        r.target_xy = None;
+                    }
+                    self.cancel_auto_steps();
+                    if let Some(udp) = &self.teleop_udp {
+                        let _ = udp.tx.send(TeleopClientCmd::Stop);
+                    }
+                    if let Some(client) = &self.stage2_client {
+                        let _ = client.tx.send(Stage2Cmd::Stop);
+                    }
+                    self.saved_notice = Some(reason);
+                    self.request_diagnostics_refresh();
+                }
                 WorkerMsg::Acoustic {
                     mono_ms,
                     sensor,
@@ -5523,7 +5549,20 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
         StreamEvent::Effectiveness { event, .. } => {
             let _ = tx.send(WorkerMsg::Effectiveness(event));
         }
-        StreamEvent::Console { .. } => {}
+        StreamEvent::Console { event, .. } => {
+            if event.kind == "action"
+                && event.detail.get("accepted").and_then(|v| v.as_bool()) == Some(true)
+                && let Some(act) = event.detail.get("act").and_then(|v| v.as_str())
+                && matches!(act, "stop" | "power_off")
+            {
+                let reason = if act == "power_off" {
+                    "Halted by console POWER OFF — controls disarmed".to_owned()
+                } else {
+                    "Halted by console STOP — controls disarmed".to_owned()
+                };
+                let _ = tx.send(WorkerMsg::ConsoleStop { reason });
+            }
+        }
         StreamEvent::Acoustic {
             mono_ms,
             sensor,
@@ -7768,5 +7807,117 @@ mod tests {
         // At +90 deg CW (facing +X), +0.30 m forward -> +X, +0.10 m right -> -Y.
         assert!((wx - 1.30).abs() < 1e-6);
         assert!((wy - 1.90).abs() < 1e-6);
+    }
+
+    #[test]
+    fn console_stop_event_cancels_active_glide_and_disarms_controls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _ = listener.set_nonblocking(true);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let seen_stop = Arc::new(AtomicBool::new(false));
+        let seen_stop_bg = Arc::clone(&seen_stop);
+        let seen_drive = Arc::new(AtomicBool::new(false));
+        let seen_drive_bg = Arc::clone(&seen_drive);
+        let server = thread::spawn(move || {
+            while !done_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("POST /stop") {
+                    seen_stop_bg.store(true, Ordering::SeqCst);
+                    r#"{"ok":true}"#
+                } else if req.starts_with("POST /drive") {
+                    seen_drive_bg.store(true, Ordering::SeqCst);
+                    r#"{"ok":true}"#
+                } else {
+                    r#"{"ok":true,"motion_enabled":true}"#
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(6.0, DEFAULT_CELL_M, None);
+        let tx = attach_mock_worker(&mut live);
+        live.stage2_client = Some(Stage2Client::spawn(addr.to_string()));
+        live.stage2_motion_enabled = true;
+        live.step_armed = true;
+        live.live_drive_active = true;
+        live.last_tel_received_at = Some(Instant::now());
+        live.last_scan_received_at = Some(Instant::now());
+        live.active_glide = Some(ActiveGlide {
+            follower: ArcFollower::new(vec![(0.0, 0.0), (0.0, 0.8)], Some(0.0)),
+            label: "Test Glide".to_owned(),
+            explore_remaining: 0,
+            policy: ExplorePolicy::Geometry,
+            started_at: Instant::now(),
+            last_drive_sent: None,
+            cooldown_until: None,
+        });
+
+        // Rejected stop action (or non-stop action like pet) must not disarm.
+        let pet_ev = StreamEvent::Console {
+            mono_ms: 100,
+            event: moused::daemon::ConsoleEventRecord {
+                seq: 1,
+                unix_s: 1,
+                mono_ms: 100,
+                device_ms: 100,
+                kind: "action".to_owned(),
+                detail: serde_json::json!({"act": "pet", "accepted": true}),
+            },
+        };
+        process_ndjson_line(&serde_json::to_string(&pet_ev).unwrap(), &tx);
+        // Accepted touchscreen STOP must cancel active glide, disarm controls, and issue POST /stop
+        // without renewing POST /drive on subsequent polls.
+        let stop_ev = StreamEvent::Console {
+            mono_ms: 120,
+            event: moused::daemon::ConsoleEventRecord {
+                seq: 2,
+                unix_s: 1,
+                mono_ms: 120,
+                device_ms: 120,
+                kind: "action".to_owned(),
+                detail: serde_json::json!({"act": "stop", "accepted": true}),
+            },
+        };
+        process_ndjson_line(&serde_json::to_string(&stop_ev).unwrap(), &tx);
+
+        live.poll(&mount);
+        assert!(
+            live.active_glide.is_none(),
+            "Console STOP must cancel glide"
+        );
+        assert!(!live.step_armed, "Console STOP must disarm controls");
+        assert!(!live.live_drive_active);
+
+        // Even if manual drive is still held on the keyboard, Desktop must NOT renew /drive.
+        live.update_manual_drive(0.14, 0.0);
+        live.poll(&mount);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !seen_stop.load(Ordering::SeqCst) {
+            live.poll(&mount);
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(seen_stop.load(Ordering::SeqCst), "expected POST /stop");
+        assert!(
+            !seen_drive.load(Ordering::SeqCst),
+            "Desktop renewed /drive after Console STOP"
+        );
+
+        done.store(true, Ordering::SeqCst);
+        let _ = server.join();
     }
 }

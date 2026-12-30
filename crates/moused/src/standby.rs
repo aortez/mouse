@@ -385,6 +385,7 @@ impl StandbyCoordinator {
 
         // 2. Wait for enabled USB workers to release FDs / reap subprocesses cleanly.
         let deadline = Instant::now() + WORKER_PAUSE_WAIT_TIMEOUT;
+        let mut all_paused = false;
         while Instant::now() < deadline {
             if stop.load(Ordering::Relaxed) || !self.standby_requested.load(Ordering::Acquire) {
                 return Ok(self.snapshot(false));
@@ -397,6 +398,7 @@ impl StandbyCoordinator {
             let acoustic_ok = !self.has_acoustic || self.acoustic_paused.load(Ordering::Acquire);
             let cam_ok = !is_camera_active();
             if lidar_ok && depth_ok && rear_depth_ok && console_ok && acoustic_ok && cam_ok {
+                all_paused = true;
                 break;
             }
             thread::sleep(Duration::from_millis(15));
@@ -404,6 +406,16 @@ impl StandbyCoordinator {
 
         if stop.load(Ordering::Relaxed) || !self.standby_requested.load(Ordering::Acquire) {
             return Ok(self.snapshot(false));
+        }
+
+        if !all_paused {
+            // Never cut USB VBUS out from under a live worker FD.
+            self.standby_requested.store(false, Ordering::Release);
+            crate::log::warn(
+                "power",
+                "aborted standby entry: timed out waiting for USB workers to pause",
+            );
+            return Err("timed out waiting for USB workers to pause before standby".to_owned());
         }
 
         // 3. Cut USB VBUS via Pi 5 root-hub sysfs (best-effort; degrades gracefully to software standby).
