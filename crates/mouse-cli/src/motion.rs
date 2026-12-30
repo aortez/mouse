@@ -132,9 +132,9 @@ fn analyze(reader: impl BufRead) -> Result<Baseline, String> {
         let event = line?;
         let ms = match &event {
             StreamEvent::Hello { .. } => return Err("multiple sessions in one file".into()),
-            // Live acoustic frames come from an independent capture thread and may arrive
+            // Live acoustic and console events come from independent USB threads and may arrive
             // out of order with respect to serial timestamps; ignore them in motion analysis.
-            StreamEvent::Acoustic { .. } => continue,
+            StreamEvent::Acoustic { .. } | StreamEvent::Console { .. } => continue,
             StreamEvent::Power { mono_ms, .. }
             | StreamEvent::Motion { mono_ms, .. }
             | StreamEvent::Effectiveness { mono_ms, .. } => *mono_ms,

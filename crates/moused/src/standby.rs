@@ -236,10 +236,12 @@ pub struct StandbyCoordinator {
     lidar_paused: Arc<AtomicBool>,
     depth_paused: Arc<AtomicBool>,
     rear_depth_paused: Arc<AtomicBool>,
+    console_paused: Arc<AtomicBool>,
     acoustic_paused: Arc<AtomicBool>,
     has_lidar: bool,
     has_depth: bool,
     has_rear_depth: bool,
+    has_console: bool,
     has_acoustic: bool,
     transition_lock: Mutex<()>,
     inner: Mutex<StandbyInner>,
@@ -258,10 +260,12 @@ impl StandbyCoordinator {
             lidar_paused: Arc::new(AtomicBool::new(!has_lidar)),
             depth_paused: Arc::new(AtomicBool::new(!has_depth)),
             rear_depth_paused: Arc::new(AtomicBool::new(true)),
+            console_paused: Arc::new(AtomicBool::new(true)),
             acoustic_paused: Arc::new(AtomicBool::new(!has_acoustic)),
             has_lidar,
             has_depth,
             has_rear_depth: false,
+            has_console: false,
             has_acoustic,
             transition_lock: Mutex::new(()),
             inner: Mutex::new(StandbyInner {
@@ -296,12 +300,22 @@ impl StandbyCoordinator {
         self
     }
 
+    pub fn with_console(mut self, has_console: bool) -> Self {
+        self.has_console = has_console;
+        self.console_paused = Arc::new(AtomicBool::new(!has_console));
+        self
+    }
+
     pub fn set_depth_paused(&self, paused: bool) {
         self.depth_paused.store(paused, Ordering::Release);
     }
 
     pub fn set_rear_depth_paused(&self, paused: bool) {
         self.rear_depth_paused.store(paused, Ordering::Release);
+    }
+
+    pub fn set_console_paused(&self, paused: bool) {
+        self.console_paused.store(paused, Ordering::Release);
     }
 
     pub fn set_acoustic_paused(&self, paused: bool) {
@@ -371,6 +385,7 @@ impl StandbyCoordinator {
 
         // 2. Wait for enabled USB workers to release FDs / reap subprocesses cleanly.
         let deadline = Instant::now() + WORKER_PAUSE_WAIT_TIMEOUT;
+        let mut all_paused = false;
         while Instant::now() < deadline {
             if stop.load(Ordering::Relaxed) || !self.standby_requested.load(Ordering::Acquire) {
                 return Ok(self.snapshot(false));
@@ -379,9 +394,11 @@ impl StandbyCoordinator {
             let depth_ok = !self.has_depth || self.depth_paused.load(Ordering::Acquire);
             let rear_depth_ok =
                 !self.has_rear_depth || self.rear_depth_paused.load(Ordering::Acquire);
+            let console_ok = !self.has_console || self.console_paused.load(Ordering::Acquire);
             let acoustic_ok = !self.has_acoustic || self.acoustic_paused.load(Ordering::Acquire);
             let cam_ok = !is_camera_active();
-            if lidar_ok && depth_ok && rear_depth_ok && acoustic_ok && cam_ok {
+            if lidar_ok && depth_ok && rear_depth_ok && console_ok && acoustic_ok && cam_ok {
+                all_paused = true;
                 break;
             }
             thread::sleep(Duration::from_millis(15));
@@ -389,6 +406,16 @@ impl StandbyCoordinator {
 
         if stop.load(Ordering::Relaxed) || !self.standby_requested.load(Ordering::Acquire) {
             return Ok(self.snapshot(false));
+        }
+
+        if !all_paused {
+            // Never cut USB VBUS out from under a live worker FD.
+            self.standby_requested.store(false, Ordering::Release);
+            crate::log::warn(
+                "power",
+                "aborted standby entry: timed out waiting for USB workers to pause",
+            );
+            return Err("timed out waiting for USB workers to pause before standby".to_owned());
         }
 
         // 3. Cut USB VBUS via Pi 5 root-hub sysfs (best-effort; degrades gracefully to software standby).

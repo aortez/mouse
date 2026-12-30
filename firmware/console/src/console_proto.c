@@ -533,6 +533,10 @@ bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data
 
 	struct mouse_console_state next = *state;
 	struct json_cursor cur = {.p = data, .end = data + len};
+	bool clear_tether = false;
+	bool clear_front_tof = false;
+	bool clear_rear_tof = false;
+	bool clear_lidar = false;
 
 	skip_ws(&cur);
 	if (cur_peek(&cur) != '{') {
@@ -597,6 +601,7 @@ bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data
 				}
 				next.charging = b;
 				next.has_tether = true;
+				next.tether_unknown = false;
 				res.state_updated = true;
 			} else if (strcmp(key, "tether") == 0) {
 				bool b = false;
@@ -605,7 +610,46 @@ bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data
 				}
 				next.tether_connected = b;
 				next.has_tether = true;
+				next.tether_unknown = false;
 				res.state_updated = true;
+			} else if (strcmp(key, "t_ok") == 0) {
+				bool b = false;
+				if (!parse_bool_like(&cur, &b)) {
+					goto parse_fail;
+				}
+				if (!b) {
+					clear_tether = true;
+				} else {
+					next.tether_unknown = false;
+				}
+				res.state_updated = true;
+			} else if (strcmp(key, "f_ok") == 0) {
+				bool b = false;
+				if (!parse_bool_like(&cur, &b)) {
+					goto parse_fail;
+				}
+				if (!b) {
+					clear_front_tof = true;
+					res.state_updated = true;
+				}
+			} else if (strcmp(key, "r_ok") == 0) {
+				bool b = false;
+				if (!parse_bool_like(&cur, &b)) {
+					goto parse_fail;
+				}
+				if (!b) {
+					clear_rear_tof = true;
+					res.state_updated = true;
+				}
+			} else if (strcmp(key, "l_ok") == 0) {
+				bool b = false;
+				if (!parse_bool_like(&cur, &b)) {
+					goto parse_fail;
+				}
+				if (!b) {
+					clear_lidar = true;
+					res.state_updated = true;
+				}
 			} else if (strcmp(key, "temp_c") == 0) {
 				int32_t v = 0;
 				if (!parse_int(&cur, &v)) {
@@ -831,6 +875,29 @@ bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data
 	skip_ws(&cur);
 	if (!cur_eof(&cur)) {
 		goto parse_fail;
+	}
+
+	if (clear_tether) {
+		next.has_tether = true;
+		next.tether_unknown = true;
+		next.charging = false;
+		next.tether_connected = true;
+	}
+	if (clear_front_tof) {
+		next.has_front_tof = false;
+		next.front_low_mm = 0U;
+		next.front_drop = false;
+		memset(next.front_tof_mm, 0, sizeof(next.front_tof_mm));
+	}
+	if (clear_rear_tof) {
+		next.has_rear_tof = false;
+		next.rear_low_mm = 0U;
+		next.rear_drop = false;
+		memset(next.rear_tof_mm, 0, sizeof(next.rear_tof_mm));
+	}
+	if (clear_lidar) {
+		next.has_lidar = false;
+		memset(next.lidar_oct_mm, 0, sizeof(next.lidar_oct_mm));
 	}
 
 	next.host_linked = true;

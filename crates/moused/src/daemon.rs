@@ -7,9 +7,11 @@
 //! `/map/reset`, `/viewpoints`, `/landmarks`).
 
 mod camera_source;
+mod console;
 #[cfg(target_os = "linux")]
 mod depth;
 mod imu_flight;
+pub use console::{ConsoleEventRecord, ConsoleImuSample};
 pub use imu_flight::ImuFlightConfig;
 use mouse_brain::terrain::{Alignment, Terrain};
 
@@ -61,8 +63,8 @@ use crate::oled_pixel::{
     decode_oled_rle_bitmap_b64,
 };
 use crate::power::{
-    PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker, TetherState, append_jsonl_rotating,
-    read_tether_gpio,
+    PendingPowerIo, PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker, TetherState,
+    append_jsonl_rotating, read_tether_gpio,
 };
 use crate::standby::{StandbyCoordinator, UsbPortPowerControl};
 use crate::teleop::{MAX_TELEOP_PACKET_BYTES, TeleopOp, TeleopPacket, TeleopReply};
@@ -282,6 +284,7 @@ pub struct DaemonConfig {
     pub camera_dev: Option<String>,
     pub tof_dev: Option<String>,
     pub rear_tof_dev: Option<String>,
+    pub console_dev: Option<String>,
     pub terrain_alignment: Option<Alignment>,
     pub imu_flight: Option<ImuFlightConfig>,
     pub power_log: Option<PathBuf>,
@@ -317,6 +320,7 @@ impl Default for DaemonConfig {
             camera_dev: Some("/dev/video0".to_owned()),
             tof_dev: None,
             rear_tof_dev: None,
+            console_dev: None,
             terrain_alignment: None,
             imu_flight: None,
             power_log: None,
@@ -846,6 +850,7 @@ struct HubState {
     standby: Arc<StandbyCoordinator>,
     teleop_port: Option<u16>,
     acoustic: Option<AcousticTracker>,
+    console: Option<console::ConsoleState>,
     gimbal_quiet_after_ms: u64,
     last_motion_active_ms: Option<u64>,
     motion: MotionSupervisor,
@@ -991,6 +996,7 @@ impl HubState {
             standby,
             teleop_port: None,
             acoustic: None,
+            console: None,
             gimbal_quiet_after_ms: 0,
             last_motion_active_ms: None,
             motion,
@@ -1268,6 +1274,43 @@ impl HubState {
         self.mark_oled_dirty();
     }
 
+    /// Unified safety interlock checked before any motion start, drive renewal, or 1-shot replan.
+    fn motion_block_reason_at(&self, now_ms: u64) -> Option<String> {
+        if self.operator_shutdown_initiated {
+            return Some("host shutdown in progress".to_owned());
+        }
+        if self.standby.is_standby() {
+            return Some("low-power standby active".to_owned());
+        }
+        self.power.motion_block_reason_at(now_ms)
+    }
+
+    /// Shared operator shutdown entry used by both `POST /shutdown` and Console `power_off`.
+    /// Immediately cancels replanning/roam/motion, latches the shutdown interlock, updates
+    /// OLED/Console notices, and returns deferred power disk I/O to flush outside `hub.lock()`.
+    pub(super) fn begin_operator_shutdown(&mut self, reason: &str) -> (PowerEvent, PendingPowerIo) {
+        let now_ms = self.mono_ms();
+        let unix_s = now_unix_s();
+        self.pending_replan = None;
+        self.finish_roam(now_ms, reason, None);
+        let stop_out = self.motion.stop(now_ms, StopReason::OperatorStop);
+        self.apply_motion_outputs(now_ms, stop_out);
+        self.operator_shutdown_initiated = true;
+        self.oled_dirty = true;
+        if let Some(ref mut c) = self.console {
+            c.dirty = true;
+        }
+        let (ev, pending_io) = self
+            .power
+            .record_operator_shutdown_deferred(now_ms, unix_s, reason);
+        log::info("power", &ev.detail);
+        self.record_power_history(ev.clone());
+        self.force_refresh_oled();
+        let power_ev = build_power_stream_event(now_ms, &self.power.snapshot(), Some(&ev));
+        self.broadcast_event(&power_ev);
+        (ev, pending_io)
+    }
+
     fn start_roam(&mut self, now_ms: u64, cfg: RoamConfig) -> (u16, Value) {
         if !self.motion.is_enabled() {
             return (
@@ -1278,7 +1321,7 @@ impl HubState {
         self.refresh_tether_gpio(true);
         self.enforce_tether_motion_veto(now_ms);
         let p = self.power.snapshot();
-        if let Some(err) = self.power.motion_block_reason_at(now_ms) {
+        if let Some(err) = self.motion_block_reason_at(now_ms) {
             return (
                 409,
                 json!({
@@ -1418,11 +1461,15 @@ impl HubState {
             self.finish_roam(now_ms, "motion_disabled", None);
             return;
         }
+        if self.operator_shutdown_initiated {
+            self.finish_roam(now_ms, "operator_shutdown", Some(StopReason::OperatorStop));
+            return;
+        }
         if self.standby.is_standby() {
             self.finish_roam(now_ms, "standby", Some(StopReason::OperatorStop));
             return;
         }
-        if self.power.motion_block_reason_at(now_ms).is_some() {
+        if self.motion_block_reason_at(now_ms).is_some() {
             self.finish_roam(now_ms, "tether_blocked", Some(StopReason::TetherBlocked));
             return;
         }
@@ -1687,7 +1734,7 @@ impl HubState {
                 if completed_reason == StopReason::ObstacleVeto
                     && completed_settled
                     && pending.remaining_attempts > 0
-                    && self.power.motion_block_reason_at(mono_ms).is_none()
+                    && self.motion_block_reason_at(mono_ms).is_none()
                 {
                     let replanned = match pending.target {
                         ReplanTarget::World {
@@ -1819,6 +1866,9 @@ impl HubState {
     fn report_operator_shutdown_failure(&mut self, err: &str) {
         self.operator_shutdown_initiated = false;
         self.oled_dirty = true;
+        if let Some(ref mut c) = self.console {
+            c.dirty = true;
+        }
         let now_ms = self.mono_ms();
         let unix_s = now_unix_s();
         let fail_ev = self
@@ -2247,6 +2297,58 @@ impl HubState {
             resp["animation"] = anim;
         }
         resp
+    }
+
+    fn apply_operator_tether_disconnect(&mut self) -> (bool, Option<String>, PendingPowerIo) {
+        self.refresh_tether_gpio(true);
+        let now_ms = self.mono_ms();
+        if let Some(ref gpio_path) = self.tether_gpio_file {
+            let hw = read_tether_gpio(gpio_path, self.tether_gpio_active_low);
+            if hw != Some(TetherState::Disconnected) {
+                let reason = match hw {
+                    Some(TetherState::Connected) => "hardware tether switch reports connected",
+                    None => "hardware tether switch is unreadable",
+                    _ => "hardware tether switch is not disconnected",
+                };
+                return (
+                    false,
+                    Some(format!("cannot override tether switch: {reason}")),
+                    PendingPowerIo::default(),
+                );
+            }
+        }
+        let src = if self.tether_gpio_file.is_some() {
+            "gpio_switch"
+        } else {
+            "operator"
+        };
+        if src == "operator"
+            && let Some(reason) = self.power.operator_disconnect_block_reason_at(now_ms)
+        {
+            return (
+                false,
+                Some(format!("cannot mark tether disconnected: {reason}")),
+                PendingPowerIo::default(),
+            );
+        }
+        let (ev, pending_io) = self.power.set_tether_state_deferred(
+            TetherState::Disconnected,
+            src,
+            now_ms,
+            now_unix_s(),
+        );
+        self.enforce_tether_motion_veto(now_ms);
+        let snap = self.power.snapshot();
+        if let Some(ev) = &ev {
+            self.record_power_history(ev.clone());
+            log::info("power", &format!("tether_changed: {}", ev.detail));
+            let power_ev = build_power_stream_event(now_ms, &snap, Some(ev));
+            self.broadcast_event(&power_ev);
+        }
+        if let Some(ref mut c) = self.console {
+            c.dirty = true;
+        }
+        (true, None, pending_io)
     }
 
     fn apply_oled_request(&mut self, req: OledHttpBody) -> (u16, Value) {
@@ -2826,7 +2928,8 @@ impl HubState {
             | StreamEvent::Power { .. }
             | StreamEvent::Motion { .. }
             | StreamEvent::Effectiveness { .. }
-            | StreamEvent::Acoustic { .. } => {}
+            | StreamEvent::Acoustic { .. }
+            | StreamEvent::Console { .. } => {}
         }
         self.broadcast_event(&event);
         if let Some((ms, out)) = motion_out {
@@ -3256,6 +3359,9 @@ impl HubState {
         });
         if let Some(ref ac) = self.acoustic {
             out["acoustic"] = json!(ac.snapshot(now_ms));
+        }
+        if let Some(ref mut c) = self.console {
+            out["console"] = c.status_json(now_ms);
         }
         if let Some(port) = self.teleop_port {
             out["teleop_port"] = json!(port);
@@ -4163,6 +4269,7 @@ pub fn run_daemon_with_listeners(
     }
     #[cfg(target_os = "linux")]
     depth::validate_config(&config)?;
+    console::validate_config(&config)?;
     #[cfg(not(target_os = "linux"))]
     if config.tof_dev.is_some() || config.rear_tof_dev.is_some() {
         return Err(io::Error::new(
@@ -4207,6 +4314,10 @@ pub fn run_daemon_with_listeners(
     let has_lidar = source == "live" && !config.lidar_dev.is_empty();
     let has_depth = config.tof_dev.is_some();
     let has_rear_depth = config.rear_tof_dev.is_some();
+    #[cfg(target_os = "linux")]
+    let has_console = config.console_dev.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let has_console = false;
     let has_acoustic = config.acoustic.is_some() && config.acoustic_replay_pcm.is_none();
     let standby = Arc::new(
         StandbyCoordinator::new(
@@ -4216,7 +4327,8 @@ pub fn run_daemon_with_listeners(
             has_depth,
             has_acoustic,
         )
-        .with_rear_depth(has_rear_depth),
+        .with_rear_depth(has_rear_depth)
+        .with_console(has_console),
     );
 
     log::info(
@@ -4305,6 +4417,9 @@ pub fn run_daemon_with_listeners(
     if let Some(ref acfg) = config.acoustic {
         hub_init.acoustic = Some(AcousticTracker::new(acfg));
     }
+    if let Some(ref cdev) = config.console_dev {
+        hub_init.console = Some(console::ConsoleState::new(cdev.clone()));
+    }
     // Complete fallible listener setup BEFORE spawning worker threads so setup errors
     // never leave detached background workers running.
     tcp_listener.set_nonblocking(true)?;
@@ -4317,6 +4432,24 @@ pub fn run_daemon_with_listeners(
     };
     let hub = Arc::new(Mutex::new(hub_init));
     let camera = Arc::new(CameraStream::new(config.camera_dev.clone()));
+
+    #[cfg(target_os = "linux")]
+    let mut reserved_console_devs = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        if !config.lidar_dev.is_empty() {
+            reserved_console_devs.push(config.lidar_dev.clone());
+        }
+        if let Some(ref u) = config.uart_dev {
+            reserved_console_devs.push(u.clone());
+        }
+        if let Some(ref t) = config.tof_dev {
+            reserved_console_devs.push(t.clone());
+        }
+        if let Some(ref t) = config.rear_tof_dev {
+            reserved_console_devs.push(t.clone());
+        }
+    }
 
     #[cfg(target_os = "linux")]
     let depth_handle = config.tof_dev.map(|device| {
@@ -4350,6 +4483,16 @@ pub fn run_daemon_with_listeners(
                 stop,
                 standby,
             )
+        })
+    });
+    #[cfg(target_os = "linux")]
+    let console_handle = config.console_dev.map(|device| {
+        let hub = Arc::clone(&hub);
+        let camera = Arc::clone(&camera);
+        let stop = Arc::clone(&stop);
+        let standby = Arc::clone(&standby);
+        thread::spawn(move || {
+            console::run(&device, reserved_console_devs, hub, camera, stop, standby)
         })
     });
 
@@ -4519,6 +4662,10 @@ pub fn run_daemon_with_listeners(
     }
     #[cfg(target_os = "linux")]
     if let Some(h) = rear_depth_handle {
+        let _ = h.join();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(h) = console_handle {
         let _ = h.join();
     }
     if let Some(h) = acoustic_handle {
@@ -5513,7 +5660,7 @@ fn handle_teleop_packet(
                     g.refresh_tether_gpio(true);
                     let now_ms = g.mono_ms();
                     if g.motion.is_enabled()
-                        && let Some(err) = g.power.motion_block_reason_at(now_ms)
+                        && let Some(err) = g.motion_block_reason_at(now_ms)
                     {
                         return make_snapshot_reply(&g, false, 409, false, Some(err));
                     }
@@ -5770,6 +5917,10 @@ struct RoamHttpBody {
     home_radius_m: Option<f64>,
     #[serde(default)]
     recency_horizon_s: Option<f64>,
+}
+
+pub(super) fn default_roam_config() -> RoamConfig {
+    parse_roam_http_body(&RoamHttpBody::default()).expect("default RoamHttpBody is always valid")
 }
 
 fn parse_roam_http_body(req: &RoamHttpBody) -> Result<RoamConfig, String> {
@@ -6065,7 +6216,7 @@ fn start_step_http_with_lease(
             g.enforce_tether_motion_veto(now_ms);
             let p = g.power.snapshot();
             if g.motion.status(now_ms).motion_enabled
-                && let Some(err) = g.power.motion_block_reason_at(now_ms)
+                && let Some(err) = g.motion_block_reason_at(now_ms)
             {
                 (
                     409u16,
@@ -6214,7 +6365,7 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
                     g.enforce_tether_motion_veto(now_ms);
                     let p = g.power.snapshot();
                     if g.motion.status(now_ms).motion_enabled
-                        && let Some(err) = g.power.motion_block_reason_at(now_ms)
+                        && let Some(err) = g.motion_block_reason_at(now_ms)
                     {
                         return (
                             409u16,
@@ -6274,7 +6425,7 @@ fn handle_http_path(hub: &Arc<Mutex<HubState>>, req: PathHttpBody) -> (u16, Vec<
             g.enforce_tether_motion_veto(now_ms);
             let p = g.power.snapshot();
             if g.motion.status(now_ms).motion_enabled
-                && let Some(err) = g.power.motion_block_reason_at(now_ms)
+                && let Some(err) = g.motion_block_reason_at(now_ms)
             {
                 return (
                     409u16,
@@ -6546,8 +6697,8 @@ fn handle_http_conn(
                         enum ShutdownAction {
                             AlreadyShuttingDown,
                             NotLive,
-                            Hook(SafeShutdownHook, String),
-                            LiveSpawn,
+                            Hook(SafeShutdownHook, String, PendingPowerIo),
+                            LiveSpawn(PendingPowerIo),
                         }
 
                         let action = if let Ok(mut g) = hub.lock() {
@@ -6556,29 +6707,11 @@ fn handle_http_conn(
                             } else if g.on_safe_shutdown.is_none() && g.source != "live" {
                                 ShutdownAction::NotLive
                             } else {
-                                let now_ms = g.mono_ms();
-                                let unix_s = now_unix_s();
-                                g.finish_roam(now_ms, "operator_shutdown", None);
-                                let stop_out = g.motion.stop(now_ms, StopReason::OperatorStop);
-                                g.apply_motion_outputs(now_ms, stop_out);
-                                g.operator_shutdown_initiated = true;
-                                g.oled_dirty = true;
-                                let ev =
-                                    g.power
-                                        .record_operator_shutdown(now_ms, unix_s, &clean_reason);
-                                log::info("power", &ev.detail);
-                                g.record_power_history(ev.clone());
-                                g.force_refresh_oled();
-                                let power_ev = build_power_stream_event(
-                                    now_ms,
-                                    &g.power.snapshot(),
-                                    Some(&ev),
-                                );
-                                g.broadcast_event(&power_ev);
+                                let (ev, pending_io) = g.begin_operator_shutdown(&clean_reason);
                                 if let Some(hook) = g.on_safe_shutdown.clone() {
-                                    ShutdownAction::Hook(hook, ev.detail)
+                                    ShutdownAction::Hook(hook, ev.detail, pending_io)
                                 } else {
-                                    ShutdownAction::LiveSpawn
+                                    ShutdownAction::LiveSpawn(pending_io)
                                 }
                             }
                         } else {
@@ -6605,7 +6738,8 @@ fn handle_http_conn(
                                 .to_string()
                                 .into_bytes(),
                             ),
-                            ShutdownAction::Hook(hook, detail) => {
+                            ShutdownAction::Hook(hook, detail, pending_io) => {
+                                pending_io.flush();
                                 camera.force_stop();
                                 match hook(&detail) {
                                     Ok(()) => (
@@ -6633,7 +6767,8 @@ fn handle_http_conn(
                                     }
                                 }
                             }
-                            ShutdownAction::LiveSpawn => {
+                            ShutdownAction::LiveSpawn(pending_io) => {
+                                pending_io.flush();
                                 camera.force_stop();
                                 let weak_hub = Arc::downgrade(hub);
                                 thread::spawn(move || {
@@ -6710,6 +6845,41 @@ fn handle_http_conn(
                     false,
                 );
             }
+            "/console" => {
+                let parsed: Result<console::ConsoleHttpBody, _> = serde_json::from_slice(&req_body);
+                let (code, body) = match parsed {
+                    Err(e) => (
+                        400u16,
+                        json!({"error": format!("invalid JSON: {e}")})
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    Ok(req) => match hub.lock() {
+                        Ok(mut g) => {
+                            let now_ms = g.mono_ms();
+                            if let Some(ref mut c) = g.console {
+                                let (code, v) = c.apply_http_request(req, now_ms);
+                                (code, serde_json::to_vec(&v).unwrap_or_default())
+                            } else {
+                                (
+                                    503u16,
+                                    json!({"error": "console bridge not enabled; start moused with --console auto"})
+                                        .to_string()
+                                        .into_bytes(),
+                                )
+                            }
+                        }
+                        Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                    },
+                };
+                let _ = write_http(
+                    &mut stream,
+                    http_status_text(code),
+                    "application/json",
+                    &body,
+                    false,
+                );
+            }
             "/led" => {
                 let parsed: Result<LedHttpBody, _> = serde_json::from_slice(&req_body);
                 let (code, body) = match parsed {
@@ -6768,12 +6938,13 @@ fn handle_http_conn(
             }
             "/tether" => {
                 let parsed: Result<TetherHttpBody, _> = serde_json::from_slice(&req_body);
-                let (code, body) = match parsed {
+                let (code, body, pending_io) = match parsed {
                     Err(e) => (
                         400u16,
                         json!({"error": format!("invalid JSON: {e}")})
                             .to_string()
                             .into_bytes(),
+                        PendingPowerIo::default(),
                     ),
                     Ok(req) => match hub.lock() {
                         Ok(mut g) => {
@@ -6838,9 +7009,12 @@ fn handle_http_conn(
                                 .map(|_| ())
                                 .unwrap_or(());
                             }
-                            let ev = g
-                                .power
-                                .set_tether_state(req.state, src, now_ms, now_unix_s());
+                            let (ev, pending_io) = g.power.set_tether_state_deferred(
+                                req.state,
+                                src,
+                                now_ms,
+                                now_unix_s(),
+                            );
                             g.enforce_tether_motion_veto(now_ms);
                             let snap = g.power.snapshot();
                             if let Some(ev) = &ev {
@@ -6853,11 +7027,17 @@ fn handle_http_conn(
                                 200u16,
                                 serde_json::to_vec(&json!({ "ok": true, "power": snap }))
                                     .unwrap_or_default(),
+                                pending_io,
                             )
                         }
-                        Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
+                        Err(_) => (
+                            500,
+                            br#"{"error":"hub lock poisoned"}"#.to_vec(),
+                            PendingPowerIo::default(),
+                        ),
                     },
                 };
+                pending_io.flush();
                 let _ = write_http(
                     &mut stream,
                     http_status_text(code),
@@ -7025,7 +7205,7 @@ fn handle_http_conn(
                                     let now_ms = g.mono_ms();
                                     let p = g.power.snapshot();
                                     if g.motion.status(now_ms).motion_enabled
-                                        && let Some(err) = g.power.motion_block_reason_at(now_ms)
+                                        && let Some(err) = g.motion_block_reason_at(now_ms)
                                     {
                                         (
                                             409u16,
@@ -7146,7 +7326,7 @@ fn handle_http_conn(
                                     let now_ms = g.mono_ms();
                                     let p = g.power.snapshot();
                                     if g.motion.status(now_ms).motion_enabled
-                                        && let Some(err) = g.power.motion_block_reason_at(now_ms)
+                                        && let Some(err) = g.motion_block_reason_at(now_ms)
                                     {
                                         (
                                             409u16,
@@ -7235,7 +7415,7 @@ fn handle_http_conn(
                             let now_ms = g.mono_ms();
                             let p = g.power.snapshot();
                             if g.motion.status(now_ms).motion_enabled
-                                && let Some(err) = g.power.motion_block_reason_at(now_ms)
+                                && let Some(err) = g.motion_block_reason_at(now_ms)
                             {
                                 (
                                     409u16,
@@ -7569,6 +7749,21 @@ fn handle_http_conn(
             let body = hub
                 .lock()
                 .map(|mut g| serde_json::to_vec_pretty(&g.oled_status_json()).unwrap_or_default())
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
+        }
+        "/console" => {
+            let body = hub
+                .lock()
+                .map(|mut g| {
+                    let now_ms = g.mono_ms();
+                    let val = if let Some(ref mut c) = g.console {
+                        c.status_json(now_ms)
+                    } else {
+                        json!({"enabled": false, "connected": false})
+                    };
+                    serde_json::to_vec_pretty(&val).unwrap_or_default()
+                })
                 .unwrap_or_else(|_| b"{}".to_vec());
             let _ = write_http(&mut stream, "200 OK", "application/json", &body, head_only);
         }

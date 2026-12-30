@@ -833,32 +833,38 @@ impl PowerTracker {
 
     /// Persist the current hybrid fuel-gauge state atomically to `state_path` (if configured).
     pub fn save_state(&mut self) {
-        let Some(path) = self.state_path.clone() else {
-            return;
-        };
-        if self.snapshot.samples == 0 {
-            return;
-        }
-        let state = PersistedPowerState {
-            version: 2,
-            saved_unix_s: self.snapshot.last_unix_s,
-            soc_pct: (self.soc_exact_pct * 100.0).round() / 100.0,
-            usable_wh: (self.usable_wh * 100.0).round() / 100.0,
-            soc_calibrated: self.soc_calibrated,
-            last_v_volts: self.snapshot.ema_v,
-            last_state: self.snapshot.state,
-            cycle_wh: self.snapshot.cycle_wh,
-            cycle_ah: self.snapshot.cycle_ah,
-            cycle_duration_s: self.snapshot.cycle_duration_s,
-            cycle_start_v: self.snapshot.cycle_start_v,
-            full_start_anchor: self.calib_eligible,
-            calib_eligible: self.calib_eligible,
-            calib_discharge_wh: self.calib_discharge_wh,
-            calib_start_v: self.calib_start_v,
-        };
-        if write_json_atomic(&path, &state).is_ok() {
+        if let Some((path, state)) = self.prepare_state_save()
+            && write_json_atomic(&path, &state).is_ok()
+        {
             self.last_state_save_ms = Some(self.snapshot.last_mono_ms);
         }
+    }
+
+    fn prepare_state_save(&self) -> Option<(PathBuf, PersistedPowerState)> {
+        let path = self.state_path.clone()?;
+        if self.snapshot.samples == 0 {
+            return None;
+        }
+        Some((
+            path,
+            PersistedPowerState {
+                version: 2,
+                saved_unix_s: self.snapshot.last_unix_s,
+                soc_pct: (self.soc_exact_pct * 100.0).round() / 100.0,
+                usable_wh: (self.usable_wh * 100.0).round() / 100.0,
+                soc_calibrated: self.soc_calibrated,
+                last_v_volts: self.snapshot.ema_v,
+                last_state: self.snapshot.state,
+                cycle_wh: self.snapshot.cycle_wh,
+                cycle_ah: self.snapshot.cycle_ah,
+                cycle_duration_s: self.snapshot.cycle_duration_s,
+                cycle_start_v: self.snapshot.cycle_start_v,
+                full_start_anchor: self.calib_eligible,
+                calib_eligible: self.calib_eligible,
+                calib_discharge_wh: self.calib_discharge_wh,
+                calib_start_v: self.calib_start_v,
+            },
+        ))
     }
 
     fn has_gpio_disconnected(&self) -> bool {
@@ -887,9 +893,26 @@ impl PowerTracker {
         unix_s: u64,
         reason: &str,
     ) -> PowerEvent {
-        self.save_state();
+        let (ev, pending) = self.record_operator_shutdown_deferred(mono_ms, unix_s, reason);
+        pending.flush();
+        ev
+    }
+
+    /// Record an operator-initiated clean host poweroff in memory and return disk writes
+    /// so latency-sensitive callers can flush them outside the hub mutex.
+    pub fn record_operator_shutdown_deferred(
+        &mut self,
+        mono_ms: u64,
+        unix_s: u64,
+        reason: &str,
+    ) -> (PowerEvent, PendingPowerIo) {
+        let mut pending = PendingPowerIo::default();
+        if let Some(save) = self.prepare_state_save() {
+            self.last_state_save_ms = Some(self.snapshot.last_mono_ms);
+            pending.state_write = Some(save);
+        }
         let mut emitted = Vec::new();
-        self.push_event(
+        self.push_event_inner(
             &mut emitted,
             PowerEvent {
                 unix_s,
@@ -902,8 +925,9 @@ impl PowerTracker {
                     self.snapshot.ema_v, self.snapshot.soc_pct
                 ),
             },
+            Some(&mut pending),
         );
-        emitted.into_iter().next().expect("event pushed")
+        (emitted.into_iter().next().expect("event pushed"), pending)
     }
 
     /// Record a failed operator-initiated host poweroff attempt.
@@ -2409,12 +2433,35 @@ impl PowerTracker {
 
     /// Explicitly update physical tether status (e.g., operator confirmation via `POST /tether`
     /// or a barrel-jack detection switch).
+    pub fn set_tether_state_deferred(
+        &mut self,
+        state: TetherState,
+        source: &str,
+        mono_ms: u64,
+        unix_s: u64,
+    ) -> (Option<PowerEvent>, PendingPowerIo) {
+        let mut pending = PendingPowerIo::default();
+        let ev = self.set_tether_state_inner(state, source, mono_ms, unix_s, Some(&mut pending));
+        (ev, pending)
+    }
+
     pub fn set_tether_state(
         &mut self,
         state: TetherState,
         source: &str,
         mono_ms: u64,
         unix_s: u64,
+    ) -> Option<PowerEvent> {
+        self.set_tether_state_inner(state, source, mono_ms, unix_s, None)
+    }
+
+    fn set_tether_state_inner(
+        &mut self,
+        state: TetherState,
+        source: &str,
+        mono_ms: u64,
+        unix_s: u64,
+        pending: Option<&mut PendingPowerIo>,
     ) -> Option<PowerEvent> {
         let prev = self.snapshot.tether_state;
         let prev_src = self.snapshot.tether_source.clone();
@@ -2533,7 +2580,7 @@ impl PowerTracker {
             return None;
         }
         let mut emitted = Vec::new();
-        self.push_event(
+        self.push_event_inner(
             &mut emitted,
             PowerEvent {
                 unix_s,
@@ -2543,6 +2590,7 @@ impl PowerTracker {
                 prev_v_volts: None,
                 detail: format!("{} -> {} (source={source})", prev.as_str(), state.as_str()),
             },
+            pending,
         );
         emitted.into_iter().next()
     }
@@ -4825,6 +4873,15 @@ impl PowerTracker {
     }
 
     fn push_event(&mut self, emitted: &mut Vec<PowerEvent>, ev: PowerEvent) {
+        self.push_event_inner(emitted, ev, None);
+    }
+
+    fn push_event_inner(
+        &mut self,
+        emitted: &mut Vec<PowerEvent>,
+        ev: PowerEvent,
+        pending: Option<&mut PendingPowerIo>,
+    ) {
         let idx = match ev.kind {
             PowerEventKind::Boot => 0,
             PowerEventKind::ChargerAttached => 1,
@@ -4843,9 +4900,31 @@ impl PowerTracker {
         }
         self.events.push_back(ev.clone());
         if let Some(path) = &self.log_path {
-            let _ = append_jsonl(path, &ev);
+            if let Some(p) = pending {
+                p.log_events.push((path.clone(), ev.clone()));
+            } else {
+                let _ = append_jsonl(path, &ev);
+            }
         }
         emitted.push(ev);
+    }
+}
+
+/// Deferred power-log and fuel-gauge state disk writes to flush outside `HubState` locks.
+#[derive(Default)]
+pub struct PendingPowerIo {
+    state_write: Option<(PathBuf, PersistedPowerState)>,
+    log_events: Vec<(PathBuf, PowerEvent)>,
+}
+
+impl PendingPowerIo {
+    pub fn flush(self) {
+        if let Some((path, state)) = self.state_write {
+            let _ = write_json_atomic(&path, &state);
+        }
+        for (path, ev) in self.log_events {
+            let _ = append_jsonl(&path, &ev);
+        }
     }
 }
 

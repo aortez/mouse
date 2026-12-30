@@ -580,5 +580,69 @@ fn acoustic_device_cli_flag_derives_daemon_mode_from_final_value() {
     let _ = std::fs::remove_file(&empty_replay);
 }
 
+#[test]
+fn console_cli_flag_derives_daemon_mode_from_final_value() {
+    let empty_replay = std::env::temp_dir().join(format!(
+        "moused-console-empty-replay-{}.bin",
+        std::process::id()
+    ));
+    std::fs::write(&empty_replay, b"").unwrap();
+    let bin = env!("CARGO_BIN_EXE_moused");
+
+    let baseline = Command::new(bin)
+        .args(["--stdio", "--replay", empty_replay.to_str().unwrap()])
+        .output()
+        .unwrap();
+
+    // Repeated --console ending in "none" must match plain --stdio --replay
+    // and NOT remain stuck in persistent daemon mode.
+    let mut child = Command::new(bin)
+        .args([
+            "--console",
+            "auto",
+            "--console",
+            "none",
+            "--stdio",
+            "--replay",
+            empty_replay.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&empty_replay);
+            panic!(
+                "--console auto --console none --stdio must exit promptly instead of starting daemon"
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(status.code(), baseline.status.code());
+    assert_eq!(output.stderr, baseline.stderr);
+
+    // Active --console (after an earlier "none") with --stdio must fail with exit code 2.
+    let bad = Command::new(bin)
+        .args(["--console", "none", "--console", "auto", "--stdio"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("--console requires persistent --daemon mode"),
+        "unexpected stderr: {stderr}"
+    );
+
+    let _ = std::fs::remove_file(&empty_replay);
+}
+
 #[path = "live_telemetry/imu_flight.rs"]
 mod imu_flight;

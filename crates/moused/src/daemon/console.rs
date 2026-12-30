@@ -1,0 +1,2883 @@
+//! Optional Waveshare RP2040-Touch-LCD-1.69 USB-CDC NDJSON console bridge.
+//!
+//! Streams live vitals, LiDAR/ToF mini-radar, mood, and Playtime thoughts to the
+//! secondary color touch console (~5 Hz + immediate on commands/overrides), and
+//! ingests 250 Hz DSP IMU snapshots, bump/lift events, and physical touch controls
+//! (`stop`, `unplugged`, `cruise`, `power_off`, `pet`).
+//!
+//! Serial I/O and power-log persistence are completely decoupled from `HubState`:
+//! the lock is only held briefly to snapshot telemetry or apply parsed incoming events,
+//! never across `open`/`poll`/`read`/`write` or filesystem flushes.
+
+#[cfg(target_os = "linux")]
+use super::CameraStream;
+use super::{DaemonConfig, HubState, OledOverride, SafeShutdownHook, now_unix_s};
+use crate::{
+    StreamEvent, log,
+    power::{BatteryLevel, PendingPowerIo, PowerState, TetherState},
+};
+use mouse_brain::perception::LidarSector;
+use mouse_brain::terrain::live::LiveFrontHazard;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    fs, io,
+    path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
+};
+#[cfg(target_os = "linux")]
+use std::{
+    fs::File,
+    io::{Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
+
+const PORTS_DIR: &str = "/dev/serial/by-id";
+const CONSOLE_BY_ID_PREFIX: &str = "usb-Mouse_Mouse_Console_1.69_";
+const CONSOLE_BY_ID_SUFFIX: &str = "-if00";
+#[cfg(target_os = "linux")]
+const CONSOLE_USB_VID: &str = "2fe3";
+#[cfg(target_os = "linux")]
+const CONSOLE_USB_PID: &str = "0004";
+#[cfg(target_os = "linux")]
+const CONSOLE_USB_MANUFACTURER: &str = "Mouse";
+#[cfg(target_os = "linux")]
+const CONSOLE_USB_PRODUCT: &str = "Mouse Console 1.69";
+
+// Firmware capacities (`firmware/console/src/console_state.h` and `console_proto.{h,c}`).
+const CONSOLE_PILL_MAX_CHARS: usize = 19; // MOUSE_CONSOLE_PILL_MAX (20) - NUL
+const CONSOLE_THOUGHT_MAX_CHARS: usize = 127; // MOUSE_CONSOLE_THOUGHT_MAX (128) - NUL
+const CONSOLE_SPEAK_MAX_CHARS: usize = 95; // MOUSE_PROTO_SPEAK_MAX (96) - NUL
+const MAX_TX_LINE_BYTES: usize = 510; // Firmware RX framer limit is 512 bytes incl. '\n' + NUL
+const MAX_PENDING_CMDS: usize = 24;
+const MAX_RECENT_EVENTS: usize = 32;
+const LIDAR_FRESH_MS: u64 = 1_500;
+const DEFAULT_OVERRIDE_TTL_S: f64 = 30.0;
+
+#[cfg(target_os = "linux")]
+const MAX_RX_LINE_BYTES: usize = 1024;
+#[cfg(target_os = "linux")]
+const MAX_RX_BYTES_PER_TICK: usize = 4096;
+#[cfg(target_os = "linux")]
+const TELEMETRY_PERIOD: Duration = Duration::from_millis(200);
+#[cfg(target_os = "linux")]
+const POLL_TIMEOUT_MS: i32 = 25;
+#[cfg(target_os = "linux")]
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+#[cfg(target_os = "linux")]
+const SESSION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(target_os = "linux")]
+const SESSION_PING_RETRY: Duration = Duration::from_secs(1);
+#[cfg(target_os = "linux")]
+const CONSOLE_SHUTDOWN_DELAY_MS: u64 = 600;
+
+const VALID_MOODS: &[&str] = &[
+    "ready",
+    "happy",
+    "thinking",
+    "exploring",
+    "alert",
+    "drop",
+    "charging",
+    "low_batt",
+    "sleepy",
+    "petted",
+    "surprised",
+];
+
+const VALID_PAGES: &[&str] = &["face", "radar", "controls", "thought", "imu"];
+
+const VALID_VOICES: &[&str] = &[
+    "squeak", "happy", "curious", "thinking", "whoa", "alert", "uh_oh", "sleepy", "charging",
+    "boot", "error", "tick",
+];
+
+const VALID_SONGS: &[&str] = &["arp", "poly", "mod", "stop"];
+
+/// Latest parsed 250 Hz QMI8658 DSP telemetry received from the RP2040 console.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConsoleImuSample {
+    pub mono_ms: u64,
+    pub device_ms: u64,
+    pub pitch_deg: f64,
+    pub roll_deg: f64,
+    pub yaw_dps: f64,
+    pub vib_rms_mg: u16,
+    pub surface: String,
+    pub cal_locked: bool,
+    pub ax_mg: i16,
+    pub ay_mg: i16,
+    pub az_mg: i16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gx_ddps: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gy_ddps: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gz_ddps: Option<i16>,
+}
+
+/// Recorded asynchronous console event (`bump`, `lift`, `action`, `page`) exposed via
+/// `GET /console`, `GET /status`, and `StreamEvent::Console`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConsoleEventRecord {
+    pub seq: u64,
+    pub unix_s: u64,
+    pub mono_ms: u64,
+    pub device_ms: u64,
+    pub kind: String,
+    pub detail: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConsoleOverride {
+    pub mood: Option<String>,
+    pub pill: Option<String>,
+    pub txt: Option<String>,
+    pub gaze: Option<[i8; 2]>,
+    pub source: String,
+    pub expires_at: Option<Instant>,
+}
+
+impl ConsoleOverride {
+    fn is_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|exp| now >= exp)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ConsoleHttpBody {
+    #[serde(default)]
+    pub clear: Option<bool>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub mood: Option<String>,
+    #[serde(default)]
+    pub pill: Option<String>,
+    #[serde(default)]
+    pub txt: Option<String>,
+    #[serde(default)]
+    pub thought: Option<String>,
+    #[serde(default)]
+    pub gaze: Option<[i16; 2]>,
+    #[serde(default)]
+    pub ttl_s: Option<f64>,
+    #[serde(default)]
+    pub page: Option<String>,
+    #[serde(default)]
+    pub bl: Option<u8>,
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub speak: Option<String>,
+    #[serde(default)]
+    pub chirp: Option<[i32; 6]>,
+    #[serde(default)]
+    pub song: Option<String>,
+    #[serde(default)]
+    pub vol: Option<u8>,
+    #[serde(default)]
+    pub beep: Option<[u32; 2]>,
+    #[serde(default)]
+    pub ping: Option<bool>,
+    #[serde(default)]
+    pub diag: Option<bool>,
+}
+
+/// Persistent console bridge state held inside `HubState` when `--console` is configured.
+pub struct ConsoleState {
+    pub device_spec: String,
+    pub resolved_path: Option<String>,
+    pub connected: bool,
+    pub session_ready: bool,
+    pub simulated_transport: bool,
+    pub fw: Option<String>,
+    pub page: String,
+    pub backlight_pct: u8,
+    pub imu_ok: bool,
+    pub imu_addr: Option<u8>,
+    pub audio_cpu_pct10: u16,
+    pub last_imu: Option<ConsoleImuSample>,
+    pub last_diag: Option<Value>,
+    pub last_rx_mono_ms: Option<u64>,
+    pub last_tx_mono_ms: Option<u64>,
+    pub tx_frames: u64,
+    pub rx_frames: u64,
+    pub rx_errors: u64,
+    pub reconnects: u64,
+    pub override_state: Option<ConsoleOverride>,
+    pub pending_cmds: VecDeque<String>,
+    pub recent_events: VecDeque<ConsoleEventRecord>,
+    pub next_event_seq: u64,
+    pub dirty: bool,
+}
+
+impl ConsoleState {
+    pub fn new(device_spec: String) -> Self {
+        let simulated_transport = normalize_device_path(&device_spec)
+            .as_deref()
+            .is_some_and(is_pty_path);
+        Self {
+            device_spec,
+            resolved_path: None,
+            connected: false,
+            session_ready: false,
+            simulated_transport,
+            fw: None,
+            page: "face".to_owned(),
+            backlight_pct: 75,
+            imu_ok: false,
+            imu_addr: None,
+            audio_cpu_pct10: 0,
+            last_imu: None,
+            last_diag: None,
+            last_rx_mono_ms: None,
+            last_tx_mono_ms: None,
+            tx_frames: 0,
+            rx_frames: 0,
+            rx_errors: 0,
+            reconnects: 0,
+            override_state: None,
+            pending_cmds: VecDeque::new(),
+            recent_events: VecDeque::new(),
+            next_event_seq: 1,
+            dirty: true,
+        }
+    }
+
+    pub fn expire_override(&mut self, now: Instant) {
+        if self
+            .override_state
+            .as_ref()
+            .is_some_and(|ov| ov.is_expired(now))
+        {
+            self.override_state = None;
+            self.dirty = true;
+        }
+    }
+
+    pub fn enqueue_cmd(&mut self, line: String) {
+        if line.is_empty() || line.len() > MAX_TX_LINE_BYTES + 1 {
+            return;
+        }
+        if self.pending_cmds.len() >= MAX_PENDING_CMDS {
+            self.pending_cmds.pop_front();
+        }
+        self.pending_cmds.push_back(line);
+        self.dirty = true;
+    }
+
+    fn record_event(
+        &mut self,
+        mono_ms: u64,
+        unix_s: u64,
+        device_ms: u64,
+        kind: &str,
+        detail: Value,
+    ) -> ConsoleEventRecord {
+        let rec = ConsoleEventRecord {
+            seq: self.next_event_seq,
+            unix_s,
+            mono_ms,
+            device_ms,
+            kind: kind.to_owned(),
+            detail,
+        };
+        self.next_event_seq = self.next_event_seq.wrapping_add(1);
+        if self.recent_events.len() >= MAX_RECENT_EVENTS {
+            self.recent_events.pop_front();
+        }
+        self.recent_events.push_back(rec.clone());
+        rec
+    }
+
+    pub fn status_json(&mut self, now_ms: u64) -> Value {
+        let now = Instant::now();
+        self.expire_override(now);
+        let imu_json = self.last_imu.as_ref().map(|s| {
+            let age_ms = now_ms.saturating_sub(s.mono_ms);
+            let mut v = json!(s);
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("age_ms".into(), json!(age_ms));
+                obj.insert("fresh".into(), json!(age_ms <= 1_500));
+            }
+            v
+        });
+        let ov_json = self.override_state.as_ref().map(|ov| {
+            let expires_in_s = ov.expires_at.map(|exp| {
+                (exp.saturating_duration_since(now).as_secs_f64() * 10.0).round() / 10.0
+            });
+            json!({
+                "mood": ov.mood,
+                "pill": ov.pill,
+                "txt": ov.txt,
+                "gaze": ov.gaze,
+                "source": ov.source,
+                "expires_in_s": expires_in_s,
+            })
+        });
+        let recent: Vec<&ConsoleEventRecord> = self.recent_events.iter().rev().take(20).collect();
+        json!({
+            "enabled": true,
+            "connected": self.connected,
+            "session_ready": self.session_ready,
+            "device": self.device_spec,
+            "resolved_path": self.resolved_path,
+            "fw": self.fw,
+            "page": self.page,
+            "backlight_pct": self.backlight_pct,
+            "imu_ok": self.imu_ok,
+            "imu_addr": self.imu_addr,
+            "audio_cpu_pct10": self.audio_cpu_pct10,
+            "last_rx_age_ms": self.last_rx_mono_ms.map(|m| now_ms.saturating_sub(m)),
+            "last_tx_age_ms": self.last_tx_mono_ms.map(|m| now_ms.saturating_sub(m)),
+            "tx_frames": self.tx_frames,
+            "rx_frames": self.rx_frames,
+            "rx_errors": self.rx_errors,
+            "reconnects": self.reconnects,
+            "imu": imu_json,
+            "override": ov_json,
+            "diag": self.last_diag,
+            "recent_events": recent,
+        })
+    }
+
+    pub fn apply_http_request(&mut self, req: ConsoleHttpBody, now_ms: u64) -> (u16, Value) {
+        let now = Instant::now();
+        self.expire_override(now);
+
+        // Validate ALL fields before mutating any state (including `clear`) so invalid payloads
+        // are completely atomic and never erase an existing override.
+        let mood = match req.mood.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(m) => {
+                let lower = m.to_ascii_lowercase();
+                if !VALID_MOODS.contains(&lower.as_str()) {
+                    return (
+                        400,
+                        json!({"error": format!("mood must be one of: {}", VALID_MOODS.join(", "))}),
+                    );
+                }
+                Some(lower)
+            }
+            None => None,
+        };
+
+        let page = match req.page.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => {
+                let lower = p.to_ascii_lowercase();
+                if !VALID_PAGES.contains(&lower.as_str()) {
+                    return (
+                        400,
+                        json!({"error": format!("page must be one of: {}", VALID_PAGES.join(", "))}),
+                    );
+                }
+                Some(lower)
+            }
+            None => None,
+        };
+
+        let voice = match req
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(v) => {
+                let lower = v.to_ascii_lowercase();
+                if !VALID_VOICES.contains(&lower.as_str()) {
+                    return (
+                        400,
+                        json!({"error": format!("voice must be one of: {}", VALID_VOICES.join(", "))}),
+                    );
+                }
+                Some(lower)
+            }
+            None => None,
+        };
+
+        let song = match req.song.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => {
+                let lower = s.to_ascii_lowercase();
+                if !VALID_SONGS.contains(&lower.as_str()) {
+                    return (
+                        400,
+                        json!({"error": format!("song must be one of: {}", VALID_SONGS.join(", "))}),
+                    );
+                }
+                Some(lower)
+            }
+            None => None,
+        };
+
+        if let Some(bl) = req.bl
+            && !(10..=100).contains(&bl)
+        {
+            return (400, json!({"error": "bl must be in 10..=100"}));
+        }
+        if let Some(vol) = req.vol
+            && vol > 100
+        {
+            return (400, json!({"error": "vol must be in 0..=100"}));
+        }
+        if let Some(ttl) = req.ttl_s
+            && (!ttl.is_finite() || !(0.0..=3600.0).contains(&ttl))
+        {
+            return (400, json!({"error": "ttl_s must be in 0..=3600"}));
+        }
+        if let Some([hz, ms]) = req.beep
+            && (!(150..=5_000).contains(&hz) || !(10..=500).contains(&ms))
+        {
+            return (
+                400,
+                json!({"error": "beep must be [hz(150..=5000), ms(10..=500)]"}),
+            );
+        }
+        if let Some(ch) = req.chirp
+            && (!(150..=5_000).contains(&ch[0])
+                || !(150..=5_000).contains(&ch[1])
+                || !(10..=600).contains(&ch[2])
+                || !(2..=45).contains(&ch[3])
+                || !(0..=60).contains(&ch[4])
+                || !(0..=25).contains(&ch[5]))
+        {
+            return (
+                400,
+                json!({
+                    "error": "chirp must be [start_hz(150..=5000), end_hz(150..=5000), dur_ms(10..=600), duty_pct(2..=45), vib_hz(0..=60), vib_pct(0..=25)]"
+                }),
+            );
+        }
+
+        // Normalize string fields to exact firmware capacities so HTTP reports effective device values.
+        let pill = req
+            .pill
+            .as_deref()
+            .map(|s| sanitize_ascii(s, CONSOLE_PILL_MAX_CHARS).to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        let txt = req
+            .txt
+            .as_deref()
+            .or(req.thought.as_deref())
+            .map(|s| sanitize_ascii(s, CONSOLE_THOUGHT_MAX_CHARS))
+            .filter(|s| !s.is_empty());
+        let speak = req
+            .speak
+            .as_deref()
+            .map(|s| sanitize_ascii(s, CONSOLE_SPEAK_MAX_CHARS))
+            .filter(|s| !s.is_empty());
+        let gaze = req
+            .gaze
+            .map(|[gx, gy]| [gx.clamp(-100, 100) as i8, gy.clamp(-100, 100) as i8]);
+
+        // Commit state changes atomically after validation succeeds.
+        let mut cleared = false;
+        if req.clear == Some(true) {
+            self.override_state = None;
+            self.dirty = true;
+            cleared = true;
+        }
+
+        let has_override_fields =
+            mood.is_some() || pill.is_some() || txt.is_some() || gaze.is_some();
+        if has_override_fields {
+            let ttl_s = req.ttl_s.unwrap_or(DEFAULT_OVERRIDE_TTL_S);
+            let expires_at = (ttl_s > 0.0).then(|| now + Duration::from_secs_f64(ttl_s));
+            let source = req
+                .source
+                .as_deref()
+                .map(|s| sanitize_ascii(s, 24))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "operator".to_owned());
+            let mut next = self.override_state.clone().unwrap_or(ConsoleOverride {
+                mood: None,
+                pill: None,
+                txt: None,
+                gaze: None,
+                source: source.clone(),
+                expires_at,
+            });
+            if mood.is_some() {
+                next.mood = mood;
+            }
+            if pill.is_some() {
+                next.pill = pill;
+            }
+            if txt.is_some() {
+                next.txt = txt;
+            }
+            if gaze.is_some() {
+                next.gaze = gaze;
+            }
+            next.source = source;
+            next.expires_at = expires_at;
+            self.override_state = Some(next);
+            self.dirty = true;
+        }
+
+        // Build immediate one-shot command frame for display/audio/diagnostic controls.
+        let mut cmd = serde_json::Map::new();
+        if let Some(p) = page {
+            self.page = p.clone();
+            cmd.insert("page".into(), json!(p));
+        }
+        if let Some(bl) = req.bl {
+            self.backlight_pct = bl;
+            cmd.insert("bl".into(), json!(bl));
+        }
+        if let Some(vol) = req.vol {
+            cmd.insert("vol".into(), json!(vol));
+        }
+        if let Some(s) = song {
+            cmd.insert("song".into(), json!(s));
+        } else if let Some(sp) = speak {
+            cmd.insert("speak".into(), json!(sp));
+        } else if let Some(v) = voice {
+            cmd.insert("voice".into(), json!(v));
+        } else if let Some(ch) = req.chirp {
+            cmd.insert("chirp".into(), json!(ch));
+        } else if let Some(bp) = req.beep {
+            cmd.insert("beep".into(), json!(bp));
+        }
+        if !cmd.is_empty()
+            && let Ok(mut s) = serde_json::to_string(&Value::Object(cmd))
+        {
+            s.push('\n');
+            self.enqueue_cmd(s);
+        }
+        if req.ping == Some(true) {
+            self.enqueue_cmd("{\"cmd\":\"ping\"}\n".to_owned());
+        }
+        if req.diag == Some(true) {
+            self.enqueue_cmd("{\"cmd\":\"diag\"}\n".to_owned());
+        }
+
+        let mut resp = self.status_json(now_ms);
+        if cleared {
+            resp["cleared"] = json!(true);
+        }
+        (200, resp)
+    }
+}
+
+/// Sanitize text for the console's ASCII bitmap font and single-line NDJSON framing.
+fn sanitize_ascii(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '\n' | '\r' | '\t' => ' ',
+            c if c.is_ascii() && !c.is_ascii_control() => c,
+            _ => continue,
+        };
+        if mapped == ' ' {
+            if out.is_empty() || prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        out.push(mapped);
+        if out.len() >= max_chars {
+            break;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn normalize_device_path(raw: &str) -> Option<PathBuf> {
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::RootDir => out.push("/"),
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn same_device_identity(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(na), Some(nb)) = (normalize_device_path(a), normalize_device_path(b)) else {
+        return false;
+    };
+    if na == nb {
+        return true;
+    }
+    match (fs::canonicalize(&na), fs::canonicalize(&nb)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn is_console_by_id(path: &Path) -> bool {
+    path.parent() == Some(Path::new(PORTS_DIR))
+        && path.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+            s.starts_with(CONSOLE_BY_ID_PREFIX) && s.ends_with(CONSOLE_BY_ID_SUFFIX)
+        })
+}
+
+fn is_pty_path(path: &Path) -> bool {
+    path.to_str()
+        .and_then(|s| s.strip_prefix("/dev/pts/"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(target_os = "linux")]
+fn collides_with_reserved(
+    resolved: &Path,
+    opened_rdev: Option<u64>,
+    reserved_devs: &[String],
+) -> Option<String> {
+    let resolved_str = resolved.to_string_lossy();
+    for r in reserved_devs {
+        if r.is_empty() {
+            continue;
+        }
+        if same_device_identity(&resolved_str, r) {
+            return Some(r.clone());
+        }
+        if let Some(dev) = opened_rdev
+            && fs::metadata(r).ok().map(|m| m.rdev()) == Some(dev)
+        {
+            return Some(r.clone());
+        }
+    }
+    None
+}
+
+pub(super) fn validate_config(c: &DaemonConfig) -> io::Result<()> {
+    let Some(dev) = c.console_dev.as_deref() else {
+        return Ok(());
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dev;
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the Mouse Console bridge requires Linux",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if dev == "auto" {
+            return Ok(());
+        }
+        let Some(norm) = normalize_device_path(dev) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a dedicated Mouse Console by-id device or auto",
+            ));
+        };
+        // Restrict simulated PTY consoles strictly to replay mode so a synthetic bench
+        // transport can never classify as live or invoke real host poweroff.
+        let allow_pty = is_pty_path(&norm) && c.replay_bytes.is_some();
+        let valid_path = allow_pty || is_console_by_id(&norm);
+        let collides = same_device_identity(dev, &c.lidar_dev)
+            || c.uart_dev
+                .as_deref()
+                .is_some_and(|u| same_device_identity(dev, u))
+            || c.tof_dev
+                .as_deref()
+                .is_some_and(|t| same_device_identity(dev, t))
+            || c.rear_tof_dev
+                .as_deref()
+                .is_some_and(|t| same_device_identity(dev, t));
+        if !valid_path || collides {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a dedicated Mouse Console by-id device or auto",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_device(spec: &str) -> io::Result<PathBuf> {
+    if spec != "auto" {
+        return Ok(PathBuf::from(spec));
+    }
+    let mut ports = fs::read_dir(PORTS_DIR)?
+        .filter_map(Result::ok)
+        .map(|d| d.path())
+        .filter(|p| is_console_by_id(p));
+    let path = ports.next().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "no Mouse Console 1.69 USB device")
+    })?;
+    if ports.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "multiple Mouse Console devices present; specify explicit by-id path",
+        ));
+    }
+    Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+struct ConsolePort {
+    file: File,
+    old: libc::termios,
+    resolved: PathBuf,
+    is_pty: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl ConsolePort {
+    fn open(spec: &str, reserved_devs: &[String]) -> io::Result<Self> {
+        let resolved = resolve_device(spec)?;
+        if let Some(other) = collides_with_reserved(&resolved, None, reserved_devs) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "console device {} collides with reserved port {other}",
+                    resolved.display()
+                ),
+            ));
+        }
+        let is_pty = normalize_device_path(&resolved.to_string_lossy())
+            .as_deref()
+            .is_some_and(is_pty_path);
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(&resolved)?;
+
+        let dev = file.metadata()?.rdev();
+        if let Some(other) = collides_with_reserved(&resolved, Some(dev), reserved_devs) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "console device {} collides with reserved port {other}",
+                    resolved.display()
+                ),
+            ));
+        }
+
+        if !is_pty {
+            // Verify actual open device identity via sysfs before writing anything.
+            let sys = fs::canonicalize(format!(
+                "/sys/dev/char/{}:{}/device",
+                libc::major(dev),
+                libc::minor(dev)
+            ))?;
+            let usb = sys
+                .ancestors()
+                .find(|p| p.join("idVendor").is_file())
+                .ok_or_else(|| io::Error::other("expected USB serial console"))?;
+            let vid = fs::read_to_string(usb.join("idVendor"))?.trim().to_owned();
+            let pid = fs::read_to_string(usb.join("idProduct"))?.trim().to_owned();
+            let mfg = fs::read_to_string(usb.join("manufacturer"))
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let prod = fs::read_to_string(usb.join("product"))
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if vid != CONSOLE_USB_VID
+                || pid != CONSOLE_USB_PID
+                || mfg != CONSOLE_USB_MANUFACTURER
+                || prod != CONSOLE_USB_PRODUCT
+            {
+                return Err(io::Error::other(format!(
+                    "unexpected console USB identity ({vid}:{pid} {mfg}/{prod})"
+                )));
+            }
+        }
+
+        let fd = file.as_raw_fd();
+        // SAFETY: fd belongs to `file`; tcgetattr initializes `old` on success.
+        unsafe {
+            let mut old: libc::termios = std::mem::zeroed();
+            if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) < 0
+                || libc::tcgetattr(fd, &mut old) < 0
+                || libc::ioctl(fd, libc::TIOCEXCL) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let port = Self {
+                file,
+                old,
+                resolved,
+                is_pty,
+            };
+            let mut raw = old;
+            libc::cfmakeraw(&mut raw);
+            raw.c_cflag &= !(libc::CSTOPB | libc::CRTSCTS);
+            raw.c_cflag |= libc::CREAD | libc::CLOCAL | libc::HUPCL;
+            raw.c_cc[libc::VMIN] = 1;
+            raw.c_cc[libc::VTIME] = 0;
+            if libc::cfsetspeed(&mut raw, libc::B115200) < 0
+                || libc::tcsetattr(fd, libc::TCSANOW, &raw) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if !is_pty {
+                // Toggle DTR low -> high so the RP2040 firmware clears any stale pre-connect TX
+                // queue (preventing replay of old bump/action frames) and emits a fresh boot frame.
+                let dtr: libc::c_int = libc::TIOCM_DTR;
+                if libc::ioctl(fd, libc::TIOCMBIC, &dtr) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                thread::sleep(Duration::from_millis(90));
+                if libc::tcflush(fd, libc::TCIOFLUSH) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::ioctl(fd, libc::TIOCMBIS, &dtr) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            } else if libc::tcflush(fd, libc::TCIOFLUSH) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(port)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ConsolePort {
+    fn drop(&mut self) {
+        // SAFETY: descriptor remains open and `old` came from this tty.
+        unsafe {
+            let fd = self.file.as_raw_fd();
+            if !self.is_pty {
+                let dtr: libc::c_int = libc::TIOCM_DTR;
+                let _ = libc::ioctl(fd, libc::TIOCMBIC, &dtr);
+            }
+            let _ = libc::tcsetattr(fd, libc::TCSANOW, &self.old);
+            let _ = libc::tcflush(fd, libc::TCOFLUSH);
+            let _ = libc::ioctl(fd, libc::TIOCNXCL);
+        }
+    }
+}
+
+/// Lock-free, subprocess-free SoC temperature read so the console loop can never stall on
+/// `vcgencmd` or host-metrics mutexes while polling for a physical touchscreen STOP.
+#[cfg(target_os = "linux")]
+fn read_cpu_temp_c() -> Option<f64> {
+    let raw = fs::read_to_string("/sys/class/thermal/thermal_zone0/temp").ok()?;
+    let milli: f64 = raw.trim().parse().ok()?;
+    let c = milli / 1000.0;
+    (c.is_finite() && (-40.0..=125.0).contains(&c)).then_some(c)
+}
+
+fn map_oled_mood(oled_mood: &str) -> &'static str {
+    match oled_mood {
+        "happy" => "happy",
+        "curious" => "thinking",
+        "scurry" => "exploring",
+        "sleep" => "sleepy",
+        "alert" => "alert",
+        _ => "ready",
+    }
+}
+
+fn octants_from_sectors(sectors: &[LidarSector]) -> Option<[u16; 8]> {
+    let mut mins = [u16::MAX; 8];
+    let mut any = false;
+    for s in sectors {
+        if s.masked {
+            continue;
+        }
+        let Some(m) = s.min_m else {
+            continue;
+        };
+        if !m.is_finite() || m <= 0.0 {
+            continue;
+        }
+        let norm = ((s.bearing_deg % 360) + 360) % 360;
+        let oct = (((norm + 22) / 45) % 8) as usize;
+        let mm = (m * 1000.0).round().clamp(1.0, 6000.0) as u16;
+        mins[oct] = mins[oct].min(mm);
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    for v in &mut mins {
+        if *v == u16::MAX {
+            *v = 0;
+        }
+    }
+    Some(mins)
+}
+
+fn tof_bands_from_hazard(hazard: &LiveFrontHazard) -> [u16; 4] {
+    let mut bands = [u16::MAX; 4];
+    for pt in &hazard.low_points {
+        // body_xy_m = [right_m, forward_m]; map left -> right across 4 bands.
+        let right_m = pt.body_xy_m[0];
+        let fwd_m = pt.body_xy_m[1];
+        let range_mm = (f64::from(right_m).hypot(f64::from(fwd_m)) * 1000.0)
+            .round()
+            .clamp(1.0, 4000.0) as u16;
+        let idx = if right_m < -0.10 {
+            0
+        } else if right_m < 0.0 {
+            1
+        } else if right_m < 0.10 {
+            2
+        } else {
+            3
+        };
+        bands[idx] = bands[idx].min(range_mm);
+    }
+    for v in &mut bands {
+        if *v == u16::MAX {
+            *v = 0;
+        }
+    }
+    bands
+}
+
+fn extract_oled_thought(ov: &OledOverride) -> Option<String> {
+    if let Some(ref s) = ov.speech_text {
+        let clean = sanitize_ascii(s, CONSOLE_THOUGHT_MAX_CHARS);
+        if !clean.is_empty() {
+            return Some(clean);
+        }
+    }
+    let joined = ov
+        .lines
+        .iter()
+        .skip(if ov.show_header { 1 } else { 0 })
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clean = sanitize_ascii(&joined, CONSOLE_THOUGHT_MAX_CHARS);
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// Synthesize a compact, <= 510-byte NDJSON state frame for the RP2040 console.
+pub(super) fn build_telemetry_frame(hub: &mut HubState, cpu_temp_c: Option<f64>) -> String {
+    let now = Instant::now();
+    let now_ms = hub.mono_ms();
+    let power = hub.power.snapshot();
+    let on_charger = matches!(power.state, PowerState::Charging | PowerState::Full);
+    let live_front = hub.world.live_front_hazard(now_ms);
+    let live_rear = hub.world.live_rear_hazard(now_ms);
+    let front_drop = live_front.available && !live_front.drop_points.is_empty();
+    let rear_drop = live_rear.available && !live_rear.drop_points.is_empty();
+    let active_oled = hub
+        .oled_override
+        .as_ref()
+        .filter(|ov| !ov.is_expired(now))
+        .cloned();
+    let active_console = hub.console.as_mut().and_then(|c| {
+        c.expire_override(now);
+        c.override_state.clone()
+    });
+
+    // Mood & pill priority: safety/shutdown > drop > critical/low battery > override > live activity.
+    let (mood, pill) = if hub.operator_shutdown_initiated {
+        ("sleepy".to_owned(), "POWER OFF".to_owned())
+    } else if front_drop {
+        ("drop".to_owned(), "FRONT DROP!".to_owned())
+    } else if rear_drop {
+        ("drop".to_owned(), "REAR DROP!".to_owned())
+    } else if power.level == BatteryLevel::Critical || power.level == BatteryLevel::Low {
+        ("low_batt".to_owned(), "LOW BATT".to_owned())
+    } else if let Some(ref ov) = active_console
+        && ov.mood.is_some()
+    {
+        let m = ov.mood.clone().unwrap_or_else(|| "ready".to_owned());
+        let p = ov.pill.clone().unwrap_or_else(|| m.to_ascii_uppercase());
+        (m, p)
+    } else if let Some(ref ov) = active_oled
+        && let Some(m) = ov.pixel_mood.as_deref().or(ov.mood.as_deref())
+    {
+        let mapped = map_oled_mood(m).to_owned();
+        let p = active_console
+            .as_ref()
+            .and_then(|c| c.pill.clone())
+            .unwrap_or_else(|| mapped.to_ascii_uppercase());
+        (mapped, p)
+    } else if hub.active_roam.is_some() {
+        (
+            "exploring".to_owned(),
+            active_console
+                .as_ref()
+                .and_then(|c| c.pill.clone())
+                .unwrap_or_else(|| "CRUISING".to_owned()),
+        )
+    } else if !hub.motion.is_idle() {
+        (
+            "exploring".to_owned(),
+            active_console
+                .as_ref()
+                .and_then(|c| c.pill.clone())
+                .unwrap_or_else(|| "MOVING".to_owned()),
+        )
+    } else if power.state == PowerState::Charging {
+        ("charging".to_owned(), "CHARGING".to_owned())
+    } else if power.state == PowerState::Full {
+        ("charging".to_owned(), "FULL".to_owned())
+    } else if hub.standby.is_standby() {
+        ("sleepy".to_owned(), "STANDBY".to_owned())
+    } else {
+        (
+            "ready".to_owned(),
+            active_console
+                .as_ref()
+                .and_then(|c| c.pill.clone())
+                .unwrap_or_else(|| "READY".to_owned()),
+        )
+    };
+
+    let txt = active_console
+        .as_ref()
+        .and_then(|c| c.txt.clone())
+        .or_else(|| active_oled.as_ref().and_then(extract_oled_thought))
+        .or_else(|| {
+            hub.chat_history.back().and_then(|entry| {
+                entry
+                    .answer
+                    .as_deref()
+                    .or(entry.scene_summary.as_deref())
+                    .map(|s| sanitize_ascii(s, CONSOLE_THOUGHT_MAX_CHARS))
+                    .filter(|s| !s.is_empty())
+            })
+        })
+        .unwrap_or_default();
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("mood".into(), json!(mood));
+    obj.insert(
+        "pill".into(),
+        json!(sanitize_ascii(&pill, CONSOLE_PILL_MAX_CHARS).to_ascii_uppercase()),
+    );
+
+    if power.v_volts > 0.5 && power.v_volts.is_finite() {
+        let mv = (power.v_volts * 1000.0).round().clamp(0.0, 30_000.0) as u32;
+        let soc = power.soc_pct.round().clamp(0.0, 100.0) as i32;
+        obj.insert("batt_mv".into(), json!(mv));
+        obj.insert("soc".into(), json!(soc));
+    }
+    // Fail-safe tether reporting: unknown tether never renders as FREE. Older firmware skips
+    // `t_ok:false` and displays TETHERED; updated firmware displays TETHER?.
+    let tether_unknown = !on_charger && power.tether_state == TetherState::Unknown;
+    obj.insert("chg".into(), json!(on_charger));
+    obj.insert(
+        "tether".into(),
+        json!(on_charger || power.tether_state != TetherState::Disconnected),
+    );
+    if tether_unknown {
+        obj.insert("t_ok".into(), json!(false));
+    }
+    if let Some(temp) = cpu_temp_c.filter(|t| t.is_finite()) {
+        obj.insert(
+            "temp_c".into(),
+            json!(temp.round().clamp(-40.0, 125.0) as i32),
+        );
+    }
+    // Always emit `gaze` so expired/cleared overrides immediately reset eye position on device.
+    obj.insert(
+        "gaze".into(),
+        json!(
+            active_console
+                .as_ref()
+                .and_then(|c| c.gaze)
+                .unwrap_or([0, 0])
+        ),
+    );
+    if live_front.available {
+        let f_mm = live_front
+            .nearest_low_m
+            .map(|m| (f64::from(m) * 1000.0).round().clamp(0.0, 4000.0) as u16)
+            .unwrap_or(0);
+        obj.insert("f_mm".into(), json!(f_mm));
+        obj.insert("f_drop".into(), json!(front_drop));
+        obj.insert("ftof".into(), json!(tof_bands_from_hazard(&live_front)));
+    } else {
+        obj.insert("f_ok".into(), json!(false));
+    }
+    if live_rear.available {
+        let r_mm = live_rear
+            .nearest_low_m
+            .map(|m| (f64::from(m) * 1000.0).round().clamp(0.0, 4000.0) as u16)
+            .unwrap_or(0);
+        obj.insert("r_mm".into(), json!(r_mm));
+        obj.insert("r_drop".into(), json!(rear_drop));
+        obj.insert("rtof".into(), json!(tof_bands_from_hazard(&live_rear)));
+    } else {
+        obj.insert("r_ok".into(), json!(false));
+    }
+    let scan_fresh = hub
+        .last_scan_mono_ms
+        .is_some_and(|m| now_ms.saturating_sub(m) <= LIDAR_FRESH_MS);
+    if scan_fresh && let Some(oct) = octants_from_sectors(&hub.world.point().sectors()) {
+        obj.insert("oct".into(), json!(oct));
+    } else {
+        obj.insert("oct".into(), json!([0, 0, 0, 0, 0, 0, 0, 0]));
+        obj.insert("l_ok".into(), json!(false));
+    }
+
+    // Always emit `txt` (including "" on clear/expiry) while fitting within firmware's 512-byte RX buffer.
+    let mut t = txt;
+    loop {
+        obj.insert("txt".into(), json!(t));
+        if let Ok(line) = serde_json::to_string(&Value::Object(obj.clone()))
+            && line.len() <= MAX_TX_LINE_BYTES
+        {
+            return format!("{line}\n");
+        }
+        if t.is_empty() {
+            break;
+        }
+        let next_len = t.len().saturating_sub(16);
+        t.truncate(next_len);
+        while t.ends_with(' ') {
+            t.pop();
+        }
+    }
+
+    let mut line = serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_owned());
+    line.push('\n');
+    line
+}
+
+pub(super) enum DeferredConsoleAction {
+    None,
+    ShutdownHook(SafeShutdownHook, String),
+    ShutdownLiveSpawn,
+}
+
+/// Side effects deferred out of `hub.lock()` after processing an incoming console line.
+pub(super) struct IncomingOutcome {
+    pub shutdown: DeferredConsoleAction,
+    pub power_io: PendingPowerIo,
+}
+
+impl IncomingOutcome {
+    fn none() -> Self {
+        Self {
+            shutdown: DeferredConsoleAction::None,
+            power_io: PendingPowerIo::default(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_console_shutdown(
+    action: DeferredConsoleAction,
+    hub: &Arc<Mutex<HubState>>,
+    camera: &Arc<CameraStream>,
+) {
+    match action {
+        DeferredConsoleAction::None => {}
+        DeferredConsoleAction::ShutdownHook(hook, detail) => {
+            camera.force_stop();
+            if let Err(err) = hook(&detail)
+                && let Ok(mut g) = hub.lock()
+            {
+                g.report_operator_shutdown_failure(&err);
+            }
+        }
+        DeferredConsoleAction::ShutdownLiveSpawn => {
+            camera.force_stop();
+            let weak_hub = Arc::downgrade(hub);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(CONSOLE_SHUTDOWN_DELAY_MS));
+                let res = match Command::new("sudo")
+                    .args(["-n", "systemctl", "poweroff"])
+                    .status()
+                {
+                    Ok(st) if st.success() => Ok(()),
+                    Ok(st) => Err(format!("systemctl poweroff exited with status {st}")),
+                    Err(err) => Err(format!("failed to invoke systemctl poweroff: {err}")),
+                };
+                if let Err(err) = res {
+                    if let Some(hub_arc) = weak_hub.upgrade() {
+                        if let Ok(mut g) = hub_arc.lock() {
+                            g.report_operator_shutdown_failure(&err);
+                        }
+                    } else {
+                        log::error("power", &err);
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Apply one decoded NDJSON line from the RP2040 console into `HubState`.
+/// Returns deferred shutdown + power disk I/O so blocking calls never run under `hub.lock()`.
+pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOutcome {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return IncomingOutcome::none();
+    }
+    let now_ms = hub.mono_ms();
+    let unix_s = now_unix_s();
+
+    let parsed: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(_) => {
+            if let Some(ref mut c) = hub.console {
+                c.rx_errors += 1;
+            }
+            return IncomingOutcome::none();
+        }
+    };
+
+    let Some(ev_name) = parsed.get("ev").and_then(Value::as_str) else {
+        if let Some(ref mut c) = hub.console {
+            c.rx_errors += 1;
+        }
+        return IncomingOutcome::none();
+    };
+
+    if let Some(ref mut c) = hub.console {
+        c.rx_frames += 1;
+        c.last_rx_mono_ms = Some(now_ms);
+    }
+
+    let device_ms = parsed.get("ms").and_then(Value::as_u64).unwrap_or(0);
+
+    match ev_name {
+        "boot" => {
+            let fw = parsed
+                .get("fw")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_ascii(s, 32));
+            let imu_ok = parsed.get("imu").and_then(Value::as_bool).unwrap_or(false);
+            let imu_addr = parsed
+                .get("imu_addr")
+                .and_then(Value::as_u64)
+                .and_then(|v| u8::try_from(v).ok())
+                .filter(|&a| a != 0);
+            if let Some(ref mut c) = hub.console {
+                c.fw = fw.clone();
+                c.imu_ok = imu_ok;
+                c.imu_addr = imu_addr;
+                c.session_ready = true;
+                c.dirty = true;
+            }
+            log::info(
+                "console",
+                &format!(
+                    "console boot fw={} imu={} addr={}",
+                    fw.as_deref().unwrap_or("?"),
+                    imu_ok,
+                    imu_addr
+                        .map(|a| format!("0x{a:02x}"))
+                        .unwrap_or_else(|| "none".to_owned())
+                ),
+            );
+            IncomingOutcome::none()
+        }
+        "pong" => {
+            if let Some(ref mut c) = hub.console {
+                if let Some(p) = parsed.get("page").and_then(Value::as_str) {
+                    c.page = sanitize_ascii(p, 16);
+                }
+                if let Some(bl) = parsed.get("bl").and_then(Value::as_u64) {
+                    c.backlight_pct = bl.clamp(10, 100) as u8;
+                }
+                if let Some(ok) = parsed.get("imu").and_then(Value::as_bool) {
+                    c.imu_ok = ok;
+                }
+                if let Some(cpu) = parsed.get("audio_cpu_pct10").and_then(Value::as_u64) {
+                    c.audio_cpu_pct10 = cpu.min(1000) as u16;
+                }
+                c.session_ready = true;
+                c.dirty = true;
+            }
+            IncomingOutcome::none()
+        }
+        "diag" => {
+            if let Some(ref mut c) = hub.console {
+                c.last_diag = Some(parsed);
+            }
+            IncomingOutcome::none()
+        }
+        "page" => {
+            let page = parsed
+                .get("page")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_ascii(s, 16))
+                .unwrap_or_else(|| "face".to_owned());
+            if let Some(ref mut c) = hub.console {
+                c.page = page.clone();
+                let rec = c.record_event(now_ms, unix_s, device_ms, "page", json!({"page": page}));
+                let ev = StreamEvent::Console {
+                    mono_ms: now_ms,
+                    event: rec,
+                };
+                hub.broadcast_event(&ev);
+            }
+            IncomingOutcome::none()
+        }
+        "imu" => {
+            let get_i16 = |k: &str| {
+                parsed
+                    .get(k)
+                    .and_then(Value::as_i64)
+                    .map(|v| v.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16)
+            };
+            let pitch_ddeg = get_i16("p").unwrap_or(0);
+            let roll_ddeg = get_i16("r").unwrap_or(0);
+            let yaw_ddps = get_i16("yr").unwrap_or(0);
+            let vib_rms_mg = parsed
+                .get("vib")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(u64::from(u16::MAX)) as u16;
+            let surface = parsed
+                .get("surf")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_ascii(s, 16))
+                .unwrap_or_else(|| "still".to_owned());
+            let cal_locked = parsed.get("cal").and_then(Value::as_bool).unwrap_or(false);
+            let sample = ConsoleImuSample {
+                mono_ms: now_ms,
+                device_ms,
+                pitch_deg: (f64::from(pitch_ddeg) / 10.0),
+                roll_deg: (f64::from(roll_ddeg) / 10.0),
+                yaw_dps: (f64::from(yaw_ddps) / 10.0),
+                vib_rms_mg,
+                surface,
+                cal_locked,
+                ax_mg: get_i16("ax").unwrap_or(0),
+                ay_mg: get_i16("ay").unwrap_or(0),
+                az_mg: get_i16("az").unwrap_or(0),
+                gx_ddps: get_i16("gx"),
+                gy_ddps: get_i16("gy"),
+                gz_ddps: get_i16("gz"),
+            };
+            if let Some(ref mut c) = hub.console {
+                c.imu_ok = true;
+                c.last_imu = Some(sample);
+            }
+            IncomingOutcome::none()
+        }
+        "bump" => {
+            let dir = parsed
+                .get("dir")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_ascii(s, 16))
+                .unwrap_or_else(|| "vert".to_owned());
+            let mg = parsed
+                .get("mg")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(u64::from(u16::MAX)) as u16;
+            log::info("console", &format!("console bump dir={dir} mg={mg}"));
+            if let Some(ref mut c) = hub.console {
+                let rec = c.record_event(
+                    now_ms,
+                    unix_s,
+                    device_ms,
+                    "bump",
+                    json!({"dir": dir, "mg": mg}),
+                );
+                let ev = StreamEvent::Console {
+                    mono_ms: now_ms,
+                    event: rec,
+                };
+                hub.broadcast_event(&ev);
+            }
+            IncomingOutcome::none()
+        }
+        "lift" => {
+            log::warn("console", "console lift detected (sustained low-g)");
+            if let Some(ref mut c) = hub.console {
+                let rec = c.record_event(now_ms, unix_s, device_ms, "lift", json!({}));
+                let ev = StreamEvent::Console {
+                    mono_ms: now_ms,
+                    event: rec,
+                };
+                hub.broadcast_event(&ev);
+            }
+            IncomingOutcome::none()
+        }
+        "action" => {
+            let act = parsed
+                .get("act")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_ascii(s, 24))
+                .unwrap_or_default();
+            let x = parsed.get("x").and_then(Value::as_i64).unwrap_or(0);
+            let y = parsed.get("y").and_then(Value::as_i64).unwrap_or(0);
+            handle_console_action(hub, &act, x, y, now_ms, unix_s, device_ms)
+        }
+        _ => IncomingOutcome::none(),
+    }
+}
+
+fn reject_console_action(
+    hub: &mut HubState,
+    act: &str,
+    (x, y): (i64, i64),
+    now_ms: u64,
+    unix_s: u64,
+    device_ms: u64,
+    reason: &str,
+) -> IncomingOutcome {
+    log::warn(
+        "console",
+        &format!("console action {act} rejected: {reason}"),
+    );
+    if let Some(ref mut c) = hub.console {
+        let rec = c.record_event(
+            now_ms,
+            unix_s,
+            device_ms,
+            "action",
+            json!({
+                "act": act,
+                "x": x,
+                "y": y,
+                "accepted": false,
+                "reason": reason,
+            }),
+        );
+        let ev = StreamEvent::Console {
+            mono_ms: now_ms,
+            event: rec,
+        };
+        hub.broadcast_event(&ev);
+    }
+    IncomingOutcome::none()
+}
+
+fn handle_console_action(
+    hub: &mut HubState,
+    act: &str,
+    x: i64,
+    y: i64,
+    now_ms: u64,
+    unix_s: u64,
+    device_ms: u64,
+) -> IncomingOutcome {
+    let session_ready = hub.console.as_ref().is_some_and(|c| c.session_ready);
+    match act {
+        // STOP is always fail-safe: accept immediately even before session synchronization.
+        "stop" => {
+            hub.standby.note_activity();
+            hub.pending_replan = None;
+            let req_us = hub.mono_us();
+            let stop_ms = req_us / 1_000;
+            hub.finish_roam(stop_ms, "console_stop", None);
+            let out = hub.motion.operator_stop_at_us(stop_ms, req_us);
+            hub.apply_motion_outputs(stop_ms, out);
+            log::info("console", "console action STOP -> immediate zero-stop");
+            if let Some(ref mut c) = hub.console {
+                c.dirty = true;
+                let rec = c.record_event(
+                    now_ms,
+                    unix_s,
+                    device_ms,
+                    "action",
+                    json!({"act": "stop", "x": x, "y": y, "accepted": true}),
+                );
+                let ev = StreamEvent::Console {
+                    mono_ms: now_ms,
+                    event: rec,
+                };
+                hub.broadcast_event(&ev);
+            }
+            IncomingOutcome::none()
+        }
+        "unplugged" => {
+            if !session_ready {
+                return reject_console_action(
+                    hub,
+                    "unplugged",
+                    (x, y),
+                    now_ms,
+                    unix_s,
+                    device_ms,
+                    "console session not synchronized",
+                );
+            }
+            if hub.standby.is_standby() {
+                return reject_console_action(
+                    hub,
+                    "unplugged",
+                    (x, y),
+                    now_ms,
+                    unix_s,
+                    device_ms,
+                    "low-power standby active",
+                );
+            }
+            hub.standby.note_activity();
+            let (accepted, reason, power_io) = hub.apply_operator_tether_disconnect();
+            if accepted {
+                log::info("console", "console action UNPLUGGED -> tether disconnected");
+            } else {
+                log::warn(
+                    "console",
+                    &format!(
+                        "console action UNPLUGGED rejected: {}",
+                        reason.as_deref().unwrap_or("blocked")
+                    ),
+                );
+            }
+            if let Some(ref mut c) = hub.console {
+                c.enqueue_cmd(if accepted {
+                    "{\"voice\":\"happy\"}\n".to_owned()
+                } else {
+                    "{\"voice\":\"uh_oh\"}\n".to_owned()
+                });
+                let rec = c.record_event(
+                    now_ms,
+                    unix_s,
+                    device_ms,
+                    "action",
+                    json!({
+                        "act": "unplugged",
+                        "x": x,
+                        "y": y,
+                        "accepted": accepted,
+                        "reason": reason,
+                    }),
+                );
+                let ev = StreamEvent::Console {
+                    mono_ms: now_ms,
+                    event: rec,
+                };
+                hub.broadcast_event(&ev);
+            }
+            IncomingOutcome {
+                shutdown: DeferredConsoleAction::None,
+                power_io,
+            }
+        }
+        "cruise" => {
+            if !session_ready {
+                return reject_console_action(
+                    hub,
+                    "cruise",
+                    (x, y),
+                    now_ms,
+                    unix_s,
+                    device_ms,
+                    "console session not synchronized",
+                );
+            }
+            if hub.standby.is_standby() {
+                return reject_console_action(
+                    hub,
+                    "cruise",
+                    (x, y),
+                    now_ms,
+                    unix_s,
+                    device_ms,
+                    "low-power standby active",
+                );
+            }
+            hub.standby.note_activity();
+            let (code, val) = hub.start_roam(now_ms, super::default_roam_config());
+            let accepted = code == 202;
+            let reason = (!accepted).then(|| {
+                val.get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cruise rejected")
+                    .to_owned()
+            });
+            if accepted {
+                log::info("console", "console action CRUISE -> roam started");
+            } else {
+                log::warn(
+                    "console",
+                    &format!(
+                        "console action CRUISE rejected ({code}): {}",
+                        reason.as_deref().unwrap_or("rejected")
+                    ),
+                );
+            }
+            if let Some(ref mut c) = hub.console {
+                c.enqueue_cmd(if accepted {
+                    "{\"voice\":\"happy\"}\n".to_owned()
+                } else {
+                    "{\"voice\":\"uh_oh\"}\n".to_owned()
+                });
+                let rec = c.record_event(
+                    now_ms,
+                    unix_s,
+                    device_ms,
+                    "action",
+                    json!({
+                        "act": "cruise",
+                        "x": x,
+                        "y": y,
+                        "accepted": accepted,
+                        "status_code": code,
+                        "reason": reason,
+                    }),
+                );
+                let ev = StreamEvent::Console {
+                    mono_ms: now_ms,
+                    event: rec,
+                };
+                hub.broadcast_event(&ev);
+            }
+            IncomingOutcome::none()
+        }
+        "power_off" => {
+            if !session_ready {
+                return reject_console_action(
+                    hub,
+                    "power_off",
+                    (x, y),
+                    now_ms,
+                    unix_s,
+                    device_ms,
+                    "console session not synchronized",
+                );
+            }
+            hub.standby.note_activity();
+            let is_simulated = hub.console.as_ref().is_some_and(|c| c.simulated_transport);
+            let (deferred, power_io, accepted, reason) = if hub.operator_shutdown_initiated {
+                (
+                    DeferredConsoleAction::None,
+                    PendingPowerIo::default(),
+                    true,
+                    Some("already shutting down".to_owned()),
+                )
+            } else if hub.on_safe_shutdown.is_none() && (hub.source != "live" || is_simulated) {
+                (
+                    DeferredConsoleAction::None,
+                    PendingPowerIo::default(),
+                    false,
+                    Some(
+                        "host shutdown is only available on live rover with physical console"
+                            .to_owned(),
+                    ),
+                )
+            } else {
+                let (ev, power_io) = hub.begin_operator_shutdown("console_power_off");
+                if let Some(hook) = hub.on_safe_shutdown.clone() {
+                    (
+                        DeferredConsoleAction::ShutdownHook(hook, ev.detail),
+                        power_io,
+                        true,
+                        None,
+                    )
+                } else {
+                    (
+                        DeferredConsoleAction::ShutdownLiveSpawn,
+                        power_io,
+                        true,
+                        None,
+                    )
+                }
+            };
+            if let Some(ref mut c) = hub.console {
+                c.enqueue_cmd(if accepted {
+                    "{\"mood\":\"sleepy\",\"pill\":\"POWER OFF\",\"txt\":\"Shutting down Pi...\",\"voice\":\"sleepy\"}\n"
+                        .to_owned()
+                } else {
+                    "{\"voice\":\"uh_oh\"}\n".to_owned()
+                });
+                let rec = c.record_event(
+                    now_ms,
+                    unix_s,
+                    device_ms,
+                    "action",
+                    json!({
+                        "act": "power_off",
+                        "x": x,
+                        "y": y,
+                        "accepted": accepted,
+                        "reason": reason,
+                    }),
+                );
+                let ev = StreamEvent::Console {
+                    mono_ms: now_ms,
+                    event: rec,
+                };
+                hub.broadcast_event(&ev);
+            }
+            IncomingOutcome {
+                shutdown: deferred,
+                power_io,
+            }
+        }
+        "pet" => {
+            hub.standby.note_activity();
+            log::info("console", &format!("console petted at ({x},{y})"));
+            if let Some(ref mut c) = hub.console {
+                let rec = c.record_event(
+                    now_ms,
+                    unix_s,
+                    device_ms,
+                    "action",
+                    json!({"act": "pet", "x": x, "y": y, "accepted": true}),
+                );
+                let ev = StreamEvent::Console {
+                    mono_ms: now_ms,
+                    event: rec,
+                };
+                hub.broadcast_event(&ev);
+            }
+            IncomingOutcome::none()
+        }
+        other => {
+            if let Some(ref mut c) = hub.console {
+                let rec = c.record_event(
+                    now_ms,
+                    unix_s,
+                    device_ms,
+                    "action",
+                    json!({"act": other, "x": x, "y": y, "accepted": false}),
+                );
+                let ev = StreamEvent::Console {
+                    mono_ms: now_ms,
+                    event: rec,
+                };
+                hub.broadcast_event(&ev);
+            }
+            IncomingOutcome::none()
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_session(
+    port: &mut ConsolePort,
+    hub: &Arc<Mutex<HubState>>,
+    camera: &Arc<CameraStream>,
+    stop: &AtomicBool,
+    standby: &crate::standby::StandbyCoordinator,
+) -> io::Result<()> {
+    run_session_with_handshake_timeout(port, hub, camera, stop, standby, SESSION_HANDSHAKE_TIMEOUT)
+}
+
+#[cfg(target_os = "linux")]
+fn run_session_with_handshake_timeout(
+    port: &mut ConsolePort,
+    hub: &Arc<Mutex<HubState>>,
+    camera: &Arc<CameraStream>,
+    stop: &AtomicBool,
+    standby: &crate::standby::StandbyCoordinator,
+    handshake_timeout: Duration,
+) -> io::Result<()> {
+    let fd = port.file.as_raw_fd();
+    let mut rx_line = Vec::<u8>::with_capacity(256);
+    let mut rx_oversize = false;
+    let mut rx_buf = [0u8; 1024];
+
+    let mut tx_queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut tx_active: Vec<u8> = Vec::new();
+    let mut tx_off: usize = 0;
+    let mut tx_stall_since: Option<Instant> = None;
+
+    let session_started = Instant::now();
+    let mut last_ping_sent = session_started;
+    let mut last_telemetry = session_started - TELEMETRY_PERIOD;
+    let mut cached_cpu_temp: Option<(Instant, Option<f64>)> = None;
+    tx_queue.push_back(b"{\"cmd\":\"ping\"}\n".to_vec());
+
+    while !stop.load(Ordering::Relaxed) && !standby.is_standby() {
+        // 1) Read SoC temperature directly from sysfs (lock-free, no subprocesses).
+        let need_temp = cached_cpu_temp
+            .as_ref()
+            .is_none_or(|(t, _)| t.elapsed() >= Duration::from_secs(5));
+        if need_temp {
+            cached_cpu_temp = Some((Instant::now(), read_cpu_temp_c()));
+        }
+        let cpu_temp_c = cached_cpu_temp.as_ref().and_then(|(_, t)| *t);
+
+        // 2) Pull queued immediate commands & periodic telemetry frame under brief lock.
+        let due_telemetry = last_telemetry.elapsed() >= TELEMETRY_PERIOD;
+        let mut session_ready = false;
+        if let Ok(mut g) = hub.lock() {
+            let mut need_push = due_telemetry;
+            if let Some(ref mut c) = g.console {
+                session_ready = c.session_ready;
+                if c.dirty {
+                    need_push = true;
+                    c.dirty = false;
+                }
+                while let Some(cmd) = c.pending_cmds.pop_front() {
+                    if tx_queue.len() >= MAX_PENDING_CMDS {
+                        tx_queue.pop_front();
+                    }
+                    tx_queue.push_back(cmd.into_bytes());
+                }
+            }
+            if session_ready && need_push && tx_queue.len() < MAX_PENDING_CMDS {
+                let frame = build_telemetry_frame(&mut g, cpu_temp_c);
+                tx_queue.push_back(frame.into_bytes());
+                last_telemetry = Instant::now();
+            }
+        }
+
+        if !session_ready {
+            if session_started.elapsed() >= handshake_timeout {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "console session handshake timed out (no boot/pong)",
+                ));
+            }
+            if last_ping_sent.elapsed() >= SESSION_PING_RETRY
+                && tx_queue.is_empty()
+                && tx_active.is_empty()
+            {
+                tx_queue.push_back(b"{\"cmd\":\"ping\"}\n".to_vec());
+                last_ping_sent = Instant::now();
+            }
+        }
+
+        if tx_off >= tx_active.len() {
+            tx_active.clear();
+            tx_off = 0;
+            if let Some(next) = tx_queue.pop_front() {
+                tx_active = next;
+            }
+        }
+
+        let want_write = tx_off < tx_active.len();
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | if want_write { libc::POLLOUT } else { 0 },
+            revents: 0,
+        };
+        // SAFETY: valid single pollfd struct and open fd.
+        let prc = unsafe { libc::poll(&mut pfd, 1, POLL_TIMEOUT_MS) };
+        if prc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if stop.load(Ordering::Relaxed) || standby.is_standby() {
+            break;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return Err(io::Error::other("console USB port error"));
+        }
+
+        // 3) Drain bounded incoming NDJSON lines before checking POLLHUP so sustained input
+        // can never starve standby pause or SIGTERM cancellation.
+        if (pfd.revents & libc::POLLIN) != 0 {
+            let mut rx_bytes_this_tick: usize = 0;
+            while rx_bytes_this_tick < MAX_RX_BYTES_PER_TICK
+                && !stop.load(Ordering::Relaxed)
+                && !standby.is_standby()
+            {
+                let max_read = rx_buf.len().min(MAX_RX_BYTES_PER_TICK - rx_bytes_this_tick);
+                match port.file.read(&mut rx_buf[..max_read]) {
+                    Ok(0) => return Err(io::Error::other("console USB port EOF")),
+                    Ok(n) => {
+                        rx_bytes_this_tick += n;
+                        for &b in &rx_buf[..n] {
+                            if stop.load(Ordering::Relaxed) || standby.is_standby() {
+                                break;
+                            }
+                            if b == b'\n' || b == b'\r' {
+                                if !rx_oversize && !rx_line.is_empty() {
+                                    if let Ok(s) = std::str::from_utf8(&rx_line) {
+                                        let outcome = if let Ok(mut g) = hub.lock() {
+                                            handle_incoming_line(&mut g, s)
+                                        } else {
+                                            IncomingOutcome::none()
+                                        };
+                                        outcome.power_io.flush();
+                                        spawn_console_shutdown(outcome.shutdown, hub, camera);
+                                    } else if let Ok(mut g) = hub.lock()
+                                        && let Some(ref mut c) = g.console
+                                    {
+                                        c.rx_errors += 1;
+                                    }
+                                }
+                                rx_line.clear();
+                                rx_oversize = false;
+                            } else if !rx_oversize {
+                                if rx_line.len() < MAX_RX_LINE_BYTES {
+                                    rx_line.push(b);
+                                } else {
+                                    rx_oversize = true;
+                                    if let Ok(mut g) = hub.lock()
+                                        && let Some(ref mut c) = g.console
+                                    {
+                                        c.rx_errors += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if stop.load(Ordering::Relaxed) || standby.is_standby() {
+            break;
+        }
+        if (pfd.revents & libc::POLLHUP) != 0 {
+            return Err(io::Error::other("console USB port disconnected"));
+        }
+
+        // 4) Non-blocking TX write with bounded stall detection.
+        if want_write && (pfd.revents & libc::POLLOUT) != 0 {
+            match port.file.write(&tx_active[tx_off..]) {
+                Ok(0) => return Err(io::Error::other("console USB write returned 0")),
+                Ok(n) => {
+                    tx_off += n;
+                    tx_stall_since = None;
+                    if tx_off >= tx_active.len() {
+                        tx_active.clear();
+                        tx_off = 0;
+                        if let Ok(mut g) = hub.lock() {
+                            let now_ms = g.mono_ms();
+                            if let Some(ref mut c) = g.console {
+                                c.tx_frames += 1;
+                                c.last_tx_mono_ms = Some(now_ms);
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let since = *tx_stall_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= WRITE_STALL_TIMEOUT {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "console USB TX stalled",
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        } else if want_write {
+            let since = *tx_stall_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= WRITE_STALL_TIMEOUT {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "console USB TX stalled (not writable)",
+                ));
+            }
+        } else {
+            tx_stall_since = None;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn run(
+    spec: &str,
+    reserved_devs: Vec<String>,
+    hub: Arc<Mutex<HubState>>,
+    camera: Arc<CameraStream>,
+    stop: Arc<AtomicBool>,
+    standby: Arc<crate::standby::StandbyCoordinator>,
+) {
+    let mut warned = false;
+    let mut opened_once = false;
+
+    while !stop.load(Ordering::Relaxed) {
+        if standby.is_standby() {
+            standby.set_console_paused(true);
+            if let Ok(mut g) = hub.lock()
+                && let Some(ref mut c) = g.console
+            {
+                c.connected = false;
+                c.session_ready = false;
+            }
+            thread::sleep(Duration::from_millis(40));
+            continue;
+        }
+        standby.set_console_paused(false);
+
+        match ConsolePort::open(spec, &reserved_devs) {
+            Ok(mut port) => {
+                warned = false;
+                let resolved_str = port.resolved.to_string_lossy().into_owned();
+                if let Ok(mut g) = hub.lock()
+                    && let Some(ref mut c) = g.console
+                {
+                    if opened_once {
+                        c.reconnects += 1;
+                    }
+                    c.connected = true;
+                    c.session_ready = false;
+                    c.simulated_transport = port.is_pty;
+                    c.resolved_path = Some(resolved_str.clone());
+                    c.dirty = true;
+                }
+                opened_once = true;
+                log::info("console", &format!("connected to {resolved_str}"));
+
+                let res = run_session(&mut port, &hub, &camera, &stop, &standby);
+                drop(port);
+
+                if let Ok(mut g) = hub.lock()
+                    && let Some(ref mut c) = g.console
+                {
+                    c.connected = false;
+                    c.session_ready = false;
+                }
+
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if standby.is_standby() {
+                    standby.set_console_paused(true);
+                    continue;
+                }
+                if let Err(err) = res
+                    && !standby.in_wake_grace()
+                {
+                    log::warn(
+                        "console",
+                        &format!("console link lost ({err}); reconnecting"),
+                    );
+                }
+            }
+            Err(err) => {
+                if !warned && !standby.in_wake_grace() {
+                    log::warn("console", &format!("waiting for console ({spec}): {err}"));
+                    warned = true;
+                }
+            }
+        }
+
+        // Interruptible backoff sleep so SIGTERM or standby triggers exit promptly.
+        let deadline = Instant::now() + RECONNECT_BACKOFF;
+        while Instant::now() < deadline && !stop.load(Ordering::Relaxed) && !standby.is_standby() {
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    standby.set_console_paused(true);
+    if let Ok(mut g) = hub.lock()
+        && let Some(ref mut c) = g.console
+    {
+        c.connected = false;
+        c.session_ready = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::daemon::run_daemon_with_listeners;
+    use crate::daemon::{
+        PendingReplan, ReplanTarget, RoamHttpBody, default_roam_config, parse_roam_http_body,
+    };
+    #[cfg(target_os = "linux")]
+    use crate::standby::{StandbyCoordinator, UsbPortPowerControl};
+    #[cfg(target_os = "linux")]
+    use std::net::{TcpListener, TcpStream};
+    #[cfg(target_os = "linux")]
+    use std::sync::mpsc;
+
+    fn make_test_hub(enable_motion: bool, source: &'static str) -> HubState {
+        let mut hub = HubState::new(
+            source.to_owned(),
+            Instant::now(),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            enable_motion,
+            None,
+        );
+        hub.console = Some(ConsoleState::new("auto".to_owned()));
+        hub
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_pty_pair() -> (File, String) {
+        use std::ffi::CStr;
+        use std::os::fd::FromRawFd;
+        unsafe {
+            let mfd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(mfd >= 0, "posix_openpt failed");
+            assert_eq!(libc::grantpt(mfd), 0);
+            assert_eq!(libc::unlockpt(mfd), 0);
+            let name_ptr = libc::ptsname(mfd);
+            assert!(!name_ptr.is_null());
+            let path = CStr::from_ptr(name_ptr).to_string_lossy().into_owned();
+            let flags = libc::fcntl(mfd, libc::F_GETFL);
+            libc::fcntl(mfd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            (File::from_raw_fd(mfd), path)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn http_req(addr: &str, method: &str, path: &str, body: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect http");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).expect("write http");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read http");
+        let code = resp
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_str = resp
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_owned())
+            .unwrap_or_default();
+        (code, body_str)
+    }
+
+    #[test]
+    fn validate_config_enforces_console_identity_pty_restriction_and_collisions() {
+        let mut cfg = DaemonConfig::default();
+        assert!(validate_config(&cfg).is_ok());
+
+        #[cfg(target_os = "linux")]
+        {
+            cfg.console_dev = Some("auto".to_owned());
+            assert!(validate_config(&cfg).is_ok());
+
+            cfg.console_dev = Some(
+                "/dev/serial/by-id/usb-Mouse_Mouse_Console_1.69_E463947653292226-if00".to_owned(),
+            );
+            assert!(validate_config(&cfg).is_ok());
+
+            // Reject ToF Pico path, raw ttyACM, relative path, traversal, and PTY in live mode.
+            for bad in [
+                "/dev/serial/by-id/usb-Raspberry_Pi_Pico_1234-if00",
+                "/dev/ttyACM0",
+                "usb-Mouse_Mouse_Console_1.69_ABC-if00",
+                "/dev/serial/by-id/../ttyACM0",
+                "/dev/pts/42",
+            ] {
+                cfg.console_dev = Some(bad.to_owned());
+                assert!(
+                    validate_config(&cfg).is_err(),
+                    "expected {bad} to be rejected in live mode"
+                );
+            }
+
+            // B5 regression: entirely synthetic motion-disabled live bench with PTY LiDAR +
+            // separate PTY console (no replay_bytes) must be rejected so it cannot enter live mode.
+            let synth_live = DaemonConfig {
+                lidar_dev: "/dev/pts/10".to_owned(),
+                uart_dev: None,
+                console_dev: Some("/dev/pts/11".to_owned()),
+                enable_motion: false,
+                replay_bytes: None,
+                ..DaemonConfig::default()
+            };
+            assert!(validate_config(&synth_live).is_err());
+
+            // PTY is allowed only in replay mode when distinct from other ports.
+            cfg.replay_bytes = Some(Vec::new());
+            cfg.console_dev = Some("/dev/pts/42".to_owned());
+            assert!(validate_config(&cfg).is_ok());
+
+            // Reject collision with lidar_dev.
+            cfg.lidar_dev = "/dev/pts/42".to_owned();
+            assert!(validate_config(&cfg).is_err());
+        }
+    }
+
+    #[test]
+    fn http_request_is_atomic_and_matches_firmware_limits() {
+        let mut st = ConsoleState::new("auto".to_owned());
+
+        // Install an initial override first.
+        let (c, v) = st.apply_http_request(
+            ConsoleHttpBody {
+                mood: Some("happy".to_owned()),
+                pill: Some("twenty-character-pill!".to_owned()),
+                thought: Some("A".repeat(160)),
+                gaze: Some([150, -200]),
+                page: Some("imu".to_owned()),
+                bl: Some(80),
+                speak: Some("Found a cozy box!".to_owned()),
+                ping: Some(true),
+                diag: Some(true),
+                ..Default::default()
+            },
+            1000,
+        );
+        assert_eq!(c, 200);
+        assert_eq!(v["page"], "imu");
+        assert_eq!(v["backlight_pct"], 80);
+        assert_eq!(v["override"]["mood"], "happy");
+        // N6: pill normalized to 19 uppercase ASCII chars, thought to 127 chars.
+        assert_eq!(
+            v["override"]["pill"].as_str().unwrap().len(),
+            CONSOLE_PILL_MAX_CHARS
+        );
+        assert_eq!(v["override"]["pill"], "TWENTY-CHARACTER-PI");
+        assert_eq!(
+            v["override"]["txt"].as_str().unwrap().len(),
+            CONSOLE_THOUGHT_MAX_CHARS
+        );
+        assert_eq!(v["override"]["gaze"], json!([100, -100]));
+        assert_eq!(st.pending_cmds.len(), 3);
+        let cmd0: Value = serde_json::from_str(st.pending_cmds[0].trim()).unwrap();
+        assert_eq!(cmd0["page"], "imu");
+        assert_eq!(cmd0["bl"], 80);
+        assert_eq!(cmd0["speak"], "Found a cozy box!");
+        assert_eq!(st.pending_cmds[1], "{\"cmd\":\"ping\"}\n");
+        assert_eq!(st.pending_cmds[2], "{\"cmd\":\"diag\"}\n");
+        st.pending_cmds.clear();
+
+        // N4 regression: invalid payload with `clear: true` must return 400 and preserve existing override.
+        let (c, _) = st.apply_http_request(
+            ConsoleHttpBody {
+                clear: Some(true),
+                bl: Some(105),
+                ..Default::default()
+            },
+            1050,
+        );
+        assert_eq!(c, 400);
+        assert!(
+            st.override_state.is_some(),
+            "failed clear+invalid request erased existing override"
+        );
+        assert_eq!(
+            st.override_state.as_ref().unwrap().mood.as_deref(),
+            Some("happy")
+        );
+        assert!(st.pending_cmds.is_empty());
+
+        // N6 regression: firmware-exact bounds reject bl < 10, out-of-range beep, out-of-range chirp.
+        for bad in [
+            ConsoleHttpBody {
+                bl: Some(0),
+                ..Default::default()
+            },
+            ConsoleHttpBody {
+                bl: Some(9),
+                ..Default::default()
+            },
+            ConsoleHttpBody {
+                beep: Some([12_000, 2_000]),
+                ..Default::default()
+            },
+            ConsoleHttpBody {
+                beep: Some([100, 200]),
+                ..Default::default()
+            },
+            ConsoleHttpBody {
+                chirp: Some([1000, 9000, 80, 22, 0, 0]),
+                ..Default::default()
+            },
+            ConsoleHttpBody {
+                chirp: Some([1000, 1800, 80, 50, 0, 0]),
+                ..Default::default()
+            },
+            ConsoleHttpBody {
+                mood: Some("furious".to_owned()),
+                page: Some("radar".to_owned()),
+                ..Default::default()
+            },
+        ] {
+            let (code, _) = st.apply_http_request(bad, 1060);
+            assert_eq!(code, 400);
+            assert!(st.pending_cmds.is_empty());
+        }
+
+        // Valid clear removes override while still executing one-shot voice command.
+        let (c, v) = st.apply_http_request(
+            ConsoleHttpBody {
+                clear: Some(true),
+                voice: Some("tick".to_owned()),
+                ..Default::default()
+            },
+            1100,
+        );
+        assert_eq!(c, 200);
+        assert_eq!(v["cleared"], true);
+        assert!(v["override"].is_null());
+        assert_eq!(st.pending_cmds.len(), 1);
+        assert!(st.pending_cmds[0].contains("\"voice\":\"tick\""));
+    }
+
+    #[test]
+    fn telemetry_frame_reports_honest_tether_freshness_and_resets_expired_overrides() {
+        let mut hub = make_test_hub(false, "replay");
+
+        // N2: unknown tether at startup must NOT report FREE (`tether:false`); emits `tether:true, t_ok:false`.
+        // Absent LiDAR/ToF emit explicit expiry flags (`f_ok:false`, `r_ok:false`, `l_ok:false`).
+        let base_line = build_telemetry_frame(&mut hub, Some(48.4));
+        let base_v: Value = serde_json::from_str(base_line.trim()).unwrap();
+        assert_eq!(base_v["chg"], false);
+        assert_eq!(base_v["tether"], true);
+        assert_eq!(base_v["t_ok"], false);
+        assert_eq!(base_v["f_ok"], false);
+        assert_eq!(base_v["r_ok"], false);
+        assert_eq!(base_v["l_ok"], false);
+        assert_eq!(base_v["oct"], json!([0, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(base_v["temp_c"], 48);
+        assert_eq!(base_v["txt"], "");
+        assert_eq!(base_v["gaze"], json!([0, 0]));
+
+        // N5: install override with txt + gaze, then expire it -> next frame explicitly sends txt:"" & gaze:[0,0].
+        hub.console.as_mut().unwrap().apply_http_request(
+            ConsoleHttpBody {
+                mood: Some("happy".to_owned()),
+                pill: Some("CUSTOM".to_owned()),
+                txt: Some("A".repeat(200)),
+                gaze: Some([56, 78]),
+                ttl_s: Some(1.0),
+                ..Default::default()
+            },
+            500,
+        );
+        let line = build_telemetry_frame(&mut hub, None);
+        assert!(line.ends_with('\n'));
+        assert!(line.len() <= MAX_TX_LINE_BYTES + 1);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["mood"], "happy");
+        assert_eq!(v["pill"], "CUSTOM");
+        assert_eq!(v["gaze"], json!([56, 78]));
+        assert!(!v["txt"].as_str().unwrap().is_empty());
+
+        // Force expiry of the console override.
+        hub.console
+            .as_mut()
+            .unwrap()
+            .override_state
+            .as_mut()
+            .unwrap()
+            .expires_at = Some(Instant::now() - Duration::from_secs(1));
+        let cleared_line = build_telemetry_frame(&mut hub, None);
+        let cleared_v: Value = serde_json::from_str(cleared_line.trim()).unwrap();
+        assert_eq!(cleared_v["txt"], "");
+        assert_eq!(cleared_v["gaze"], json!([0, 0]));
+
+        // Operator shutdown overrides user mood to sleepy / POWER OFF.
+        hub.operator_shutdown_initiated = true;
+        let line2 = build_telemetry_frame(&mut hub, None);
+        let v2: Value = serde_json::from_str(line2.trim()).unwrap();
+        assert_eq!(v2["mood"], "sleepy");
+        assert_eq!(v2["pill"], "POWER OFF");
+    }
+
+    #[test]
+    fn session_gate_blocks_stale_actions_while_preserving_immediate_stop() {
+        let mut hub = make_test_hub(true, "live");
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown_called);
+        hub.on_safe_shutdown = Some(Arc::new(move |_detail| {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        }));
+
+        // B4: before `boot` or `pong`, Unplugged, Cruise, and Power Off must be rejected.
+        assert!(!hub.console.as_ref().unwrap().session_ready);
+        for act in ["unplugged", "cruise", "power_off"] {
+            let out = handle_incoming_line(
+                &mut hub,
+                &format!(r#"{{"ev":"action","act":"{act}","x":120,"y":120,"ms":100}}"#),
+            );
+            assert!(matches!(out.shutdown, DeferredConsoleAction::None));
+            let last = hub.console.as_ref().unwrap().recent_events.back().unwrap();
+            assert_eq!(last.detail["act"], act);
+            assert_eq!(last.detail["accepted"], false);
+            assert_eq!(last.detail["reason"], "console session not synchronized");
+        }
+        assert_eq!(hub.power.snapshot().tether_state, TetherState::Unknown);
+        assert!(hub.active_roam.is_none());
+        assert!(!hub.operator_shutdown_initiated);
+
+        // B4: STOP must STILL be accepted immediately even before handshake completes!
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"action","act":"stop","x":120,"y":70,"ms":110}"#,
+        );
+        let stop_ev = hub.console.as_ref().unwrap().recent_events.back().unwrap();
+        assert_eq!(stop_ev.detail["act"], "stop");
+        assert_eq!(stop_ev.detail["accepted"], true);
+
+        // Receiving `boot` synchronizes the session.
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"boot","fw":"mouse-console-0.1","w":240,"h":280,"imu":true,"imu_addr":107}"#,
+        );
+        assert!(hub.console.as_ref().unwrap().session_ready);
+
+        // Now UNPLUGGED succeeds.
+        let out = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"action","act":"unplugged","x":120,"y":120,"ms":200}"#,
+        );
+        out.power_io.flush();
+        assert_eq!(hub.power.snapshot().tether_state, TetherState::Disconnected);
+    }
+
+    #[test]
+    fn power_off_clears_pending_replan_blocks_cruise_and_forbids_simulated_live_spawn() {
+        let mut hub = make_test_hub(true, "live");
+        let _ =
+            hub.power
+                .set_tether_state(TetherState::Disconnected, "operator", 100, now_unix_s());
+        // Synchronize session via `pong`.
+        let _ = handle_incoming_line(&mut hub, r#"{"ev":"pong","page":"controls","bl":80}"#);
+        assert!(hub.console.as_ref().unwrap().session_ready);
+
+        // B5: simulated PTY transport without test shutdown hook must NEVER return ShutdownLiveSpawn.
+        hub.console.as_mut().unwrap().simulated_transport = true;
+        let sim_out = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"action","act":"power_off","x":120,"y":225,"ms":500}"#,
+        );
+        assert!(matches!(sim_out.shutdown, DeferredConsoleAction::None));
+        assert!(!hub.operator_shutdown_initiated);
+        hub.console.as_mut().unwrap().simulated_transport = false;
+
+        // B1: plant a pending_replan and invoke Power Off with a mock shutdown hook.
+        hub.pending_replan = Some(PendingReplan {
+            step_id: 1,
+            target: ReplanTarget::World {
+                goal_world: [1.0, 0.0],
+                standoff_m: 0.25,
+            },
+            remaining_attempts: 1,
+        });
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown_called);
+        hub.on_safe_shutdown = Some(Arc::new(move |_detail| {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        }));
+
+        let out = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"action","act":"power_off","x":120,"y":225,"ms":510}"#,
+        );
+        out.power_io.flush();
+        assert!(hub.operator_shutdown_initiated);
+        assert!(
+            hub.pending_replan.is_none(),
+            "Power Off must immediately cancel pending_replan"
+        );
+        match out.shutdown {
+            DeferredConsoleAction::ShutdownHook(hook, detail) => {
+                hook(&detail).unwrap();
+                assert!(shutdown_called.load(Ordering::SeqCst));
+            }
+            _ => panic!("expected ShutdownHook"),
+        }
+
+        // B1: Cruise immediately after Power Off must be rejected while shutting down.
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"action","act":"cruise","x":120,"y":170,"ms":520}"#,
+        );
+        assert!(hub.active_roam.is_none());
+        let last = hub.console.as_ref().unwrap().recent_events.back().unwrap();
+        assert_eq!(last.detail["act"], "cruise");
+        assert_eq!(last.detail["accepted"], false);
+        assert!(
+            last.detail["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("shutdown")
+        );
+    }
+
+    #[test]
+    fn console_cruise_matches_http_roam_hardware_defaults() {
+        // B7: default_roam_config() must match POST /roam {} exactly.
+        let http_cfg = parse_roam_http_body(&RoamHttpBody::default()).unwrap();
+        let console_cfg = default_roam_config();
+        assert!((http_cfg.max_speed_mps - console_cfg.max_speed_mps).abs() < 1e-9);
+        assert!((http_cfg.max_omega_rps - console_cfg.max_omega_rps).abs() < 1e-9);
+        assert_eq!(http_cfg.max_duration_s, console_cfg.max_duration_s);
+        assert!((console_cfg.max_speed_mps - 0.16).abs() < 1e-9);
+        assert!((console_cfg.max_omega_rps - 1.20).abs() < 1e-9);
+        assert!((console_cfg.max_duration_s.unwrap() - 30.0).abs() < 1e-9);
+
+        let (uart_tx, _uart_rx) = std::sync::mpsc::sync_channel::<String>(16);
+        let mut hub = HubState::new(
+            "replay".to_owned(),
+            Instant::now(),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            Some(uart_tx),
+        );
+        hub.console = Some(ConsoleState::new("auto".to_owned()));
+        let _ =
+            hub.power
+                .set_tether_state(TetherState::Disconnected, "operator", 100, now_unix_s());
+        let _ = handle_incoming_line(&mut hub, r#"{"ev":"boot","fw":"mouse-console-0.1"}"#);
+
+        // Identical preflight rejection (503) before LiDAR scan arrives.
+        let now_ms = hub.mono_ms();
+        let (http_pre_code, _) = hub.start_roam(now_ms, http_cfg);
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"action","act":"cruise","x":120,"y":170,"ms":250}"#,
+        );
+        let pre_ev = hub.console.as_ref().unwrap().recent_events.back().unwrap();
+        assert_eq!(pre_ev.detail["accepted"], false);
+        assert_eq!(pre_ev.detail["status_code"], json!(http_pre_code));
+
+        // Seed fresh ESP32 telemetry + clear LiDAR scan and verify Cruise starts with identical defaults.
+        let now_ms = hub.mono_ms();
+        hub.observe_event(StreamEvent::Telemetry {
+            mono_ms: now_ms,
+            v_volts: 12.0,
+            pan_deg: None,
+            tilt_deg: None,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: Some(
+                "{\"T\":1001,\"L\":0.0,\"R\":0.0,\"v\":1200,\"fw\":8,\"ms\":10000,\"stall\":0,\"stalls\":0,\"rec_l\":0,\"rec_r\":0}\r\n"
+                    .to_owned(),
+            ),
+        });
+        hub.observe_scan_raw(1, now_ms, 0, &crate::motion::tests_helper_clear_scan());
+
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"action","act":"cruise","x":120,"y":170,"ms":300}"#,
+        );
+        let last = hub.console.as_ref().unwrap().recent_events.back().unwrap();
+        assert_eq!(last.detail["act"], "cruise");
+        assert_eq!(last.detail["accepted"], true);
+        let active = hub.active_roam.as_ref().expect("roam active");
+        assert!((active.controller.config().max_speed_mps - 0.16).abs() < 1e-9);
+        assert!((active.controller.config().max_omega_rps - 1.20).abs() < 1e-9);
+        assert!((active.controller.config().max_duration_s.unwrap() - 30.0).abs() < 1e-9);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn console_stop_is_not_blocked_by_host_metrics_mutex() {
+        // B2 regression: even while `hub.host` mutex is held indefinitely (e.g. a stalled
+        // `vcgencmd` probe on another thread), the console worker processes physical STOP promptly.
+        let (mut master, slave_path) = open_pty_pair();
+        let hub = Arc::new(Mutex::new(make_test_hub(true, "replay")));
+        let host_arc = Arc::clone(&hub.lock().unwrap().host);
+        let _held_host_guard = host_arc.lock().unwrap();
+
+        let camera = Arc::new(CameraStream::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let standby = Arc::new(
+            StandbyCoordinator::new(0, UsbPortPowerControl::disabled(), false, false, false)
+                .with_console(true),
+        );
+
+        let hub_bg = Arc::clone(&hub);
+        let cam_bg = Arc::clone(&camera);
+        let stop_bg = Arc::clone(&stop);
+        let standby_bg = Arc::clone(&standby);
+        let worker = thread::spawn(move || {
+            run(&slave_path, Vec::new(), hub_bg, cam_bg, stop_bg, standby_bg);
+        });
+
+        let wait_conn = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_conn && !hub.lock().unwrap().console.as_ref().unwrap().connected
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(hub.lock().unwrap().console.as_ref().unwrap().connected);
+
+        let sent_at = Instant::now();
+        master
+            .write_all(b"{\"ev\":\"action\",\"act\":\"stop\",\"x\":120,\"y\":70,\"ms\":999}\n")
+            .unwrap();
+        let wait_stop = Instant::now() + Duration::from_millis(500);
+        let mut saw_stop = false;
+        while Instant::now() < wait_stop {
+            if let Ok(g) = hub.lock()
+                && g.console.as_ref().is_some_and(|c| {
+                    c.recent_events
+                        .iter()
+                        .any(|e| e.detail["act"] == "stop" && e.detail["accepted"] == true)
+                })
+            {
+                saw_stop = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_stop,
+            "console STOP stalled while host mutex was held ({:?})",
+            sent_at.elapsed()
+        );
+        assert!(sent_at.elapsed() < Duration::from_millis(500));
+
+        stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alias_collision_is_rejected_on_open() {
+        let (_master, slave_path) = open_pty_pair();
+        let alias = std::env::temp_dir().join(format!(
+            "moused-console-alias-test-{}.tty",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&alias);
+        std::os::unix::fs::symlink(&slave_path, &alias).expect("create symlink alias");
+
+        let res = ConsolePort::open(&slave_path, &[alias.to_string_lossy().into_owned()]);
+        let _ = fs::remove_file(&alias);
+        assert!(
+            res.is_err(),
+            "ConsolePort::open must reject a port reserved via symlink alias"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_handshake_times_out_session_promptly() {
+        let (_master, slave_path) = open_pty_pair();
+        let mut port = ConsolePort::open(&slave_path, &[]).expect("open pty");
+        let hub = Arc::new(Mutex::new(make_test_hub(false, "replay")));
+        let camera = Arc::new(CameraStream::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let standby =
+            StandbyCoordinator::new(0, UsbPortPowerControl::disabled(), false, false, false)
+                .with_console(true);
+
+        let started = Instant::now();
+        let res = run_session_with_handshake_timeout(
+            &mut port,
+            &hub,
+            &camera,
+            &stop,
+            &standby,
+            Duration::from_millis(200),
+        );
+        assert!(
+            res.as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::TimedOut),
+            "expected TimedOut when console sends no boot/pong, got: {res:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn standby_fails_cleanly_when_console_worker_never_pauses() {
+        let standby =
+            StandbyCoordinator::new(0, UsbPortPowerControl::disabled(), false, false, false)
+                .with_console(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        // Console worker never sets `set_console_paused(true)`.
+        let res = standby.enter_standby("test", || {}, || false, &stop);
+        assert!(res.is_err(), "standby must fail if console does not pause");
+        assert!(
+            !standby.is_standby(),
+            "failed standby must roll back standby_requested"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pty_end_to_end_bridge_handles_sync_post_flood_standby_and_clean_exit() {
+        let (mut master, slave_path) = open_pty_pair();
+
+        // Bind ephemeral listeners and pass them directly to run_daemon_with_listeners().
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap().to_string();
+        let http_addr = http_listener.local_addr().unwrap().to_string();
+
+        let cfg = DaemonConfig {
+            listen_addr: tcp_addr,
+            http_addr: Some(http_addr.clone()),
+            lidar_dev: String::new(),
+            uart_dev: None,
+            camera_dev: None,
+            console_dev: Some(slave_path),
+            replay_bytes: Some(Vec::new()),
+            status_interval_secs: 0,
+            ..DaemonConfig::default()
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let daemon_handle = thread::spawn(move || {
+            run_daemon_with_listeners(cfg, tcp_listener, Some(http_listener), stop_bg)
+        });
+
+        // Wait for HTTP server + PTY link to connect.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut connected = false;
+        while Instant::now() < deadline {
+            if let Ok(s) = TcpStream::connect(&http_addr) {
+                drop(s);
+                let (code, body) = http_req(&http_addr, "GET", "/console", "");
+                if code == 200
+                    && let Ok(v) = serde_json::from_str::<Value>(&body)
+                    && v["connected"] == true
+                {
+                    connected = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(connected, "console bridge did not connect to PTY in time");
+
+        // Send simulated console boot + IMU + events over PTY master into moused.
+        master
+            .write_all(
+                concat!(
+                    "{\"ev\":\"boot\",\"fw\":\"mouse-console-0.1\",\"w\":240,\"h\":280,\"imu\":true,\"imu_addr\":107}\n",
+                    "{\"ev\":\"imu\",\"p\":125,\"r\":-40,\"yr\":15,\"vib\":12,\"surf\":\"still\",\"cal\":true,\"ax\":210,\"ay\":-70,\"az\":-975,\"gx\":2,\"gy\":3,\"gz\":14,\"ms\":1200}\n",
+                    "{\"ev\":\"bump\",\"dir\":\"left\",\"mg\":440,\"ms\":1210}\n",
+                    "{\"ev\":\"action\",\"act\":\"pet\",\"x\":120,\"y\":120,\"ms\":1220}\n"
+                )
+                .as_bytes(),
+            )
+            .expect("write console events");
+
+        // Post an override + speak command over HTTP.
+        let (code, body) = http_req(
+            &http_addr,
+            "POST",
+            "/console",
+            r#"{"mood":"exploring","pill":"BENCH","txt":"PTY works!","speak":"hello","page":"imu"}"#,
+        );
+        assert_eq!(code, 200, "POST /console failed: {body}");
+
+        // Read back NDJSON written by moused to the PTY master until we see our command & state.
+        let mut received = String::new();
+        let mut buf = [0u8; 1024];
+        let read_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < read_deadline {
+            match master.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    received.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if received.contains("\"speak\":\"hello\"")
+                        && received.contains("\"pill\":\"BENCH\"")
+                    {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            received.contains("\"speak\":\"hello\""),
+            "expected speak command on PTY, got: {received}"
+        );
+        assert!(
+            received.contains("\"pill\":\"BENCH\"") && received.contains("\"txt\":\"PTY works!\""),
+            "expected telemetry override on PTY, got: {received}"
+        );
+
+        // Verify GET /console and GET /status reflect session_ready + ingested IMU + events.
+        let check_deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_imu = false;
+        while Instant::now() < check_deadline {
+            let (c, b) = http_req(&http_addr, "GET", "/console", "");
+            if c == 200
+                && let Ok(v) = serde_json::from_str::<Value>(&b)
+                && v["session_ready"] == true
+                && v["fw"] == "mouse-console-0.1"
+                && v["imu"]["vib_rms_mg"] == 12
+                && v["recent_events"].as_array().is_some_and(|a| a.len() >= 2)
+            {
+                saw_imu = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            saw_imu,
+            "GET /console did not observe session_ready + ingested IMU & events"
+        );
+
+        let (sc, sb) = http_req(&http_addr, "GET", "/status", "");
+        assert_eq!(sc, 200);
+        let sv: Value = serde_json::from_str(&sb).unwrap();
+        assert_eq!(sv["console"]["connected"], true);
+        assert_eq!(sv["console"]["session_ready"], true);
+        assert_eq!(sv["console"]["fw"], "mouse-console-0.1");
+
+        // B3 regression: flood the PTY with continuous incoming IMU frames while requesting
+        // standby; standby must pause the console worker cleanly and return 200 promptly.
+        let flood_stop = Arc::new(AtomicBool::new(false));
+        let flood_stop_bg = Arc::clone(&flood_stop);
+        let (tx_master_done, rx_master_done) = mpsc::channel();
+        let flood_thread = thread::spawn(move || {
+            let spam = b"{\"ev\":\"imu\",\"p\":10,\"r\":-10,\"yr\":0,\"vib\":5,\"surf\":\"still\",\"cal\":true,\"ax\":0,\"ay\":0,\"az\":-1000,\"ms\":9999}\n";
+            while !flood_stop_bg.load(Ordering::Relaxed) {
+                let _ = master.write_all(spam);
+                thread::sleep(Duration::from_millis(2));
+            }
+            let _ = tx_master_done.send(master);
+        });
+
+        let standby_started = Instant::now();
+        let (sbc, sbb) = http_req(&http_addr, "POST", "/standby", r#"{"enabled":true}"#);
+        assert_eq!(sbc, 200, "standby under RX flood failed: {sbb}");
+        assert!(
+            standby_started.elapsed() < Duration::from_secs(1),
+            "standby took too long under RX flood: {:?}",
+            standby_started.elapsed()
+        );
+        let (cc, cb) = http_req(&http_addr, "GET", "/console", "");
+        assert_eq!(cc, 200);
+        let cv: Value = serde_json::from_str(&cb).unwrap();
+        assert_eq!(cv["connected"], false);
+        assert_eq!(cv["session_ready"], false);
+
+        flood_stop.store(true, Ordering::SeqCst);
+        let _ = flood_thread.join();
+        let _master = rx_master_done.recv().ok();
+
+        stop.store(true, Ordering::SeqCst);
+        let daemon_res = daemon_handle.join().expect("daemon thread panicked");
+        assert!(
+            daemon_res.is_ok(),
+            "daemon exited with error: {daemon_res:?}"
+        );
+    }
+}

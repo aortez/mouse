@@ -149,6 +149,10 @@ pub enum StreamEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transient: Option<bool>,
     },
+    Console {
+        mono_ms: u64,
+        event: daemon::ConsoleEventRecord,
+    },
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {

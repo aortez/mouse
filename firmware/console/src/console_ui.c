@@ -1406,8 +1406,9 @@ static void draw_page_radar(const struct mouse_console_state *state)
 		snprintf(sub_buf, sizeof(sub_buf), "WAITING FOR HOST");
 		mouse_gfx_draw_text_centered(120, 240, sub_buf, 1U, muted);
 	} else {
-		const char *mode_str = !state->has_tether       ? "ONLINE"
-				       : state->charging        ? "CHARGING"
+		const char *mode_str = !state->has_tether        ? "ONLINE"
+				       : state->tether_unknown   ? "TETHER?"
+				       : state->charging         ? "CHARGING"
 				       : state->tether_connected ? "TETHERED"
 								 : "FREE";
 		if (state->cpu_temp_c > -100) {
@@ -1416,9 +1417,11 @@ static void draw_page_radar(const struct mouse_console_state *state)
 		} else {
 			snprintf(sub_buf, sizeof(sub_buf), "%s", mode_str);
 		}
-		mouse_gfx_draw_text_centered(120, 240, sub_buf, 1U,
-					     (state->has_tether && state->tether_connected) ? amber
-											    : muted);
+		mouse_gfx_draw_text_centered(
+			120, 240, sub_buf, 1U,
+			(state->has_tether && (state->tether_connected || state->tether_unknown))
+				? amber
+				: muted);
 	}
 }
 
