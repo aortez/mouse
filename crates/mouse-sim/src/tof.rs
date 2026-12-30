@@ -78,19 +78,14 @@ impl Mount {
     }
 
     /// Fractional coordinates also cover the nominal zone edges at ±0.5.
-    pub(crate) fn ray_at(self, col: f64, row: f64) -> [f64; 3] {
-        let slope = |i: f64| ((i - 3.5) * ZONE_DEG).to_radians().tan();
-        let (u, v) = (slope(col), slope(row));
-        let (sr, cr) = self.roll_right_down_deg.to_radians().sin_cos();
-        let (sp, cp) = self.pitch_down_deg.to_radians().sin_cos();
-        let (sy, cy) = self.yaw_right_deg.to_radians().sin_cos();
-        let (right, down) = (cr * u - sr * v, sr * u + cr * v);
-        let forward = cp - sp * down;
-        [
-            cy * right + sy * forward,
-            cy * forward - sy * right,
-            -sp - cp * down,
-        ]
+    pub fn ray_at(self, col: f64, row: f64) -> [f64; 3] {
+        ray_direction(
+            (col - 3.5) * ZONE_DEG,
+            (row - 3.5) * ZONE_DEG,
+            self.yaw_right_deg,
+            self.pitch_down_deg,
+            self.roll_right_down_deg,
+        )
     }
 
     /// Horizontal origin is the scanner axis, vertical origin is the floor.
@@ -101,6 +96,28 @@ impl Mount {
         let [x, y, z] = self.ray(col, row).map(|v| v * f64::from(depth_mm));
         Some([x, self.forward_mm + y, self.height_mm + z])
     }
+}
+
+/// Body direction per unit of axial depth for a ray through a tilted
+/// optical plane. The horizontal and vertical angles are measured from the lens axis.
+pub fn ray_direction(
+    right_deg: f64,
+    down_deg: f64,
+    yaw_right_deg: f64,
+    pitch_down_deg: f64,
+    roll_right_down_deg: f64,
+) -> [f64; 3] {
+    let (u, v) = (right_deg.to_radians().tan(), down_deg.to_radians().tan());
+    let (sr, cr) = roll_right_down_deg.to_radians().sin_cos();
+    let (sp, cp) = pitch_down_deg.to_radians().sin_cos();
+    let (sy, cy) = yaw_right_deg.to_radians().sin_cos();
+    let (right, down) = (cr * u - sr * v, sr * u + cr * v);
+    let forward = cp - sp * down;
+    [
+        cy * right + sy * forward,
+        cy * forward - sy * right,
+        -sp - cp * down,
+    ]
 }
 
 #[cfg(test)]

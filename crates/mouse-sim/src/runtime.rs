@@ -244,6 +244,17 @@ pub enum RuntimeCommand {
     Reset,
 }
 
+/// Evidence from the gate that evaluated the last tick. A newer scan can
+/// arrive before the desktop renders that tick.
+#[derive(Clone, Copy, Debug)]
+pub struct ReflexStop {
+    pub reason: ReflexVeto,
+    pub bin: Option<crate::polar::PolarBin>,
+    pub scanner: Pose,
+    pub scan_age_s: f64,
+    pub requested_wheels: (f64, f64),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeSnapshot {
     pub layout: RoomLayout,
@@ -268,6 +279,7 @@ pub struct RuntimeSnapshot {
     pub reflex_veto_ticks: u64,
     pub last_commanded_wheels: (f64, f64),
     pub last_veto: Option<ReflexVeto>,
+    pub reflex_stop: Option<ReflexStop>,
     pub movable_box_present: bool,
 }
 
@@ -363,7 +375,8 @@ struct RuntimeState {
     reflex_veto_ticks: u64,
     last_commanded_wheels: (f64, f64),
     actual_wheels: (f64, f64),
-    last_veto: Option<ReflexVeto>,
+    reflex_stop: Option<ReflexStop>,
+    last_scan_pose: Pose,
     overrides: Vec<SensorOverride>,
     perturbation: PerturbationModel,
     rng: SimRng,
@@ -430,7 +443,8 @@ impl ExperimentRuntime {
                 reflex_veto_ticks: 0,
                 last_commanded_wheels: (0.0, 0.0),
                 actual_wheels: (0.0, 0.0),
-                last_veto: None,
+                reflex_stop: None,
+                last_scan_pose: config.start_pose,
                 overrides: Vec::new(),
                 perturbation: config.perturbation,
                 rng: SimRng::new(config.perturbation.seed),
@@ -497,7 +511,8 @@ impl ExperimentRuntime {
             wall_contacts: self.state.wall_contacts,
             reflex_veto_ticks: self.state.reflex_veto_ticks,
             last_commanded_wheels: self.state.last_commanded_wheels,
-            last_veto: self.state.last_veto,
+            last_veto: self.state.reflex_stop.map(|s| s.reason),
+            reflex_stop: self.state.reflex_stop,
             movable_box_present: self.state.room.movable_box_present,
         }
     }
@@ -538,6 +553,10 @@ impl ExperimentRuntime {
 
     pub fn frontiers(&self) -> &[(usize, usize)] {
         &self.state.frontiers
+    }
+
+    pub fn last_scan_pose(&self) -> Pose {
+        self.state.last_scan_pose
     }
 
     pub fn last_samples(&self) -> &[Sample] {
@@ -738,10 +757,11 @@ impl ExperimentRuntime {
         self.state.reflex_veto_ticks = 0;
         self.state.last_commanded_wheels = (0.0, 0.0);
         self.state.actual_wheels = (0.0, 0.0);
-        self.state.last_veto = None;
+        self.state.reflex_stop = None;
         self.state.overrides = overrides;
         self.state.rng = SimRng::new(self.state.perturbation.seed);
         self.state.pending_scans.clear();
+        self.state.last_scan_pose = self.state.initial_pose;
         self.capture_scan_inner(true);
     }
 
@@ -904,7 +924,16 @@ impl ExperimentRuntime {
             scan_age_s,
             self.state.travel_since_scan_m,
         );
-        self.state.last_veto = supervised.veto;
+        self.state.reflex_stop = supervised.veto.map(|reason| ReflexStop {
+            reason,
+            bin: supervised.blocking_bin,
+            scanner: self
+                .state
+                .estimated_mount
+                .scanner_pose(self.state.last_scan_pose),
+            scan_age_s,
+            requested_wheels: (desired_l, desired_r),
+        });
         self.state.last_commanded_wheels = (supervised.left_mps, supervised.right_mps);
         let desired_moving = desired_l.abs() > 1e-4 || desired_r.abs() > 1e-4;
         if desired_moving && supervised.veto.is_some() {
@@ -1140,6 +1169,7 @@ impl ExperimentRuntime {
         self.state.frontiers = self.state.grid.frontiers();
         self.state.last_samples = scan.samples;
         self.state.last_scan_time_s = Some(scan.captured_at_s);
+        self.state.last_scan_pose = scan.captured_pose;
         self.state.travel_since_scan_m =
             (self.state.actual_travel_m - scan.captured_travel_m).max(0.0);
 

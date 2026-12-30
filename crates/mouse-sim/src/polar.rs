@@ -18,6 +18,8 @@ pub struct PolarBin {
     pub bearing_deg: f32,
     /// Minimum valid hit range in metres inside this sector, if any.
     pub range_m: Option<f32>,
+    /// Bearing of the actual minimum return, before rounding to the sector centre.
+    pub hit_bearing_deg: Option<f64>,
     /// Normalized proximity in `[0.0, 1.0]` (`1.0` at `min_range_m`, `0.0` at `>= POLAR_MAX_RANGE_M`).
     pub proximity: f32,
     /// True if all rays in this sector were blocked by the rover's own chassis/gimbal mask.
@@ -49,6 +51,7 @@ impl PolarObservation {
     ) -> Self {
         let width_deg = 360.0 / POLAR_SECTORS as f64;
         let mut min_range = [f32::INFINITY; POLAR_SECTORS];
+        let mut nearest = [None; POLAR_SECTORS];
         let mut hits = [0usize; POLAR_SECTORS];
         let mut masked_count = [0usize; POLAR_SECTORS];
 
@@ -61,7 +64,10 @@ impl PolarObservation {
                 RayKind::Missing => {}
                 RayKind::Hit { range_m, .. } => {
                     hits[idx] += 1;
-                    min_range[idx] = min_range[idx].min(range_m as f32);
+                    if (range_m as f32) < min_range[idx] {
+                        min_range[idx] = range_m as f32;
+                        nearest[idx] = Some(b);
+                    }
                 }
             }
         }
@@ -84,6 +90,7 @@ impl PolarObservation {
             PolarBin {
                 bearing_deg: center_deg,
                 range_m,
+                hit_bearing_deg: nearest[idx],
                 proximity,
                 masked: is_masked,
                 missing: is_missing,

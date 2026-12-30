@@ -1,9 +1,11 @@
 pub mod app;
 pub mod chat_dock;
 pub mod fpv;
+pub mod inspection;
 pub mod inspector;
 pub mod live;
 pub mod log;
 pub mod motion_lab;
+mod rover;
 pub mod timeline;
 pub mod views;
