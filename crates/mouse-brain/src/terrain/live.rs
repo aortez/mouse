@@ -63,6 +63,14 @@ const LIVE_DROP_MAX_Z_MM: f64 = -85.0;
 /// rejecting carpet-edge seam tilt on rows 6-7.
 const LIVE_DROP_FALLBACK_MAX_Z_MM: f64 = -70.0;
 
+/// Tight calibrated nominal-floor band (`|z| <= 25 mm`) for positive ground-support confirmation
+/// when clearing a lift interlock (preserves an unknown band between 25 mm and the 70-85 mm drop
+/// threshold so hovering 60 mm above the floor cannot confirm ground contact).
+const LIVE_FLOOR_MAX_ABS_Z_MM: f64 = 25.0;
+/// Minimum horizontal reach decrease per downward ToF row step (`mm/row`) required to confirm a
+/// horizontal supporting floor rather than a vertical wall cutting through `|z| <= 25 mm`.
+const LIVE_FLOOR_MIN_ROW_REACH_STEP_MM: f64 = 28.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HazardKind {
@@ -88,6 +96,10 @@ pub struct LiveFrontHazard {
     pub tilt_applied: bool,
     #[serde(skip)]
     pub up_body: [f64; 3],
+    #[serde(skip)]
+    pub burst_start_ms: Option<u64>,
+    #[serde(skip)]
+    pub latest_ms: Option<u64>,
     #[serde(skip)]
     pub floor_points: usize,
     pub low_points: Vec<HazardPoint>,
@@ -270,7 +282,7 @@ impl LiveFrontHazard {
         let facing_sign = if mount.is_rear_facing() { -1.0 } else { 1.0 };
 
         let mut candidates: [[Option<HazardPoint>; 8]; 8] = [[None; 8]; 8];
-        let mut floor_candidates: [[bool; 8]; 8] = [[false; 8]; 8];
+        let mut floor_candidates: [[Option<f64>; 8]; 8] = [[None; 8]; 8];
         for (row, cand_row) in candidates.iter_mut().enumerate() {
             for (col, slot) in cand_row.iter_mut().enumerate() {
                 let Some(depth_mm) = median_depth(rows, row, col) else {
@@ -342,23 +354,28 @@ impl LiveFrontHazard {
                     });
                 } else if row >= 5
                     && reach_from_window <= LIVE_DROP_MAX_Y_MM
-                    && bz_mm > drop_max_z_mm + drop_quant_mm
-                    && bz_mm < LIVE_LOW_MIN_Z_MM
+                    && bz_mm.abs() <= LIVE_FLOOR_MAX_ABS_Z_MM + drop_quant_mm
                 {
-                    floor_candidates[row][col] = true;
+                    floor_candidates[row][col] = Some(reach_from_window);
                 }
             }
         }
 
         // Spatial corroboration: require at least one 8-adjacent cell of the
         // same hazard kind to reject isolated single-pixel multipath noise.
+        // For nominal floor support, additionally verify horizontal surface
+        // geometry (reach strictly decreasing across downward rows) so vertical
+        // walls crossing `|z| <= 25 mm` cannot masquerade as a supporting floor.
         let mut low_points = Vec::new();
         let mut drop_points = Vec::new();
-        let mut floor_points = 0usize;
+        let mut row_reaches: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         for row in 0..8 {
             for col in 0..8 {
-                if floor_candidates[row][col] && has_adjacent_true(&floor_candidates, row, col) {
-                    floor_points += 1;
+                if row >= 5
+                    && let Some(reach) = floor_candidates[row][col]
+                    && has_adjacent_some(&floor_candidates, row, col)
+                {
+                    row_reaches[row - 5].push(reach);
                 }
                 let Some(pt) = candidates[row][col] else {
                     continue;
@@ -372,6 +389,26 @@ impl LiveFrontHazard {
                 }
             }
         }
+        let mut row_med = [None; 3];
+        for (i, reaches) in row_reaches.iter_mut().enumerate() {
+            if reaches.len() >= 2 {
+                reaches.sort_unstable_by(f64::total_cmp);
+                let n = reaches.len();
+                row_med[i] = Some((reaches[n / 2] + reaches[(n - 1) / 2]) * 0.5);
+            }
+        }
+        let horizontal_floor_confirmed =
+            [(0usize, 1usize), (1, 2), (0, 2)]
+                .into_iter()
+                .any(|(hi, lo)| {
+                    matches!((row_med[hi], row_med[lo]), (Some(r_hi), Some(r_lo))
+                    if (r_hi - r_lo) >= LIVE_FLOOR_MIN_ROW_REACH_STEP_MM * (lo - hi) as f64)
+                });
+        let floor_points = if horizontal_floor_confirmed {
+            row_reaches.iter().map(Vec::len).sum()
+        } else {
+            0
+        };
 
         let nearest_low_m = low_points
             .iter()
@@ -387,6 +424,8 @@ impl LiveFrontHazard {
             age_ms: Some(age_ms),
             tilt_applied,
             up_body,
+            burst_start_ms: Some(start),
+            latest_ms: Some(end),
             floor_points,
             low_points,
             drop_points,
@@ -445,14 +484,14 @@ fn median_depth(rows: &[crate::Reading<'_, DepthFrame>], row: usize, col: usize)
     (consistent >= 2).then_some(mid)
 }
 
-fn has_adjacent_true(grid: &[[bool; 8]; 8], row: usize, col: usize) -> bool {
+fn has_adjacent_some(grid: &[[Option<f64>; 8]; 8], row: usize, col: usize) -> bool {
     let r0 = row.saturating_sub(1);
     let r1 = (row + 1).min(7);
     let c0 = col.saturating_sub(1);
     let c1 = (col + 1).min(7);
     for (r, cand_row) in grid.iter().enumerate().take(r1 + 1).skip(r0) {
-        for (c, &cell) in cand_row.iter().enumerate().take(c1 + 1).skip(c0) {
-            if (r, c) != (row, col) && cell {
+        for (c, cell) in cand_row.iter().enumerate().take(c1 + 1).skip(c0) {
+            if (r, c) != (row, col) && cell.is_some() {
                 return true;
             }
         }
@@ -1347,6 +1386,36 @@ mod tests {
         assert!(
             high_lift.floor_points == 0 && high_lift.drop_points.is_empty(),
             "60 cm elevation exceeds 500 mm drop horizon and must still report zero floor_points: {high_lift:?}"
+        );
+
+        // B3 regression 1: hovering 60 mm above floor lies in the unknown region (not nominal
+        // floor and not deep drop) and MUST report zero floor_points.
+        let hover_60 = eval(synth(60.0));
+        assert!(hover_60.available);
+        assert_eq!(
+            hover_60.floor_points, 0,
+            "60 mm hover must NOT confirm nominal floor support: {hover_60:?}"
+        );
+
+        // B3 regression 2: vertical wall 180 mm ahead while suspended 600 mm high crosses
+        // |z| <= 25 mm on downward rows at constant reach (~180 mm) and MUST NOT confirm floor.
+        let mut wall_grid = [[4000u16; 8]; 8];
+        for (r, row) in wall_grid.iter_mut().enumerate() {
+            for (c, cell) in row.iter_mut().enumerate() {
+                let ray = mount.ray(c, r);
+                if ray[1] > 0.1 {
+                    let d = 180.0 / ray[1];
+                    if (50.0..3800.0).contains(&d) {
+                        *cell = d.round() as u16;
+                    }
+                }
+            }
+        }
+        let wall_obs = eval(wall_grid);
+        assert!(wall_obs.available);
+        assert_eq!(
+            wall_obs.floor_points, 0,
+            "vertical wall 180 mm ahead must NOT masquerade as horizontal floor support: {wall_obs:?}"
         );
     }
 }

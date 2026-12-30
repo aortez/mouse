@@ -83,6 +83,7 @@ struct mouse_console_state {
 	bool charging;
 	bool tether_connected;
 	bool tether_unknown;
+	bool host_lifted;
 	int8_t cpu_temp_c;   /* -128 = unknown */
 
 	/* Obstacle & cliff telemetry (mm; 0 = clear/none when corresponding has_* is true). */

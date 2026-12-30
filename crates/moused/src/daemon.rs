@@ -854,8 +854,9 @@ struct HubState {
     teleop_port: Option<u16>,
     acoustic: Option<AcousticTracker>,
     console: Option<console::ConsoleState>,
-    dual_tof_drop_active: bool,
-    last_dual_tof_lift_mono_ms: Option<u64>,
+    lift: console::LiftInterlockState,
+    front_tof_configured: bool,
+    rear_tof_configured: bool,
     gimbal_quiet_after_ms: u64,
     last_motion_active_ms: Option<u64>,
     motion: MotionSupervisor,
@@ -1002,8 +1003,9 @@ impl HubState {
             teleop_port: None,
             acoustic: None,
             console: None,
-            dual_tof_drop_active: false,
-            last_dual_tof_lift_mono_ms: None,
+            lift: console::LiftInterlockState::default(),
+            front_tof_configured: false,
+            rear_tof_configured: false,
             gimbal_quiet_after_ms: 0,
             last_motion_active_ms: None,
             motion,
@@ -1209,15 +1211,26 @@ impl HubState {
         let mut val = serde_json::to_value(self.motion.status(now_ms)).unwrap_or_default();
         if let Some(obj) = val.as_object_mut() {
             obj.insert("roam".into(), json!(self.roam_status(now_ms)));
-            if let Some(ref c) = self.console {
-                obj.insert("lift_latched".into(), json!(c.lift_latched));
+            obj.insert("lift_latched".into(), json!(self.lift.latched));
+            obj.insert(
+                "lift_hold_active".into(),
+                json!(self.lift.hold_until_mono_ms.is_some()),
+            );
+            obj.insert(
+                "lift_event_id".into(),
+                json!((self.lift.event_id > 0).then_some(self.lift.event_id)),
+            );
+            obj.insert("lift_count".into(), json!(self.lift.count));
+            if self.lift.is_airborne() {
                 obj.insert(
-                    "lift_event_id".into(),
-                    json!((c.lift_event_id > 0).then_some(c.lift_event_id)),
+                    "lift_ground_clearance".into(),
+                    json!(self.tof_ground_status_for_lift_clear(now_ms)),
                 );
-                if let Some(surf) = c.surface_snapshot(now_ms) {
-                    obj.insert("surface".into(), json!(surf));
-                }
+            }
+            if let Some(ref c) = self.console
+                && let Some(surf) = c.surface_snapshot(now_ms)
+            {
+                obj.insert("surface".into(), json!(surf));
             }
         }
         val
@@ -1291,31 +1304,112 @@ impl HubState {
         self.mark_oled_dirty();
     }
 
-    /// Unified safety interlock checked before any motion start, drive renewal, or 1-shot replan.
-    pub(super) fn is_dual_tof_drop_at(&self, now_ms: u64) -> bool {
-        let front = self.world.live_front_hazard(now_ms);
-        let rear = self.world.live_rear_hazard(now_ms);
-        front.available
-            && !front.drop_points.is_empty()
-            && rear.available
-            && !rear.drop_points.is_empty()
+    pub(super) fn has_front_tof(&self) -> bool {
+        self.front_tof_configured
+            || self.world.depth_override.is_some()
+            || self.world.front_tof_seen()
     }
 
-    /// True when available ToF streams corroborate grounded floor contact (neither end sees a drop
-    /// and at least one end sees corroborated nominal floor cells). Falls back to `true` when
-    /// neither ToF stream is available (e.g. IMU-only bench/replay setups).
-    pub(super) fn tof_grounded_for_lift_clear(&self, now_ms: u64) -> bool {
+    pub(super) fn has_rear_tof(&self) -> bool {
+        self.rear_tof_configured
+            || self.world.rear_depth_override.is_some()
+            || self.world.rear_tof_seen()
+    }
+
+    /// Return `(front_latest_ms, rear_latest_ms)` when both front and rear ToF rolling windows
+    /// currently observe drops within the temporal-coherence window (`<= DUAL_TOF_MAX_AGE_MS`,
+    /// inter-sensor skew `<= DUAL_TOF_MAX_SKEW_MS`, and overlapping burst capture intervals).
+    pub(super) fn raw_dual_tof_drop_timestamps(&self, now_ms: u64) -> Option<(u64, u64)> {
         let front = self.world.live_front_hazard(now_ms);
         let rear = self.world.live_rear_hazard(now_ms);
-        if !front.available && !rear.available {
-            return true;
+        if !front.available
+            || front.drop_points.is_empty()
+            || !rear.available
+            || rear.drop_points.is_empty()
+        {
+            return None;
         }
-        let front_drop = front.available && !front.drop_points.is_empty();
-        let rear_drop = rear.available && !rear.drop_points.is_empty();
-        if front_drop || rear_drop {
-            return false;
+        let (f_start, f_end) = (front.burst_start_ms?, front.latest_ms?);
+        let (r_start, r_end) = (rear.burst_start_ms?, rear.latest_ms?);
+        if now_ms.saturating_sub(f_end) > console::DUAL_TOF_MAX_AGE_MS
+            || now_ms.saturating_sub(r_end) > console::DUAL_TOF_MAX_AGE_MS
+        {
+            return None;
         }
-        front.floor_points >= 2 || rear.floor_points >= 2
+        if f_end.abs_diff(r_end) > console::DUAL_TOF_MAX_SKEW_MS {
+            return None;
+        }
+        if f_start > r_end || r_start > f_end {
+            return None;
+        }
+        Some((f_end, r_end))
+    }
+
+    /// Centralized predicate for confirmed simultaneous front+rear ToF drops across cutout,
+    /// motion gating, SLAM suppression, and console telemetry.
+    pub(super) fn is_dual_tof_drop_confirmed_at(&self, now_ms: u64) -> bool {
+        self.lift.dual_tof_episode_active && self.raw_dual_tof_drop_timestamps(now_ms).is_some()
+    }
+
+    /// Evaluate ToF ground-contact corroboration for lift clearance, distinguishing genuinely
+    /// unconfigured ToFs (e.g. IMU-only bench/replay setups) from missing, stale, invalid,
+    /// pre-lift, or standby observations on configured sensors.
+    pub(super) fn tof_ground_status_for_lift_clear(
+        &self,
+        now_ms: u64,
+    ) -> console::TofGroundClearance {
+        let front_configured = self.has_front_tof();
+        let rear_configured = self.has_rear_tof();
+        let front = self.world.live_front_hazard(now_ms);
+        let rear = self.world.live_rear_hazard(now_ms);
+        let cutoff_ms = self.lift.detected_mono_ms.unwrap_or(0);
+        let front_post_lift =
+            front.available && front.burst_start_ms.is_some_and(|t| t >= cutoff_ms);
+        let rear_post_lift = rear.available && rear.burst_start_ms.is_some_and(|t| t >= cutoff_ms);
+
+        let (grounded, reason) = if self.standby.is_standby() {
+            (false, "standby_active")
+        } else if !front_configured && !rear_configured {
+            (true, "no_tof_configured")
+        } else if (front_configured && !front.available) || (rear_configured && !rear.available) {
+            (false, "tof_unavailable")
+        } else if (front_configured && !front.drop_points.is_empty())
+            || (rear_configured && !rear.drop_points.is_empty())
+        {
+            (false, "tof_drop_active")
+        } else if (front_configured && !front_post_lift) || (rear_configured && !rear_post_lift) {
+            (false, "pre_lift_tof_observation")
+        } else if (front_configured && front.floor_points >= console::MIN_CONFIRMED_FLOOR_POINTS)
+            || (rear_configured && rear.floor_points >= console::MIN_CONFIRMED_FLOOR_POINTS)
+        {
+            (true, "ok")
+        } else {
+            (false, "no_floor_support")
+        };
+
+        console::TofGroundClearance {
+            grounded,
+            reason,
+            front_configured,
+            rear_configured,
+            front_available: front.available,
+            rear_available: rear.available,
+            front_age_ms: front.age_ms,
+            rear_age_ms: rear.age_ms,
+            front_floor_points: front.floor_points,
+            rear_floor_points: rear.floor_points,
+            front_drop_points: front.drop_points.len(),
+            rear_drop_points: rear.drop_points.len(),
+            front_post_lift,
+            rear_post_lift,
+        }
+    }
+
+    pub(super) fn invalidate_console_imu_session(&mut self) {
+        if let Some(ref mut c) = self.console {
+            c.invalidate_imu_session();
+        }
+        self.lift.reset_ground_rest();
     }
 
     fn motion_block_reason_at(&self, now_ms: u64) -> Option<String> {
@@ -1325,48 +1419,63 @@ impl HubState {
         if self.standby.is_standby() {
             return Some("low-power standby active".to_owned());
         }
-        if let Some(reason) = self
-            .console
-            .as_ref()
-            .and_then(|c| c.lift_block_reason_at(now_ms))
-        {
+        if let Some(reason) = self.lift.block_reason() {
             return Some(reason);
         }
-        if self.is_dual_tof_drop_at(now_ms) {
+        if self.is_dual_tof_drop_confirmed_at(now_ms) {
             return Some("rover lifted (simultaneous front and rear ToF drop detected)".to_owned());
         }
         self.power.motion_block_reason_at(now_ms)
     }
 
-    /// Explicitly acknowledge and clear a console lift interlock ONLY when wheels are idle and
-    /// corroborated by fresh (<= `MAX_TELEMETRY_AGE_MS`), post-lift stationary ESP32 telemetry.
-    /// When `expected_event_id` is `Some(id)`, it must match the active `lift_event_id`.
-    pub(super) fn acknowledge_lift_if_stationary(
+    /// Explicitly acknowledge and clear a lift interlock ONLY when wheels are idle, ToF ground
+    /// confirmation succeeds (when ToF is configured), and fresh (<= `MAX_TELEMETRY_AGE_MS`),
+    /// post-lift stationary ESP32 telemetry corroborates the stop.
+    pub(super) fn acknowledge_lift_with_diagnostics(
         &mut self,
         expected_event_id: Option<u64>,
-    ) -> bool {
+    ) -> console::LiftAckDiagnostics {
         let now_ms = self.mono_ms();
-        let Some((lift_event_id, cutoff_ms, active_interlock)) = self.console.as_ref().map(|c| {
-            (
-                c.lift_event_id,
-                c.lift_detected_mono_ms.unwrap_or(0),
-                c.lift_latched || c.lift_hold_until_mono_ms.is_some(),
-            )
-        }) else {
-            return false;
-        };
-        if !active_interlock {
-            return false;
+        let tof_clearance = self.tof_ground_status_for_lift_clear(now_ms);
+        let lift_event_id = self.lift.event_id;
+        let cutoff_ms = self.lift.detected_mono_ms.unwrap_or(0);
+        let active_id = (lift_event_id > 0).then_some(lift_event_id);
+
+        if !self.lift.is_airborne() {
+            return console::LiftAckDiagnostics {
+                acknowledged: false,
+                reason: "no_active_lift",
+                lift_event_id: active_id,
+                tof_clearance,
+            };
         }
         if let Some(req_id) = expected_event_id
             && (req_id == 0 || req_id != lift_event_id)
         {
-            return false;
+            return console::LiftAckDiagnostics {
+                acknowledged: false,
+                reason: "lift_event_id_mismatch",
+                lift_event_id: active_id,
+                tof_clearance,
+            };
         }
-        if !self.motion.is_idle() || !self.tof_grounded_for_lift_clear(now_ms) {
-            return false;
+        if !self.motion.is_idle() {
+            return console::LiftAckDiagnostics {
+                acknowledged: false,
+                reason: "motion_not_idle",
+                lift_event_id: active_id,
+                tof_clearance,
+            };
         }
-        // B2: When motion is enabled, missing, stale (>200 ms), moving, or pre-lift telemetry
+        if !tof_clearance.grounded {
+            return console::LiftAckDiagnostics {
+                acknowledged: false,
+                reason: tof_clearance.reason,
+                lift_event_id: active_id,
+                tof_clearance,
+            };
+        }
+        // When motion is enabled, missing, stale (>200 ms), moving, or pre-lift telemetry
         // MUST NOT clear the lift latch.
         let stationary_post_lift = if self.motion.is_enabled() {
             self.last_telemetry.as_ref().is_some_and(|ev| match ev {
@@ -1386,11 +1495,33 @@ impl HubState {
         } else {
             true
         };
-        if stationary_post_lift && let Some(ref mut c) = self.console {
-            c.clear_lift_interlock();
-            return true;
+        if !stationary_post_lift {
+            return console::LiftAckDiagnostics {
+                acknowledged: false,
+                reason: "telemetry_not_stationary_post_lift",
+                lift_event_id: active_id,
+                tof_clearance,
+            };
         }
-        false
+        if self.lift.clear_interlock()
+            && let Some(ref mut c) = self.console
+        {
+            c.dirty = true;
+        }
+        console::LiftAckDiagnostics {
+            acknowledged: true,
+            reason: "acknowledged",
+            lift_event_id: active_id,
+            tof_clearance,
+        }
+    }
+
+    pub(super) fn acknowledge_lift_if_stationary(
+        &mut self,
+        expected_event_id: Option<u64>,
+    ) -> bool {
+        self.acknowledge_lift_with_diagnostics(expected_event_id)
+            .acknowledged
     }
 
     pub(super) fn sync_console_surface_to_motion(&mut self, now_ms: u64) {
@@ -1587,12 +1718,13 @@ impl HubState {
             self.finish_roam(now_ms, "standby", Some(StopReason::OperatorStop));
             return;
         }
-        if self
-            .console
-            .as_ref()
-            .is_some_and(|c| c.lift_block_reason_at(now_ms).is_some())
-        {
-            self.finish_roam(now_ms, "console_lift", Some(StopReason::LiftDetected));
+        if self.lift.block_reason().is_some() || self.is_dual_tof_drop_confirmed_at(now_ms) {
+            let reason = self
+                .lift
+                .last_source
+                .clone()
+                .unwrap_or_else(|| "lift_detected".to_owned());
+            self.finish_roam(now_ms, reason, Some(StopReason::LiftDetected));
             return;
         }
         if self.motion_block_reason_at(now_ms).is_some() {
@@ -2857,14 +2989,10 @@ impl HubState {
     }
 
     fn observe_scan_raw(&mut self, seq: u64, mono_ms: u64, crc_errors: u64, raw: &[u8]) {
-        // B4: While airborne after a lift, suppress BOTH 2D SLAM map integration AND
+        // While airborne after a lift, suppress BOTH 2D SLAM map integration AND
         // MotionSupervisor clearance updates so tilted mid-air scans can never smear the map,
         // satisfy post-step alignment, or authorize motion before a fresh grounded scan arrives.
-        let airborne = self
-            .console
-            .as_ref()
-            .is_some_and(|c| c.is_airborne_at(mono_ms))
-            || self.is_dual_tof_drop_at(mono_ms);
+        let airborne = self.lift.is_airborne() || self.is_dual_tof_drop_confirmed_at(mono_ms);
         let perception = if airborne {
             None
         } else {
@@ -3550,7 +3678,7 @@ impl HubState {
             out["acoustic"] = json!(ac.snapshot(now_ms));
         }
         if let Some(ref mut c) = self.console {
-            out["console"] = c.status_json(now_ms);
+            out["console"] = c.status_json(now_ms, &self.lift);
         }
         if let Some(port) = self.teleop_port {
             out["teleop_port"] = json!(port);
@@ -3696,6 +3824,22 @@ impl HubState {
             "mouse_world_tactile_obstacles {}",
             self.world.tactile_obstacles_at(now_ms_metrics).len()
         );
+        let _ = writeln!(
+            out,
+            "# HELP mouse_lift_latched 1 when a motion lift cutout is latched awaiting POST /stop acknowledgement."
+        );
+        let _ = writeln!(out, "# TYPE mouse_lift_latched gauge");
+        let _ = writeln!(
+            out,
+            "mouse_lift_latched {}",
+            if self.lift.latched { 1 } else { 0 }
+        );
+        let _ = writeln!(
+            out,
+            "# HELP mouse_lifts_total Total lift cutouts triggered across console IMU and dual-ToF detectors."
+        );
+        let _ = writeln!(out, "# TYPE mouse_lifts_total counter");
+        let _ = writeln!(out, "mouse_lifts_total {}", self.lift.count);
         if let Some(ref c) = self.console {
             let _ = writeln!(
                 out,
@@ -3715,7 +3859,7 @@ impl HubState {
             let _ = writeln!(
                 out,
                 "mouse_console_lift_latched {}",
-                if c.lift_latched { 1 } else { 0 }
+                if self.lift.latched { 1 } else { 0 }
             );
             let _ = writeln!(
                 out,
@@ -3735,10 +3879,10 @@ impl HubState {
             );
             let _ = writeln!(
                 out,
-                "# HELP mouse_console_lifts_total Total console IMU lift cutouts triggered."
+                "# HELP mouse_console_lifts_total Total lift cutouts triggered."
             );
             let _ = writeln!(out, "# TYPE mouse_console_lifts_total counter");
-            let _ = writeln!(out, "mouse_console_lifts_total {}", c.lift_count);
+            let _ = writeln!(out, "mouse_console_lifts_total {}", self.lift.count);
             if let Some(surf) = c.surface_snapshot(now_ms_metrics) {
                 let _ = writeln!(
                     out,
@@ -4678,6 +4822,8 @@ pub fn run_daemon_with_listeners(
         .as_ref()
         .map(|p| (p.mount, p.calibration.clone()));
     hub_init.world.rear_depth_override = rear_depth_override;
+    hub_init.front_tof_configured = config.tof_dev.is_some();
+    hub_init.rear_tof_configured = config.rear_tof_dev.is_some();
     hub_init.motion.camera_mount = config
         .camera_mount
         .unwrap_or_else(|| config.rig.camera_mount());
@@ -4865,6 +5011,8 @@ pub fn run_daemon_with_listeners(
                                 &stop_status,
                             );
                             if let Ok(mut guard) = hub_status.lock() {
+                                guard.invalidate_console_imu_session();
+                                guard.lift.dual_tof_pending_after_mono_ms = None;
                                 guard.force_refresh_oled();
                             }
                         }
@@ -6860,6 +7008,8 @@ fn handle_http_conn(
                                 Ok(_) => {
                                     let cam_active = camera.is_active();
                                     let busy = if let Ok(mut g) = hub.lock() {
+                                        g.invalidate_console_imu_session();
+                                        g.lift.dual_tof_pending_after_mono_ms = None;
                                         g.force_refresh_oled();
                                         g.is_busy(cam_active)
                                     } else {
@@ -7129,10 +7279,11 @@ fn handle_http_conn(
                             .into_bytes(),
                     ),
                     Ok(req) => match hub.lock() {
-                        Ok(mut g) => {
+                        Ok(mut guard) => {
+                            let g = &mut *guard;
                             let now_ms = g.mono_ms();
                             if let Some(ref mut c) = g.console {
-                                let (code, v) = c.apply_http_request(req, now_ms);
+                                let (code, v) = c.apply_http_request(req, now_ms, &g.lift);
                                 (code, serde_json::to_vec(&v).unwrap_or_default())
                             } else {
                                 (
@@ -7198,24 +7349,34 @@ fn handle_http_conn(
                         g.apply_motion_outputs(now_ms, out);
                         // B3: Unconditional emergency wheel-zeroing ALWAYS executes above, while
                         // clearing a lift latch requires deliberate acknowledgement with the active lift_event_id.
-                        let lift_acknowledged =
-                            if stop_req.acknowledge_lift && stop_req.lift_event_id.is_some() {
-                                g.acknowledge_lift_if_stationary(stop_req.lift_event_id)
+                        let lift_clearance = if stop_req.acknowledge_lift {
+                            if stop_req.lift_event_id.is_some() {
+                                Some(g.acknowledge_lift_with_diagnostics(stop_req.lift_event_id))
                             } else {
-                                false
-                            };
+                                Some(console::LiftAckDiagnostics {
+                                    acknowledged: false,
+                                    reason: "lift_event_id_required",
+                                    lift_event_id: (g.lift.event_id > 0).then_some(g.lift.event_id),
+                                    tof_clearance: g.tof_ground_status_for_lift_clear(now_ms),
+                                })
+                            }
+                        } else {
+                            None
+                        };
+                        let lift_acknowledged =
+                            lift_clearance.as_ref().is_some_and(|d| d.acknowledged);
                         let status = g.motion_status_json(now_ms);
                         log::info("motion", "POST /stop -> immediate zero-stop");
-                        (
-                            200u16,
-                            serde_json::to_vec(&json!({
-                                "ok": true,
-                                "stop_request_us": req_us,
-                                "lift_acknowledged": lift_acknowledged,
-                                "status": status,
-                            }))
-                            .unwrap_or_default(),
-                        )
+                        let mut resp = json!({
+                            "ok": true,
+                            "stop_request_us": req_us,
+                            "lift_acknowledged": lift_acknowledged,
+                            "status": status,
+                        });
+                        if let Some(diag) = lift_clearance {
+                            resp["lift_clearance"] = json!(diag);
+                        }
+                        (200u16, serde_json::to_vec(&resp).unwrap_or_default())
                     }
                     Err(_) => (500, br#"{"error":"hub lock poisoned"}"#.to_vec()),
                 };
@@ -8047,10 +8208,11 @@ fn handle_http_conn(
         "/console" => {
             let body = hub
                 .lock()
-                .map(|mut g| {
+                .map(|mut guard| {
+                    let g = &mut *guard;
                     let now_ms = g.mono_ms();
                     let val = if let Some(ref mut c) = g.console {
-                        c.status_json(now_ms)
+                        c.status_json(now_ms, &g.lift)
                     } else {
                         json!({"enabled": false, "connected": false})
                     };

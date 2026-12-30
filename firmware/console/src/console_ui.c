@@ -200,7 +200,10 @@ enum mouse_mood mouse_ui_effective_mood(const struct mouse_console_state *state)
 	if (state == NULL) {
 		return MOUSE_MOOD_READY;
 	}
-	/* Safety hazards always take top visual priority while live. */
+	/* Safety hazards always take top visual priority while live (lift supersedes drop). */
+	if (state->host_linked && state->host_lifted) {
+		return MOUSE_MOOD_SURPRISED;
+	}
 	if (state->host_linked &&
 	    (state->front_drop || state->rear_drop || (state->mood == MOUSE_MOOD_DROP))) {
 		return MOUSE_MOOD_DROP;
@@ -601,7 +604,7 @@ void mouse_ui_apply_imu(struct mouse_console_state *state, int16_t ax_mg, int16_
 	if (spike && cooled &&
 	    !(state->host_linked &&
 	      ((state->mood == MOUSE_MOOD_DROP) || (state->mood == MOUSE_MOOD_ALERT) ||
-	       state->front_drop || state->rear_drop))) {
+	       state->host_lifted || state->front_drop || state->rear_drop))) {
 		state->last_imu_spike_ms = (now_ms == 0U) ? 1U : now_ms;
 		state->surprise_until_ms = make_deadline(now_ms, UI_SURPRISE_DUR_MS);
 		set_toast(state, "WHOA!", false, now_ms);
@@ -679,8 +682,8 @@ void mouse_ui_apply_imu_snapshot(struct mouse_console_state *state,
 
 	const bool hazard_active =
 		state->host_linked && ((state->mood == MOUSE_MOOD_DROP) ||
-				       (state->mood == MOUSE_MOOD_ALERT) || state->front_drop ||
-				       state->rear_drop);
+				       (state->mood == MOUSE_MOOD_ALERT) || state->host_lifted ||
+				       state->front_drop || state->rear_drop);
 	const bool error_toast_active =
 		state->toast_is_error && time_before(now_ms, state->toast_until_ms);
 
@@ -744,6 +747,7 @@ void mouse_ui_tick(struct mouse_console_state *state, uint32_t now_ms, struct mo
 	if (state->host_linked &&
 	    ((uint32_t)(now_ms - state->last_host_rx_ms) > UI_HOST_LINK_TIMEOUT)) {
 		state->host_linked = false;
+		state->host_lifted = false;
 		state->front_drop = false;
 		state->rear_drop = false;
 	}

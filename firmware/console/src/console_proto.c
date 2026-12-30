@@ -674,6 +674,13 @@ bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data
 				next.front_low_mm = (uint16_t)MOUSE_CLAMP(v, 0, 10000);
 				next.has_front_tof = true;
 				res.state_updated = true;
+			} else if (strcmp(key, "lifted") == 0) {
+				bool b = false;
+				if (!parse_bool_like(&cur, &b)) {
+					goto parse_fail;
+				}
+				next.host_lifted = b;
+				res.state_updated = true;
 			} else if (strcmp(key, "f_drop") == 0) {
 				bool b = false;
 				if (!parse_bool_like(&cur, &b)) {

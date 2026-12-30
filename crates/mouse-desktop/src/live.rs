@@ -2390,8 +2390,9 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         .or_else(|| console_v.get("lift_latched"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let lift_hold_active = console_v
+    let lift_hold_active = motion_v
         .get("lift_hold_active")
+        .or_else(|| console_v.get("lift_hold_active"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let lift_event_id = motion_v
