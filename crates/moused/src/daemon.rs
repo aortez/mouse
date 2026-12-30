@@ -82,15 +82,16 @@ const UART_QUEUE_CAP: usize = 64;
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const POWER_HEARTBEAT_MS: u64 = 5_000;
 const OLED_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
-const OLED_PIXEL_IDLE_INTERVAL: Duration = Duration::from_millis(200);
-const OLED_PIXEL_MOVING_INTERVAL: Duration = Duration::from_millis(250);
-const OLED_PIXEL_STANDBY_INTERVAL: Duration = Duration::from_millis(1200);
+const OLED_PIXEL_IDLE_INTERVAL: Duration = Duration::from_secs(1);
+const OLED_PIXEL_MOVING_INTERVAL: Duration = Duration::from_millis(500);
+const OLED_PIXEL_STANDBY_INTERVAL: Duration = Duration::from_secs(5);
+const OLED_STANDBY_SHIFT_INTERVAL_SECS: u64 = 60;
 const OLED_MAX_ANIMATION_FRAMES: usize = 32;
 const OLED_ANIM_MIN_FRAME_MS: u64 = 100;
 const OLED_ANIM_MAX_FRAME_MS: u64 = 2_000;
 const OLED_ANIM_DEFAULT_FRAME_MS: u64 = 200;
 const OLED_HOST_CACHE_INTERVAL: Duration = Duration::from_secs(5);
-const OLED_MOVING_MAX_WIRE_BYTES: usize = 260;
+const OLED_MOVING_MAX_WIRE_BYTES: usize = 460;
 const OLED_MIN_PIXEL_FW: u64 = 8;
 const FAULT_LOG_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_HTTP_HEADER_BYTES: usize = 4096;
@@ -1526,10 +1527,11 @@ impl HubState {
                 tof_clearance,
             };
         }
-        if self.lift.clear_interlock()
-            && let Some(ref mut c) = self.console
-        {
-            c.dirty = true;
+        if self.lift.clear_interlock() {
+            if let Some(ref mut c) = self.console {
+                c.dirty = true;
+            }
+            self.mark_oled_dirty();
         }
         console::LiftAckDiagnostics {
             acknowledged: true,
@@ -1939,7 +1941,7 @@ impl HubState {
         }
     }
 
-    fn mark_oled_dirty(&mut self) {
+    pub(super) fn mark_oled_dirty(&mut self) {
         self.oled_dirty = true;
         self.wake_uart_writer();
     }
@@ -2374,6 +2376,11 @@ impl HubState {
         let cached_host = self.cached_oled_host.clone();
 
         let p = self.power.snapshot();
+        let standby_shift_step = if standby {
+            self.standby.standby_elapsed_secs() / OLED_STANDBY_SHIFT_INTERVAL_SECS
+        } else {
+            0
+        };
         let status = OledStatus {
             v_volts: (p.samples > 0).then_some(p.v_volts),
             soc_pct: (p.samples > 0).then_some(p.soc_pct),
@@ -2388,17 +2395,26 @@ impl HubState {
             fw_ver: self.esp32_diag.as_ref().and_then(|d| d.fw),
             critical_shutdown_in_s: p.critical_shutdown_in_s,
             standby,
+            standby_shift_step,
         };
 
         let driving = self.active_driving_state(now_ms);
         let is_critical =
             status.battery_level == "critical" || status.critical_shutdown_in_s.is_some();
+        let is_lifted = self.lift.is_airborne() || self.is_dual_tof_drop_confirmed_at(now_ms);
 
         // Maintain human-readable 4-line summary for GET /oled, GET /status, and fw <= 7 fallback.
         let lines = if is_critical {
             MotionSupervisor::format_oled_status_array(&status)
         } else if self.operator_shutdown_initiated {
             MotionSupervisor::format_oled_poweroff_array(&status)
+        } else if is_lifted {
+            [
+                "!! LIFTED !!".to_owned(),
+                oled_compact_header(&status),
+                "SET MOUSE DOWN".to_owned(),
+                String::new(),
+            ]
         } else if let Some(ov) = &self.oled_override {
             if let Some(anim) = &ov.animation {
                 [
@@ -2473,33 +2489,16 @@ impl HubState {
                 OledScene::CriticalBattery
             } else if self.operator_shutdown_initiated {
                 OledScene::PoweringOff
-            } else if let Some(ov) = &self.oled_override {
-                if let Some(ref anim) = ov.animation {
-                    OledScene::RawBitmap(anim.current_frame())
-                } else if let Some(ref raw) = ov.raw_bitmap {
-                    OledScene::RawBitmap(raw)
-                } else if ov.source == "activity"
-                    && let Some((ref act, l_mps, r_mps)) = driving
-                {
-                    // Let activity captions accompany real live motion & measured turning!
-                    moving_label_owned = ov
-                        .speech_text
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(act.as_str())
-                        .to_owned();
-                    OledScene::Moving {
-                        label: &moving_label_owned,
-                        l_mps,
-                        r_mps,
-                    }
-                } else {
-                    OledScene::Speech {
-                        text: ov.speech_text.as_deref().unwrap_or(""),
-                        mood: ov.pixel_mood.as_deref(),
-                        show_battery: ov.show_header,
-                    }
-                }
+            } else if is_lifted {
+                OledScene::Lifted
+            } else if let Some(ov) = &self.oled_override
+                && let Some(ref anim) = ov.animation
+            {
+                OledScene::RawBitmap(anim.current_frame())
+            } else if let Some(ov) = &self.oled_override
+                && let Some(ref raw) = ov.raw_bitmap
+            {
+                OledScene::RawBitmap(raw)
             } else if let Some((act, l_mps, r_mps)) = driving {
                 moving_label_owned = act;
                 OledScene::Moving {
@@ -2509,6 +2508,12 @@ impl HubState {
                 }
             } else if status.standby {
                 OledScene::Standby
+            } else if let Some(ov) = &self.oled_override {
+                OledScene::Speech {
+                    text: ov.speech_text.as_deref().unwrap_or(""),
+                    mood: ov.pixel_mood.as_deref(),
+                    show_battery: ov.show_header,
+                }
             } else {
                 OledScene::Idle
             };
@@ -5569,7 +5574,7 @@ fn is_nonzero_drive_cmd(line: &str) -> bool {
 ///      nonzero drive commands sitting in `uart_rx`.
 ///   1. Normal motion, init, gimbal, and LED commands (`uart_rx`).
 ///   2. Single replaceable OLED slot (`pending_oled_tx`), only after Tiers 0 & 1
-///      are empty and deferring oversized (> 260 B) frames while actively driving.
+///      are empty and deferring oversized (> 460 B) frames while actively driving.
 ///
 /// Commits `oled_actor.mark_written` / `oled_written_text` strictly AFTER a
 /// successful serial write so dropped/failed frames automatically self-heal.
@@ -10038,6 +10043,7 @@ mod tests {
             fw_ver: Some(5),
             critical_shutdown_in_s: None,
             standby: false,
+            standby_shift_step: 0,
         });
         assert_eq!(normal.len(), 4);
         assert!(normal[0].contains("58% 11.62V 1h25m"), "{}", normal[0]);
@@ -10059,6 +10065,7 @@ mod tests {
             fw_ver: Some(5),
             critical_shutdown_in_s: None,
             standby: true,
+            standby_shift_step: 0,
         });
         assert_eq!(nap.len(), 4);
         assert!(nap[0].contains("MOUSE STANDBY"), "{}", nap[0]);
@@ -10080,6 +10087,7 @@ mod tests {
             fw_ver: Some(5),
             critical_shutdown_in_s: Some(12),
             standby: false,
+            standby_shift_step: 0,
         });
         assert!(crit[0].contains("CRITICAL BATT"), "{}", crit[0]);
         assert!(crit[2].contains("POWEROFF IN 12s"), "{}", crit[2]);
@@ -13841,7 +13849,7 @@ mod tests {
             now_ms
         };
 
-        // 1. While actively driving, dense >260 B bitmap must be deferred (not written on wire).
+        // 1. While actively driving, dense >460 B bitmap must be deferred (not written on wire).
         let mut during_drive = Vec::new();
         drain_uart_outbox_with(&hub, Some(&uart_rx), started_at, |line| {
             during_drive.push(line.to_owned());
@@ -14361,5 +14369,65 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&port_disable).unwrap(), "1\n");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oled_lifted_alert_takes_over_and_restores_variant_a_instrument_bar() {
+        let (uart_tx, _uart_rx) = mpsc::sync_channel::<String>(UART_QUEUE_CAP);
+        let started_at = Instant::now() - Duration::from_secs(10);
+        let mut hub = HubState::new(
+            "test".into(),
+            started_at,
+            None,
+            None,
+            60,
+            None,
+            false,
+            None,
+            true,
+            Some(uart_tx),
+        );
+        // Simulate ESP32 fw v8 telemetry with live battery and power draw.
+        let now_ms = hub.mono_ms();
+        hub.esp32_diag = Some(Esp32Diag {
+            fw: Some(8),
+            power_w: Some(4.2),
+            ..Default::default()
+        });
+        hub.power.observe(now_ms, now_unix_s(), 11.84, false);
+        hub.refresh_oled_inner(false);
+        let idle_fb = *hub
+            .oled_actor
+            .last_frame()
+            .expect("idle Variant A frame rendered");
+        let idle_lit: u32 = idle_fb.iter().map(|b| b.count_ones()).sum();
+        assert!(
+            (200..2000).contains(&idle_lit),
+            "expected normal dark-background Variant A frame, got {idle_lit} lit pixels"
+        );
+
+        // Trigger a lift cutout: OLED must mark dirty and render the full inverted `! LIFTED !` banner.
+        let lift_ms = hub.mono_ms();
+        let unix_s = now_unix_s();
+        hub.trigger_lift_cutout(lift_ms, unix_s, 1000, "console_imu");
+        assert!(
+            hub.oled_dirty,
+            "lift cutout must mark OLED dirty immediately"
+        );
+        hub.refresh_oled_inner(false);
+        let lifted_fb = *hub.oled_actor.last_frame().unwrap();
+        let lifted_lit: u32 = lifted_fb.iter().map(|b| b.count_ones()).sum();
+        assert!(
+            lifted_lit > 2500,
+            "expected full-width inverted ! LIFTED ! alert, got {lifted_lit} lit pixels"
+        );
+        assert_eq!(hub.oled_last_lines[0], "!! LIFTED !!");
+
+        // Clearing the lift interlock restores the normal Variant A instrument bar.
+        hub.lift.clear_interlock();
+        hub.mark_oled_dirty();
+        hub.refresh_oled_inner(false);
+        let restored_fb = *hub.oled_actor.last_frame().unwrap();
+        assert_eq!(restored_fb, idle_fb);
     }
 }

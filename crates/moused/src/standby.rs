@@ -835,6 +835,18 @@ impl StandbyCoordinator {
         self.standby_requested.load(Ordering::Acquire)
     }
 
+    /// Whole seconds elapsed since entering the current standby period (`0` when active).
+    pub fn standby_elapsed_secs(&self) -> u64 {
+        if !self.is_standby() {
+            return 0;
+        }
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.entered_at.map(|t| t.elapsed().as_secs()))
+            .unwrap_or(0)
+    }
+
     /// Returns the monotonic standby entry epoch (`>= 1`) once `enter_standby` has
     /// finished pausing workers and entering `PowerMode::Standby`, or `None` while
     /// active or mid-transition.

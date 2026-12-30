@@ -4124,6 +4124,8 @@ pub struct OledStatus<'a> {
     pub fw_ver: Option<u64>,
     pub critical_shutdown_in_s: Option<u64>,
     pub standby: bool,
+    /// Monotonic step index driving gentle `±2 px` burn-in pixel shifting during standby.
+    pub standby_shift_step: u64,
 }
 
 pub const OLED_LINE_CHARS: usize = 20;

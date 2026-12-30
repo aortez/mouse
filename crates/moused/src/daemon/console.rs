@@ -2414,6 +2414,7 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
                         if let Some(ref mut c) = hub.console {
                             c.dirty = true;
                         }
+                        hub.mark_oled_dirty();
                         log::info(
                             "console",
                             "idle lift cleared after confirmed flat stationary ground rest",
@@ -2626,6 +2627,7 @@ impl HubState {
             if let Some(ref mut c) = self.console {
                 c.dirty = true;
             }
+            self.mark_oled_dirty();
             log::info(
                 "console",
                 &format!(
@@ -2645,6 +2647,7 @@ impl HubState {
         if was_moving {
             self.lift.latched = true;
         }
+        self.mark_oled_dirty();
         self.world.note_lift_relocation(now_ms, source);
         log::warn(
             "console",
@@ -2744,6 +2747,7 @@ impl HubState {
                         if let Some(ref mut c) = self.console {
                             c.dirty = true;
                         }
+                        self.mark_oled_dirty();
                         log::info(
                             "console",
                             "idle lift cleared after confirmed dual-ToF floor rest",
