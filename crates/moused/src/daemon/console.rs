@@ -14,6 +14,7 @@ use super::CameraStream;
 use super::{DaemonConfig, HubState, OledOverride, SafeShutdownHook, now_unix_s};
 use crate::{
     StreamEvent, log,
+    motion::StopReason,
     power::{BatteryLevel, PendingPowerIo, PowerState, TetherState},
 };
 use mouse_brain::perception::LidarSector;
@@ -62,6 +63,14 @@ const MAX_TX_LINE_BYTES: usize = 510; // Firmware RX framer limit is 512 bytes i
 const MAX_PENDING_CMDS: usize = 24;
 const MAX_RECENT_EVENTS: usize = 32;
 const LIDAR_FRESH_MS: u64 = 1_500;
+const IMU_FRESH_MS: u64 = 1_500;
+const LIFT_IDLE_HOLD_MS: u64 = 2_000;
+const LIFT_GROUND_REST_MS: u64 = 1_000;
+const BUMP_REFLEX_MIN_MG: u16 = 340; // Matches firmware IMU_BUMP_THRESH_MG
+const TACTILE_RETREAT_WINDOW_MS: u64 = 1_000;
+const SURFACE_ROUGH_VIB_MG: u16 = 65;
+const SURFACE_SMOOTH_CLEAR_VIB_MG: u16 = 50;
+const SURFACE_ROUGH_STREAK_MS: u64 = 400;
 const DEFAULT_OVERRIDE_TTL_S: f64 = 30.0;
 
 #[cfg(target_os = "linux")]
@@ -196,6 +205,99 @@ pub struct ConsoleHttpBody {
     pub diag: Option<bool>,
 }
 
+/// Rolling console IMU surface/vibration summary derived from 250 Hz QMI8658 DSP frames.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConsoleSurfaceSnapshot {
+    pub surface: String,
+    pub vib_rms_mg: u16,
+    pub vib_ema_mg: f64,
+    pub rough_streak_ms: u64,
+    pub rough_transitions: u64,
+    pub rough_active: bool,
+    pub age_ms: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ConsoleSurfaceTracker {
+    initialized: bool,
+    vib_ema_mg: f64,
+    rough_streak_ms: u64,
+    rough_transitions: u64,
+    was_rough: bool,
+    last_mono_ms: u64,
+}
+
+impl ConsoleSurfaceTracker {
+    fn reset_transient(&mut self) {
+        self.initialized = false;
+        self.vib_ema_mg = 0.0;
+        self.rough_streak_ms = 0;
+        self.was_rough = false;
+    }
+
+    fn observe(&mut self, now_ms: u64, sample: &ConsoleImuSample, is_moving: bool) {
+        // N2: Reset transient EMA/streak state across IMU freshness gaps so stale high
+        // vibration never reactivates rough-surface moderation on a fresh still sample.
+        if self.initialized && now_ms.saturating_sub(self.last_mono_ms) > IMU_FRESH_MS {
+            self.reset_transient();
+        }
+        let vib = f64::from(sample.vib_rms_mg);
+        if !self.initialized {
+            self.initialized = true;
+            self.vib_ema_mg = vib;
+            self.last_mono_ms = now_ms;
+            let sample_rough = matches!(sample.surface.as_str(), "rough" | "bump")
+                || sample.vib_rms_mg >= SURFACE_ROUGH_VIB_MG;
+            self.was_rough = sample_rough;
+            if sample_rough && is_moving {
+                self.rough_transitions = self.rough_transitions.saturating_add(1);
+            }
+        } else {
+            let dt_ms = now_ms.saturating_sub(self.last_mono_ms).min(500);
+            self.last_mono_ms = now_ms;
+            self.vib_ema_mg = 0.65 * self.vib_ema_mg + 0.35 * vib;
+            let sample_rough = matches!(sample.surface.as_str(), "rough" | "bump")
+                || sample.vib_rms_mg >= SURFACE_ROUGH_VIB_MG;
+            let sample_calm = matches!(sample.surface.as_str(), "still" | "smooth")
+                && sample.vib_rms_mg < SURFACE_SMOOTH_CLEAR_VIB_MG;
+            if sample_rough {
+                self.rough_streak_ms = self.rough_streak_ms.saturating_add(dt_ms);
+                if is_moving && !self.was_rough {
+                    self.rough_transitions = self.rough_transitions.saturating_add(1);
+                }
+                self.was_rough = true;
+            } else if sample_calm {
+                self.rough_streak_ms = 0;
+                self.was_rough = false;
+            }
+        }
+    }
+
+    fn snapshot(
+        &self,
+        now_ms: u64,
+        last_imu: Option<&ConsoleImuSample>,
+    ) -> Option<ConsoleSurfaceSnapshot> {
+        let imu = last_imu?;
+        let age_ms = now_ms.saturating_sub(imu.mono_ms);
+        if age_ms > IMU_FRESH_MS {
+            return None;
+        }
+        let vib_ema_rounded = (self.vib_ema_mg * 10.0).round() / 10.0;
+        let rough_active = self.rough_streak_ms >= SURFACE_ROUGH_STREAK_MS
+            || self.vib_ema_mg >= f64::from(SURFACE_ROUGH_VIB_MG);
+        Some(ConsoleSurfaceSnapshot {
+            surface: imu.surface.clone(),
+            vib_rms_mg: imu.vib_rms_mg,
+            vib_ema_mg: vib_ema_rounded,
+            rough_streak_ms: self.rough_streak_ms,
+            rough_transitions: self.rough_transitions,
+            rough_active,
+            age_ms,
+        })
+    }
+}
+
 /// Persistent console bridge state held inside `HubState` when `--console` is configured.
 pub struct ConsoleState {
     pub device_spec: String,
@@ -217,6 +319,21 @@ pub struct ConsoleState {
     pub rx_frames: u64,
     pub rx_errors: u64,
     pub reconnects: u64,
+    /// Latched when lifted during active motion; blocks motion until explicit operator STOP acknowledgement.
+    pub lift_latched: bool,
+    /// Monotonic ID of the most recent lift cutout event (required for explicit HTTP acknowledgement).
+    pub lift_event_id: u64,
+    /// Host monotonic timestamp when the active lift cutout fired (post-lift telemetry must be >= this).
+    pub lift_detected_mono_ms: Option<u64>,
+    /// Earliest host monotonic timestamp at which an idle lift hold may clear once steady flat
+    /// ground rest (`LIFT_GROUND_REST_MS`) is positively confirmed by console IMU samples.
+    pub lift_hold_until_mono_ms: Option<u64>,
+    /// Start of continuous upright stationary ground rest observed after an idle lift.
+    pub lift_ground_rest_since_mono_ms: Option<u64>,
+    pub lift_count: u64,
+    pub bump_count: u64,
+    pub bump_reflex_count: u64,
+    surface: ConsoleSurfaceTracker,
     pub override_state: Option<ConsoleOverride>,
     pub pending_cmds: VecDeque<String>,
     pub recent_events: VecDeque<ConsoleEventRecord>,
@@ -249,12 +366,59 @@ impl ConsoleState {
             rx_frames: 0,
             rx_errors: 0,
             reconnects: 0,
+            lift_latched: false,
+            lift_event_id: 0,
+            lift_detected_mono_ms: None,
+            lift_hold_until_mono_ms: None,
+            lift_ground_rest_since_mono_ms: None,
+            lift_count: 0,
+            bump_count: 0,
+            bump_reflex_count: 0,
+            surface: ConsoleSurfaceTracker::default(),
             override_state: None,
             pending_cmds: VecDeque::new(),
             recent_events: VecDeque::new(),
             next_event_seq: 1,
             dirty: true,
         }
+    }
+
+    pub fn is_airborne_at(&self, _now_ms: u64) -> bool {
+        // Stays airborne while motion lift is latched OR while an idle lift awaits positive
+        // flat stationary ground-rest confirmation (never resumes map integration blindly on a timer).
+        self.lift_latched || self.lift_hold_until_mono_ms.is_some()
+    }
+
+    pub fn lift_block_reason_at(&self, _now_ms: u64) -> Option<String> {
+        if self.lift_latched {
+            return Some(format!(
+                "rover lifted during motion (lift_event_id={}); inspect and POST /stop with {{\"acknowledge_lift\":true,\"lift_event_id\":{}}} once stationary to resume",
+                self.lift_event_id, self.lift_event_id
+            ));
+        }
+        if self.lift_hold_until_mono_ms.is_some() {
+            return Some(format!(
+                "rover recently lifted (lift_event_id={}); waiting for steady flat ground rest or POST /stop acknowledgement",
+                self.lift_event_id
+            ));
+        }
+        None
+    }
+
+    pub fn clear_lift_interlock(&mut self) {
+        if self.lift_latched
+            || self.lift_hold_until_mono_ms.is_some()
+            || self.lift_ground_rest_since_mono_ms.is_some()
+        {
+            self.lift_latched = false;
+            self.lift_hold_until_mono_ms = None;
+            self.lift_ground_rest_since_mono_ms = None;
+            self.dirty = true;
+        }
+    }
+
+    pub fn surface_snapshot(&self, now_ms: u64) -> Option<ConsoleSurfaceSnapshot> {
+        self.surface.snapshot(now_ms, self.last_imu.as_ref())
     }
 
     pub fn expire_override(&mut self, now: Instant) {
@@ -329,6 +493,8 @@ impl ConsoleState {
             })
         });
         let recent: Vec<&ConsoleEventRecord> = self.recent_events.iter().rev().take(20).collect();
+        let surface = self.surface_snapshot(now_ms);
+        let lift_hold_active = self.lift_hold_until_mono_ms.is_some();
         json!({
             "enabled": true,
             "connected": self.connected,
@@ -347,6 +513,13 @@ impl ConsoleState {
             "rx_frames": self.rx_frames,
             "rx_errors": self.rx_errors,
             "reconnects": self.reconnects,
+            "lift_latched": self.lift_latched,
+            "lift_event_id": (self.lift_event_id > 0).then_some(self.lift_event_id),
+            "lift_hold_active": lift_hold_active,
+            "lift_count": self.lift_count,
+            "bump_count": self.bump_count,
+            "bump_reflex_count": self.bump_reflex_count,
+            "surface": surface,
             "imu": imu_json,
             "override": ov_json,
             "diag": self.last_diag,
@@ -994,9 +1167,15 @@ pub(super) fn build_telemetry_frame(hub: &mut HubState, cpu_temp_c: Option<f64>)
         c.override_state.clone()
     });
 
-    // Mood & pill priority: safety/shutdown > drop > critical/low battery > override > live activity.
+    // Mood & pill priority: safety/shutdown > lift > drop > critical/low battery > override > live activity.
+    let lifted = hub
+        .console
+        .as_ref()
+        .is_some_and(|c| c.is_airborne_at(now_ms));
     let (mood, pill) = if hub.operator_shutdown_initiated {
         ("sleepy".to_owned(), "POWER OFF".to_owned())
+    } else if lifted {
+        ("surprised".to_owned(), "LIFTED!".to_owned())
     } else if front_drop {
         ("drop".to_owned(), "FRONT DROP!".to_owned())
     } else if rear_drop {
@@ -1371,31 +1550,126 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
                 gy_ddps: get_i16("gy"),
                 gz_ddps: get_i16("gz"),
             };
+            let is_moving = !hub.motion.is_idle() || hub.active_roam.is_some();
             if let Some(ref mut c) = hub.console {
                 c.imu_ok = true;
+                c.surface.observe(now_ms, &sample, is_moving);
+                // Q1: For an idle lift hold (not latched during motion), require positive
+                // evidence of upright flat stationary ground placement for >= 1.0 s (and past
+                // the initial 2.0 s hold floor) before resuming 2D map integration / motion.
+                if !c.lift_latched
+                    && let Some(hold_until) = c.lift_hold_until_mono_ms
+                {
+                    let flat_still_ground = sample.surface == "still"
+                        && sample.vib_rms_mg <= 35
+                        && sample.pitch_deg.abs() <= 20.0
+                        && sample.roll_deg.abs() <= 20.0
+                        && (i32::from(sample.az_mg) + 1000).abs() <= 180;
+                    if flat_still_ground {
+                        let rest_since = *c.lift_ground_rest_since_mono_ms.get_or_insert(now_ms);
+                        if now_ms >= hold_until
+                            && now_ms.saturating_sub(rest_since) >= LIFT_GROUND_REST_MS
+                        {
+                            c.lift_hold_until_mono_ms = None;
+                            c.lift_ground_rest_since_mono_ms = None;
+                            c.dirty = true;
+                            log::info(
+                                "console",
+                                "idle lift cleared after confirmed flat stationary ground rest",
+                            );
+                        }
+                    } else {
+                        c.lift_ground_rest_since_mono_ms = None;
+                    }
+                }
                 c.last_imu = Some(sample);
             }
+            hub.sync_console_surface_to_motion(now_ms);
             IncomingOutcome::none()
         }
         "bump" => {
             let dir = parsed
                 .get("dir")
                 .and_then(Value::as_str)
-                .map(|s| sanitize_ascii(s, 16))
+                .map(|s| sanitize_ascii(s, 16).to_ascii_lowercase())
                 .unwrap_or_else(|| "vert".to_owned());
             let mg = parsed
                 .get("mg")
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
                 .min(u64::from(u16::MAX)) as u16;
-            log::info("console", &format!("console bump dir={dir} mg={mg}"));
+            let session_ready = hub.console.as_ref().is_some_and(|c| c.session_ready);
+            // B1: Handle qualifying horizontal bumps throughout an active maneuver, including
+            // StepPhase::Settling so physical contact always cancels pending_replan and records
+            // the obstacle before step completion can launch a replacement step.
+            let in_maneuver = !hub.motion.is_idle() || hub.active_roam.is_some();
+            let is_roam = hub.active_roam.is_some();
+            let is_horizontal = matches!(dir.as_str(), "front" | "rear" | "left" | "right");
+            let mut reflex_triggered = false;
+            let mut marked_obs = None;
+
+            if session_ready && in_maneuver && is_horizontal && mg >= BUMP_REFLEX_MIN_MG {
+                marked_obs = hub.world.record_tactile_bump(now_ms, &dir, mg);
+                hub.sync_world_to_motion();
+                if is_roam {
+                    let stop_out = hub.motion.stop(now_ms, StopReason::TactileBump);
+                    hub.apply_motion_outputs(now_ms, stop_out);
+                    if let Some(r) = hub.active_roam.as_mut() {
+                        r.controller.notify_blocked();
+                        // B6: Queue a brief straight directional retreat away from front/rear
+                        // contacts so Cruise opens swept-corner clearance before pivoting.
+                        r.tactile_retreat = match dir.as_str() {
+                            "front" => Some((-1, now_ms.saturating_add(TACTILE_RETREAT_WINDOW_MS))),
+                            "rear" => Some((1, now_ms.saturating_add(TACTILE_RETREAT_WINDOW_MS))),
+                            _ => None,
+                        };
+                    }
+                } else {
+                    hub.pending_replan = None;
+                    let stop_out = hub.motion.stop(now_ms, StopReason::TactileBump);
+                    hub.apply_motion_outputs(now_ms, stop_out);
+                }
+                reflex_triggered = true;
+                log::warn(
+                    "console",
+                    &format!(
+                        "console bump reflex dir={dir} mg={mg} roam_escaping={is_roam} obstacle={}",
+                        marked_obs
+                            .as_ref()
+                            .map(|o| format!("({:+.2},{:+.2})", o.x_m, o.y_m))
+                            .unwrap_or_else(|| "none".to_owned())
+                    ),
+                );
+            } else {
+                log::info(
+                    "console",
+                    &format!("console bump dir={dir} mg={mg} (in_maneuver={in_maneuver})"),
+                );
+            }
+
             if let Some(ref mut c) = hub.console {
+                c.bump_count = c.bump_count.saturating_add(1);
+                if reflex_triggered {
+                    c.bump_reflex_count = c.bump_reflex_count.saturating_add(1);
+                    c.enqueue_cmd(
+                        "{\"mood\":\"surprised\",\"pill\":\"BUMP!\",\"voice\":\"uh_oh\"}\n"
+                            .to_owned(),
+                    );
+                    c.dirty = true;
+                }
                 let rec = c.record_event(
                     now_ms,
                     unix_s,
                     device_ms,
                     "bump",
-                    json!({"dir": dir, "mg": mg}),
+                    json!({
+                        "dir": dir,
+                        "mg": mg,
+                        "reflex_triggered": reflex_triggered,
+                        "roam_escaping": reflex_triggered && is_roam,
+                        "obstacle_marked": marked_obs.is_some(),
+                        "obstacle_xy_m": marked_obs.as_ref().map(|o| [o.x_m, o.y_m]),
+                    }),
                 );
                 let ev = StreamEvent::Console {
                     mono_ms: now_ms,
@@ -1406,14 +1680,77 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
             IncomingOutcome::none()
         }
         "lift" => {
-            log::warn("console", "console lift detected (sustained low-g)");
-            if let Some(ref mut c) = hub.console {
-                let rec = c.record_event(now_ms, unix_s, device_ms, "lift", json!({}));
-                let ev = StreamEvent::Console {
-                    mono_ms: now_ms,
-                    event: rec,
-                };
-                hub.broadcast_event(&ev);
+            let session_ready = hub.console.as_ref().is_some_and(|c| c.session_ready);
+            if session_ready {
+                let was_moving = !hub.motion.is_idle() || hub.active_roam.is_some();
+                hub.pending_replan = None;
+                hub.finish_roam(now_ms, "console_lift", None);
+                // B4: Invalidate cached LiDAR scans before stopping so neither pre-lift stale
+                // scans nor airborne scans can satisfy movement clearance or post-step alignment.
+                hub.motion.invalidate_lidar();
+                let stop_out = hub.motion.stop(now_ms, StopReason::LiftDetected);
+                hub.apply_motion_outputs(now_ms, stop_out);
+                hub.world.note_pose_uncertain(now_ms, "console_lift");
+                log::warn(
+                    "console",
+                    &format!(
+                        "console lift cutout triggered (was_moving={was_moving}, latched={was_moving}, pose_uncertain=true)"
+                    ),
+                );
+                if let Some(ref mut c) = hub.console {
+                    c.lift_count = c.lift_count.saturating_add(1);
+                    c.lift_event_id = c.lift_event_id.saturating_add(1);
+                    c.lift_detected_mono_ms = Some(now_ms);
+                    c.lift_hold_until_mono_ms = Some(now_ms.saturating_add(LIFT_IDLE_HOLD_MS));
+                    c.lift_ground_rest_since_mono_ms = None;
+                    if was_moving {
+                        c.lift_latched = true;
+                    }
+                    c.enqueue_cmd(
+                        "{\"mood\":\"surprised\",\"pill\":\"LIFTED!\",\"voice\":\"whoa\"}\n"
+                            .to_owned(),
+                    );
+                    c.dirty = true;
+                    let rec = c.record_event(
+                        now_ms,
+                        unix_s,
+                        device_ms,
+                        "lift",
+                        json!({
+                            "session_ready": true,
+                            "lift_event_id": c.lift_event_id,
+                            "was_moving": was_moving,
+                            "cutout_triggered": true,
+                            "lift_latched": c.lift_latched,
+                            "pose_uncertain": true,
+                        }),
+                    );
+                    let ev = StreamEvent::Console {
+                        mono_ms: now_ms,
+                        event: rec,
+                    };
+                    hub.broadcast_event(&ev);
+                }
+            } else {
+                log::warn("console", "ignoring pre-session console lift event");
+                if let Some(ref mut c) = hub.console {
+                    let rec = c.record_event(
+                        now_ms,
+                        unix_s,
+                        device_ms,
+                        "lift",
+                        json!({
+                            "session_ready": false,
+                            "cutout_triggered": false,
+                            "lift_latched": false,
+                        }),
+                    );
+                    let ev = StreamEvent::Console {
+                        mono_ms: now_ms,
+                        event: rec,
+                    };
+                    hub.broadcast_event(&ev);
+                }
             }
             IncomingOutcome::none()
         }
@@ -1487,6 +1824,13 @@ fn handle_console_action(
             hub.finish_roam(stop_ms, "console_stop", None);
             let out = hub.motion.operator_stop_at_us(stop_ms, req_us);
             hub.apply_motion_outputs(stop_ms, out);
+            // B2/B3: Unsynchronized pre-session STOP always zeroes wheels immediately,
+            // but only a synchronized physical touchscreen STOP may acknowledge a lift latch.
+            let lift_acknowledged = if session_ready {
+                hub.acknowledge_lift_if_stationary(None)
+            } else {
+                false
+            };
             log::info("console", "console action STOP -> immediate zero-stop");
             if let Some(ref mut c) = hub.console {
                 c.dirty = true;
@@ -1495,7 +1839,13 @@ fn handle_console_action(
                     unix_s,
                     device_ms,
                     "action",
-                    json!({"act": "stop", "x": x, "y": y, "accepted": true}),
+                    json!({
+                        "act": "stop",
+                        "x": x,
+                        "y": y,
+                        "accepted": true,
+                        "lift_acknowledged": lift_acknowledged,
+                    }),
                 );
                 let ev = StreamEvent::Console {
                     mono_ms: now_ms,
@@ -2007,6 +2357,7 @@ pub(super) fn run(
             {
                 c.connected = false;
                 c.session_ready = false;
+                c.surface.reset_transient();
             }
             thread::sleep(Duration::from_millis(40));
             continue;
@@ -2025,6 +2376,7 @@ pub(super) fn run(
                     }
                     c.connected = true;
                     c.session_ready = false;
+                    c.surface.reset_transient();
                     c.simulated_transport = port.is_pty;
                     c.resolved_path = Some(resolved_str.clone());
                     c.dirty = true;
@@ -2110,6 +2462,7 @@ mod tests {
             enable_motion,
             None,
         );
+        hub.world.rig = mouse_sim::rig::SensorRig::Centered;
         hub.console = Some(ConsoleState::new("auto".to_owned()));
         hub
     }
@@ -2535,6 +2888,7 @@ mod tests {
             true,
             Some(uart_tx),
         );
+        hub.world.rig = mouse_sim::rig::SensorRig::Centered;
         hub.console = Some(ConsoleState::new("auto".to_owned()));
         let _ =
             hub.power
@@ -2878,6 +3232,598 @@ mod tests {
         assert!(
             daemon_res.is_ok(),
             "daemon exited with error: {daemon_res:?}"
+        );
+    }
+
+    fn make_driving_test_hub() -> (HubState, std::sync::mpsc::Receiver<String>) {
+        let (uart_tx, uart_rx) = std::sync::mpsc::sync_channel::<String>(32);
+        let mut hub = HubState::new(
+            "replay".to_owned(),
+            Instant::now(),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            Some(uart_tx),
+        );
+        hub.world.rig = mouse_sim::rig::SensorRig::Centered;
+        hub.console = Some(ConsoleState::new("auto".to_owned()));
+        let _ =
+            hub.power
+                .set_tether_state(TetherState::Disconnected, "operator", 100, now_unix_s());
+        let now_ms = hub.mono_ms();
+        hub.observe_event(StreamEvent::Telemetry {
+            mono_ms: now_ms,
+            v_volts: 12.0,
+            pan_deg: None,
+            tilt_deg: None,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: Some(
+                "{\"T\":1001,\"L\":0.0,\"R\":0.0,\"v\":1200,\"fw\":8,\"ms\":10000,\"stall\":0,\"stalls\":0,\"rec_l\":0,\"rec_r\":0}\r\n"
+                    .to_owned(),
+            ),
+        });
+        hub.observe_scan_raw(1, now_ms, 0, &crate::motion::tests_helper_clear_scan());
+        (hub, uart_rx)
+    }
+
+    #[test]
+    fn lift_cutout_stops_motion_latches_blocks_resume_pauses_map_and_clears_on_stop() {
+        let (mut hub, _uart_rx) = make_driving_test_hub();
+
+        // Pre-session lift must NOT latch or mark pose uncertain.
+        let _ = handle_incoming_line(&mut hub, r#"{"ev":"lift","ms":50}"#);
+        assert!(!hub.console.as_ref().unwrap().lift_latched);
+        assert!(!hub.world.pose_uncertain());
+
+        // Sync session, start Cruise, and advance one roam tick so wheels are actively driving.
+        let _ = handle_incoming_line(&mut hub, r#"{"ev":"boot","fw":"mouse-console-0.1"}"#);
+        let now_ms = hub.mono_ms();
+        let (code, _) = hub.start_roam(now_ms, default_roam_config());
+        assert_eq!(code, 202);
+        assert!(hub.active_roam.is_some());
+        let drv_out = hub
+            .motion
+            .set_drive(
+                now_ms + 10,
+                crate::motion::DriveRequest {
+                    v_mps: 0.14,
+                    omega_rps: 0.0,
+                    lease_ms: 400,
+                    allow_reverse: false,
+                },
+            )
+            .unwrap();
+        hub.apply_motion_outputs(now_ms + 10, drv_out);
+        assert!(hub.motion.is_actively_driving());
+
+        // Lift while cruising -> immediate cutout, roam abort, LiftDetected stop, lift_latched, pose_uncertain.
+        let rev_before = hub.world.map_revision();
+        let _ = handle_incoming_line(&mut hub, r#"{"ev":"lift","ms":200}"#);
+        assert!(hub.active_roam.is_none());
+        assert_eq!(
+            hub.motion.status(hub.mono_ms()).last_stop_reason,
+            Some(StopReason::LiftDetected)
+        );
+        assert!(hub.console.as_ref().unwrap().lift_latched);
+        assert!(hub.world.pose_uncertain());
+        assert_eq!(hub.world.pose_uncertain_reason(), Some("console_lift"));
+
+        // Telemetry frame reports LIFTED! while airborne/latched.
+        let frame = build_telemetry_frame(&mut hub, None);
+        let fv: Value = serde_json::from_str(frame.trim()).unwrap();
+        assert_eq!(fv["mood"], "surprised");
+        assert_eq!(fv["pill"], "LIFTED!");
+
+        // Attempting to resume Cruise while latched must be rejected (409).
+        let (res_code, res_val) = hub.start_roam(hub.mono_ms(), default_roam_config());
+        assert_eq!(res_code, 409);
+        assert!(res_val["error"].as_str().unwrap().contains("lifted"));
+
+        // Mid-air LiDAR scans must NOT integrate into the 2D occupancy map OR refresh MotionSupervisor's
+        // movement-clearance LiDAR while airborne, while still keeping scans_total alive.
+        let scans_before = hub.scans_total;
+        hub.observe_scan_raw(
+            2,
+            hub.mono_ms() + 100,
+            0,
+            &crate::motion::tests_helper_clear_scan(),
+        );
+        assert_eq!(hub.scans_total, scans_before + 1);
+        assert_eq!(
+            hub.world.map_revision(),
+            rev_before,
+            "airborne scan must not smear 2D occupancy map"
+        );
+
+        // B2: Pre-lift stationary telemetry, unsynchronized console STOP, wrong lift_event_id,
+        // and moving post-lift telemetry MUST ALL fail to clear lift_latched!
+        let lift_id = hub.console.as_ref().unwrap().lift_event_id;
+        assert_eq!(lift_id, 1);
+        // Ensure hub.mono_ms() advances strictly past pre-lift telemetry so pre-lift sample predates lift.
+        assert!(!hub.acknowledge_lift_if_stationary(Some(lift_id)));
+        assert!(hub.console.as_ref().unwrap().lift_latched);
+
+        // Fresh post-lift telemetry that is still moving -> cannot clear.
+        let post_move_ms = hub.mono_ms() + 10;
+        hub.observe_event(StreamEvent::Telemetry {
+            mono_ms: post_move_ms,
+            v_volts: 12.0,
+            pan_deg: None,
+            tilt_deg: None,
+            odl_cm: 1.0,
+            odr_cm: 1.0,
+            el_ticks: Some(10),
+            er_ticks: Some(10),
+            l_mps: 0.12,
+            r_mps: 0.12,
+            gz_raw: 0,
+            raw_esp32: None,
+        });
+        assert!(!hub.acknowledge_lift_if_stationary(Some(lift_id)));
+        assert!(hub.console.as_ref().unwrap().lift_latched);
+
+        // Fresh post-lift stationary telemetry, but wrong lift_event_id -> cannot clear.
+        let post_still_ms = hub.mono_ms() + 20;
+        hub.observe_event(StreamEvent::Telemetry {
+            mono_ms: post_still_ms,
+            v_volts: 12.0,
+            pan_deg: None,
+            tilt_deg: None,
+            odl_cm: 1.0,
+            odr_cm: 1.0,
+            el_ticks: Some(10),
+            er_ticks: Some(10),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: None,
+        });
+        assert!(!hub.acknowledge_lift_if_stationary(Some(lift_id + 99)));
+        assert!(hub.console.as_ref().unwrap().lift_latched);
+
+        // Unsynchronized console STOP stops wheels immediately but MUST NOT clear lift_latched.
+        hub.console.as_mut().unwrap().session_ready = false;
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"action","act":"stop","x":120,"y":70,"ms":290}"#,
+        );
+        assert!(hub.console.as_ref().unwrap().lift_latched);
+        hub.console.as_mut().unwrap().session_ready = true;
+
+        // Synchronized console STOP with fresh post-lift stationary telemetry clears lift_latched!
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"action","act":"stop","x":120,"y":70,"ms":300}"#,
+        );
+        assert!(!hub.console.as_ref().unwrap().lift_latched);
+        assert!(hub.world.pose_uncertain());
+
+        // B4: Even after clearing lift_latched, movement MUST remain blocked (503) until a fresh
+        // GROUNDED scan arrives (the earlier airborne scan was excluded!).
+        let (no_scan_code, no_scan_val) = hub.start_roam(hub.mono_ms(), default_roam_config());
+        assert_eq!(
+            no_scan_code, 503,
+            "expected 503 without grounded scan: {no_scan_val}"
+        );
+
+        // Once a fresh grounded scan arrives, motion resumes cleanly.
+        hub.observe_scan_raw(
+            3,
+            hub.mono_ms() + 120,
+            0,
+            &crate::motion::tests_helper_clear_scan(),
+        );
+        let (ok_code, _) = hub.start_roam(hub.mono_ms() + 120, default_roam_config());
+        assert_eq!(ok_code, 202);
+
+        // Resetting map clears pose_uncertain cleanly.
+        hub.world.reset_map_at(hub.mono_ms() + 200, true);
+        assert!(!hub.world.pose_uncertain());
+
+        // Q1: Idle lift requires positive flat still ground-rest evidence (does NOT blindly expire).
+        hub.finish_roam(hub.mono_ms(), "test", Some(StopReason::OperatorStop));
+        let _ = handle_incoming_line(&mut hub, r#"{"ev":"lift","ms":500}"#);
+        let c = hub.console.as_ref().unwrap();
+        assert!(!c.lift_latched);
+        assert!(c.is_airborne_at(hub.mono_ms() + 5_000));
+        // Even if hold_until elapsed, tilted IMU keeps airborne hold active.
+        hub.console.as_mut().unwrap().lift_hold_until_mono_ms = Some(0);
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"imu","p":450,"r":0,"yr":0,"vib":10,"surf":"still","cal":true,"ax":700,"ay":0,"az":-700,"ms":600}"#,
+        );
+        assert!(hub.console.as_ref().unwrap().is_airborne_at(hub.mono_ms()));
+    }
+
+    #[test]
+    fn bump_reflex_stops_drive_stamps_tactile_obstacle_and_triggers_roam_escape() {
+        let (mut hub, _uart_rx) = make_driving_test_hub();
+        let _ = handle_incoming_line(&mut hub, r#"{"ev":"boot","fw":"mouse-console-0.1"}"#);
+
+        // 1. Parked bump must NOT trigger reflex or stamp an obstacle.
+        let _ = handle_incoming_line(&mut hub, r#"{"ev":"bump","dir":"front","mg":550,"ms":100}"#);
+        assert!(hub.world.tactile_obstacles_at(hub.mono_ms()).is_empty());
+        assert_eq!(hub.console.as_ref().unwrap().bump_reflex_count, 0);
+
+        // 2. Active drive + vertical bump (carpet seam) must NOT trigger reflex or stamp an obstacle.
+        let now_ms = hub.mono_ms();
+        let out = hub
+            .motion
+            .set_drive(
+                now_ms,
+                crate::motion::DriveRequest {
+                    v_mps: 0.14,
+                    omega_rps: 0.0,
+                    lease_ms: 400,
+                    allow_reverse: false,
+                },
+            )
+            .unwrap();
+        hub.apply_motion_outputs(now_ms, out);
+        hub.pending_replan = Some(PendingReplan {
+            step_id: 1,
+            target: ReplanTarget::World {
+                goal_world: [0.0, 1.0],
+                standoff_m: 0.25,
+            },
+            remaining_attempts: 1,
+        });
+        let _ = handle_incoming_line(&mut hub, r#"{"ev":"bump","dir":"vert","mg":520,"ms":120}"#);
+        assert!(hub.motion.is_actively_driving());
+        assert!(hub.pending_replan.is_some());
+        assert!(hub.world.tactile_obstacles_at(hub.mono_ms()).is_empty());
+
+        // 3. Active drive + horizontal front bump -> immediate TactileBump stop, cancels replan,
+        // stamps front tactile obstacle, vetoes forward drive (including 0.01 m/s!), vetoes
+        // colliding in-place pivots (B6), and allows straight reverse escape.
+        let _ = handle_incoming_line(&mut hub, r#"{"ev":"bump","dir":"front","mg":510,"ms":140}"#);
+        assert!(hub.motion.is_idle());
+        assert_eq!(
+            hub.motion.status(hub.mono_ms()).last_stop_reason,
+            Some(StopReason::TactileBump)
+        );
+        assert!(hub.pending_replan.is_none());
+        assert_eq!(hub.world.tactile_obstacles_at(hub.mono_ms()).len(), 1);
+        assert_eq!(hub.console.as_ref().unwrap().bump_reflex_count, 1);
+
+        let now_ms = hub.mono_ms();
+        // B6: even slow 0.01 m/s hard-wall forward drive must be vetoed.
+        let slow_fwd_res = hub.motion.set_drive(
+            now_ms,
+            crate::motion::DriveRequest {
+                v_mps: 0.01,
+                omega_rps: 0.0,
+                lease_ms: 300,
+                allow_reverse: false,
+            },
+        );
+        assert!(
+            slow_fwd_res.is_err(),
+            "0.01 m/s forward drive into front tactile obstacle must be vetoed"
+        );
+        // B6: pure drive pivot and explicit StepMove::Pivot must be vetoed when sweeping through contact.
+        let pure_pivot_res = hub.motion.set_drive(
+            now_ms,
+            crate::motion::DriveRequest {
+                v_mps: 0.0,
+                omega_rps: 1.0,
+                lease_ms: 300,
+                allow_reverse: false,
+            },
+        );
+        assert!(
+            pure_pivot_res.is_err(),
+            "pure drive pivot sweeping through 5 mm front tactile contact must be vetoed"
+        );
+        let step_pivot_res = hub
+            .motion
+            .start_step(now_ms, crate::motion::StepMove::Pivot { angle_deg: 60.0 });
+        assert!(
+            step_pivot_res.is_err(),
+            "explicit StepMove::Pivot sweeping through front tactile contact must be vetoed"
+        );
+
+        let rev_res = hub.motion.set_drive(
+            now_ms,
+            crate::motion::DriveRequest {
+                v_mps: -0.08,
+                omega_rps: 0.0,
+                lease_ms: 300,
+                allow_reverse: true,
+            },
+        );
+        assert!(
+            rev_res.is_ok(),
+            "reverse escape away from front tactile obstacle must stay allowed: {rev_res:?}"
+        );
+        let stop_out = hub.motion.stop(now_ms, StopReason::OperatorStop);
+        hub.apply_motion_outputs(now_ms, stop_out);
+
+        // 4. B1 regression: horizontal bump during StepPhase::Settling cancels pending_replan
+        // and records the tactile obstacle so settling completion cannot launch step #2.
+        hub.world.reset_map_at(now_ms + 5, true);
+        hub.observe_scan_raw(2, now_ms + 8, 0, &crate::motion::tests_helper_clear_scan());
+        let (_step_id, step_out) = hub
+            .motion
+            .start_step(
+                now_ms + 10,
+                crate::motion::StepMove::Forward {
+                    distance_m: 0.30,
+                    speed_mps: Some(0.14),
+                },
+            )
+            .unwrap();
+        hub.apply_motion_outputs(now_ms + 10, step_out);
+        let settle_out = hub.motion.stop(now_ms + 15, StopReason::ObstacleVeto);
+        hub.apply_motion_outputs(now_ms + 15, settle_out);
+        assert_eq!(hub.motion.status(now_ms + 15).mode, "settling");
+        hub.pending_replan = Some(PendingReplan {
+            step_id: 1,
+            target: ReplanTarget::World {
+                goal_world: [0.0, 1.0],
+                standoff_m: 0.25,
+            },
+            remaining_attempts: 1,
+        });
+        let _ = handle_incoming_line(&mut hub, r#"{"ev":"bump","dir":"front","mg":510,"ms":180}"#);
+        assert!(
+            hub.pending_replan.is_none(),
+            "bump during StepPhase::Settling must cancel pending_replan"
+        );
+        assert_eq!(hub.world.tactile_obstacles_at(hub.mono_ms()).len(), 1);
+        let settle_done = hub.motion.stop(now_ms + 20, StopReason::OperatorStop);
+        hub.apply_motion_outputs(now_ms + 20, settle_done);
+
+        // 5. Cruise + rear bump -> queues forward tactile_retreat (+1) so Cruise retreats away
+        // from the rear contact instead of pivoting through it.
+        let (mut roam_hub, _rx2) = make_driving_test_hub();
+        let _ = handle_incoming_line(&mut roam_hub, r#"{"ev":"boot","fw":"mouse-console-0.1"}"#);
+        let t0 = roam_hub.mono_ms();
+        let (code, _) = roam_hub.start_roam(t0, default_roam_config());
+        assert_eq!(code, 202);
+        let _ = handle_incoming_line(
+            &mut roam_hub,
+            r#"{"ev":"bump","dir":"rear","mg":490,"ms":200}"#,
+        );
+        assert!(
+            roam_hub.active_roam.is_some(),
+            "Cruise should escape instead of aborting on first bump"
+        );
+        assert_eq!(
+            roam_hub
+                .active_roam
+                .as_ref()
+                .unwrap()
+                .tactile_retreat
+                .map(|(d, _)| d),
+            Some(1),
+            "rear bump must queue forward (+1) tactile retreat"
+        );
+        let last_ev = roam_hub
+            .console
+            .as_ref()
+            .unwrap()
+            .recent_events
+            .back()
+            .unwrap();
+        assert_eq!(last_ev.detail["reflex_triggered"], true);
+        assert_eq!(last_ev.detail["roam_escaping"], true);
+        assert_eq!(last_ev.detail["obstacle_marked"], true);
+    }
+
+    #[test]
+    fn surface_vibration_tracks_rough_streak_resets_after_gap_and_persists_in_all_diagnostics() {
+        let (mut hub, _uart_rx) = make_driving_test_hub();
+        let _ = handle_incoming_line(&mut hub, r#"{"ev":"boot","fw":"mouse-console-0.1"}"#);
+        let (code, _) = hub.start_roam(hub.mono_ms(), default_roam_config());
+        assert_eq!(code, 202);
+
+        // Smooth baseline sample.
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"imu","p":0,"r":0,"yr":0,"vib":18,"surf":"smooth","cal":true,"ax":0,"ay":0,"az":-1000,"ms":100}"#,
+        );
+        let snap0 = hub
+            .console
+            .as_ref()
+            .unwrap()
+            .surface_snapshot(hub.mono_ms())
+            .expect("fresh surface");
+        assert!(!snap0.rough_active);
+        assert_eq!(snap0.rough_transitions, 0);
+
+        // Sustained rough/carpet-edge vibration samples.
+        for ms in [300_u64, 550, 800] {
+            thread::sleep(Duration::from_millis(160));
+            let _ = handle_incoming_line(
+                &mut hub,
+                &format!(
+                    r#"{{"ev":"imu","p":12,"r":-8,"yr":4,"vib":92,"surf":"rough","cal":true,"ax":20,"ay":-10,"az":-995,"ms":{ms}}}"#
+                ),
+            );
+        }
+        let snap1 = hub
+            .console
+            .as_ref()
+            .unwrap()
+            .surface_snapshot(hub.mono_ms())
+            .expect("fresh rough surface");
+        assert!(
+            snap1.rough_active,
+            "expected rough_active after sustained rough samples: {snap1:?}"
+        );
+        assert_eq!(snap1.rough_transitions, 1);
+
+        // Prometheus metrics expose console vibration, rough flag, lift latch, and tactile counts.
+        let metrics = hub.metrics_text();
+        assert!(metrics.contains("mouse_console_vib_rms_mg 92"));
+        assert!(metrics.contains("mouse_console_surface_rough 1"));
+        assert!(metrics.contains("mouse_console_lift_latched 0"));
+        assert!(metrics.contains("mouse_world_pose_uncertain 0"));
+
+        // N2 regression: stale 200 mg rough sample -> >1.5 s gap -> fresh 5 mg still sample must
+        // reset transient EMA/streak so rough_active is false and vib_ema_mg == 5.0!
+        let mut tracker = ConsoleSurfaceTracker::default();
+        let rough_sample = ConsoleImuSample {
+            mono_ms: 1_000,
+            device_ms: 1_000,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            yaw_dps: 0.0,
+            vib_rms_mg: 200,
+            surface: "rough".to_owned(),
+            cal_locked: true,
+            ax_mg: 0,
+            ay_mg: 0,
+            az_mg: -1000,
+            gx_ddps: None,
+            gy_ddps: None,
+            gz_ddps: None,
+        };
+        tracker.observe(1_000, &rough_sample, true);
+        let still_sample = ConsoleImuSample {
+            mono_ms: 6_000,
+            device_ms: 6_000,
+            vib_rms_mg: 5,
+            surface: "still".to_owned(),
+            ..rough_sample
+        };
+        tracker.observe(6_000, &still_sample, false);
+        let after_gap = tracker
+            .snapshot(6_000, Some(&still_sample))
+            .expect("fresh still sample");
+        assert!(
+            !after_gap.rough_active,
+            "stale rough history must not reactivate rough_active after 5 s gap: {after_gap:?}"
+        );
+        assert!((after_gap.vib_ema_mg - 5.0).abs() < 1e-6);
+        assert_eq!(after_gap.rough_transitions, 1);
+
+        // N1 regression: trigger a real NoEncoderProgress fault inside MotionSupervisor while rough
+        // surface context is active and verify stream output, recent_effectiveness_events,
+        // motion_fault, AND last_trace ALL preserve identical surface annotations!
+        hub.finish_roam(hub.mono_ms(), "test", Some(StopReason::OperatorStop));
+        let t_start = hub.mono_ms() + 10;
+        hub.observe_event(StreamEvent::Telemetry {
+            mono_ms: t_start,
+            v_volts: 12.0,
+            pan_deg: None,
+            tilt_deg: None,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: Some(format!(
+                "{{\"T\":1001,\"L\":0.0,\"R\":0.0,\"v\":1200,\"fw\":8,\"ms\":{},\"pl\":0,\"pr\":0}}\r\n",
+                10_000 + t_start
+            )),
+        });
+        hub.observe_scan_raw(2, t_start, 0, &crate::motion::tests_helper_clear_scan());
+        hub.sync_console_surface_to_motion(t_start);
+        let (_step_id, step_out) = hub
+            .motion
+            .start_step(
+                t_start,
+                crate::motion::StepMove::Forward {
+                    distance_m: 0.40,
+                    speed_mps: Some(0.14),
+                },
+            )
+            .unwrap();
+        hub.apply_motion_outputs(t_start, step_out);
+        let clear_scan = crate::motion::tests_helper_clear_scan();
+        let mut emitted = None;
+        for step_i in 0..80_u64 {
+            let t = t_start + 20 * (step_i + 1);
+            if step_i % 5 == 0 {
+                hub.motion.observe_lidar_on(t, &clear_scan, hub.world.rig);
+            }
+            let out = hub.motion.tick(t);
+            hub.apply_motion_outputs(t, out);
+            let tel_out = hub.motion.observe_telemetry(crate::motion::TelemetryInput {
+                mono_ms: t,
+                v_volts: 12.0,
+                l_mps: 0.0,
+                r_mps: 0.0,
+                odl_cm: 0.0,
+                odr_cm: 0.0,
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                gz_raw: 0,
+                raw_line: Some(format!(
+                    "{{\"T\":1001,\"L\":0.0,\"R\":0.0,\"v\":1200,\"fw\":8,\"ms\":{},\"pl\":220,\"pr\":220}}\r\n",
+                    10_000 + t
+                )),
+            });
+            if let Some(ev) = tel_out.effectiveness_events.first() {
+                emitted = Some(ev.clone());
+                break;
+            }
+        }
+        let stream_ev = emitted.expect("expected NoEncoderProgress fault");
+        // Finish settling so CompletedStep + last_trace are finalized too.
+        let settle_end = t_start + 2_000;
+        for dt in (0..=400).step_by(50) {
+            let t = settle_end + dt;
+            let _ = hub.motion.observe_telemetry(crate::motion::TelemetryInput {
+                mono_ms: t,
+                v_volts: 12.0,
+                l_mps: 0.0,
+                r_mps: 0.0,
+                odl_cm: 0.0,
+                odr_cm: 0.0,
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                gz_raw: 0,
+                raw_line: Some(format!(
+                    "{{\"T\":1001,\"L\":0.0,\"R\":0.0,\"v\":1200,\"fw\":8,\"ms\":{},\"pl\":0,\"pr\":0}}\r\n",
+                    10_000 + t
+                )),
+            });
+            let _ = hub.motion.tick(t);
+        }
+        let st = hub.motion.status(settle_end + 400);
+        let recent_ev = st
+            .recent_effectiveness_events
+            .iter()
+            .find(|e| e.id == stream_ev.id)
+            .expect("stored in recent_effectiveness_events");
+        let fault_ev = st.motion_fault.as_ref().expect("stored in motion_fault");
+        let step_ev = st
+            .last_step
+            .as_ref()
+            .and_then(|ls| {
+                ls.effectiveness_events
+                    .iter()
+                    .find(|e| e.id == stream_ev.id)
+            })
+            .expect("stored in completed last_step.effectiveness_events");
+        assert_eq!(stream_ev.surface.as_deref(), Some("rough"));
+        assert_eq!(stream_ev.vib_rms_mg, Some(92));
+        assert_eq!(recent_ev.surface.as_deref(), Some("rough"));
+        assert_eq!(recent_ev.vib_rms_mg, Some(92));
+        assert_eq!(fault_ev.surface.as_deref(), Some("rough"));
+        assert_eq!(fault_ev.vib_rms_mg, Some(92));
+        assert_eq!(step_ev.surface.as_deref(), Some("rough"));
+        assert_eq!(step_ev.vib_rms_mg, Some(92));
+        assert!(
+            fault_ev
+                .possible_causes
+                .iter()
+                .any(|c| c.contains("rough_surface_or_carpet_edge"))
         );
     }
 }

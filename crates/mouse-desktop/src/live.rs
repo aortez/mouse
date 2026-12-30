@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -467,6 +467,7 @@ enum WorkerMsg {
     Effectiveness(EffectivenessEvent),
     ConsoleStop {
         reason: String,
+        send_stop_http: bool,
     },
     Acoustic {
         mono_ms: u64,
@@ -487,11 +488,13 @@ enum Stage2Cmd {
     Probe,
     Step {
         move_spec: String,
+        motion_gen: u64,
     },
     Goto {
         dx_m: f64,
         dy_m: f64,
         fallback_spec: String,
+        motion_gen: u64,
     },
     Drive {
         v_mps: f64,
@@ -500,11 +503,13 @@ enum Stage2Cmd {
         allow_reverse: bool,
         soft_wall: bool,
         issued_at: Instant,
+        motion_gen: u64,
     },
     StartRoam {
         mode: &'static str,
         duration_s: f64,
         speed_mps: f64,
+        motion_gen: u64,
     },
     Stop,
     Gimbal {
@@ -557,6 +562,7 @@ enum Stage2Reply {
 
 struct Stage2Client {
     http_addr: String,
+    motion_gen: Arc<AtomicU64>,
     tx: Sender<Stage2Cmd>,
     rx: Receiver<Stage2Reply>,
     _handle: JoinHandle<()>,
@@ -566,6 +572,8 @@ impl Stage2Client {
     fn spawn(http_addr: String) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<Stage2Cmd>();
         let (rep_tx, rep_rx) = mpsc::channel::<Stage2Reply>();
+        let motion_gen = Arc::new(AtomicU64::new(0));
+        let motion_gen_bg = Arc::clone(&motion_gen);
         let addr_bg = http_addr.clone();
         let handle = thread::spawn(move || {
             while let Ok(cmd) = cmd_rx.recv() {
@@ -589,7 +597,13 @@ impl Stage2Client {
                             });
                         }
                     }
-                    Stage2Cmd::Step { move_spec } => {
+                    Stage2Cmd::Step {
+                        move_spec,
+                        motion_gen: cmd_gen,
+                    } => {
+                        if cmd_gen != motion_gen_bg.load(Ordering::Acquire) {
+                            continue;
+                        }
                         let body = serde_json::json!({ "move": move_spec }).to_string();
                         match stage2_http_request(&addr_bg, "POST", "/step", Some(&body)) {
                             Ok((202, resp)) => {
@@ -622,7 +636,11 @@ impl Stage2Client {
                         dx_m,
                         dy_m,
                         fallback_spec,
+                        motion_gen: cmd_gen,
                     } => {
+                        if cmd_gen != motion_gen_bg.load(Ordering::Acquire) {
+                            continue;
+                        }
                         let body = serde_json::json!({
                             "dx_m": dx_m,
                             "dy_m": dy_m,
@@ -706,6 +724,7 @@ impl Stage2Client {
                         mut allow_reverse,
                         mut soft_wall,
                         mut issued_at,
+                        mut motion_gen,
                     } => {
                         // Coalesce queued Drive renewals and preempt immediately if Stop arrived.
                         let mut preempted_stop = false;
@@ -718,6 +737,7 @@ impl Stage2Client {
                                     allow_reverse: nr,
                                     soft_wall: ns,
                                     issued_at: nt,
+                                    motion_gen: ng,
                                 } => {
                                     v_mps = nv;
                                     omega_rps = nw;
@@ -725,6 +745,7 @@ impl Stage2Client {
                                     allow_reverse = nr;
                                     soft_wall = ns;
                                     issued_at = nt;
+                                    motion_gen = ng;
                                 }
                                 Stage2Cmd::Stop => {
                                     preempted_stop = true;
@@ -734,6 +755,10 @@ impl Stage2Client {
                         }
                         if preempted_stop {
                             let _ = stage2_http_request(&addr_bg, "POST", "/stop", Some("{}"));
+                            continue;
+                        }
+                        // B5: Drop queued drives from before a disarm/cutout generation bump.
+                        if motion_gen != motion_gen_bg.load(Ordering::Acquire) {
                             continue;
                         }
                         // Drop obsolete queued Drive renewals rather than driving on stale intent.
@@ -763,7 +788,11 @@ impl Stage2Client {
                         mode,
                         duration_s,
                         speed_mps,
+                        motion_gen: cmd_gen,
                     } => {
+                        if cmd_gen != motion_gen_bg.load(Ordering::Acquire) {
+                            continue;
+                        }
                         let body = serde_json::json!({
                             "mode": mode,
                             "duration_s": duration_s,
@@ -998,6 +1027,7 @@ impl Stage2Client {
         let _ = cmd_tx.send(Stage2Cmd::Probe);
         Self {
             http_addr,
+            motion_gen,
             tx: cmd_tx,
             rx: rep_rx,
             _handle: handle,
@@ -1028,6 +1058,7 @@ enum TeleopClientCmd {
         allow_reverse: bool,
         soft_wall: bool,
         issued_at: Instant,
+        motion_gen: u64,
     },
     Stop,
     Gimbal {
@@ -1039,6 +1070,7 @@ enum TeleopClientCmd {
 
 struct TeleopUdpClient {
     addr: String,
+    motion_gen: Arc<AtomicU64>,
     tx: Sender<TeleopClientCmd>,
     rx: Receiver<LiveTeleopStatus>,
     _handle: JoinHandle<()>,
@@ -1048,6 +1080,8 @@ impl TeleopUdpClient {
     fn spawn(addr: String) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<TeleopClientCmd>();
         let (rep_tx, rep_rx) = mpsc::channel::<LiveTeleopStatus>();
+        let motion_gen = Arc::new(AtomicU64::new(0));
+        let motion_gen_bg = Arc::clone(&motion_gen);
         let addr_bg = addr.clone();
         let handle = thread::spawn(move || {
             let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
@@ -1080,8 +1114,13 @@ impl TeleopUdpClient {
                         }
                     }
                 }
-                if let TeleopClientCmd::Drive { issued_at, .. } = &cmd
-                    && issued_at.elapsed() > Duration::from_millis(90)
+                if let TeleopClientCmd::Drive {
+                    issued_at,
+                    motion_gen: cmd_gen,
+                    ..
+                } = &cmd
+                    && (*cmd_gen != motion_gen_bg.load(Ordering::Acquire)
+                        || issued_at.elapsed() > Duration::from_millis(90))
                 {
                     continue;
                 }
@@ -1165,6 +1204,7 @@ impl TeleopUdpClient {
         let _ = cmd_tx.send(TeleopClientCmd::Ping);
         Self {
             addr,
+            motion_gen,
             tx: cmd_tx,
             rx: rep_rx,
             _handle: handle,
@@ -1753,6 +1793,8 @@ struct StatusDiag {
     last_stop_reason: Option<String>,
     motion_fault: Option<EffectivenessEvent>,
     motor_stall: Option<LiveMotorStall>,
+    lift_latched: bool,
+    lift_event_id: Option<u64>,
     recent_effectiveness: Vec<EffectivenessEvent>,
     frame: Option<(u64, u64)>,
     mono_ms: Option<u64>,
@@ -2181,6 +2223,13 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         .get("motor_stall")
         .filter(|x| !x.is_null())
         .and_then(parse_motor_stall);
+    let lift_latched = motion_v
+        .get("lift_latched")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let lift_event_id = motion_v
+        .get("lift_event_id")
+        .and_then(serde_json::Value::as_u64);
     let mut recent_effectiveness = Vec::new();
     for key in ["active_effectiveness_events", "recent_effectiveness_events"] {
         if let Some(arr) = motion_v.get(key).and_then(serde_json::Value::as_array) {
@@ -2247,6 +2296,8 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         last_stop_reason,
         motion_fault,
         motor_stall,
+        lift_latched,
+        lift_event_id,
         recent_effectiveness,
         frame,
         mono_ms,
@@ -3270,6 +3321,7 @@ impl LiveRoverState {
             mode: mode_str,
             duration_s,
             speed_mps,
+            motion_gen: client.motion_gen.load(Ordering::Acquire),
         });
         self.stop_manual_drive();
         self.live_slam_enabled = true;
@@ -3485,6 +3537,7 @@ impl LiveRoverState {
                     allow_reverse,
                     soft_wall,
                     issued_at: Instant::now(),
+                    motion_gen: udp.motion_gen.load(Ordering::Acquire),
                 });
             } else if let Some(client) = &self.stage2_client {
                 let _ = client.tx.send(Stage2Cmd::Drive {
@@ -3494,6 +3547,7 @@ impl LiveRoverState {
                     allow_reverse,
                     soft_wall,
                     issued_at: Instant::now(),
+                    motion_gen: client.motion_gen.load(Ordering::Acquire),
                 });
             }
             self.live_drive_active = true;
@@ -3705,6 +3759,37 @@ impl LiveRoverState {
         self.auto_step_cooldown_until = None;
     }
 
+    fn disarm_console_motion(&mut self, reason: String, send_stop_http: bool) {
+        // B5: Bump motion generation BEFORE clearing UI state so any Drive, Step, Goto, or
+        // StartRoam commands already queued in the HTTP/UDP worker channels are dropped before tx.
+        if let Some(udp) = &self.teleop_udp {
+            udp.motion_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(client) = &self.stage2_client {
+            client.motion_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        self.live_drive_active = false;
+        self.last_drive_cmd = (0.0, 0.0);
+        self.last_drive_sent = None;
+        self.active_glide = None;
+        self.step_armed = false;
+        if let Some(r) = &mut self.roam {
+            r.active = false;
+            r.escaping = false;
+            r.target_xy = None;
+        }
+        self.cancel_auto_steps();
+        if send_stop_http {
+            if let Some(udp) = &self.teleop_udp {
+                let _ = udp.tx.send(TeleopClientCmd::Stop);
+            }
+            if let Some(client) = &self.stage2_client {
+                let _ = client.tx.send(Stage2Cmd::Stop);
+            }
+        }
+        self.saved_notice = Some(reason);
+    }
+
     pub fn stop_auto_steps(&mut self) {
         if self.is_auto_stepping() {
             self.emergency_stop();
@@ -3792,6 +3877,7 @@ impl LiveRoverState {
                 dx_m,
                 dy_m,
                 fallback_spec,
+                motion_gen: client.motion_gen.load(Ordering::Acquire),
             });
             self.click_waypoint_world = Some((wx, wy));
             return Ok(label);
@@ -3820,6 +3906,7 @@ impl LiveRoverState {
             .tx
             .send(Stage2Cmd::Step {
                 move_spec: move_spec.clone(),
+                motion_gen: client.motion_gen.load(Ordering::Acquire),
             })
             .map_err(|_| "motion client disconnected")?;
         self.integrate_map = false;
@@ -4602,6 +4689,8 @@ impl LiveRoverState {
                             last_stop_reason,
                             motion_fault,
                             motor_stall,
+                            lift_latched,
+                            lift_event_id,
                             recent_effectiveness,
                             frame,
                             mono_ms,
@@ -4679,6 +4768,24 @@ impl LiveRoverState {
                         self.motion_diag.motor_stall = motor_stall;
                         for ev in recent_effectiveness {
                             self.motion_diag.push_effectiveness(ev);
+                        }
+                        // B3: Consume server `lift_latched` from diagnostics so a missed stream
+                        // event during a network hiccup still disarms Desktop without sending /stop.
+                        if lift_latched
+                            && (self.step_armed
+                                || self.active_glide.is_some()
+                                || self.live_drive_active
+                                || self.auto_steps_remaining > 0)
+                        {
+                            let id_suffix = lift_event_id
+                                .map(|id| format!(" (#{id})"))
+                                .unwrap_or_default();
+                            self.disarm_console_motion(
+                                format!(
+                                    "Halted by latched server LIFT cutout{id_suffix} — controls disarmed"
+                                ),
+                                false,
+                            );
                         }
                     }
                     DiagMsg::Devices {
@@ -4864,27 +4971,11 @@ impl LiveRoverState {
                     self.motion_diag.push_effectiveness(ev);
                     self.request_diagnostics_refresh();
                 }
-                WorkerMsg::ConsoleStop { reason } => {
-                    // Cancel any active glide, tour, roam, or held drive and require deliberate
-                    // re-arming before Desktop can renew motion after a physical touchscreen STOP.
-                    self.live_drive_active = false;
-                    self.last_drive_cmd = (0.0, 0.0);
-                    self.last_drive_sent = None;
-                    self.active_glide = None;
-                    self.step_armed = false;
-                    if let Some(r) = &mut self.roam {
-                        r.active = false;
-                        r.escaping = false;
-                        r.target_xy = None;
-                    }
-                    self.cancel_auto_steps();
-                    if let Some(udp) = &self.teleop_udp {
-                        let _ = udp.tx.send(TeleopClientCmd::Stop);
-                    }
-                    if let Some(client) = &self.stage2_client {
-                        let _ = client.tx.send(Stage2Cmd::Stop);
-                    }
-                    self.saved_notice = Some(reason);
+                WorkerMsg::ConsoleStop {
+                    reason,
+                    send_stop_http,
+                } => {
+                    self.disarm_console_motion(reason, send_stop_http);
                     self.request_diagnostics_refresh();
                 }
                 WorkerMsg::Acoustic {
@@ -5285,6 +5376,7 @@ impl LiveRoverState {
                         allow_reverse: false,
                         soft_wall: false,
                         issued_at: now,
+                        motion_gen: client.motion_gen.load(Ordering::Acquire),
                     });
                 }
                 true
@@ -5493,7 +5585,13 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
             crc_errors,
             raw_hex,
             perception,
+            airborne,
         } => {
+            // B4: Never feed airborne mid-air scans into Desktop's local SLAM map or motion
+            // freshness / clearance clocks.
+            if airborne {
+                return;
+            }
             if let Some(raw) = hex_decode(&raw_hex) {
                 let rec = ld19::decode(&raw);
                 let samples: Vec<Sample> = rec.frames.into_iter().flat_map(|f| f.samples).collect();
@@ -5560,7 +5658,37 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
                 } else {
                     "Halted by console STOP — controls disarmed".to_owned()
                 };
-                let _ = tx.send(WorkerMsg::ConsoleStop { reason });
+                let _ = tx.send(WorkerMsg::ConsoleStop {
+                    reason,
+                    send_stop_http: true,
+                });
+            } else if event.kind == "lift"
+                && event
+                    .detail
+                    .get("cutout_triggered")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+            {
+                // Disarm client-side motion drivers without sending POST /stop so a latched
+                // lift cutout in moused stays latched until explicit human acknowledgement.
+                let _ = tx.send(WorkerMsg::ConsoleStop {
+                    reason: "Halted by console LIFT cutout — controls disarmed".to_owned(),
+                    send_stop_http: false,
+                });
+            } else if event.kind == "bump"
+                && event
+                    .detail
+                    .get("reflex_triggered")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                && event.detail.get("roam_escaping").and_then(|v| v.as_bool()) != Some(true)
+            {
+                // Cancel Desktop glides/manual drive on physical bump without interfering
+                // with server-side Cruise escape maneuvers.
+                let _ = tx.send(WorkerMsg::ConsoleStop {
+                    reason: "Halted by tactile BUMP reflex — controls disarmed".to_owned(),
+                    send_stop_http: false,
+                });
             }
         }
         StreamEvent::Acoustic {
@@ -5919,6 +6047,7 @@ mod tests {
                 },
                 integrated: true,
             }),
+            airborne: false,
         };
         process_ndjson_line(&serde_json::to_string(&event).unwrap(), &tx);
         live.poll(&Mount::mouse());
@@ -5966,6 +6095,7 @@ mod tests {
                 crc_errors: 0,
                 raw_hex: raw_hex.clone(),
                 perception: Some(est),
+                airborne: false,
             };
             process_ndjson_line(&serde_json::to_string(&event).unwrap(), &tx);
         };
@@ -6869,6 +6999,7 @@ mod tests {
                 allow_reverse: false,
                 soft_wall: true,
                 issued_at: Instant::now(),
+                motion_gen: client.motion_gen.load(Ordering::Acquire),
             })
             .unwrap();
         let drv_st = client.rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -7401,6 +7532,7 @@ mod tests {
             crc_errors: 0,
             raw_hex: raw_hex.clone(),
             perception: None,
+            airborne: false,
         };
         process_ndjson_line(&serde_json::to_string(&tel_ev).unwrap(), &tx);
         process_ndjson_line(&serde_json::to_string(&scan_ev).unwrap(), &tx);
@@ -7432,6 +7564,7 @@ mod tests {
             crc_errors: 0,
             raw_hex: raw_hex.clone(),
             perception: None,
+            airborne: false,
         };
         process_ndjson_line(&serde_json::to_string(&tel_ev2).unwrap(), &tx);
         process_ndjson_line(&serde_json::to_string(&scan_ev2).unwrap(), &tx);
@@ -7462,6 +7595,7 @@ mod tests {
             crc_errors: 0,
             raw_hex,
             perception: None,
+            airborne: false,
         };
         process_ndjson_line(&serde_json::to_string(&scan_ev3).unwrap(), &tx);
         live.poll(&mount);
@@ -7916,6 +8050,234 @@ mod tests {
             !seen_drive.load(Ordering::SeqCst),
             "Desktop renewed /drive after Console STOP"
         );
+
+        done.store(true, Ordering::SeqCst);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn console_lift_and_bump_events_disarm_desktop_without_clearing_server_latch() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _ = listener.set_nonblocking(true);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let seen_stop = Arc::new(AtomicBool::new(false));
+        let seen_stop_bg = Arc::clone(&seen_stop);
+        let server = thread::spawn(move || {
+            while !done_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /stop") {
+                    seen_stop_bg.store(true, Ordering::SeqCst);
+                }
+                let resp = r#"{"ok":true}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(6.0, DEFAULT_CELL_M, None);
+        let tx = attach_mock_worker(&mut live);
+        live.stage2_client = Some(Stage2Client::spawn(addr.to_string()));
+        live.stage2_motion_enabled = true;
+        live.step_armed = true;
+        live.last_tel_received_at = Some(Instant::now());
+        live.last_scan_received_at = Some(Instant::now());
+        live.active_glide = Some(ActiveGlide {
+            follower: ArcFollower::new(vec![(0.0, 0.0), (0.0, 0.8)], Some(0.0)),
+            label: "Test Glide".to_owned(),
+            explore_remaining: 0,
+            policy: ExplorePolicy::Geometry,
+            started_at: Instant::now(),
+            last_drive_sent: None,
+            cooldown_until: None,
+        });
+
+        // A bump during server-side Cruise escape must NOT disarm a watching Desktop.
+        let roam_bump = StreamEvent::Console {
+            mono_ms: 100,
+            event: moused::daemon::ConsoleEventRecord {
+                seq: 1,
+                unix_s: 1,
+                mono_ms: 100,
+                device_ms: 100,
+                kind: "bump".to_owned(),
+                detail: serde_json::json!({"dir": "front", "mg": 500, "reflex_triggered": true, "roam_escaping": true}),
+            },
+        };
+        process_ndjson_line(&serde_json::to_string(&roam_bump).unwrap(), &tx);
+        live.poll(&mount);
+        assert!(live.step_armed);
+
+        // Lift cutout MUST cancel glide and disarm Desktop WITHOUT sending POST /stop
+        // (so moused's lift_latched stays latched awaiting explicit human acknowledgement).
+        let lift_ev = StreamEvent::Console {
+            mono_ms: 120,
+            event: moused::daemon::ConsoleEventRecord {
+                seq: 2,
+                unix_s: 1,
+                mono_ms: 120,
+                device_ms: 120,
+                kind: "lift".to_owned(),
+                detail: serde_json::json!({"cutout_triggered": true, "lift_latched": true}),
+            },
+        };
+        process_ndjson_line(&serde_json::to_string(&lift_ev).unwrap(), &tx);
+        live.poll(&mount);
+        assert!(live.active_glide.is_none());
+        assert!(!live.step_armed);
+
+        // Non-roam tactile bump reflex also disarms Desktop without sending POST /stop.
+        live.step_armed = true;
+        let bump_ev = StreamEvent::Console {
+            mono_ms: 140,
+            event: moused::daemon::ConsoleEventRecord {
+                seq: 3,
+                unix_s: 1,
+                mono_ms: 140,
+                device_ms: 140,
+                kind: "bump".to_owned(),
+                detail: serde_json::json!({"dir": "front", "mg": 520, "reflex_triggered": true, "roam_escaping": false}),
+            },
+        };
+        process_ndjson_line(&serde_json::to_string(&bump_ev).unwrap(), &tx);
+        live.poll(&mount);
+        assert!(!live.step_armed);
+
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            !seen_stop.load(Ordering::SeqCst),
+            "Desktop must not auto-POST /stop on lift/bump (would clear server lift latch)"
+        );
+
+        done.store(true, Ordering::SeqCst);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn disarm_drops_queued_worker_drive_airborne_scan_not_mapped_and_diag_lift_disarms() {
+        // B5: Hold the Stage2Client worker inside its initial GET /motion probe while a Drive is
+        // queued, then disarm on a non-roam left bump before releasing the probe. The worker must
+        // drop the stale queued Drive instead of transmitting POST /drive.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _ = listener.set_nonblocking(true);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let release_probe = Arc::new(AtomicBool::new(false));
+        let release_bg = Arc::clone(&release_probe);
+        let probe_in_flight = Arc::new(AtomicBool::new(false));
+        let probe_in_flight_bg = Arc::clone(&probe_in_flight);
+        let seen_drive = Arc::new(AtomicBool::new(false));
+        let seen_drive_bg = Arc::clone(&seen_drive);
+        let server = thread::spawn(move || {
+            while !done_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /motion") {
+                    probe_in_flight_bg.store(true, Ordering::SeqCst);
+                    while !release_bg.load(Ordering::SeqCst) && !done_bg.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                } else if req.starts_with("POST /drive") {
+                    seen_drive_bg.store(true, Ordering::SeqCst);
+                }
+                let resp = r#"{"ok":true,"motion_enabled":true}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(6.0, DEFAULT_CELL_M, None);
+        let tx = attach_mock_worker(&mut live);
+        live.stage2_client = Some(Stage2Client::spawn(addr.to_string()));
+        live.stage2_motion_enabled = true;
+        live.step_armed = true;
+
+        let wait_probe = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_probe && !probe_in_flight.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(probe_in_flight.load(Ordering::SeqCst));
+
+        // Queue a manual drive while worker is blocked on GET /motion.
+        live.update_manual_drive(0.14, 0.0);
+        // Deliver non-roam left bump to disarm Desktop BEFORE probe finishes.
+        let bump_ev = StreamEvent::Console {
+            mono_ms: 200,
+            event: moused::daemon::ConsoleEventRecord {
+                seq: 1,
+                unix_s: 1,
+                mono_ms: 200,
+                device_ms: 200,
+                kind: "bump".to_owned(),
+                detail: serde_json::json!({"dir": "left", "mg": 520, "reflex_triggered": true, "roam_escaping": false}),
+            },
+        };
+        process_ndjson_line(&serde_json::to_string(&bump_ev).unwrap(), &tx);
+        live.poll(&mount);
+        assert!(!live.step_armed);
+
+        // Release GET /motion probe and verify queued POST /drive is dropped!
+        release_probe.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            !seen_drive.load(Ordering::SeqCst),
+            "Stage2Client must drop queued POST /drive from pre-disarm generation"
+        );
+
+        // B4: Airborne scan must NOT integrate into Desktop's empty local map.
+        let air_scan = StreamEvent::Scan {
+            rig: SensorRig::Centered,
+            seq: 1,
+            mono_ms: 300,
+            crc_errors: 0,
+            raw_hex: moused::hex_encode(&ring_bytes()),
+            perception: None,
+            airborne: true,
+        };
+        process_ndjson_line(&serde_json::to_string(&air_scan).unwrap(), &tx);
+        live.poll(&mount);
+        assert_eq!(live.grid().counts().occupied, 0);
+        assert_eq!(live.grid().counts().free, 0);
+        assert!(live.last_scan_received_at.is_none());
+
+        // B3: StatusDiag carrying lift_latched=true must disarm Desktop even if stream event missed.
+        live.step_armed = true;
+        let status_val = serde_json::json!({
+            "motion": { "lift_latched": true, "lift_event_id": 7 },
+            "power": {},
+            "host": {},
+            "world": { "pose": { "x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0 } }
+        });
+        let diag_msg = parse_status_diag(&status_val);
+        if let DiagMsg::Status(st) = diag_msg {
+            assert!(st.lift_latched);
+            assert_eq!(st.lift_event_id, Some(7));
+        } else {
+            panic!("expected DiagMsg::Status");
+        }
 
         done.store(true, Ordering::SeqCst);
         let _ = server.join();

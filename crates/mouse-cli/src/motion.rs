@@ -313,6 +313,7 @@ mod tests {
             crc_errors: seq + 1,
             raw_hex: String::new(),
             perception: None,
+            airborne: false,
         })
         .unwrap()
     }
