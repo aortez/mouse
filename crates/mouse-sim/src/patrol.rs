@@ -3,7 +3,7 @@
 
 use rapier2d::prelude::{Ray, RayCast, Segment, Vector};
 
-use crate::depth::{Lane, Scene};
+use crate::depth::{Fixture, Lane, Scene, Surface};
 use crate::ld19::Sample;
 use crate::occupancy::{Mount, Pose};
 use crate::rig::SensorRig;
@@ -263,7 +263,18 @@ impl DynamicRoom {
         self.boxes().collect()
     }
 
-    /// True if `(x_m, y_m)` lies outside the outer enclosure or inside any active solid box.
+    /// Ground truth includes openings in the floor and objects the laser
+    /// can pass above or below. Keep these separate from the laser scene.
+    fn blocking_fixtures(&self) -> impl Iterator<Item = Surface> {
+        self.fixtures().filter(|f| {
+            matches!(
+                f.kind,
+                Fixture::LowBox | Fixture::TableLeg | Fixture::Overhang | Fixture::StepDown
+            )
+        })
+    }
+
+    /// True outside the enclosure or inside an impassable feature.
     pub fn point_is_solid(&self, x_m: f32, y_m: f32) -> bool {
         if x_m < self.outer_min[0]
             || x_m > self.outer_max[0]
@@ -272,9 +283,11 @@ impl DynamicRoom {
         {
             return true;
         }
-        self.active_boxes()
-            .into_iter()
+        self.boxes()
             .any(|(c, h)| (x_m - c[0]).abs() <= h[0] && (y_m - c[1]).abs() <= h[1])
+            || self
+                .blocking_fixtures()
+                .any(|f| f.contains([x_m.into(), y_m.into()]))
     }
 
     /// Active wall and obstacle line segments `[x1, y1, x2, y2]` in metres.
@@ -286,8 +299,24 @@ impl DynamicRoom {
         out.push([max_x, min_y, max_x, max_y]);
         out.push([max_x, max_y, min_x, max_y]);
         out.push([min_x, max_y, min_x, min_y]);
-        for (center, half) in self.active_boxes() {
+        for (center, half) in self.boxes() {
             push_rect(&mut out, center[0], center[1], half[0], half[1]);
+        }
+        out
+    }
+
+    pub(crate) fn scoring_segments(&self) -> Vec<[f32; 4]> {
+        let mut out = self.segments();
+        for f in self.blocking_fixtures() {
+            let [x0, y0] = f.min;
+            let [x1, y1] = f.max;
+            push_rect(
+                &mut out,
+                ((x0 + x1) * 0.5) as f32,
+                ((y0 + y1) * 0.5) as f32,
+                ((x1 - x0) * 0.5) as f32,
+                ((y1 - y0) * 0.5) as f32,
+            );
         }
         out
     }

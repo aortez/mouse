@@ -223,6 +223,8 @@ a level floor. The dots beyond the brink are the actual depth samples.
   noise and material effects. The desktop uses the rover's three-frame
   terrain observer with simulated gravity. Depth warnings are observational.
   The Playground drive supervisor and occupancy grid still use LiDAR.
+  The ground-truth score counts the low box, table leg, shelf and drop as
+  blocked. A false-free cell can reveal a gap in LiDAR coverage.
 
 ### Compare a parked depth frame
 

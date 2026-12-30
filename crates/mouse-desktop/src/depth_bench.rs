@@ -13,7 +13,8 @@ use mouse_sim::{
 };
 use std::{
     fs::File,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
+    sync::mpsc::{self, Receiver, TryRecvError},
 };
 
 const BLUE: Color32 = Color32::from_rgb(121, 190, 249);
@@ -125,14 +126,14 @@ struct Recording {
 
 impl Recording {
     fn load(path: &str, rear: bool) -> Result<Self, String> {
-        let file = File::open(path.trim()).map_err(|e| e.to_string())?;
-        if !file
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024 * 1024)
-        {
+        let path = path.trim();
+        let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
             return Err("Choose a regular NDJSON file up to 64 MiB.".into());
         }
-        Self::read(BufReader::new(file), rear)
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        // Bound this read even if another process keeps appending frames.
+        Self::read(BufReader::new(file.take(metadata.len())), rear)
     }
 
     fn read(reader: impl BufRead, rear: bool) -> Result<Self, String> {
@@ -198,6 +199,7 @@ pub struct Bench {
     show_error: bool,
     path: String,
     recording: Option<Recording>,
+    loading: Option<Receiver<Result<Recording, String>>>,
     error: Option<String>,
 }
 
@@ -212,6 +214,7 @@ impl Default for Bench {
             show_error: true,
             path: String::new(),
             recording: None,
+            loading: None,
             error: None,
         }
     }
@@ -303,6 +306,24 @@ impl Bench {
         self.open = open;
     }
 
+    // Disk access and decoding must not stall the live controls.
+    fn start_load(&mut self, ctx: egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let path = self.path.clone();
+        let rear = self.rear;
+        self.recording = None;
+        self.error = None;
+        match std::thread::Builder::new()
+            .name("depth-capture".into())
+            .spawn(move || {
+                let _ = tx.send(Recording::load(&path, rear));
+                ctx.request_repaint();
+            }) {
+            Ok(_) => self.loading = Some(rx),
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
     fn panel(&mut self, ui: &mut Ui, rt: &ExperimentRuntime, rover: Option<&LiveRoverState>) {
         ui.set_width(458.);
         ui.horizontal(|ui| {
@@ -310,6 +331,7 @@ impl Bench {
             ui.selectable_value(&mut self.rear, false, "Front");
             ui.selectable_value(&mut self.rear, true, "Rear");
             if self.rear != previous {
+                self.loading = None;
                 self.recording = None;
                 self.error = None;
             }
@@ -335,20 +357,28 @@ impl Bench {
                         .desired_width(338.)
                         .hint_text("Path to .ndjson file"),
                 );
-                if ui.button("Load").clicked() {
-                    match Recording::load(&self.path, self.rear) {
-                        Ok(rec) => {
-                            self.recording = Some(rec);
-                            self.error = None;
-                        }
-                        Err(e) => {
-                            self.error = Some(e);
-                            self.recording = None;
-                        }
-                    }
+                if ui
+                    .add_enabled(self.loading.is_none(), egui::Button::new("Load"))
+                    .clicked()
+                {
+                    self.start_load(ui.ctx().clone());
                 }
             });
         });
+        if let Some(pending) = &self.loading {
+            match pending.try_recv() {
+                Ok(Ok(recording)) => self.recording = Some(recording),
+                Ok(Err(e)) => self.error = Some(e),
+                Err(TryRecvError::Disconnected) => {
+                    self.error = Some("Capture reader stopped.".into())
+                }
+                Err(TryRecvError::Empty) => {
+                    ui.label("Reading depth frames…");
+                    return;
+                }
+            }
+            self.loading = None;
+        }
         if let Some(e) = &self.error {
             let dismiss = ui
                 .horizontal(|ui| {

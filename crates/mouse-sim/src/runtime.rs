@@ -1238,13 +1238,13 @@ pub struct RoomScore {
     pub free_coverage_ratio: f64,
     /// Area (`m²`) of true interior floor cells correctly mapped `Free`.
     pub true_free_m2: f64,
-    /// Total `cell_m`-spaced ground-truth wall and box perimeter patches.
+    /// Total `cell_m`-spaced ground-truth wall and obstacle perimeter patches.
     pub true_wall_total: usize,
-    /// Ground-truth wall/box perimeter patches matched by an `Occupied` cell within `<= 0.76 * cell_m`.
+    /// Ground-truth wall/obstacle perimeter patches matched by an `Occupied` cell within `<= 0.76 * cell_m`.
     pub true_wall_correct: usize,
-    /// Fraction (`0.0..=1.0`) of true wall/box perimeter patches mapped `Occupied`.
+    /// Fraction (`0.0..=1.0`) of true wall/obstacle perimeter patches mapped `Occupied`.
     pub wall_recall_ratio: f64,
-    /// Cells strictly outside the room or inside solid boxes mistakenly marked `Free`.
+    /// Cells strictly outside the room or inside impassable features mistakenly marked `Free`.
     pub false_free_obstacles: usize,
     /// Unambiguous interior floor cells mistakenly marked `Occupied`.
     pub false_occupied_floor: usize,
@@ -1252,9 +1252,10 @@ pub struct RoomScore {
 
 /// Independently score an `OccupancyGrid` belief map against `DynamicRoom` ground truth.
 pub fn score_against_room(room: &DynamicRoom, grid: &OccupancyGrid) -> RoomScore {
-    let segs: Vec<Segment> = room
-        .segments()
-        .into_iter()
+    let boundaries = room.scoring_segments();
+    let segs: Vec<Segment> = boundaries
+        .iter()
+        .copied()
         .map(|[x1, y1, x2, y2]| Segment::new(Vector::new(x1, y1), Vector::new(x2, y2)))
         .collect();
     let cell_m = grid.cell_m();
@@ -1310,7 +1311,7 @@ pub fn score_against_room(room: &DynamicRoom, grid: &OccupancyGrid) -> RoomScore
 
     let match_tol_m = 0.76 * cell_m;
     let probe_eps = (0.45 * cell_m) as f32;
-    for [x1, y1, x2, y2] in room.segments() {
+    for [x1, y1, x2, y2] in boundaries {
         let dx = f64::from(x2 - x1);
         let dy = f64::from(y2 - y1);
         let len = dx.hypot(dy);
@@ -1360,6 +1361,40 @@ pub fn score_against_room(room: &DynamicRoom, grid: &OccupancyGrid) -> RoomScore
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lane_scores_blocked_areas_independently_of_what_the_laser_can_see() {
+        use crate::{
+            depth::{Fixture, Lane},
+            rig::SensorRig,
+        };
+        let score = |front| {
+            let mut rt = ExperimentRuntime::new(RuntimeConfig {
+                room: DynamicRoom::test_lane(Lane {
+                    front,
+                    rear: Fixture::Clear,
+                    ..Default::default()
+                }),
+                physical_mount: SensorRig::Centered.lidar(),
+                estimated_mount: SensorRig::Centered.lidar(),
+                ..RuntimeConfig::for_layout(RoomLayout::TestLane)
+            });
+            rt.step_ticks(10);
+            rt.score()
+        };
+        let clear = score(Fixture::Clear);
+        for f in [Fixture::Rug, Fixture::Ramp, Fixture::Threshold] {
+            assert_eq!(score(f), clear);
+        }
+        let leg = score(Fixture::TableLeg);
+        assert_eq!(leg.false_occupied_floor, 0);
+        assert!(leg.true_wall_total > clear.true_wall_total);
+        for f in [Fixture::LowBox, Fixture::Overhang, Fixture::StepDown] {
+            let s = score(f);
+            assert!(s.true_free_total < clear.true_free_total);
+            assert!(s.false_free_obstacles > 0, "{f:?} {s:?}");
+        }
+    }
 
     #[test]
     fn checkpoint_and_restore_reproduce_bit_identical_closed_loop_state() {
