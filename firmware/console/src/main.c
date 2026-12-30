@@ -11,12 +11,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/gpio.h>
-#include <zephyr/drivers/i2c.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/dt-bindings/input/cst8xx-gesture-codes.h>
 #include <zephyr/input/input.h>
@@ -31,6 +31,7 @@
 #include "console_state.h"
 #include "console_ui.h"
 #include "graphics.h"
+#include "i2c1_recover.h"
 #include "imu_filter.h"
 #include "piezo.h"
 #include "qmi8658.h"
@@ -39,6 +40,7 @@
 #define IMU_PERIOD_MS         4U    /* 250 Hz QMI8658 DSP sampling */
 #define IMU_TX_PERIOD_MS      200U  /* 5 Hz enriched IMU telemetry stream */
 #define IMU_RETRY_BACKOFF_MS  2000U
+#define IMU_RECOVER_MIN_MS    500U
 #define IMU_REINIT_STALE_MS   1500U
 #define IMU_THREAD_STACK_SIZE 1536U
 #define USB_RX_RING_BYTES     1024U
@@ -61,6 +63,7 @@ static struct k_thread imu_thread_data;
 K_MUTEX_DEFINE(imu_mutex);
 static struct mouse_imu_filter imu_filter;
 static atomic_t imu_hw_ready = ATOMIC_INIT(0);
+static atomic_t touch_event_count = ATOMIC_INIT(0);
 K_MSGQ_DEFINE(imu_event_queue, sizeof(struct imu_queued_ev), 8U, 4U);
 
 static void imu_thread_entry(void *p1, void *p2, void *p3)
@@ -73,22 +76,33 @@ static void imu_thread_entry(void *p1, void *p2, void *p3)
 	int64_t next_tick_ms = k_uptime_get() + IMU_PERIOD_MS;
 	uint32_t prev_ms = (uint32_t)k_uptime_get();
 	uint32_t last_ok_ms = prev_ms;
+	uint32_t last_rec_ms = 0U;
 	uint32_t next_retry_ms = prev_ms + IMU_RETRY_BACKOFF_MS;
+	uint8_t consec_err = 0U;
 
 	for (;;) {
 		const uint32_t now_ms = (uint32_t)k_uptime_get();
+		mouse_i2c1_service_touch_reinit();
+		if ((last_rec_ms != 0U) &&
+		    ((uint32_t)(now_ms - last_rec_ms) >= IMU_RECOVER_MIN_MS)) {
+			last_rec_ms = 0U;
+		}
 
 		if (!ok) {
 			if ((int32_t)(now_ms - next_retry_ms) >= 0) {
+				(void)mouse_i2c1_recover(true);
+				const uint32_t rec_now = (uint32_t)k_uptime_get();
+				last_rec_ms = (rec_now == 0U) ? 1U : rec_now;
 				ok = (mouse_qmi8658_init() == 0);
 				atomic_set(&imu_hw_ready, ok ? 1 : 0);
-				next_retry_ms = now_ms + IMU_RETRY_BACKOFF_MS;
+				next_retry_ms = rec_now + IMU_RETRY_BACKOFF_MS;
 				if (ok) {
 					(void)k_mutex_lock(&imu_mutex, K_FOREVER);
 					mouse_imu_filter_reset_session(&imu_filter);
 					(void)k_mutex_unlock(&imu_mutex);
-					last_ok_ms = now_ms;
-					prev_ms = now_ms;
+					last_ok_ms = rec_now;
+					prev_ms = rec_now;
+					consec_err = 0U;
 					next_tick_ms = k_uptime_get() + IMU_PERIOD_MS;
 				}
 			}
@@ -96,35 +110,66 @@ static void imu_thread_entry(void *p1, void *p2, void *p3)
 			continue;
 		}
 
+		/* Yield briefly if CST816T TP_INT is asserted right now to avoid bus collision. */
+		if (mouse_i2c1_touch_irq_active()) {
+			k_msleep(1U);
+		}
+
 		struct mouse_imu_sample sample = {0};
-		if ((mouse_qmi8658_read(&sample) == 0) && sample.valid) {
-			uint32_t dt = (uint32_t)(now_ms - prev_ms);
+		const int rerr = mouse_qmi8658_read(&sample);
+		if ((rerr == 0) && sample.valid) {
+			mouse_i2c1_note_qmi_ok();
+			consec_err = 0U;
+			const uint32_t sample_ms = (uint32_t)k_uptime_get();
+			uint32_t dt = (uint32_t)(sample_ms - prev_ms);
 			if (dt == 0U) {
 				dt = IMU_PERIOD_MS;
 			} else if (dt > 50U) {
 				dt = 50U;
 			}
-			prev_ms = now_ms;
-			last_ok_ms = now_ms;
+			prev_ms = sample_ms;
+			last_ok_ms = sample_ms;
 
 			struct mouse_imu_events ev = {0};
 			(void)k_mutex_lock(&imu_mutex, K_FOREVER);
 			mouse_imu_filter_update(&imu_filter, sample.ax_mg, sample.ay_mg,
 						sample.az_mg, sample.gx_ddps, sample.gy_ddps,
-						sample.gz_ddps, (uint16_t)dt, now_ms, &ev);
+						sample.gz_ddps, (uint16_t)dt, sample_ms, &ev);
 			(void)k_mutex_unlock(&imu_mutex);
 
 			if (ev.bump_detected || ev.lift_detected) {
-				const struct imu_queued_ev qev = {.ev = ev, .ms = now_ms};
+				const struct imu_queued_ev qev = {.ev = ev, .ms = sample_ms};
 				(void)k_msgq_put(&imu_event_queue, &qev, K_NO_WAIT);
 			}
-		} else if ((uint32_t)(now_ms - last_ok_ms) >= IMU_REINIT_STALE_MS) {
-			ok = false;
-			atomic_set(&imu_hw_ready, 0);
-			(void)k_mutex_lock(&imu_mutex, K_FOREVER);
-			mouse_imu_filter_reset_session(&imu_filter);
-			(void)k_mutex_unlock(&imu_mutex);
-			next_retry_ms = now_ms + IMU_RETRY_BACKOFF_MS;
+		} else {
+			mouse_i2c1_note_qmi_err(rerr);
+			if (consec_err < 255U) {
+				consec_err++;
+			}
+			const bool bus_wedged = (rerr == -EBUSY) || (rerr == -ETIMEDOUT) ||
+						(rerr == -ETIME) || (consec_err >= 3U);
+			if (bus_wedged && (last_rec_ms == 0U)) {
+				/* Only pulse TP_RST automatically if SDA remains stuck low. */
+				(void)mouse_i2c1_recover(false);
+				const uint32_t rec_now = (uint32_t)k_uptime_get();
+				last_rec_ms = (rec_now == 0U) ? 1U : rec_now;
+				consec_err = 0U;
+				if (mouse_qmi8658_init() == 0) {
+					(void)k_mutex_lock(&imu_mutex, K_FOREVER);
+					mouse_imu_filter_reset_session(&imu_filter);
+					(void)k_mutex_unlock(&imu_mutex);
+					last_ok_ms = rec_now;
+					prev_ms = rec_now;
+					next_tick_ms = k_uptime_get() + IMU_PERIOD_MS;
+				}
+			} else if ((uint32_t)(now_ms - last_ok_ms) >= IMU_REINIT_STALE_MS) {
+				ok = false;
+				atomic_set(&imu_hw_ready, 0);
+				(void)k_mutex_lock(&imu_mutex, K_FOREVER);
+				mouse_imu_filter_reset_session(&imu_filter);
+				(void)k_mutex_unlock(&imu_mutex);
+				next_retry_ms = now_ms + IMU_RETRY_BACKOFF_MS;
+			}
 		}
 
 		const int64_t cur_ms = k_uptime_get();
@@ -180,6 +225,7 @@ static void input_event_cb(struct input_event *evt, void *user_data)
 	ARG_UNUSED(user_data);
 
 	if (evt->dev == touch_dev) {
+		atomic_inc(&touch_event_count);
 		if (evt->type == INPUT_EV_ABS) {
 			if (evt->code == INPUT_ABS_X) {
 				pending_touch_x = (int16_t)evt->value;
@@ -420,6 +466,29 @@ static void drain_usb_rx(struct mouse_console_state *st, uint32_t now_ms,
 					const size_t n = mouse_proto_fmt_pong(tx, sizeof(tx), st);
 					(void)usb_enqueue_frame(MOUSE_TX_PRIO_LOW, tx, n);
 				}
+				if (res.req_diag) {
+					struct mouse_i2c1_diag dg;
+					mouse_i2c1_get_diag(&dg);
+					const int n = snprintf(
+						tx, sizeof(tx),
+						"{\"ev\":\"diag\",\"ok\":%lu,\"err\":%lu,"
+						"\"last\":%ld,\"rec\":%lu,\"st\":%lu,\"en\":%lu,"
+						"\"rst\":%lu,\"abrt\":%lu,\"sda\":%u,\"scl\":%u,"
+						"\"tch\":%lu}\n",
+						(unsigned long)dg.qmi_ok,
+						(unsigned long)dg.qmi_err, (long)dg.last_err,
+						(unsigned long)dg.recoveries,
+						(unsigned long)dg.i2c_stat,
+						(unsigned long)dg.i2c_en,
+						(unsigned long)dg.last_rec_stat,
+						(unsigned long)dg.last_rec_abrt,
+						(unsigned int)dg.sda_lvl, (unsigned int)dg.scl_lvl,
+						(unsigned long)atomic_get(&touch_event_count));
+					if ((n > 0) && ((size_t)n < sizeof(tx))) {
+						(void)usb_enqueue_frame(MOUSE_TX_PRIO_LOW, tx,
+									(size_t)n);
+					}
+				}
 				if (res.req_bootloader) {
 					enter_usb_bootloader();
 				}
@@ -580,12 +649,8 @@ int main(void)
 		(void)mouse_piezo_play_voice(MOUSE_VOICE_BOOT);
 	}
 
-	/* Keep CST816T awake (DisAutoSleep=1) before launching 250 Hz I2C1 IMU thread. */
-	const struct device *const i2c1 = DEVICE_DT_GET(DT_NODELABEL(i2c1));
-	if (device_is_ready(i2c1)) {
-		static const uint8_t dis_sleep[2] = {0xfeU, 0x01U};
-		(void)i2c_write(i2c1, dis_sleep, sizeof(dis_sleep), 0x15U);
-	}
+	/* Register RP2040 I2C1 hardware bus recovery & keep CST816T awake (DisAutoSleep=1). */
+	mouse_i2c1_init_recovery();
 
 	const bool imu_boot_ok = (mouse_qmi8658_init() == 0);
 	atomic_set(&imu_hw_ready, imu_boot_ok ? 1 : 0);

@@ -238,6 +238,9 @@ static void test_protocol(void)
 	assert(res.has_backlight && res.backlight_pct == 100U);
 	assert(res.has_page && res.page == MOUSE_PAGE_RADAR && st.page == MOUSE_PAGE_RADAR);
 
+	assert(mouse_proto_apply_line(&st, "{\"cmd\":\"diag\"}", 2550U, &res));
+	assert(res.req_diag);
+
 	assert(mouse_proto_apply_line(&st, "{\"cmd\":\"bootloader\"}", 2600U, &res));
 	assert(res.req_bootloader);
 

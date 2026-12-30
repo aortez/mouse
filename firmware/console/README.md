@@ -15,7 +15,7 @@ This directory is intentionally isolated from Mouse's Rust Cargo workspace.
   3. **Touch Controls**: Thumb-friendly `STOP`, `UNPLUGGED`, `CRUISE`, and a hold-2s `HOLD: PWR OFF` button with live progress fill and honest TX status feedback.
   4. **Last Thought**: Mood badge + auto-wrapping card for Playtime's latest thought/caption (tap card to hear Mouse babble the thought!).
   5. **IMU Lab**: Avionics-style tilting artificial horizon (`P:` / `R:` + yaw-rate bar + gyro `CAL` lock indicator), 48-sample scrolling 250 Hz vibration seismograph, surface classifier (`STILL` / `SMOOTH` / `ROUGH`), and directional bump / lift banner.
-- **250 Hz QMI8658 fixed-point DSP thread (`imu_filter.c`)**: QMI8658 configured at 448 Hz 6-DoF ODR (fresh every 4 ms poll), validated stationary auto-zeroing gyro bias, 3D normalized gravity-vector complementary filter (~99.2%/0.8% gyro/accel, gimbal-lock-free), ~2.5 Hz high-pass vibration RMS, directional impact detection (`front`/`rear`/`left`/`right`/`vert` up to 8 g), and sustained low-g lift detection.
+- **250 Hz QMI8658 fixed-point DSP thread (`imu_filter.c` + `i2c1_recover.c`)**: QMI8658 configured at 448 Hz 6-DoF ODR (fresh every 4 ms poll), validated stationary auto-zeroing gyro bias, 3D normalized gravity-vector complementary filter (~99.2%/0.8% gyro/accel, gimbal-lock-free), ~2.5 Hz high-pass vibration RMS, directional impact detection (`front`/`rear`/`left`/`right`/`vert` up to 8 g), sustained low-g lift detection, and automatic RP2040 `I2C1` hardware bus recovery (SCL clock-out, conditional CST816T reset, `I2C1` silicon reset) registered with Zephyr's `i2c_dw` driver.
 - **Dual-mode piezo audio engine (`GP2`)**:
   - **200 Hz modulated voice synth** (`voice_synth.c`): pitch glides, vibrato, duty-cycle envelopes, built-in Mouse voices (`squeak`, `happy`, `curious`, `thinking`, `whoa`, `alert`, `uh_oh`, `sleepy`, `charging`, `boot`, `error`, `tick`), procedural text-to-babble (`speak`), and raw `chirp` parameters.
   - **62.5 kHz ultrasonic PWM-DAC** (`chiptune.c` + `mod_player.c`): 1-channel loud C64 arpeggio (`arp`), 4-channel NES polyphonic (`poly`), and a standard 4-channel Amiga ProTracker `M.K.` `.MOD` player (`mod`, ~8.7% Core-0 CPU) with piezo high-pass pre-emphasis and soft-clipping. Swap in any 4-channel `.mod` file with `./scripts/embed-mod.py song.mod src/mod_demo_data.h`.
@@ -56,6 +56,7 @@ All fields are optional per line (send full telemetry frames or small deltas):
 
 Commands & audio keys:
 - `{"cmd":"ping"}` → replies with `{"ev":"pong",...,"audio_cpu_pct10":...}`
+- `{"cmd":"diag"}` → replies with `{"ev":"diag",...}` (`I2C1` read/error/recovery counters, hardware bus status, SDA/SCL levels, touch event count)
 - `{"cmd":"bootloader"}` → displays `USB UF2 BOOTLOADER` and reboots to `RPI-RP2`
 - `{"voice":"squeak"|"happy"|"curious"|"thinking"|"whoa"|"alert"|"uh_oh"|"sleepy"|"charging"|"boot"|"error"|"tick"}`
 - `{"speak":"Found a cozy box!"}` → deterministic Mouse/R2-D2 babble (inflected by `?`/`!`/`.`)

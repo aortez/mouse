@@ -804,6 +804,8 @@ bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data
 				}
 				if (strcmp(cmd, "ping") == 0) {
 					res.req_ping = true;
+				} else if (strcmp(cmd, "diag") == 0) {
+					res.req_diag = true;
 				} else if (strcmp(cmd, "bootloader") == 0) {
 					res.req_bootloader = true;
 				}

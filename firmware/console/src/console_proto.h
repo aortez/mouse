@@ -22,6 +22,7 @@ struct mouse_proto_result {
 	bool parsed_ok;
 	bool state_updated;
 	bool req_ping;
+	bool req_diag;
 	bool req_bootloader;
 	bool has_beep;
 	uint32_t beep_hz;
