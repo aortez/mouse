@@ -88,6 +88,8 @@ pub struct LiveFrontHazard {
     pub tilt_applied: bool,
     #[serde(skip)]
     pub up_body: [f64; 3],
+    #[serde(skip)]
+    pub floor_points: usize,
     pub low_points: Vec<HazardPoint>,
     pub drop_points: Vec<HazardPoint>,
     pub nearest_low_m: Option<f32>,
@@ -268,6 +270,7 @@ impl LiveFrontHazard {
         let facing_sign = if mount.is_rear_facing() { -1.0 } else { 1.0 };
 
         let mut candidates: [[Option<HazardPoint>; 8]; 8] = [[None; 8]; 8];
+        let mut floor_candidates: [[bool; 8]; 8] = [[false; 8]; 8];
         for (row, cand_row) in candidates.iter_mut().enumerate() {
             for (col, slot) in cand_row.iter_mut().enumerate() {
                 let Some(depth_mm) = median_depth(rows, row, col) else {
@@ -337,6 +340,12 @@ impl LiveFrontHazard {
                         col,
                         kind: HazardKind::Drop,
                     });
+                } else if row >= 5
+                    && reach_from_window <= LIVE_DROP_MAX_Y_MM
+                    && bz_mm > drop_max_z_mm + drop_quant_mm
+                    && bz_mm < LIVE_LOW_MIN_Z_MM
+                {
+                    floor_candidates[row][col] = true;
                 }
             }
         }
@@ -345,8 +354,12 @@ impl LiveFrontHazard {
         // same hazard kind to reject isolated single-pixel multipath noise.
         let mut low_points = Vec::new();
         let mut drop_points = Vec::new();
+        let mut floor_points = 0usize;
         for row in 0..8 {
             for col in 0..8 {
+                if floor_candidates[row][col] && has_adjacent_true(&floor_candidates, row, col) {
+                    floor_points += 1;
+                }
                 let Some(pt) = candidates[row][col] else {
                     continue;
                 };
@@ -374,6 +387,7 @@ impl LiveFrontHazard {
             age_ms: Some(age_ms),
             tilt_applied,
             up_body,
+            floor_points,
             low_points,
             drop_points,
             nearest_low_m,
@@ -429,6 +443,21 @@ fn median_depth(rows: &[crate::Reading<'_, DepthFrame>], row: usize, col: usize)
         .filter(|&&v| v.abs_diff(mid) <= LIVE_DEPTH_SPREAD_MM)
         .count();
     (consistent >= 2).then_some(mid)
+}
+
+fn has_adjacent_true(grid: &[[bool; 8]; 8], row: usize, col: usize) -> bool {
+    let r0 = row.saturating_sub(1);
+    let r1 = (row + 1).min(7);
+    let c0 = col.saturating_sub(1);
+    let c1 = (col + 1).min(7);
+    for (r, cand_row) in grid.iter().enumerate().take(r1 + 1).skip(r0) {
+        for (c, &cell) in cand_row.iter().enumerate().take(c1 + 1).skip(c0) {
+            if (r, c) != (row, col) && cell {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn has_adjacent_match(
@@ -1261,6 +1290,63 @@ mod tests {
         assert!(
             !after_gap.available,
             "acquisition gap must invalidate rolling window until 3 fresh consecutive frames arrive: {after_gap:?}"
+        );
+    }
+
+    #[test]
+    fn floor_points_confirm_ground_contact_and_drop_to_zero_when_elevated() {
+        let mount = Mount {
+            forward_mm: 97.6,
+            height_mm: 118.9,
+            yaw_right_deg: 5.8,
+            pitch_down_deg: 7.9,
+            roll_right_down_deg: 0.0,
+        };
+        let fwd_m = 0.003;
+        let synth = |extra_height_mm: f64| -> mouse_sim::tof::Grid {
+            let mut g = [[4000u16; 8]; 8];
+            for (r, row) in g.iter_mut().enumerate().skip(5) {
+                for (c, cell) in row.iter_mut().enumerate() {
+                    let ray = mount.ray(c, r);
+                    if ray[2] < -0.05 {
+                        let d = (mount.height_mm + extra_height_mm) / -ray[2];
+                        if (50.0..3800.0).contains(&d) {
+                            *cell = d.round() as u16;
+                        }
+                    }
+                }
+            }
+            g
+        };
+
+        let eval = |grid: mouse_sim::tof::Grid| {
+            let mut run = Run::open(Source::Live, Config::default()).unwrap();
+            for i in 0..3u64 {
+                run.receive_depth_with_mount(1_000 + i * 67, Some(grid), mount, "test")
+                    .unwrap();
+            }
+            LiveFrontHazard::observe_with_fallback(run.point(), None, fwd_m, 1_150, None)
+        };
+
+        let on_floor = eval(synth(0.0));
+        assert!(on_floor.available);
+        assert!(
+            on_floor.floor_points >= 16 && on_floor.drop_points.is_empty(),
+            "flat floor must report corroborated floor_points and zero drops: {on_floor:?}"
+        );
+
+        let mid_lift = eval(synth(140.0));
+        assert!(mid_lift.available);
+        assert!(
+            mid_lift.floor_points == 0 && !mid_lift.drop_points.is_empty(),
+            "14 cm elevation must report drops and zero floor_points: {mid_lift:?}"
+        );
+
+        let high_lift = eval(synth(600.0));
+        assert!(high_lift.available);
+        assert!(
+            high_lift.floor_points == 0 && high_lift.drop_points.is_empty(),
+            "60 cm elevation exceeds 500 mm drop horizon and must still report zero floor_points: {high_lift:?}"
         );
     }
 }

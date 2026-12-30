@@ -66,6 +66,7 @@ const LIDAR_FRESH_MS: u64 = 1_500;
 const IMU_FRESH_MS: u64 = 1_500;
 const LIFT_IDLE_HOLD_MS: u64 = 2_000;
 const LIFT_GROUND_REST_MS: u64 = 1_000;
+const TOF_DUAL_DROP_LIFT_COOLDOWN_MS: u64 = 1_800;
 // Measured D03 4WD carpet baseline: 86-134 mg RMS vibration with 370-460 mg lateral
 // motor-breakaway / skid-steer chatter on the rear console tray. Escalation-capable firmware
 // (`esc: true`, mouse-console-0.2+) re-emits stronger shocks during cooldown so moused can
@@ -1227,7 +1228,8 @@ pub(super) fn build_telemetry_frame(hub: &mut HubState, cpu_temp_c: Option<f64>)
     let lifted = hub
         .console
         .as_ref()
-        .is_some_and(|c| c.is_airborne_at(now_ms));
+        .is_some_and(|c| c.is_airborne_at(now_ms))
+        || (front_drop && rear_drop);
     let (mood, pill) = if hub.operator_shutdown_initiated {
         ("sleepy".to_owned(), "POWER OFF".to_owned())
     } else if lifted {
@@ -1613,16 +1615,19 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
                 gz_ddps: get_i16("gz"),
             };
             let is_moving = !hub.motion.is_idle() || hub.active_roam.is_some();
+            let tof_grounded = hub.tof_grounded_for_lift_clear(now_ms);
             if let Some(ref mut c) = hub.console {
                 c.imu_ok = true;
                 c.surface.observe(now_ms, &sample, is_moving);
                 // Q1: For an idle lift hold (not latched during motion), require positive
-                // evidence of upright flat stationary ground placement for >= 1.0 s (and past
-                // the initial 2.0 s hold floor) before resuming 2D map integration / motion.
+                // evidence of upright flat stationary ground placement (both IMU and available
+                // ToF floor support) for >= 1.0 s (and past the initial 2.0 s hold floor) before
+                // resuming 2D map integration / motion.
                 if !c.lift_latched
                     && let Some(hold_until) = c.lift_hold_until_mono_ms
                 {
-                    let flat_still_ground = sample.surface == "still"
+                    let flat_still_ground = tof_grounded
+                        && sample.surface == "still"
                         && sample.vib_rms_mg <= 35
                         && sample.pitch_deg.abs() <= 20.0
                         && sample.roll_deg.abs() <= 20.0
@@ -1772,55 +1777,7 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
         "lift" => {
             let session_ready = hub.console.as_ref().is_some_and(|c| c.session_ready);
             if session_ready {
-                let was_moving = !hub.motion.is_idle() || hub.active_roam.is_some();
-                hub.pending_replan = None;
-                hub.finish_roam(now_ms, "console_lift", None);
-                // B4: Invalidate cached LiDAR scans before stopping so neither pre-lift stale
-                // scans nor airborne scans can satisfy movement clearance or post-step alignment.
-                hub.motion.invalidate_lidar();
-                let stop_out = hub.motion.stop(now_ms, StopReason::LiftDetected);
-                hub.apply_motion_outputs(now_ms, stop_out);
-                hub.world.note_pose_uncertain(now_ms, "console_lift");
-                log::warn(
-                    "console",
-                    &format!(
-                        "console lift cutout triggered (was_moving={was_moving}, latched={was_moving}, pose_uncertain=true)"
-                    ),
-                );
-                if let Some(ref mut c) = hub.console {
-                    c.lift_count = c.lift_count.saturating_add(1);
-                    c.lift_event_id = c.lift_event_id.saturating_add(1);
-                    c.lift_detected_mono_ms = Some(now_ms);
-                    c.lift_hold_until_mono_ms = Some(now_ms.saturating_add(LIFT_IDLE_HOLD_MS));
-                    c.lift_ground_rest_since_mono_ms = None;
-                    if was_moving {
-                        c.lift_latched = true;
-                    }
-                    c.enqueue_cmd(
-                        "{\"mood\":\"surprised\",\"pill\":\"LIFTED!\",\"voice\":\"whoa\"}\n"
-                            .to_owned(),
-                    );
-                    c.dirty = true;
-                    let rec = c.record_event(
-                        now_ms,
-                        unix_s,
-                        device_ms,
-                        "lift",
-                        json!({
-                            "session_ready": true,
-                            "lift_event_id": c.lift_event_id,
-                            "was_moving": was_moving,
-                            "cutout_triggered": true,
-                            "lift_latched": c.lift_latched,
-                            "pose_uncertain": true,
-                        }),
-                    );
-                    let ev = StreamEvent::Console {
-                        mono_ms: now_ms,
-                        event: rec,
-                    };
-                    hub.broadcast_event(&ev);
-                }
+                hub.trigger_lift_cutout(now_ms, unix_s, device_ms, "console_lift");
             } else {
                 log::warn("console", "ignoring pre-session console lift event");
                 if let Some(ref mut c) = hub.console {
@@ -1855,6 +1812,165 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
             handle_console_action(hub, &act, x, y, now_ms, unix_s, device_ms)
         }
         _ => IncomingOutcome::none(),
+    }
+}
+
+impl HubState {
+    pub(super) fn trigger_lift_cutout(
+        &mut self,
+        now_ms: u64,
+        unix_s: u64,
+        device_ms: u64,
+        source: &str,
+    ) {
+        let was_moving = !self.motion.is_idle() || self.active_roam.is_some();
+        self.pending_replan = None;
+        self.finish_roam(now_ms, source, None);
+        // B4: Invalidate cached LiDAR scans before stopping so neither pre-lift stale
+        // scans nor airborne scans can satisfy movement clearance or post-step alignment.
+        self.motion.invalidate_lidar();
+        let stop_out = self.motion.stop(now_ms, StopReason::LiftDetected);
+        self.apply_motion_outputs(now_ms, stop_out);
+        self.world.note_pose_uncertain(now_ms, source);
+        log::warn(
+            "console",
+            &format!(
+                "lift cutout triggered source={source} (was_moving={was_moving}, latched={was_moving}, pose_uncertain=true)"
+            ),
+        );
+        if let Some(ref mut c) = self.console {
+            c.lift_count = c.lift_count.saturating_add(1);
+            c.lift_event_id = c.lift_event_id.saturating_add(1);
+            c.lift_detected_mono_ms = Some(now_ms);
+            c.lift_hold_until_mono_ms = Some(now_ms.saturating_add(LIFT_IDLE_HOLD_MS));
+            c.lift_ground_rest_since_mono_ms = None;
+            if was_moving {
+                c.lift_latched = true;
+            }
+            if c.connected && c.session_ready {
+                c.enqueue_cmd(
+                    "{\"mood\":\"surprised\",\"pill\":\"LIFTED!\",\"voice\":\"whoa\"}\n".to_owned(),
+                );
+            }
+            c.dirty = true;
+            let rec = c.record_event(
+                now_ms,
+                unix_s,
+                device_ms,
+                "lift",
+                json!({
+                    "source": source,
+                    "session_ready": c.session_ready,
+                    "lift_event_id": c.lift_event_id,
+                    "was_moving": was_moving,
+                    "cutout_triggered": true,
+                    "lift_latched": c.lift_latched,
+                    "pose_uncertain": true,
+                }),
+            );
+            let ev = StreamEvent::Console {
+                mono_ms: now_ms,
+                event: rec,
+            };
+            self.broadcast_event(&ev);
+        }
+    }
+
+    /// Detect simultaneous front + rear ToF drop bursts as a clear airborne/lifted state.
+    /// Single-end drops remain `FRONT DROP!` / `REAR DROP!` ledge alerts; upside-down IMU
+    /// orientation alone is intentionally NOT treated as lifted here.
+    pub(super) fn check_dual_tof_lift(&mut self, now_ms: u64) {
+        let front = self.world.live_front_hazard(now_ms);
+        let rear = self.world.live_rear_hazard(now_ms);
+        let front_drop = front.available && !front.drop_points.is_empty();
+        let rear_drop = rear.available && !rear.drop_points.is_empty();
+        let dual_drop = front_drop && rear_drop;
+
+        if dual_drop {
+            let already_interlocked = self
+                .console
+                .as_ref()
+                .is_some_and(|c| c.lift_latched || c.lift_hold_until_mono_ms.is_some());
+            let is_moving = !self.motion.is_idle() || self.active_roam.is_some();
+
+            if already_interlocked {
+                self.dual_tof_drop_active = true;
+                if is_moving {
+                    self.pending_replan = None;
+                    self.finish_roam(now_ms, "tof_dual_drop", None);
+                    self.motion.invalidate_lidar();
+                    let stop_out = self.motion.stop(now_ms, StopReason::LiftDetected);
+                    self.apply_motion_outputs(now_ms, stop_out);
+                }
+                if let Some(ref mut c) = self.console {
+                    c.lift_hold_until_mono_ms = Some(now_ms.saturating_add(LIFT_IDLE_HOLD_MS));
+                    c.lift_ground_rest_since_mono_ms = None;
+                    if is_moving {
+                        c.lift_latched = true;
+                    }
+                    c.dirty = true;
+                }
+                return;
+            }
+
+            let cooled = self
+                .last_dual_tof_lift_mono_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= TOF_DUAL_DROP_LIFT_COOLDOWN_MS);
+            if !self.dual_tof_drop_active && cooled {
+                self.dual_tof_drop_active = true;
+                self.last_dual_tof_lift_mono_ms = Some(now_ms);
+                self.trigger_lift_cutout(now_ms, now_unix_s(), 0, "tof_dual_drop");
+            } else if is_moving {
+                // Even if still inside a rising-edge episode without console interlock, never
+                // allow active motion while both ToF sensors see drops simultaneously.
+                self.pending_replan = None;
+                self.finish_roam(now_ms, "tof_dual_drop", None);
+                self.motion.invalidate_lidar();
+                let stop_out = self.motion.stop(now_ms, StopReason::LiftDetected);
+                self.apply_motion_outputs(now_ms, stop_out);
+            }
+            return;
+        }
+
+        let both_grounded = front.available
+            && rear.available
+            && !front_drop
+            && !rear_drop
+            && front.floor_points >= 2
+            && rear.floor_points >= 2;
+        if self.tof_grounded_for_lift_clear(now_ms) {
+            self.dual_tof_drop_active = false;
+        }
+
+        // If console IMU is absent/stale while an idle lift hold is waiting, allow positive
+        // dual-ToF floor confirmation to clear the idle hold cleanly once back on the ground.
+        if let Some(ref mut c) = self.console
+            && !c.lift_latched
+            && let Some(hold_until) = c.lift_hold_until_mono_ms
+        {
+            let has_fresh_imu = c
+                .last_imu
+                .as_ref()
+                .is_some_and(|imu| now_ms.saturating_sub(imu.mono_ms) <= IMU_FRESH_MS);
+            if !has_fresh_imu {
+                if both_grounded {
+                    let rest_since = *c.lift_ground_rest_since_mono_ms.get_or_insert(now_ms);
+                    if now_ms >= hold_until
+                        && now_ms.saturating_sub(rest_since) >= LIFT_GROUND_REST_MS
+                    {
+                        c.lift_hold_until_mono_ms = None;
+                        c.lift_ground_rest_since_mono_ms = None;
+                        c.dirty = true;
+                        log::info(
+                            "console",
+                            "idle lift cleared after confirmed dual-ToF floor rest",
+                        );
+                    }
+                } else {
+                    c.lift_ground_rest_since_mono_ms = None;
+                }
+            }
+        }
     }
 }
 
@@ -4179,5 +4295,242 @@ mod tests {
                 .iter()
                 .any(|c| c.contains("rough_surface_or_carpet_edge"))
         );
+    }
+
+    #[test]
+    fn dual_tof_drop_triggers_lift_holds_in_midair_and_ignores_single_drop_or_upside_down() {
+        let (mut hub, _uart_rx) = make_driving_test_hub();
+        let front_mount = mouse_sim::tof::Mount {
+            forward_mm: 97.6,
+            height_mm: 118.9,
+            yaw_right_deg: 5.8,
+            pitch_down_deg: 7.9,
+            roll_right_down_deg: 0.0,
+        };
+        let rear_mount = mouse_sim::tof::Mount {
+            forward_mm: -95.9,
+            height_mm: 126.4,
+            yaw_right_deg: 180.0,
+            pitch_down_deg: 16.0,
+            roll_right_down_deg: 0.0,
+        };
+        hub.world.depth_override = Some((front_mount, "test_front".to_owned()));
+        hub.world.rear_depth_override = Some((rear_mount, "test_rear".to_owned()));
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"boot","fw":"mouse-console-0.2","imu":true,"esc":true}"#,
+        );
+        hub.console.as_mut().unwrap().connected = true;
+
+        let synth = |mount: mouse_sim::tof::Mount, extra_h_mm: f64| -> mouse_sim::tof::Grid {
+            let mut g = [[4000u16; 8]; 8];
+            for (r, row) in g.iter_mut().enumerate().skip(5) {
+                for (c, cell) in row.iter_mut().enumerate() {
+                    let ray = mount.ray(c, r);
+                    if ray[2] < -0.05 {
+                        let d = (mount.height_mm + extra_h_mm) / -ray[2];
+                        if (50.0..3800.0).contains(&d) {
+                            *cell = d.round() as u16;
+                        }
+                    }
+                }
+            }
+            g
+        };
+        hub.started_at -= Duration::from_secs(10);
+        let feed_pair = |hub: &mut HubState, front_extra_mm: f64, rear_extra_mm: f64| -> u64 {
+            let fg = synth(front_mount, front_extra_mm);
+            let rg = synth(rear_mount, rear_extra_mm);
+            let mut last = hub.mono_ms();
+            for _ in 0..3u64 {
+                hub.started_at -= Duration::from_millis(67);
+                last = hub.mono_ms();
+                hub.world.depth(last, last, Some(fg)).unwrap();
+                hub.world.rear_depth(last, last, Some(rg)).unwrap();
+                hub.sync_world_to_motion();
+                hub.check_dual_tof_lift(last);
+            }
+            last
+        };
+
+        // 1. Flat ground on both ends + steady upside-down IMU must NOT trigger lift by itself.
+        let _ = feed_pair(&mut hub, 0.0, 0.0);
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"imu","p":0,"r":0,"yr":0,"vib":5,"surf":"still","cal":true,"ax":0,"ay":0,"az":1000,"ms":1000}"#,
+        );
+        assert_eq!(hub.console.as_ref().unwrap().lift_count, 0);
+        assert!(!hub.world.pose_uncertain());
+
+        // 2. Front-only drop (ledge) must report FRONT DROP!, NOT LIFTED!
+        hub.started_at -= Duration::from_millis(100);
+        let _ = feed_pair(&mut hub, 140.0, 0.0);
+        assert_eq!(hub.console.as_ref().unwrap().lift_count, 0);
+        assert!(!hub.world.pose_uncertain());
+        let frame_front_only: Value =
+            serde_json::from_str(&build_telemetry_frame(&mut hub, None)).unwrap();
+        assert_eq!(frame_front_only["pill"], "FRONT DROP!");
+        assert_eq!(frame_front_only["mood"], "drop");
+
+        // 3. Rear-only drop (rear ledge) must report REAR DROP!, NOT LIFTED!
+        hub.started_at -= Duration::from_millis(100);
+        let _ = feed_pair(&mut hub, 0.0, 140.0);
+        assert_eq!(hub.console.as_ref().unwrap().lift_count, 0);
+        assert!(!hub.world.pose_uncertain());
+        let frame_rear_only: Value =
+            serde_json::from_str(&build_telemetry_frame(&mut hub, None)).unwrap();
+        assert_eq!(frame_rear_only["pill"], "REAR DROP!");
+
+        // 4. Simultaneous front + rear drop (14 cm pickup) -> triggers LIFTED! once,
+        // sets pose_uncertain, shows LIFTED! instead of FRONT DROP!, and does not spam lift_count.
+        hub.started_at -= Duration::from_millis(100);
+        let t4 = feed_pair(&mut hub, 140.0, 140.0);
+        assert_eq!(hub.console.as_ref().unwrap().lift_count, 1);
+        assert!(hub.console.as_ref().unwrap().is_airborne_at(t4));
+        assert!(hub.world.pose_uncertain());
+        assert_eq!(hub.world.pose_uncertain_reason(), Some("tof_dual_drop"));
+        let frame_lifted: Value =
+            serde_json::from_str(&build_telemetry_frame(&mut hub, None)).unwrap();
+        assert_eq!(frame_lifted["pill"], "LIFTED!");
+        assert_eq!(frame_lifted["mood"], "surprised");
+        // Repeated dual-drop bursts while suspended refresh hold without incrementing lift_count.
+        hub.started_at -= Duration::from_millis(100);
+        let _ = feed_pair(&mut hub, 140.0, 140.0);
+        assert_eq!(hub.console.as_ref().unwrap().lift_count, 1);
+
+        // 5. Carried higher (60 cm -> drops beyond 500 mm horizon, floor_points == 0):
+        // flat still upright IMU MUST NOT clear LIFTED! while in midair.
+        hub.started_at -= Duration::from_millis(2_500);
+        let t6 = feed_pair(&mut hub, 600.0, 600.0);
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"imu","p":0,"r":0,"yr":0,"vib":6,"surf":"still","cal":true,"ax":0,"ay":0,"az":-1000,"ms":2000}"#,
+        );
+        assert!(
+            hub.console.as_ref().unwrap().is_airborne_at(t6),
+            "holding steady in midair (floor_points=0) must NOT clear LIFTED!"
+        );
+        assert!(
+            hub.console
+                .as_ref()
+                .unwrap()
+                .lift_ground_rest_since_mono_ms
+                .is_none()
+        );
+
+        // 6. Set back down on flat floor (floor_points >= 16) + flat still IMU for >= 1.0 s -> clears LIFTED!.
+        hub.started_at -= Duration::from_millis(100);
+        let _ = feed_pair(&mut hub, 0.0, 0.0);
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"imu","p":0,"r":0,"yr":0,"vib":6,"surf":"still","cal":true,"ax":0,"ay":0,"az":-1000,"ms":3000}"#,
+        );
+        assert!(
+            hub.console.as_ref().unwrap().is_airborne_at(hub.mono_ms()),
+            "first grounded IMU sample starts 1.0 s rest timer without clearing immediately"
+        );
+        hub.started_at -= Duration::from_millis(LIFT_GROUND_REST_MS + 50);
+        let _ = feed_pair(&mut hub, 0.0, 0.0);
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"imu","p":0,"r":0,"yr":0,"vib":6,"surf":"still","cal":true,"ax":0,"ay":0,"az":-1000,"ms":4200}"#,
+        );
+        assert!(
+            !hub.console.as_ref().unwrap().is_airborne_at(hub.mono_ms()),
+            "confirmed flat floor + still IMU for >= 1.0 s must clear idle lift hold"
+        );
+
+        // 7. Simultaneous front + rear drop during active drive -> immediate LiftDetected stop + latch,
+        // and acknowledge_lift is refused while suspended and allowed once back on solid floor.
+        let (mut drv_hub, _rx2) = make_driving_test_hub();
+        drv_hub.started_at -= Duration::from_secs(10);
+        drv_hub.world.depth_override = Some((front_mount, "test_front".to_owned()));
+        drv_hub.world.rear_depth_override = Some((rear_mount, "test_rear".to_owned()));
+        let _ = handle_incoming_line(
+            &mut drv_hub,
+            r#"{"ev":"boot","fw":"mouse-console-0.2","imu":true,"esc":true}"#,
+        );
+        drv_hub.console.as_mut().unwrap().connected = true;
+        let td0 = drv_hub.mono_ms();
+        drv_hub.observe_event(StreamEvent::Telemetry {
+            mono_ms: td0,
+            v_volts: 12.0,
+            pan_deg: None,
+            tilt_deg: None,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: Some(format!(
+                "{{\"T\":1001,\"L\":0.0,\"R\":0.0,\"v\":1200,\"fw\":8,\"ms\":{},\"pl\":0,\"pr\":0}}\r\n",
+                10_000 + td0
+            )),
+        });
+        drv_hub.observe_scan_raw(2, td0, 0, &crate::motion::tests_helper_clear_scan());
+        let out = drv_hub
+            .motion
+            .set_drive(
+                td0,
+                crate::motion::DriveRequest {
+                    v_mps: 0.12,
+                    omega_rps: 0.0,
+                    lease_ms: 500,
+                    allow_reverse: false,
+                },
+            )
+            .unwrap();
+        drv_hub.apply_motion_outputs(td0, out);
+        let td1 = feed_pair(&mut drv_hub, 140.0, 140.0);
+        assert!(drv_hub.motion.is_idle());
+        assert_eq!(
+            drv_hub.motion.status(td1).last_stop_reason,
+            Some(StopReason::LiftDetected)
+        );
+        assert!(drv_hub.console.as_ref().unwrap().lift_latched);
+        // Fresh stationary post-lift telemetry while STILL suspended must NOT clear latch.
+        let ack_id = drv_hub.console.as_ref().unwrap().lift_event_id;
+        drv_hub.last_telemetry = Some(StreamEvent::Telemetry {
+            mono_ms: drv_hub.mono_ms(),
+            v_volts: 12.0,
+            pan_deg: None,
+            tilt_deg: None,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: None,
+        });
+        assert!(
+            !drv_hub.acknowledge_lift_if_stationary(Some(ack_id)),
+            "acknowledge_lift must be refused while still suspended above ground"
+        );
+        // Once returned to flat floor, acknowledge_lift succeeds.
+        drv_hub.started_at -= Duration::from_millis(100);
+        let _ = feed_pair(&mut drv_hub, 0.0, 0.0);
+        drv_hub.last_telemetry = Some(StreamEvent::Telemetry {
+            mono_ms: drv_hub.mono_ms(),
+            v_volts: 12.0,
+            pan_deg: None,
+            tilt_deg: None,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: None,
+        });
+        assert!(
+            drv_hub.acknowledge_lift_if_stationary(Some(ack_id)),
+            "acknowledge_lift must succeed once stationary back on solid floor"
+        );
+        assert!(!drv_hub.console.as_ref().unwrap().lift_latched);
     }
 }

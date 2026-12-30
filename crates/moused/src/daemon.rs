@@ -854,6 +854,8 @@ struct HubState {
     teleop_port: Option<u16>,
     acoustic: Option<AcousticTracker>,
     console: Option<console::ConsoleState>,
+    dual_tof_drop_active: bool,
+    last_dual_tof_lift_mono_ms: Option<u64>,
     gimbal_quiet_after_ms: u64,
     last_motion_active_ms: Option<u64>,
     motion: MotionSupervisor,
@@ -1000,6 +1002,8 @@ impl HubState {
             teleop_port: None,
             acoustic: None,
             console: None,
+            dual_tof_drop_active: false,
+            last_dual_tof_lift_mono_ms: None,
             gimbal_quiet_after_ms: 0,
             last_motion_active_ms: None,
             motion,
@@ -1288,6 +1292,32 @@ impl HubState {
     }
 
     /// Unified safety interlock checked before any motion start, drive renewal, or 1-shot replan.
+    pub(super) fn is_dual_tof_drop_at(&self, now_ms: u64) -> bool {
+        let front = self.world.live_front_hazard(now_ms);
+        let rear = self.world.live_rear_hazard(now_ms);
+        front.available
+            && !front.drop_points.is_empty()
+            && rear.available
+            && !rear.drop_points.is_empty()
+    }
+
+    /// True when available ToF streams corroborate grounded floor contact (neither end sees a drop
+    /// and at least one end sees corroborated nominal floor cells). Falls back to `true` when
+    /// neither ToF stream is available (e.g. IMU-only bench/replay setups).
+    pub(super) fn tof_grounded_for_lift_clear(&self, now_ms: u64) -> bool {
+        let front = self.world.live_front_hazard(now_ms);
+        let rear = self.world.live_rear_hazard(now_ms);
+        if !front.available && !rear.available {
+            return true;
+        }
+        let front_drop = front.available && !front.drop_points.is_empty();
+        let rear_drop = rear.available && !rear.drop_points.is_empty();
+        if front_drop || rear_drop {
+            return false;
+        }
+        front.floor_points >= 2 || rear.floor_points >= 2
+    }
+
     fn motion_block_reason_at(&self, now_ms: u64) -> Option<String> {
         if self.operator_shutdown_initiated {
             return Some("host shutdown in progress".to_owned());
@@ -1301,6 +1331,9 @@ impl HubState {
             .and_then(|c| c.lift_block_reason_at(now_ms))
         {
             return Some(reason);
+        }
+        if self.is_dual_tof_drop_at(now_ms) {
+            return Some("rover lifted (simultaneous front and rear ToF drop detected)".to_owned());
         }
         self.power.motion_block_reason_at(now_ms)
     }
@@ -1330,7 +1363,7 @@ impl HubState {
         {
             return false;
         }
-        if !self.motion.is_idle() {
+        if !self.motion.is_idle() || !self.tof_grounded_for_lift_clear(now_ms) {
             return false;
         }
         // B2: When motion is enabled, missing, stale (>200 ms), moving, or pre-lift telemetry
@@ -2830,7 +2863,8 @@ impl HubState {
         let airborne = self
             .console
             .as_ref()
-            .is_some_and(|c| c.is_airborne_at(mono_ms));
+            .is_some_and(|c| c.is_airborne_at(mono_ms))
+            || self.is_dual_tof_drop_at(mono_ms);
         let perception = if airborne {
             None
         } else {

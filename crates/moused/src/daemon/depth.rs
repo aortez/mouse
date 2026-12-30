@@ -354,6 +354,7 @@ impl Pending {
             }
             if updated {
                 g.sync_world_to_motion();
+                g.check_dual_tof_lift(available_ms);
             }
         }
     }
