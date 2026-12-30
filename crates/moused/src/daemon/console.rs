@@ -6205,15 +6205,12 @@ mod tests {
         let mut cur_window_bytes = 0usize;
         let mut window_acks = 0usize;
         let mut commit_line = None;
-        loop {
-            let Some(line) = hub
-                .console
-                .as_mut()
-                .unwrap()
-                .pop_next_canvas_wire_frame(now)
-            else {
-                break;
-            };
+        while let Some(line) = hub
+            .console
+            .as_mut()
+            .unwrap()
+            .pop_next_canvas_wire_frame(now)
+        {
             cur_window_bytes += line.len();
             peak_window_bytes = peak_window_bytes.max(cur_window_bytes);
             let v: Value = serde_json::from_str(line.trim()).unwrap();
