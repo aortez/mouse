@@ -395,6 +395,7 @@ pub struct LiveTeleopStatus {
     pub applied_v_mps: f64,
     pub applied_omega_rps: f64,
     pub reflex_scale: f64,
+    pub forward_clearance_m: Option<f64>,
     pub reflex_veto: bool,
     pub waking: bool,
     pub last_error: Option<String>,
@@ -409,6 +410,7 @@ impl Default for LiveTeleopStatus {
             applied_v_mps: 0.0,
             applied_omega_rps: 0.0,
             reflex_scale: 1.0,
+            forward_clearance_m: None,
             reflex_veto: false,
             waking: false,
             last_error: None,
@@ -572,7 +574,9 @@ enum Stage2Cmd {
     AcknowledgeLift {
         lift_event_id: u64,
     },
-    ResetServerMap,
+    ResetServerMap {
+        keep_landmarks: bool,
+    },
     Gimbal {
         pan_deg: f64,
         tilt_deg: f64,
@@ -609,6 +613,7 @@ enum Stage2Reply {
     Notice(String),
     ServerMapReset {
         ok: bool,
+        keep_landmarks: bool,
         message: String,
     },
     LastTrace {
@@ -950,18 +955,23 @@ impl Stage2Client {
                         }
                         let _ = rep_tx.send(Stage2Reply::RefreshDiagnostics);
                     }
-                    Stage2Cmd::ResetServerMap => {
-                        match stage2_http_request(
-                            &addr_bg,
-                            "POST",
-                            "/map/reset?keep_landmarks=1",
-                            Some("{}"),
-                        ) {
+                    Stage2Cmd::ResetServerMap { keep_landmarks } => {
+                        let path = if keep_landmarks {
+                            "/map/reset?keep_landmarks=1"
+                        } else {
+                            "/map/reset?keep_landmarks=0"
+                        };
+                        match stage2_http_request(&addr_bg, "POST", path, Some("{}")) {
                             Ok((200, _)) => {
+                                let message = if keep_landmarks {
+                                    "Server map reset (landmarks preserved) — pose_uncertain cleared; verify retained landmarks after relocation".to_owned()
+                                } else {
+                                    "Clean start — local map, Pi map, ToF/tactile tracks, and landmarks cleared".to_owned()
+                                };
                                 let _ = rep_tx.send(Stage2Reply::ServerMapReset {
                                     ok: true,
-                                    message: "Server map reset (landmarks preserved) — pose_uncertain cleared; verify retained landmarks after relocation"
-                                        .to_owned(),
+                                    keep_landmarks,
+                                    message,
                                 });
                             }
                             Ok((code, resp)) => {
@@ -971,12 +981,14 @@ impl Stage2Client {
                                     .unwrap_or_else(|| format!("HTTP {code}"));
                                 let _ = rep_tx.send(Stage2Reply::ServerMapReset {
                                     ok: false,
+                                    keep_landmarks,
                                     message: format!("Server map reset error: {err}"),
                                 });
                             }
                             Err(err) => {
                                 let _ = rep_tx.send(Stage2Reply::ServerMapReset {
                                     ok: false,
+                                    keep_landmarks,
                                     message: format!("Server map reset error: {err}"),
                                 });
                             }
@@ -1349,6 +1361,7 @@ impl TeleopUdpClient {
                         applied_v_mps: rep.applied_v_mps,
                         applied_omega_rps: rep.applied_omega_rps,
                         reflex_scale: rep.reflex_scale,
+                        forward_clearance_m: rep.forward_clearance_m,
                         reflex_veto: rep.reflex_veto,
                         waking: rep.waking,
                         last_error: rep.error,
@@ -3402,6 +3415,8 @@ pub struct LiveRoverState {
     pub auto_step_budget: usize,
     /// True once connected `moused` responds to `GET /motion` with `motion_enabled: true`.
     pub stage2_motion_enabled: bool,
+    /// True once the Pi Stage 2 HTTP API has responded on the current connection.
+    stage2_http_online: bool,
     pub gimbal_pan_deg: f32,
     pub gimbal_tilt_deg: f32,
     /// Full step JSON reports captured during live supervised steps (for Motion Lab).
@@ -3509,6 +3524,7 @@ impl LiveRoverState {
             tactile_obstacles: Vec::new(),
             auto_step_budget: 5,
             stage2_motion_enabled: false,
+            stage2_http_online: false,
             gimbal_pan_deg: 0.0,
             gimbal_tilt_deg: 0.0,
             captured_step_reports: Vec::new(),
@@ -3562,6 +3578,10 @@ impl LiveRoverState {
 
     pub fn stage2_http_addr(&self) -> Option<&str> {
         self.stage2_client.as_ref().map(|c| c.http_addr.as_str())
+    }
+
+    pub fn stage2_http_online(&self) -> bool {
+        self.stage2_client.is_some() && self.stage2_http_online
     }
 
     pub fn is_ssh_target(&self) -> bool {
@@ -4130,18 +4150,35 @@ impl LiveRoverState {
     /// (`POST /map/reset?keep_landmarks=1`), clearing `pose_uncertain` and transient
     /// tactile/tracked hazards after confirmation (preserving local map if HTTP fails).
     pub fn reset_server_map(&mut self) {
+        self.reset_server_map_with_landmarks(true);
+    }
+
+    /// Request a full clean start on both Pi and Desktop (`POST /map/reset?keep_landmarks=0`),
+    /// clearing occupancy grid, ToF/tactile tracks, `pose_uncertain`, and saved landmarks once
+    /// confirmed (preserving local map if HTTP fails).
+    pub fn reset_server_map_clean(&mut self) {
+        self.reset_server_map_with_landmarks(false);
+    }
+
+    fn reset_server_map_with_landmarks(&mut self, keep_landmarks: bool) {
         let was_moving = self.is_actively_moving();
-        self.disarm_console_motion(
-            "Resetting server map (keeping landmarks)...".to_owned(),
-            was_moving,
-        );
+        let notice = if keep_landmarks {
+            "Resetting server map (keeping landmarks)...".to_owned()
+        } else {
+            "Resetting server map and clearing landmarks...".to_owned()
+        };
+        self.disarm_console_motion(notice, was_moving);
         self.map_reset_pending = true;
         self.tracked_low_obstacles.clear();
         self.tactile_obstacles.clear();
         self.fusion = None;
         match &self.stage2_client {
             Some(client) => {
-                if client.tx.send(Stage2Cmd::ResetServerMap).is_err() {
+                if client
+                    .tx
+                    .send(Stage2Cmd::ResetServerMap { keep_landmarks })
+                    .is_err()
+                {
                     self.map_reset_pending = false;
                     self.saved_notice =
                         Some("Server map reset error: motion client disconnected".to_owned());
@@ -4739,6 +4776,7 @@ impl LiveRoverState {
         self.step_armed = false;
         self.cancel_auto_steps();
         self.stage2_motion_enabled = false;
+        self.stage2_http_online = false;
         self.stage2_active_step = None;
         self.pre_step_integrate_map = None;
         self.map_reset_pending = false;
@@ -4796,6 +4834,7 @@ impl LiveRoverState {
         self.step_armed = false;
         self.cancel_auto_steps();
         self.stage2_motion_enabled = false;
+        self.stage2_http_online = false;
         self.stage2_active_step = None;
         self.pre_step_integrate_map = None;
         self.map_reset_pending = false;
@@ -5182,6 +5221,9 @@ impl LiveRoverState {
                                 self.tracked_low_obstacles.clear();
                                 self.tactile_obstacles.clear();
                                 self.fusion = None;
+                                if let Some(client) = &self.stage2_client {
+                                    let _ = client.tx.send(Stage2Cmd::FetchLandmarks);
+                                }
                             }
                         }
                         if self.accepts_http_frame(frame) {
@@ -5327,6 +5369,7 @@ impl LiveRoverState {
                     tilt_deg,
                 } => {
                     self.stage2_motion_enabled = motion_enabled;
+                    self.stage2_http_online = true;
                     if self.has_gimbal() {
                         self.gimbal_pan_deg = pan_deg;
                         self.gimbal_tilt_deg = tilt_deg;
@@ -5387,7 +5430,11 @@ impl LiveRoverState {
                 Stage2Reply::Notice(msg) => {
                     self.saved_notice = Some(msg);
                 }
-                Stage2Reply::ServerMapReset { ok, message } => {
+                Stage2Reply::ServerMapReset {
+                    ok,
+                    keep_landmarks,
+                    message,
+                } => {
                     self.map_reset_pending = false;
                     self.saved_notice = Some(message);
                     if ok {
@@ -5398,6 +5445,9 @@ impl LiveRoverState {
                         self.tracked_low_obstacles.clear();
                         self.tactile_obstacles.clear();
                         self.fusion = None;
+                        if !keep_landmarks {
+                            self.landmarks.clear();
+                        }
                         if let Some(client) = &self.stage2_client {
                             let _ = client.tx.send(Stage2Cmd::FetchLandmarks);
                         }
@@ -9060,6 +9110,35 @@ mod tests {
             }),
             "expected successful reset notice, got {:?}",
             live.saved_notice
+        );
+
+        // Clean start sends POST /map/reset?keep_landmarks=0 and wipes local landmarks on confirmation.
+        live.landmarks.push(LiveLandmark {
+            id: 1,
+            name: "old_box".to_owned(),
+            kind: "box".to_owned(),
+            x_m: 0.2,
+            y_m: 0.3,
+            radius_m: 0.12,
+            low_obstacle: true,
+            note: String::new(),
+        });
+        live.reset_server_map_clean();
+        let clean_deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_clean_reset = false;
+        while Instant::now() < clean_deadline && (!got_clean_reset || live.map_reset_pending) {
+            live.poll(&mount);
+            if let Ok(g) = requests.lock() {
+                got_clean_reset = g
+                    .iter()
+                    .any(|(line0, _)| line0.starts_with("POST /map/reset?keep_landmarks=0 "));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(got_clean_reset, "expected POST /map/reset?keep_landmarks=0");
+        assert!(
+            live.landmarks.is_empty(),
+            "clean start reset must clear local landmarks"
         );
 
         done.store(true, Ordering::SeqCst);

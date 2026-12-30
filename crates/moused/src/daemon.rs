@@ -1211,6 +1211,14 @@ impl HubState {
         let mut val = serde_json::to_value(self.motion.status(now_ms)).unwrap_or_default();
         if let Some(obj) = val.as_object_mut() {
             obj.insert("roam".into(), json!(self.roam_status(now_ms)));
+            obj.insert(
+                "effective_forward_clearance_m".into(),
+                json!(self.motion.effective_forward_clearance_m()),
+            );
+            obj.insert(
+                "virtual_forward_clearance_m".into(),
+                json!(self.motion.virtual_forward_clearance_m()),
+            );
             obj.insert("lift_latched".into(), json!(self.lift.latched));
             obj.insert(
                 "lift_hold_active".into(),
@@ -6003,7 +6011,7 @@ fn handle_teleop_packet(
                 applied_v_mps: applied_v,
                 applied_omega_rps: applied_w,
                 reflex_scale,
-                forward_clearance_m: st.lidar.and_then(|l| l.forward_clearance_m),
+                forward_clearance_m: g.motion.effective_forward_clearance_m(),
                 reflex_veto: st.lidar.is_some_and(|l| l.reflex_veto) || reflex_scale <= 0.0,
                 mode,
                 waking,

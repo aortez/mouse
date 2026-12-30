@@ -2461,8 +2461,20 @@ impl MouseApp {
                     );
                 }
             }
-            if ui.button("Clear map").clicked() {
-                self.live.clear_map();
+            if ui
+                .button("Clear map")
+                .on_hover_text(if self.live.stage2_http_online() {
+                    "Clean start: clears local SLAM, Pi occupancy map, ToF/tactile tracks, and saved landmarks (POST /map/reset?keep_landmarks=0)"
+                } else {
+                    "Clear local occupancy map and trail"
+                })
+                .clicked()
+            {
+                if self.live.stage2_http_online() {
+                    self.live.reset_server_map_clean();
+                } else {
+                    self.live.clear_map();
+                }
                 self.candidates_key = None;
                 self.refresh_candidates();
             }
@@ -3600,16 +3612,29 @@ impl MouseApp {
                     );
                     if self.live.stage2_http_addr().is_some() {
                         ui.add_space(3.0);
-                        ui.push_id("live_reset_server_map", |ui| {
-                            if ui
-                                .small_button("Reset Map (Keep Landmarks)")
-                                .on_hover_text(
-                                    "Reset the Pi occupancy map (POST /map/reset?keep_landmarks=1) and clear pose_uncertain; verify retained landmarks after relocation",
-                                )
-                                .clicked()
-                            {
-                                self.live.reset_server_map();
-                            }
+                        ui.horizontal(|ui| {
+                            ui.push_id("live_reset_server_map_clean", |ui| {
+                                if ui
+                                    .small_button("Clean Start (Clear All)")
+                                    .on_hover_text(
+                                        "Reset the Pi and local occupancy maps, clear ToF/tactile tracks and saved landmarks (POST /map/reset?keep_landmarks=0)",
+                                    )
+                                    .clicked()
+                                {
+                                    self.live.reset_server_map_clean();
+                                }
+                            });
+                            ui.push_id("live_reset_server_map", |ui| {
+                                if ui
+                                    .small_button("Reset Map (Keep Landmarks)")
+                                    .on_hover_text(
+                                        "Reset the Pi occupancy map (POST /map/reset?keep_landmarks=1) and clear pose_uncertain; verify retained landmarks after relocation",
+                                    )
+                                    .clicked()
+                                {
+                                    self.live.reset_server_map();
+                                }
+                            });
                         });
                     }
                 });
@@ -5001,20 +5026,38 @@ impl MouseApp {
                 .as_ref()
                 .filter(|f| f.width > 0 && f.height > 0)
                 .map_or(4.0 / 3.0, |f| f.width as f64 / f.height as f64);
+            let lidar_fwd_clr = self
+                .live
+                .last_lidar_clearance
+                .and_then(|c| c.forward_clearance_m);
+            let eff_fwd_clr = if ts.udp_active && ts.forward_clearance_m.is_some() {
+                ts.forward_clearance_m
+            } else {
+                lidar_fwd_clr
+            };
+            let reflex_veto = ts.reflex_veto
+                || self
+                    .live
+                    .last_lidar_clearance
+                    .is_some_and(|c| c.reflex_veto);
+            let reflex_blocker_label = if let (Some(eff), Some(lidar)) =
+                (eff_fwd_clr, lidar_fwd_clr)
+                && (lidar - eff) > 0.05
+            {
+                Some("low/ToF")
+            } else if reflex_veto && eff_fwd_clr.is_some_and(|c| c > 0.35) {
+                Some("arc/rear")
+            } else {
+                None
+            };
             FpvOverlayState {
                 pose: self.live.pose(),
                 v_mps,
                 omega_rps,
-                forward_clearance_m: self
-                    .live
-                    .last_lidar_clearance
-                    .and_then(|c| c.forward_clearance_m),
+                forward_clearance_m: eff_fwd_clr,
                 reflex_scale,
-                reflex_veto: ts.reflex_veto
-                    || self
-                        .live
-                        .last_lidar_clearance
-                        .is_some_and(|c| c.reflex_veto),
+                reflex_veto,
+                reflex_blocker_label,
                 gimbal_pan_deg,
                 gimbal_tilt_deg,
                 camera_geom: self.live.camera_geometry().rotated_deg_with_aspect(
@@ -5049,6 +5092,7 @@ impl MouseApp {
                 forward_clearance_m: None,
                 reflex_scale: 1.0,
                 reflex_veto: false,
+                reflex_blocker_label: None,
                 gimbal_pan_deg: self.sim_gimbal_pan_deg,
                 gimbal_tilt_deg: self.sim_gimbal_tilt_deg,
                 camera_geom: FpvCameraGeometry::for_rig(rec_rig),
@@ -5087,6 +5131,7 @@ impl MouseApp {
                 forward_clearance_m: self.playground_fwd_clearance_m,
                 reflex_scale: self.playground_reflex_scale,
                 reflex_veto: self.playground_reflex_scale <= 0.01 || snap.last_veto.is_some(),
+                reflex_blocker_label: None,
                 gimbal_pan_deg: self.sim_gimbal_pan_deg,
                 gimbal_tilt_deg: self.sim_gimbal_tilt_deg,
                 camera_geom: FpvCameraGeometry::ORIGINAL,

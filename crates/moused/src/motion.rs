@@ -1934,6 +1934,21 @@ impl MotionSupervisor {
         (v, w, self.last_reflex_scale)
     }
 
+    /// Nearest forward virtual/below-LiDAR obstacle inside the front chassis corridor (metres).
+    pub fn virtual_forward_clearance_m(&self) -> Option<f64> {
+        virtual_front_clearance_m(&self.virtual_obstacles)
+    }
+
+    /// Effective forward clearance (metres) fused across latest LiDAR and active virtual
+    /// obstacles — matches the exact distance evaluated by Reflex soft-wall and hard-stop checks.
+    pub fn effective_forward_clearance_m(&self) -> Option<f64> {
+        let lidar_fwd = self
+            .last_lidar
+            .as_ref()
+            .and_then(|s| s.clearance.forward_clearance_m);
+        fused_front_clearance_m(lidar_fwd, &self.virtual_obstacles)
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
@@ -9824,5 +9839,22 @@ mod tests {
             sup_live.is_idle() && out.uart_lines.iter().any(|l| l == ESP32_ZERO_CMD),
             "newly observed rear obstacle must halt active reverse drive immediately at 20 ms: {out:?}"
         );
+    }
+
+    #[test]
+    fn effective_forward_clearance_fuses_virtual_obstacles_closer_than_lidar() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(610);
+        sup.observe_lidar_on(100, &clear, SensorRig::Centered);
+        let lidar_only = sup.effective_forward_clearance_m().unwrap();
+        assert!((lidar_only - 0.555).abs() < 0.02, "got {lidar_only}");
+        assert!(sup.virtual_forward_clearance_m().is_none());
+
+        // Inject a low/ToF virtual obstacle 0.20 m ahead of turn center (0.145 m ahead of front ref).
+        sup.set_virtual_obstacles(vec![(0.0, 0.20)]);
+        let virt = sup.virtual_forward_clearance_m().unwrap();
+        let eff = sup.effective_forward_clearance_m().unwrap();
+        assert!((virt - 0.145).abs() < 0.01, "got {virt}");
+        assert!((eff - virt).abs() < 1e-6, "effective={eff} virtual={virt}");
     }
 }

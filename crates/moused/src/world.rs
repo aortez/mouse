@@ -14,11 +14,7 @@ use mouse_brain::{
     Config, LIDAR, Run, Snapshot, Source, Stamp, Timing,
     perception::Tracking,
     sensors::{Imu, Wheels},
-    terrain::{
-        Alignment,
-        live::LiveFrontHazard,
-        tracks::{self, Tracker as TerrainTracker},
-    },
+    terrain::{Alignment, live::LiveFrontHazard, tracks::Tracker as TerrainTracker},
 };
 use mouse_sim::{
     comparison::bearing_deg,
@@ -286,6 +282,9 @@ pub struct Navigation {
     terrain_tracker: Option<TerrainTracker>,
     last_steady_up_body: Option<[f64; 3]>,
     tracked_low_obstacles: Vec<TrackedLowObstacle>,
+    /// Track IDs actively contradicted by confirmed clear live front ToF floor (`id -> pruned_ms`),
+    /// preventing stale tracker reports from resurrecting cleared tracks unless freshly re-observed.
+    pruned_track_ids: std::collections::HashMap<usize, u64>,
     tactile_obstacles: Vec<TactileObstacle>,
     next_tactile_id: u64,
     pose_uncertain: bool,
@@ -304,17 +303,8 @@ impl Navigation {
     }
 
     pub fn with_source(landmarks_path: Option<PathBuf>, source: Source) -> Self {
-        let mut landmarks = Vec::new();
-        let mut next_landmark_id = 1u64;
-        if let Some(ref path) = landmarks_path
-            && let Ok(text) = fs::read_to_string(path)
-            && let Ok(loaded) = serde_json::from_str::<Vec<Landmark>>(&text)
-        {
-            for lm in loaded.into_iter().take(MAX_LANDMARKS) {
-                next_landmark_id = next_landmark_id.max(lm.id + 1);
-                landmarks.push(lm);
-            }
-        }
+        // Start every daemon boot on a clean map frame at (0, 0, 0°) instead of projecting
+        // persisted landmarks from an earlier session/location onto the new origin.
         let mut trail = VecDeque::with_capacity(MAX_TRAIL_POINTS);
         trail.push_back(PoseDto::from(Pose::default()));
         Self {
@@ -336,6 +326,7 @@ impl Navigation {
             terrain_tracker: None,
             last_steady_up_body: None,
             tracked_low_obstacles: Vec::new(),
+            pruned_track_ids: std::collections::HashMap::new(),
             tactile_obstacles: Vec::new(),
             next_tactile_id: 1,
             pose_uncertain: false,
@@ -344,8 +335,8 @@ impl Navigation {
             lift_relocations: 0,
             trail,
             landmarks_path,
-            landmarks,
-            next_landmark_id,
+            landmarks: Vec::new(),
+            next_landmark_id: 1,
         }
     }
 
@@ -356,6 +347,7 @@ impl Navigation {
         self.terrain_tracker = alignment.map(|a| TerrainTracker::new(self.run.point(), a));
         self.last_steady_up_body = None;
         self.tracked_low_obstacles.clear();
+        self.pruned_track_ids.clear();
     }
 
     fn sync_terrain_tracker(&mut self) {
@@ -365,11 +357,19 @@ impl Navigation {
         if let Ok(true) = tracker.advance(self.run.point())
             && let Ok(report) = tracker.report(self.run.point())
         {
-            self.tracked_low_obstacles = report
-                .tracks
-                .into_iter()
-                .filter(|t| t.state != TrackState::Retired)
-                .map(|t: tracks::Obstacle| TrackedLowObstacle {
+            let mut next = Vec::new();
+            for t in report.tracks {
+                if t.state == TrackState::Retired {
+                    continue;
+                }
+                if let Some(&pruned_ms) = self.pruned_track_ids.get(&t.id) {
+                    if t.state == TrackState::Observed && t.last_seen_ms > pruned_ms {
+                        self.pruned_track_ids.remove(&t.id);
+                    } else {
+                        continue;
+                    }
+                }
+                next.push(TrackedLowObstacle {
                     id: t.id,
                     x_m: (t.center_mm[0]).round() / 1000.0,
                     y_m: (t.center_mm[1]).round() / 1000.0,
@@ -383,9 +383,41 @@ impl Navigation {
                     },
                     hits: t.hits,
                     last_seen_ms: t.last_seen_ms,
-                })
-                .collect();
+                });
+            }
+            self.tracked_low_obstacles = next;
         }
+    }
+
+    /// Prune remembered parked ToF tracks that sit squarely inside an actively observed
+    /// clear horizontal floor patch on the front ToF, so transient rug-seam ghosts vanish
+    /// as soon as live ToF confirms flat clear floor there.
+    fn prune_tracked_low_obstacles_in_clear_front_floor(&mut self, now_ms: u64) {
+        if self.tracked_low_obstacles.is_empty() {
+            return;
+        }
+        let pose = self.pose();
+        let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
+        let window_y_m = self
+            .depth_override
+            .as_ref()
+            .map_or_else(|| self.rig.depth().forward_mm, |(m, _)| m.forward_mm)
+            / 1000.0;
+        let pruned = &mut self.pruned_track_ids;
+        self.tracked_low_obstacles.retain(|tr| {
+            let wx = tr.x_m - pose.x_m;
+            let wy = tr.y_m - pose.y_m;
+            let bx = wx * cos_h - wy * sin_h;
+            let by = wx * sin_h + wy * cos_h;
+            let reach_from_window = by - window_y_m;
+            let inside_clear_floor = (0.15..=0.45).contains(&reach_from_window) && bx.abs() <= 0.13;
+            if inside_clear_floor {
+                pruned.insert(tr.id, now_ms);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     pub fn live_front_hazard(&self, now_ms: u64) -> LiveFrontHazard {
@@ -430,6 +462,15 @@ impl Navigation {
                 }
                 tr
             })
+            .collect()
+    }
+
+    /// Active non-stale tracked low obstacles (`observed` or `remembered`, excluding aged
+    /// `recheck` and `retired` tracks) eligible to act as Reflex and planning barriers.
+    pub fn active_tracked_low_obstacles_at(&self, now_ms: u64) -> Vec<TrackedLowObstacle> {
+        self.tracked_low_obstacles_at(now_ms)
+            .into_iter()
+            .filter(|tr| tr.state != "recheck" && tr.state != "retired")
             .collect()
     }
 
@@ -596,6 +637,13 @@ impl Navigation {
         let live = self.live_front_hazard(available_ms);
         if live.available && live.tilt_applied {
             self.last_steady_up_body = Some(live.up_body);
+        }
+        if live.available
+            && live.floor_points >= 12
+            && live.low_points.is_empty()
+            && live.drop_points.is_empty()
+        {
+            self.prune_tracked_low_obstacles_in_clear_front_floor(available_ms);
         }
         Ok(())
     }
@@ -815,6 +863,7 @@ impl Navigation {
         let reset_ms = now_ms.max(self.point().decision_ms());
         self.run.reset_map(reset_ms).expect("monotonic reset clock");
         self.tracked_low_obstacles.clear();
+        self.pruned_track_ids.clear();
         self.tactile_obstacles.clear();
         self.pose_uncertain = false;
         self.pose_uncertain_reason = None;
@@ -875,7 +924,7 @@ impl Navigation {
                 push_world_disk(lm.x_m, lm.y_m, lm.radius_m);
             }
         }
-        for track in &self.tracked_low_obstacles {
+        for track in self.active_tracked_low_obstacles_at(now_ms) {
             push_world_disk(track.x_m, track.y_m, track.radius_m);
         }
         for obs in &self.tactile_obstacles {
@@ -913,7 +962,7 @@ impl Navigation {
 
     pub fn has_low_obstacles_at(&self, now_ms: u64) -> bool {
         self.landmarks.iter().any(|lm| lm.low_obstacle)
-            || !self.tracked_low_obstacles.is_empty()
+            || !self.active_tracked_low_obstacles_at(now_ms).is_empty()
             || self
                 .tactile_obstacles
                 .iter()
@@ -940,10 +989,11 @@ impl Navigation {
 
     fn grid_with_low_obstacles_at(&self, now_ms: u64) -> OccupancyGrid {
         let mut g = self.point().grid().clone();
+        let active_tracks = self.active_tracked_low_obstacles_at(now_ms);
         let mut live_pts = self.live_front_hazard(now_ms).body_points();
         live_pts.extend(self.live_rear_hazard(now_ms).body_points());
         let has_any = self.landmarks.iter().any(|lm| lm.low_obstacle)
-            || !self.tracked_low_obstacles.is_empty()
+            || !active_tracks.is_empty()
             || self
                 .tactile_obstacles
                 .iter()
@@ -983,7 +1033,7 @@ impl Navigation {
                 stamp_disk(lm.x_m, lm.y_m, lm.radius_m);
             }
         }
-        for track in &self.tracked_low_obstacles {
+        for track in &active_tracks {
             stamp_disk(track.x_m, track.y_m, track.radius_m);
         }
         for obs in &self.tactile_obstacles {
@@ -2103,10 +2153,15 @@ mod tests {
             tracks[0].last_seen_ms + mouse_brain::terrain::MAX_AGE_MS + 100,
         );
         assert_eq!(aged_remembered[0].state, "remembered");
-        let aged_recheck = world.tracked_low_obstacles_at(
-            tracks[0].last_seen_ms + mouse_sim::spatial_memory::REVISIT_MS + 100,
-        );
+        let recheck_ms = tracks[0].last_seen_ms + mouse_sim::spatial_memory::REVISIT_MS + 100;
+        let aged_recheck = world.tracked_low_obstacles_at(recheck_ms);
         assert_eq!(aged_recheck[0].state, "recheck");
+        // Aged `recheck` tracks MUST NOT act as hard Reflex or planning barriers.
+        assert!(
+            world.low_obstacle_body_points_at(recheck_ms).is_empty(),
+            "stale recheck track must not inject hard Reflex virtual obstacles"
+        );
+        assert!(!world.has_low_obstacles_at(recheck_ms));
 
         // Turn 90 deg right and let live ToF frames expire (> 350 ms later):
         // persistent world track must STILL appear on the rover's left in body points & planning grid.
@@ -2130,9 +2185,77 @@ mod tests {
             "expected remembered track on left side after +90 deg pivot, got: {remembered:?}"
         );
 
+        // Turn back to face the original spot and observe clean flat floor on front ToF:
+        // live clear floor immediately prunes the contradicted remembered track!
+        world.set_pose_for_test(Pose {
+            x_m: 0.0,
+            y_m: 0.0,
+            heading_deg: 0.0,
+        });
+        let flat_grid = synth_floor_grid(mount);
+        for k in 0..3u64 {
+            let t = later_ms + 50 + k * 67;
+            world.depth(t, t, Some(flat_grid)).unwrap();
+        }
+        assert!(
+            world.tracked_low_obstacles().is_empty(),
+            "confirmed clear flat floor on front ToF must immediately prune contradicted track"
+        );
+
         // Map reset clears tracked low obstacles cleanly.
-        world.reset_map_at(later_ms + 100, true);
+        world.reset_map_at(later_ms + 500, true);
         assert!(world.tracked_low_obstacles().is_empty());
+    }
+
+    #[test]
+    fn navigation_boot_prefers_clean_start_over_stale_landmarks_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "mouse-clean-boot-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let lm_path = dir.join("landmarks.json");
+        fs::write(
+            &lm_path,
+            r#"[{"id":7,"name":"stale_box","kind":"box","x_m":0.15,"y_m":0.25,"radius_m":0.12,"low_obstacle":true,"created_unix_s":1}]"#,
+        )
+        .unwrap();
+
+        let mut world = Navigation::new(Some(lm_path.clone()));
+        assert!(
+            world.landmarks().is_empty(),
+            "fresh daemon boot must start clean instead of projecting old landmarks.json onto (0,0,0)"
+        );
+        assert!(world.low_obstacle_body_points().is_empty());
+
+        // Session landmarks still work normally and persist/clear on reset_map(false).
+        world
+            .upsert_landmark(
+                LandmarkUpsert {
+                    name: "fresh_box".into(),
+                    kind: "box".into(),
+                    x_m: Some(0.0),
+                    y_m: Some(0.4),
+                    dx_m: None,
+                    dy_m: None,
+                    range_m: None,
+                    bearing_deg: None,
+                    radius_m: 0.10,
+                    low_obstacle: true,
+                    note: String::new(),
+                },
+                1_700_000_000,
+            )
+            .unwrap();
+        assert_eq!(world.landmarks().len(), 1);
+        world.reset_map(false);
+        assert!(world.landmarks().is_empty());
+        let saved = fs::read_to_string(&lm_path).unwrap();
+        assert_eq!(saved.trim(), "[]");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
