@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "console_canvas.h"
 #include "console_proto.h"
 #include "graphics.h"
 #include "portable_util.h"
@@ -185,6 +186,7 @@ void mouse_ui_init(struct mouse_console_state *state)
 		return;
 	}
 	memset(state, 0, sizeof(*state));
+	mouse_canvas_reset_all();
 	state->mood = MOUSE_MOOD_READY;
 	snprintf(state->pill, sizeof(state->pill), "READY");
 	snprintf(state->thought, sizeof(state->thought),
@@ -246,6 +248,7 @@ void mouse_ui_cycle_page(struct mouse_console_state *state, int8_t delta, uint32
 			  (int)MOUSE_PAGE_COUNT) %
 			 (int)MOUSE_PAGE_COUNT;
 	state->page = (enum mouse_page)next;
+	state->user_page_seq++;
 	state->last_interaction_ms = now_ms;
 	if (ev != NULL) {
 		ev->page_changed = true;
@@ -748,6 +751,7 @@ void mouse_ui_tick(struct mouse_console_state *state, uint32_t now_ms, struct mo
 	    ((uint32_t)(now_ms - state->last_host_rx_ms) > UI_HOST_LINK_TIMEOUT)) {
 		state->host_linked = false;
 		state->host_lifted = false;
+		state->host_shutdown = false;
 		state->front_drop = false;
 		state->rear_drop = false;
 	}
@@ -799,7 +803,16 @@ void mouse_ui_tick(struct mouse_console_state *state, uint32_t now_ms, struct mo
 		return;
 	}
 
-	if ((state->page != MOUSE_PAGE_FACE) && !state->touch_down &&
+	const bool hold_canvas =
+		(state->page == MOUSE_PAGE_CANVAS) && state->canvas_has_image && state->host_linked;
+	if (!state->host_linked && state->canvas_has_image &&
+	    ((uint32_t)(now_ms - state->last_host_rx_ms) >= UI_IDLE_HOME_MS)) {
+		/* Drop stale cached maps/sketches after prolonged link loss. */
+		mouse_canvas_clear();
+		state->canvas_has_image = false;
+		state->canvas_active_id = 0U;
+	}
+	if ((state->page != MOUSE_PAGE_FACE) && !hold_canvas && !state->touch_down &&
 	    (state->pending_tap_ctrl == MOUSE_CTRL_NONE) &&
 	    ((uint32_t)(now_ms - state->last_interaction_ms) >= UI_IDLE_HOME_MS)) {
 		state->page = MOUSE_PAGE_FACE;
@@ -891,8 +904,9 @@ static void draw_bezel_and_dots(const struct mouse_console_state *state, mouse_c
 	mouse_gfx_draw_round_rect(7, 7, 226, 266, 33, 2, outer_glow);
 	mouse_gfx_draw_round_rect(3, 3, 234, 274, 36, 4, ring);
 
-	/* Centered 5 page dots at y = 12 (total width 66 px -> start_x = 87, dead center 120). */
-	const int16_t start_x = 87;
+	/* Centered page dots at y = 12 (active pill 18 px, others 6 px, 6 px gaps). */
+	const int16_t dots_w = (int16_t)(18 + (((int16_t)MOUSE_PAGE_COUNT - 1) * 12));
+	const int16_t start_x = (int16_t)(120 - (dots_w / 2));
 	const mouse_color_t dim_dot = mouse_rgb565(56, 68, 92);
 	int16_t cur_x = start_x;
 	for (int i = 0; i < (int)MOUSE_PAGE_COUNT; ++i) {
@@ -1780,6 +1794,76 @@ static void draw_page_imu(const struct mouse_console_state *state)
 	mouse_gfx_draw_text_centered(120, (pscale == 2U) ? 230 : 234, pill_buf, pscale, white);
 }
 
+/* --- Page 5: 104x104 16-Color Map & Sketch Canvas (2x crisp = 208x208) --- */
+
+static void draw_page_canvas(const struct mouse_console_state *state, mouse_color_t accent)
+{
+	const mouse_color_t bg = mouse_rgb565(10, 14, 24);
+	const mouse_color_t white = mouse_rgb565(240, 246, 255);
+	const mouse_color_t muted = mouse_rgb565(150, 174, 204);
+	const mouse_color_t amber = mouse_rgb565(255, 184, 46);
+	const mouse_color_t red = mouse_rgb565(255, 72, 82);
+
+	struct mouse_canvas_view view;
+	mouse_canvas_get_active(&view);
+
+	const char *title = (view.has_image && (view.title[0] != '\0')) ? view.title : "MAP / SKETCH";
+	mouse_gfx_draw_text_centered(120, 25, title, 1U, white);
+
+	/* 208x208 viewport at (16, 40) sits strictly inside the 36 px rounded glass corners. */
+	const mouse_color_t border = (state->host_linked && state->host_shutdown)
+					     ? red
+					     : mouse_blend_color(bg, accent, 140U);
+	mouse_gfx_draw_rect(15, 39, 210U, 210U, border);
+	if (view.has_image) {
+		mouse_gfx_blit_indexed4_2x(16, 40, MOUSE_CANVAS_W, MOUSE_CANVAS_H, view.pixels,
+					   view.palette);
+	} else {
+		mouse_gfx_fill_rect(16, 40, 208U, 208U, mouse_rgb565(14, 20, 34));
+		mouse_gfx_draw_text_centered(120, 126, "NO MAP OR SKETCH", 1U, muted);
+		mouse_gfx_draw_text_centered(120, 144, "NAVIGATE OR SEND ART", 1U,
+					     mouse_rgb565(96, 120, 152));
+	}
+
+	/*
+	 * Safety & local-hazard visibility priority on Canvas footer:
+	 *   shutdown > host lift > front/rear drop > active local toast (LIFTED!/WHOA!/err)
+	 *   > canvas subtitle > battery.
+	 */
+	const enum mouse_mood mood = mouse_ui_effective_mood(state);
+	const bool has_local_toast = (state->toast_until_ms != 0U) &&
+				     time_before(state->now_ms, state->toast_until_ms) &&
+				     (state->toast[0] != '\0');
+	if (state->host_linked && state->host_shutdown) {
+		mouse_gfx_fill_round_rect(36, 252, 168, 18, 9U, mouse_blend_color(bg, red, 96U));
+		mouse_gfx_draw_text_centered(120, 257, "POWERING OFF", 1U, white);
+	} else if (state->host_linked && state->host_lifted) {
+		mouse_gfx_fill_round_rect(48, 252, 144, 18, 9U, mouse_blend_color(bg, amber, 60U));
+		mouse_gfx_draw_text_centered(120, 257, "LIFTED!", 1U, amber);
+	} else if (state->host_linked &&
+		   ((mood == MOUSE_MOOD_DROP) || state->front_drop || state->rear_drop)) {
+		const char *drop_msg = (state->front_drop && !state->rear_drop) ? "FRONT DROP!"
+				       : (state->rear_drop && !state->front_drop) ? "REAR DROP!"
+										  : "DROP ALERT!";
+		mouse_gfx_fill_round_rect(48, 252, 144, 18, 9U, mouse_blend_color(bg, red, 64U));
+		mouse_gfx_draw_text_centered(120, 257, drop_msg, 1U, white);
+	} else if (has_local_toast) {
+		const mouse_color_t pill_col = state->toast_is_error ? red : amber;
+		const mouse_color_t txt_col = state->toast_is_error ? white : amber;
+		mouse_gfx_fill_round_rect(42, 252, 156, 18, 9U,
+					  mouse_blend_color(bg, pill_col, 64U));
+		mouse_gfx_draw_text_centered(120, 257, state->toast, 1U, txt_col);
+	} else if (view.has_image && (view.subtitle[0] != '\0')) {
+		mouse_gfx_draw_text_centered(120, 256, view.subtitle, 1U, muted);
+	} else if (state->host_linked && state->has_batt && (state->batt_mv > 0U)) {
+		char batt_buf[24];
+		snprintf(batt_buf, sizeof(batt_buf), "%u.%uV %d%%", state->batt_mv / 1000U,
+			 (state->batt_mv % 1000U) / 100U,
+			 (state->soc_pct >= 0) ? (int)state->soc_pct : 0);
+		mouse_gfx_draw_text_centered(120, 256, batt_buf, 1U, muted);
+	}
+}
+
 void mouse_ui_render(const struct mouse_console_state *state)
 {
 	if (state == NULL) {
@@ -1802,6 +1886,9 @@ void mouse_ui_render(const struct mouse_console_state *state)
 		break;
 	case MOUSE_PAGE_IMU:
 		draw_page_imu(state);
+		break;
+	case MOUSE_PAGE_CANVAS:
+		draw_page_canvas(state, accent);
 		break;
 	case MOUSE_PAGE_FACE:
 	default:

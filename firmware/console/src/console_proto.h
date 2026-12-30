@@ -41,6 +41,12 @@ struct mouse_proto_result {
 	uint8_t backlight_pct;
 	bool has_page;
 	enum mouse_page page;
+	bool has_canvas_ack;
+	bool has_canvas_chunk_ack;
+	uint32_t canvas_ack_id;
+	uint32_t canvas_ack_off;
+	bool canvas_ack_ok;
+	enum mouse_page canvas_ack_page;
 };
 
 const char *mouse_mood_name(enum mouse_mood mood);

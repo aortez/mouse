@@ -40,7 +40,8 @@ enum mouse_page {
 	MOUSE_PAGE_CONTROLS = 2,
 	MOUSE_PAGE_THOUGHT = 3,
 	MOUSE_PAGE_IMU = 4,
-	MOUSE_PAGE_COUNT = 5
+	MOUSE_PAGE_CANVAS = 5,
+	MOUSE_PAGE_COUNT = 6
 };
 
 enum mouse_touch_action {
@@ -84,6 +85,7 @@ struct mouse_console_state {
 	bool tether_connected;
 	bool tether_unknown;
 	bool host_lifted;
+	bool host_shutdown;
 	int8_t cpu_temp_c;   /* -128 = unknown */
 
 	/* Obstacle & cliff telemetry (mm; 0 = clear/none when corresponding has_* is true). */
@@ -158,6 +160,12 @@ struct mouse_console_state {
 	bool poweroff_fired;
 	uint32_t poweroff_hold_start_ms;
 	uint8_t poweroff_hold_pct;
+
+	/* Double-buffered color canvas metadata (pixel buffers live in console_canvas.c). */
+	bool canvas_has_image;
+	uint32_t canvas_active_id;
+	uint32_t user_page_seq;
+	uint32_t canvas_begin_page_seq;
 };
 
 #endif /* MOUSE_CONSOLE_STATE_H_ */

@@ -73,5 +73,7 @@ void mouse_gfx_draw_text(int16_t x, int16_t y, const char *text, uint8_t scale,
 			 mouse_color_t color);
 void mouse_gfx_draw_text_centered(int16_t cx, int16_t y, const char *text, uint8_t scale,
 				  mouse_color_t color);
+void mouse_gfx_blit_indexed4_2x(int16_t dst_x, int16_t dst_y, uint16_t src_w, uint16_t src_h,
+				const uint8_t *packed_4bit, const mouse_color_t palette[16]);
 
 #endif /* MOUSE_CONSOLE_GRAPHICS_H_ */

@@ -149,7 +149,22 @@ const VALID_MOODS: &[&str] = &[
     "surprised",
 ];
 
-const VALID_PAGES: &[&str] = &["face", "radar", "controls", "thought", "imu"];
+const VALID_PAGES: &[&str] = &["face", "radar", "controls", "thought", "imu", "canvas"];
+
+pub const CONSOLE_CANVAS_W: usize = 104;
+pub const CONSOLE_CANVAS_H: usize = 104;
+pub const CONSOLE_CANVAS_PALETTE_COLORS: usize = 16;
+pub const CONSOLE_CANVAS_BYTES: usize = (CONSOLE_CANVAS_W * CONSOLE_CANVAS_H) / 2;
+const CONSOLE_CANVAS_TITLE_MAX_CHARS: usize = 23;
+const CONSOLE_CANVAS_SUB_MAX_CHARS: usize = 27;
+const CANVAS_CHUNK_MAX_ENCODED_BYTES: usize = 240;
+/// Flow-control window: request an explicit firmware checkpoint ACK every N chunks
+/// (<= 1,750 B in flight out of the RP2040's 12,288 B USB RX ring).
+const CANVAS_ACK_WINDOW_CHUNKS: usize = 4;
+const CANVAS_ACK_TIMEOUT: Duration = Duration::from_millis(1_500);
+const CANVAS_MAX_RETRIES: u8 = 2;
+const DEFAULT_CANVAS_LLM_TTL_S: f64 = 120.0;
+const DEFAULT_CANVAS_ACTIVITY_TTL_S: f64 = 15.0;
 
 const VALID_VOICES: &[&str] = &[
     "squeak", "happy", "curious", "thinking", "whoa", "alert", "uh_oh", "sleepy", "charging",
@@ -208,10 +223,70 @@ impl ConsoleOverride {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum CanvasTxItem {
+    Begin(String),
+    Chunk {
+        line: String,
+        canvas_id: u32,
+        expect_ack_off: Option<u32>,
+    },
+    Commit {
+        canvas_id: u32,
+    },
+    Clear,
+}
+
+#[derive(Clone, Debug)]
+pub struct CanvasInflightAck {
+    pub canvas_id: u32,
+    pub expect_chunk_off: Option<u32>,
+    pub sent_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConsoleCanvasState {
+    pub id: u32,
+    pub title: String,
+    pub subtitle: String,
+    pub palette_rgb565: [u16; CONSOLE_CANVAS_PALETTE_COLORS],
+    pub pixels: Box<[u8; CONSOLE_CANVAS_BYTES]>,
+    pub show: bool,
+    pub source: String,
+    pub expires_at: Option<Instant>,
+}
+
+impl ConsoleCanvasState {
+    fn is_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|exp| now >= exp)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ConsoleCanvasHttpBody {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    pub palette_rgb565: Vec<u16>,
+    #[serde(default)]
+    pub pixels_b64: Option<String>,
+    #[serde(default)]
+    pub pixels_rle_b64: Option<String>,
+    #[serde(default)]
+    pub show: Option<bool>,
+    #[serde(default)]
+    pub ttl_s: Option<f64>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ConsoleHttpBody {
     #[serde(default)]
     pub clear: Option<bool>,
+    #[serde(default)]
+    pub clear_canvas: Option<bool>,
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
@@ -246,6 +321,8 @@ pub struct ConsoleHttpBody {
     pub ping: Option<bool>,
     #[serde(default)]
     pub diag: Option<bool>,
+    #[serde(default)]
+    pub canvas: Option<ConsoleCanvasHttpBody>,
 }
 
 /// Rolling console IMU surface/vibration summary derived from 250 Hz QMI8658 DSP frames.
@@ -495,6 +572,9 @@ pub struct ConsoleState {
     pub simulated_transport: bool,
     pub fw: Option<String>,
     pub bump_escalation: bool,
+    pub canvas_capable: bool,
+    pub canvas_width: u16,
+    pub canvas_height: u16,
     pub page: String,
     pub backlight_pct: u8,
     pub imu_ok: bool,
@@ -512,6 +592,12 @@ pub struct ConsoleState {
     pub bump_reflex_count: u64,
     surface: ConsoleSurfaceTracker,
     pub override_state: Option<ConsoleOverride>,
+    pub active_canvas: Option<ConsoleCanvasState>,
+    pub next_canvas_id: u32,
+    pub canvas_tx_chunks: VecDeque<CanvasTxItem>,
+    pub canvas_inflight: Option<CanvasInflightAck>,
+    pub canvas_retry_count: u8,
+    pub last_canvas_ack: Option<(u32, bool)>,
     pub pending_cmds: VecDeque<String>,
     pub recent_events: VecDeque<ConsoleEventRecord>,
     pub next_event_seq: u64,
@@ -531,6 +617,9 @@ impl ConsoleState {
             simulated_transport,
             fw: None,
             bump_escalation: false,
+            canvas_capable: false,
+            canvas_width: CONSOLE_CANVAS_W as u16,
+            canvas_height: CONSOLE_CANVAS_H as u16,
             page: "face".to_owned(),
             backlight_pct: 75,
             imu_ok: false,
@@ -548,6 +637,12 @@ impl ConsoleState {
             bump_reflex_count: 0,
             surface: ConsoleSurfaceTracker::default(),
             override_state: None,
+            active_canvas: None,
+            next_canvas_id: 1,
+            canvas_tx_chunks: VecDeque::new(),
+            canvas_inflight: None,
+            canvas_retry_count: 0,
+            last_canvas_ack: None,
             pending_cmds: VecDeque::new(),
             recent_events: VecDeque::new(),
             next_event_seq: 1,
@@ -572,6 +667,168 @@ impl ConsoleState {
         {
             self.override_state = None;
             self.dirty = true;
+        }
+    }
+
+    pub fn expire_canvas(&mut self, now: Instant) {
+        if self
+            .active_canvas
+            .as_ref()
+            .is_some_and(|cv| cv.is_expired(now))
+        {
+            self.active_canvas = None;
+            self.canvas_tx_chunks.clear();
+            self.canvas_inflight = None;
+            self.canvas_retry_count = 0;
+            self.last_canvas_ack = None;
+            if self.canvas_capable {
+                self.canvas_tx_chunks.push_back(CanvasTxItem::Clear);
+            }
+            if self.page == "canvas" {
+                self.page = "face".to_owned();
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn reset_canvas_session_state(&mut self) {
+        self.canvas_tx_chunks.clear();
+        self.canvas_inflight = None;
+        self.canvas_retry_count = 0;
+        self.last_canvas_ack = None;
+    }
+
+    fn queue_active_canvas_upload(&mut self) {
+        self.canvas_tx_chunks.clear();
+        self.canvas_inflight = None;
+        self.last_canvas_ack = None;
+        if !self.canvas_capable {
+            return;
+        }
+        if let Some(ref cv) = self.active_canvas {
+            for item in encode_canvas_wire_frames(cv) {
+                self.canvas_tx_chunks.push_back(item);
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn reconcile_canvas_on_capable_handshake(&mut self, now: Instant) {
+        self.reset_canvas_session_state();
+        self.expire_canvas(now);
+        if self.canvas_capable {
+            if self.active_canvas.is_some() {
+                self.queue_active_canvas_upload();
+            } else {
+                // Always clear device SRAM on reconnect when host has no active canvas so
+                // expired or cleared images from a prior session never linger indefinitely.
+                self.canvas_tx_chunks.clear();
+                self.canvas_tx_chunks.push_back(CanvasTxItem::Clear);
+            }
+        } else if self.page == "canvas" {
+            self.page = "face".to_owned();
+        }
+    }
+
+    pub fn handle_canvas_delivery_failure(&mut self, failed_id: u32, now: Instant) {
+        self.canvas_inflight = None;
+        self.expire_canvas(now);
+        let still_current = self
+            .active_canvas
+            .as_ref()
+            .is_some_and(|cv| cv.id == failed_id);
+        if !still_current {
+            return;
+        }
+        if self.canvas_capable && self.canvas_retry_count < CANVAS_MAX_RETRIES {
+            self.canvas_retry_count += 1;
+            log::warn(
+                "console",
+                &format!(
+                    "retrying console canvas upload id={failed_id} (attempt {}/{})",
+                    self.canvas_retry_count + 1,
+                    CANVAS_MAX_RETRIES + 1
+                ),
+            );
+            self.queue_active_canvas_upload();
+        } else {
+            self.canvas_tx_chunks.clear();
+            self.last_canvas_ack = Some((failed_id, false));
+            log::warn(
+                "console",
+                &format!("console canvas upload failed permanently for id={failed_id}"),
+            );
+        }
+    }
+
+    /// Pop the next flow-controlled canvas NDJSON frame ready for USB transmission.
+    /// Returns `None` while waiting for a window checkpoint or commit ACK (retrying on timeout).
+    pub fn pop_next_canvas_wire_frame(&mut self, now: Instant) -> Option<String> {
+        self.expire_canvas(now);
+        if let Some(ref inflight) = self.canvas_inflight {
+            if now.saturating_duration_since(inflight.sent_at) >= CANVAS_ACK_TIMEOUT {
+                let id = inflight.canvas_id;
+                self.handle_canvas_delivery_failure(id, now);
+            } else {
+                return None;
+            }
+        }
+        if !self.canvas_capable {
+            return None;
+        }
+        while let Some(item) = self.canvas_tx_chunks.pop_front() {
+            match item {
+                CanvasTxItem::Clear => return Some("{\"cmd\":\"canvas_clear\"}\n".to_owned()),
+                CanvasTxItem::Begin(line) => return Some(line),
+                CanvasTxItem::Chunk {
+                    line,
+                    canvas_id,
+                    expect_ack_off,
+                } => {
+                    if self
+                        .active_canvas
+                        .as_ref()
+                        .is_none_or(|cv| cv.id != canvas_id)
+                    {
+                        continue;
+                    }
+                    if expect_ack_off.is_some() {
+                        self.canvas_inflight = Some(CanvasInflightAck {
+                            canvas_id,
+                            expect_chunk_off: expect_ack_off,
+                            sent_at: now,
+                        });
+                    }
+                    return Some(line);
+                }
+                CanvasTxItem::Commit { canvas_id } => {
+                    let Some(cv) = self.active_canvas.as_ref().filter(|cv| cv.id == canvas_id)
+                    else {
+                        continue;
+                    };
+                    // Serialize `show` from LIVE state right before transmission so HTTP or
+                    // physical page changes made mid-upload always take effect atomically.
+                    let show = cv.show;
+                    self.canvas_inflight = Some(CanvasInflightAck {
+                        canvas_id,
+                        expect_chunk_off: None,
+                        sent_at: now,
+                    });
+                    return Some(format!(
+                        "{{\"cmd\":\"canvas_commit\",\"id\":{canvas_id},\"show\":{show}}}\n"
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    fn apply_page_navigation(&mut self, new_page: &str) {
+        self.page = new_page.to_owned();
+        if new_page != "canvas"
+            && let Some(ref mut cv) = self.active_canvas
+        {
+            cv.show = false;
         }
     }
 
@@ -613,6 +870,7 @@ impl ConsoleState {
     pub fn status_json(&mut self, now_ms: u64, lift: &LiftInterlockState) -> Value {
         let now = Instant::now();
         self.expire_override(now);
+        self.expire_canvas(now);
         let imu_json = self.last_imu.as_ref().map(|s| {
             let age_ms = now_ms.saturating_sub(s.mono_ms);
             let mut v = json!(s);
@@ -635,6 +893,24 @@ impl ConsoleState {
                 "expires_in_s": expires_in_s,
             })
         });
+        let canvas_json = self.active_canvas.as_ref().map(|cv| {
+            let expires_in_s = cv.expires_at.map(|exp| {
+                (exp.saturating_duration_since(now).as_secs_f64() * 10.0).round() / 10.0
+            });
+            let ack_ok = self
+                .last_canvas_ack
+                .filter(|(id, _)| *id == cv.id)
+                .map(|(_, ok)| ok);
+            json!({
+                "id": cv.id,
+                "title": cv.title,
+                "subtitle": cv.subtitle,
+                "source": cv.source,
+                "show": cv.show,
+                "expires_in_s": expires_in_s,
+                "ack_ok": ack_ok,
+            })
+        });
         let recent: Vec<&ConsoleEventRecord> = self.recent_events.iter().rev().take(20).collect();
         let surface = self.surface_snapshot(now_ms);
         let lift_hold_active = lift.hold_until_mono_ms.is_some();
@@ -645,6 +921,8 @@ impl ConsoleState {
             "device": self.device_spec,
             "resolved_path": self.resolved_path,
             "fw": self.fw,
+            "canvas_capable": self.canvas_capable,
+            "canvas_size": [self.canvas_width, self.canvas_height],
             "page": self.page,
             "backlight_pct": self.backlight_pct,
             "imu_ok": self.imu_ok,
@@ -665,6 +943,7 @@ impl ConsoleState {
             "surface": surface,
             "imu": imu_json,
             "override": ov_json,
+            "canvas": canvas_json,
             "diag": self.last_diag,
             "recent_events": recent,
         })
@@ -678,6 +957,7 @@ impl ConsoleState {
     ) -> (u16, Value) {
         let now = Instant::now();
         self.expire_override(now);
+        self.expire_canvas(now);
 
         // Validate ALL fields before mutating any state (including `clear`) so invalid payloads
         // are completely atomic and never erase an existing override.
@@ -702,6 +982,13 @@ impl ConsoleState {
                     return (
                         400,
                         json!({"error": format!("page must be one of: {}", VALID_PAGES.join(", "))}),
+                    );
+                }
+                if lower == "canvas" && self.connected && self.session_ready && !self.canvas_capable
+                {
+                    return (
+                        400,
+                        json!({"error": "connected console firmware does not support canvas page"}),
                     );
                 }
                 Some(lower)
@@ -802,12 +1089,42 @@ impl ConsoleState {
             .gaze
             .map(|[gx, gy]| [gx.clamp(-100, 100) as i8, gy.clamp(-100, 100) as i8]);
 
+        // Validate optional color canvas payload completely before mutating any state.
+        let validated_canvas = match req.canvas {
+            Some(ref cv) => {
+                match validate_console_canvas_body(cv, req.source.as_deref(), req.ttl_s, now) {
+                    Ok(parsed) => Some(parsed),
+                    Err(msg) => return (400, json!({"error": msg})),
+                }
+            }
+            None => None,
+        };
+
         // Commit state changes atomically after validation succeeds.
         let mut cleared = false;
+        let mut canvas_cleared = false;
         if req.clear == Some(true) {
             self.override_state = None;
             self.dirty = true;
             cleared = true;
+        }
+        if req.clear == Some(true) || req.clear_canvas == Some(true) {
+            let had_canvas = self.active_canvas.is_some();
+            self.active_canvas = None;
+            self.reset_canvas_session_state();
+            if self.canvas_capable && (had_canvas || req.clear_canvas == Some(true)) {
+                // Idempotent clear: explicit clear_canvas transmits even when host cache is empty.
+                self.canvas_tx_chunks.push_back(CanvasTxItem::Clear);
+                self.dirty = true;
+            }
+            if self.page == "canvas" && page.is_none() {
+                self.page = "face".to_owned();
+                self.dirty = true;
+            }
+            if req.clear_canvas == Some(true) {
+                cleared = true;
+                canvas_cleared = true;
+            }
         }
 
         let has_override_fields =
@@ -849,9 +1166,23 @@ impl ConsoleState {
 
         // Build immediate one-shot command frame for display/audio/diagnostic controls.
         let mut cmd = serde_json::Map::new();
-        if let Some(p) = page {
-            self.page = p.clone();
+        if let Some(ref p) = page {
+            self.apply_page_navigation(p);
             cmd.insert("page".into(), json!(p));
+        }
+        if let Some(mut cv) = validated_canvas {
+            let id = self.next_canvas_id;
+            self.next_canvas_id = self.next_canvas_id.wrapping_add(1).max(1);
+            cv.id = id;
+            if page.is_some() && page.as_deref() != Some("canvas") {
+                cv.show = false;
+            }
+            if cv.show && self.canvas_capable {
+                self.page = "canvas".to_owned();
+            }
+            self.canvas_retry_count = 0;
+            self.active_canvas = Some(cv);
+            self.queue_active_canvas_upload();
         }
         if let Some(bl) = req.bl {
             self.backlight_pct = bl;
@@ -888,8 +1219,227 @@ impl ConsoleState {
         if cleared {
             resp["cleared"] = json!(true);
         }
+        if canvas_cleared {
+            resp["canvas_cleared"] = json!(true);
+        }
         (200, resp)
     }
+}
+
+fn decode_packbits_exact(src: &[u8], expected_len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(expected_len);
+    let mut i = 0usize;
+    while i < src.len() {
+        let ctrl = src[i];
+        i += 1;
+        if ctrl < 128 {
+            let run = usize::from(ctrl) + 1;
+            if i + run > src.len() || out.len() + run > expected_len {
+                return None;
+            }
+            out.extend_from_slice(&src[i..i + run]);
+            i += run;
+        } else if ctrl > 128 {
+            let run = 257usize - usize::from(ctrl);
+            if i >= src.len() || out.len() + run > expected_len {
+                return None;
+            }
+            out.resize(out.len() + run, src[i]);
+            i += 1;
+        }
+    }
+    (out.len() == expected_len).then_some(out)
+}
+
+fn encode_packbits_chunk(src: &[u8], max_encoded: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(max_encoded.min(src.len() + 2));
+    let mut i = 0usize;
+    while i < src.len() {
+        let mut run = 1usize;
+        while i + run < src.len() && src[i + run] == src[i] && run < 128 {
+            run += 1;
+        }
+        if run >= 3 {
+            if out.len() + 2 > max_encoded {
+                break;
+            }
+            out.push((257usize - run) as u8);
+            out.push(src[i]);
+            i += run;
+            continue;
+        }
+        if out.len() + 2 > max_encoded {
+            break;
+        }
+        let max_lit = (max_encoded - out.len() - 1).min(128);
+        let lit_start = i;
+        let mut lit_len = 0usize;
+        while i < src.len() && lit_len < max_lit {
+            if i + 2 < src.len() && src[i] == src[i + 1] && src[i] == src[i + 2] {
+                break;
+            }
+            i += 1;
+            lit_len += 1;
+        }
+        if lit_len == 0 {
+            // Remaining starts with a 3+ run that didn't fit above, or single byte.
+            break;
+        }
+        out.push((lit_len - 1) as u8);
+        out.extend_from_slice(&src[lit_start..lit_start + lit_len]);
+    }
+    (out, i)
+}
+
+fn validate_console_canvas_body(
+    cv: &ConsoleCanvasHttpBody,
+    outer_source: Option<&str>,
+    outer_ttl_s: Option<f64>,
+    now: Instant,
+) -> Result<ConsoleCanvasState, String> {
+    if cv.palette_rgb565.len() != CONSOLE_CANVAS_PALETTE_COLORS {
+        return Err(format!(
+            "canvas.palette_rgb565 must contain exactly {CONSOLE_CANVAS_PALETTE_COLORS} RGB565 u16 colors"
+        ));
+    }
+    let mut palette_rgb565 = [0u16; CONSOLE_CANVAS_PALETTE_COLORS];
+    palette_rgb565.copy_from_slice(&cv.palette_rgb565);
+
+    let decoded = match (&cv.pixels_b64, &cv.pixels_rle_b64) {
+        (Some(raw_b64), None) => {
+            let bytes = crate::oled_pixel::base64_decode(raw_b64.trim())
+                .ok_or_else(|| "canvas.pixels_b64 is not valid base64".to_owned())?;
+            if bytes.len() != CONSOLE_CANVAS_BYTES {
+                return Err(format!(
+                    "canvas.pixels_b64 must decode to exactly {CONSOLE_CANVAS_BYTES} bytes (got {})",
+                    bytes.len()
+                ));
+            }
+            bytes
+        }
+        (None, Some(rle_b64)) => {
+            let packed = crate::oled_pixel::base64_decode(rle_b64.trim())
+                .ok_or_else(|| "canvas.pixels_rle_b64 is not valid base64".to_owned())?;
+            decode_packbits_exact(&packed, CONSOLE_CANVAS_BYTES).ok_or_else(|| {
+                format!(
+                    "canvas.pixels_rle_b64 failed PackBits-RLE decode to {CONSOLE_CANVAS_BYTES} bytes"
+                )
+            })?
+        }
+        (Some(_), Some(_)) => {
+            return Err("canvas must specify only one of pixels_b64 or pixels_rle_b64".to_owned());
+        }
+        (None, None) => {
+            return Err("canvas requires pixels_b64 or pixels_rle_b64".to_owned());
+        }
+    };
+
+    let mut pixels = Box::new([0u8; CONSOLE_CANVAS_BYTES]);
+    pixels.copy_from_slice(&decoded);
+
+    let source = cv
+        .source
+        .as_deref()
+        .or(outer_source)
+        .map(|s| sanitize_ascii(s, 24))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "operator".to_owned());
+
+    let default_ttl = if source == "activity" {
+        DEFAULT_CANVAS_ACTIVITY_TTL_S
+    } else {
+        DEFAULT_CANVAS_LLM_TTL_S
+    };
+    let ttl_s = cv.ttl_s.or(outer_ttl_s).unwrap_or(default_ttl);
+    if !ttl_s.is_finite() || !(0.0..=3600.0).contains(&ttl_s) {
+        return Err("canvas.ttl_s must be in 0..=3600".to_owned());
+    }
+    let expires_at = (ttl_s > 0.0).then(|| now + Duration::from_secs_f64(ttl_s));
+
+    let title = cv
+        .title
+        .as_deref()
+        .map(|s| sanitize_ascii(s, CONSOLE_CANVAS_TITLE_MAX_CHARS).to_ascii_uppercase())
+        .unwrap_or_default();
+    let subtitle = cv
+        .subtitle
+        .as_deref()
+        .map(|s| sanitize_ascii(s, CONSOLE_CANVAS_SUB_MAX_CHARS))
+        .unwrap_or_default();
+
+    Ok(ConsoleCanvasState {
+        id: 0,
+        title,
+        subtitle,
+        palette_rgb565,
+        pixels,
+        show: cv.show.unwrap_or(true),
+        source,
+        expires_at,
+    })
+}
+
+fn encode_canvas_wire_frames(cv: &ConsoleCanvasState) -> Vec<CanvasTxItem> {
+    let mut frames = Vec::new();
+    let mut pal_hex = String::with_capacity(CONSOLE_CANVAS_PALETTE_COLORS * 4);
+    for &c in &cv.palette_rgb565 {
+        use std::fmt::Write as _;
+        let _ = write!(&mut pal_hex, "{c:04X}");
+    }
+    let mut begin = json!({
+        "cmd": "canvas_begin",
+        "id": cv.id,
+        "w": CONSOLE_CANVAS_W,
+        "h": CONSOLE_CANVAS_H,
+        "pal": pal_hex,
+    });
+    if let Some(obj) = begin.as_object_mut() {
+        if !cv.title.is_empty() {
+            obj.insert("title".into(), json!(cv.title));
+        }
+        if !cv.subtitle.is_empty() {
+            obj.insert("sub".into(), json!(cv.subtitle));
+        }
+    }
+    if let Ok(mut s) = serde_json::to_string(&begin) {
+        s.push('\n');
+        frames.push(CanvasTxItem::Begin(s));
+    }
+
+    let mut off = 0usize;
+    let mut chunk_idx = 0usize;
+    while off < CONSOLE_CANVAS_BYTES {
+        let (packed, consumed) =
+            encode_packbits_chunk(&cv.pixels[off..], CANVAS_CHUNK_MAX_ENCODED_BYTES);
+        if consumed == 0 {
+            break;
+        }
+        let next_off = off + consumed;
+        let need_window_ack = next_off < CONSOLE_CANVAS_BYTES
+            && (chunk_idx % CANVAS_ACK_WINDOW_CHUNKS == CANVAS_ACK_WINDOW_CHUNKS - 1);
+        let b64 = crate::oled_pixel::base64_encode(&packed);
+        let line = if need_window_ack {
+            format!(
+                "{{\"cmd\":\"canvas_chunk\",\"id\":{},\"off\":{off},\"rle\":\"{b64}\",\"ack\":true}}\n",
+                cv.id
+            )
+        } else {
+            format!(
+                "{{\"cmd\":\"canvas_chunk\",\"id\":{},\"off\":{off},\"rle\":\"{b64}\"}}\n",
+                cv.id
+            )
+        };
+        frames.push(CanvasTxItem::Chunk {
+            line,
+            canvas_id: cv.id,
+            expect_ack_off: need_window_ack.then_some(off as u32),
+        });
+        off = next_off;
+        chunk_idx += 1;
+    }
+
+    frames.push(CanvasTxItem::Commit { canvas_id: cv.id });
+    frames
 }
 
 /// Sanitize text for the console's ASCII bitmap font and single-line NDJSON framing.
@@ -1398,6 +1948,7 @@ pub(super) fn build_telemetry_frame(hub: &mut HubState, cpu_temp_c: Option<f64>)
         json!(sanitize_ascii(&pill, CONSOLE_PILL_MAX_CHARS).to_ascii_uppercase()),
     );
     obj.insert("lifted".into(), json!(lifted));
+    obj.insert("shutdown".into(), json!(hub.operator_shutdown_initiated));
 
     if power.v_volts > 0.5 && power.v_volts.is_finite() {
         let mv = (power.v_volts * 1000.0).round().clamp(0.0, 30_000.0) as u32;
@@ -1608,24 +2159,47 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
                 .and_then(|v| u8::try_from(v).ok())
                 .filter(|&a| a != 0);
             let bump_escalation = parsed.get("esc").and_then(Value::as_bool).unwrap_or(false);
+            let canvas_capable = parsed
+                .get("canvas")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let cw = parsed
+                .get("cw")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|&v| v > 0);
+            let ch = parsed
+                .get("ch")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|&v| v > 0);
             if let Some(ref mut c) = hub.console {
                 c.fw = fw.clone();
                 c.bump_escalation = bump_escalation;
+                c.canvas_capable = canvas_capable;
+                if let Some(w) = cw {
+                    c.canvas_width = w;
+                }
+                if let Some(h) = ch {
+                    c.canvas_height = h;
+                }
                 c.imu_ok = imu_ok;
                 c.imu_addr = imu_addr;
                 c.session_ready = true;
+                c.reconcile_canvas_on_capable_handshake(Instant::now());
                 c.dirty = true;
             }
             hub.invalidate_console_imu_session();
             log::info(
                 "console",
                 &format!(
-                    "console boot fw={} imu={} addr={}",
+                    "console boot fw={} imu={} addr={} canvas={}",
                     fw.as_deref().unwrap_or("?"),
                     imu_ok,
                     imu_addr
                         .map(|a| format!("0x{a:02x}"))
-                        .unwrap_or_else(|| "none".to_owned())
+                        .unwrap_or_else(|| "none".to_owned()),
+                    canvas_capable
                 ),
             );
             IncomingOutcome::none()
@@ -1633,6 +2207,32 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
         "pong" => {
             let mut imu_lost = false;
             if let Some(ref mut c) = hub.console {
+                let prev_canvas = c.canvas_capable;
+                if let Some(fw) = parsed.get("fw").and_then(Value::as_str) {
+                    c.fw = Some(sanitize_ascii(fw, 32));
+                }
+                if let Some(esc) = parsed.get("esc").and_then(Value::as_bool) {
+                    c.bump_escalation = esc;
+                }
+                if let Some(cv) = parsed.get("canvas").and_then(Value::as_bool) {
+                    c.canvas_capable = cv;
+                }
+                if let Some(w) = parsed
+                    .get("cw")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u16::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                {
+                    c.canvas_width = w;
+                }
+                if let Some(h) = parsed
+                    .get("ch")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u16::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                {
+                    c.canvas_height = h;
+                }
                 if let Some(p) = parsed.get("page").and_then(Value::as_str) {
                     c.page = sanitize_ascii(p, 16);
                 }
@@ -1649,10 +2249,75 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
                     c.audio_cpu_pct10 = cpu.min(1000) as u16;
                 }
                 c.session_ready = true;
+                if !prev_canvas && c.canvas_capable {
+                    c.reconcile_canvas_on_capable_handshake(Instant::now());
+                } else {
+                    c.expire_canvas(Instant::now());
+                    if !c.canvas_capable && c.page == "canvas" {
+                        c.page = "face".to_owned();
+                    }
+                }
                 c.dirty = true;
             }
             if imu_lost {
                 hub.invalidate_console_imu_session();
+            }
+            IncomingOutcome::none()
+        }
+        "canvas_ack" => {
+            let id = parsed
+                .get("id")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let off = parsed
+                .get("off")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let ok = parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            if id > 0
+                && let Some(ref mut c) = hub.console
+                && c.canvas_inflight
+                    .as_ref()
+                    .is_some_and(|w| w.canvas_id == id && w.expect_chunk_off == off)
+            {
+                c.canvas_inflight = None;
+                if !ok {
+                    c.handle_canvas_delivery_failure(id, Instant::now());
+                }
+            }
+            IncomingOutcome::none()
+        }
+        "canvas" => {
+            let id = parsed
+                .get("id")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let ok = parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let confirmed_page = parsed
+                .get("page")
+                .and_then(Value::as_str)
+                .map(|s| sanitize_ascii(s, 16))
+                .filter(|s| VALID_PAGES.contains(&s.as_str()));
+            if id > 0
+                && let Some(ref mut c) = hub.console
+            {
+                if c.canvas_inflight
+                    .as_ref()
+                    .is_some_and(|w| w.canvas_id == id && w.expect_chunk_off.is_none())
+                {
+                    c.canvas_inflight = None;
+                }
+                if ok {
+                    c.canvas_retry_count = 0;
+                    c.last_canvas_ack = Some((id, true));
+                    if let Some(pg) = confirmed_page {
+                        c.apply_page_navigation(&pg);
+                    }
+                } else {
+                    c.handle_canvas_delivery_failure(id, Instant::now());
+                }
             }
             IncomingOutcome::none()
         }
@@ -1669,7 +2334,7 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
                 .map(|s| sanitize_ascii(s, 16))
                 .unwrap_or_else(|| "face".to_owned());
             if let Some(ref mut c) = hub.console {
-                c.page = page.clone();
+                c.apply_page_navigation(&page);
                 let rec = c.record_event(now_ms, unix_s, device_ms, "page", json!({"page": page}));
                 let ev = StreamEvent::Console {
                     mono_ms: now_ms,
@@ -2367,7 +3032,7 @@ fn handle_console_action(
             };
             if let Some(ref mut c) = hub.console {
                 c.enqueue_cmd(if accepted {
-                    "{\"mood\":\"sleepy\",\"pill\":\"POWER OFF\",\"txt\":\"Shutting down Pi...\",\"voice\":\"sleepy\"}\n"
+                    "{\"mood\":\"sleepy\",\"pill\":\"POWER OFF\",\"txt\":\"Shutting down Pi...\",\"shutdown\":true,\"voice\":\"sleepy\"}\n"
                         .to_owned()
                 } else {
                     "{\"voice\":\"uh_oh\"}\n".to_owned()
@@ -2487,6 +3152,7 @@ fn run_session_with_handshake_timeout(
         if let Ok(mut g) = hub.lock() {
             let mut need_push = due_telemetry;
             if let Some(ref mut c) = g.console {
+                c.expire_canvas(Instant::now());
                 session_ready = c.session_ready;
                 if c.dirty {
                     need_push = true;
@@ -2497,6 +3163,14 @@ fn run_session_with_handshake_timeout(
                         tx_queue.pop_front();
                     }
                     tx_queue.push_back(cmd.into_bytes());
+                }
+                if session_ready
+                    && c.canvas_capable
+                    && tx_queue.is_empty()
+                    && tx_active.is_empty()
+                    && let Some(chunk) = c.pop_next_canvas_wire_frame(Instant::now())
+                {
+                    tx_queue.push_back(chunk.into_bytes());
                 }
             }
             if session_ready && need_push && tx_queue.len() < MAX_PENDING_CMDS {
@@ -2681,6 +3355,8 @@ pub(super) fn run(
                     c.connected = false;
                     c.session_ready = false;
                     c.bump_escalation = false;
+                    c.canvas_capable = false;
+                    c.reset_canvas_session_state();
                 }
                 g.invalidate_console_imu_session();
             }
@@ -2701,6 +3377,8 @@ pub(super) fn run(
                         c.connected = true;
                         c.session_ready = false;
                         c.bump_escalation = false;
+                        c.canvas_capable = false;
+                        c.reset_canvas_session_state();
                         c.simulated_transport = port.is_pty;
                         c.resolved_path = Some(resolved_str.clone());
                         c.dirty = true;
@@ -2718,6 +3396,8 @@ pub(super) fn run(
                         c.connected = false;
                         c.session_ready = false;
                         c.bump_escalation = false;
+                        c.canvas_capable = false;
+                        c.canvas_tx_chunks.clear();
                     }
                     g.invalidate_console_imu_session();
                 }
@@ -5224,5 +5904,425 @@ mod tests {
             !hub_b.lift.is_airborne(),
             "continuous unbroken post-reconnect flat ground rest must clear idle lift hold"
         );
+    }
+
+    #[test]
+    fn console_canvas_validation_chunking_rle_roundtrip_expiry_and_reconnect_reupload() {
+        let mut hub = HubState::new(
+            "replay".to_owned(),
+            Instant::now() - Duration::from_secs(10),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            None,
+        );
+        hub.console = Some(ConsoleState::new("auto".to_owned()));
+
+        // Boot as mouse-console-0.3 with canvas capability.
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"boot","fw":"mouse-console-0.3","w":240,"h":280,"imu":true,"imu_addr":107,"esc":true,"canvas":true,"cw":104,"ch":104}"#,
+        );
+        assert!(hub.console.as_ref().unwrap().canvas_capable);
+
+        // Invalid palette length (15 instead of 16) is rejected atomically with 400.
+        let lift = LiftInterlockState::default();
+        let bad_req = ConsoleHttpBody {
+            canvas: Some(ConsoleCanvasHttpBody {
+                palette_rgb565: vec![0x0000; 15],
+                pixels_b64: Some(crate::oled_pixel::base64_encode(
+                    &[0u8; CONSOLE_CANVAS_BYTES],
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (code, _) = hub
+            .console
+            .as_mut()
+            .unwrap()
+            .apply_http_request(bad_req, 1000, &lift);
+        assert_eq!(code, 400);
+        assert!(hub.console.as_ref().unwrap().active_canvas.is_none());
+
+        // Valid dense non-uniform 104x104 canvas compressed via PackBits RLE.
+        let mut pixels = [0u8; CONSOLE_CANVAS_BYTES];
+        for (i, b) in pixels.iter_mut().enumerate() {
+            *b = if i < 200 {
+                0x12
+            } else if i < 500 {
+                ((i * 17) & 0xFF) as u8
+            } else {
+                0x33
+            };
+        }
+        let rle = crate::oled_pixel::encode_packbits_rle(&pixels);
+        let rle_b64 = crate::oled_pixel::base64_encode(&rle);
+        let mut palette = vec![0xFFFFu16; CONSOLE_CANVAS_PALETTE_COLORS];
+        palette[0] = 0x0843;
+        palette[1] = 0x07FF;
+        palette[2] = 0xFD20;
+        palette[3] = 0x07E0;
+
+        let ok_req = ConsoleHttpBody {
+            canvas: Some(ConsoleCanvasHttpBody {
+                title: Some("goto seg 1/2".to_owned()),
+                subtitle: Some("0.42m left".to_owned()),
+                palette_rgb565: palette,
+                pixels_rle_b64: Some(rle_b64),
+                show: Some(true),
+                ttl_s: Some(30.0),
+                source: Some("activity".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (code, resp) = hub
+            .console
+            .as_mut()
+            .unwrap()
+            .apply_http_request(ok_req, 1000, &lift);
+        assert_eq!(code, 200);
+        assert_eq!(resp["page"], "canvas");
+        assert_eq!(resp["canvas_capable"], true);
+        assert_eq!(resp["canvas"]["title"], "GOTO SEG 1/2");
+
+        // Verify all generated wire frames stay within MAX_TX_LINE_BYTES, respect windowed
+        // flow control, and round-trip identically!
+        let mut chunks: Vec<String> = Vec::new();
+        let now = Instant::now();
+        while let Some(line) = hub
+            .console
+            .as_mut()
+            .unwrap()
+            .pop_next_canvas_wire_frame(now)
+        {
+            let v: Value = serde_json::from_str(line.trim()).unwrap();
+            let cmd = v["cmd"].as_str().unwrap();
+            if cmd == "canvas_chunk" && v.get("ack") == Some(&json!(true)) {
+                let id = v["id"].as_u64().unwrap();
+                let off = v["off"].as_u64().unwrap();
+                // Must pause waiting for window checkpoint ACK before yielding more frames.
+                assert!(
+                    hub.console
+                        .as_mut()
+                        .unwrap()
+                        .pop_next_canvas_wire_frame(now)
+                        .is_none()
+                );
+                let _ = handle_incoming_line(
+                    &mut hub,
+                    &format!(r#"{{"ev":"canvas_ack","id":{id},"off":{off},"ok":true,"ms":1100}}"#),
+                );
+            }
+            chunks.push(line);
+        }
+        assert!(chunks.len() >= 3, "expected begin + >=1 chunk + commit");
+        let mut reassembled = Vec::new();
+        let mut seen_begin = false;
+        let mut seen_commit = false;
+        for line in &chunks {
+            assert!(
+                line.len() <= MAX_TX_LINE_BYTES + 1,
+                "wire line too long ({} B): {line}",
+                line.len()
+            );
+            let v: Value = serde_json::from_str(line.trim()).unwrap();
+            match v["cmd"].as_str().unwrap() {
+                "canvas_begin" => {
+                    seen_begin = true;
+                    assert_eq!(v["w"], 104);
+                    assert_eq!(v["h"], 104);
+                    assert_eq!(v["pal"].as_str().unwrap().len(), 64);
+                    assert!(v["pal"].as_str().unwrap().starts_with("084307FFFD2007E0"));
+                }
+                "canvas_chunk" => {
+                    assert_eq!(v["off"].as_u64().unwrap() as usize, reassembled.len());
+                    let enc = crate::oled_pixel::base64_decode(v["rle"].as_str().unwrap()).unwrap();
+                    let mut chunk_out = Vec::new();
+                    let mut i = 0;
+                    while i < enc.len() {
+                        let ctrl = enc[i];
+                        i += 1;
+                        if ctrl < 128 {
+                            let run = usize::from(ctrl) + 1;
+                            chunk_out.extend_from_slice(&enc[i..i + run]);
+                            i += run;
+                        } else if ctrl > 128 {
+                            let run = 257 - usize::from(ctrl);
+                            chunk_out.resize(chunk_out.len() + run, enc[i]);
+                            i += 1;
+                        }
+                    }
+                    reassembled.extend_from_slice(&chunk_out);
+                }
+                "canvas_commit" => {
+                    seen_commit = true;
+                    assert_eq!(v["show"], true);
+                }
+                other => panic!("unexpected canvas cmd: {other}"),
+            }
+        }
+        assert!(seen_begin && seen_commit);
+        assert_eq!(reassembled.as_slice(), pixels.as_slice());
+
+        // Ack event records ok=true on GET /console.
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"canvas","id":1,"ok":true,"page":"canvas","ms":1200}"#,
+        );
+        let st = hub.console.as_mut().unwrap().status_json(1200, &lift);
+        assert_eq!(st["canvas"]["ack_ok"], true);
+
+        // N2: Reconnect via fresh `boot` resets prior ack_ok to null and re-queues unexpired canvas.
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"boot","fw":"mouse-console-0.3","imu":true,"esc":true,"canvas":true,"cw":104,"ch":104}"#,
+        );
+        let st_re = hub.console.as_mut().unwrap().status_json(1300, &lift);
+        assert!(st_re["canvas"]["ack_ok"].is_null());
+        assert!(!hub.console.as_ref().unwrap().canvas_tx_chunks.is_empty());
+
+        // Expiry clears active canvas, queues canvas_clear, and returns page to face.
+        hub.console
+            .as_mut()
+            .unwrap()
+            .active_canvas
+            .as_mut()
+            .unwrap()
+            .expires_at = Some(Instant::now() - Duration::from_secs(1));
+        let st_exp = hub.console.as_mut().unwrap().status_json(32_000, &lift);
+        assert!(st_exp["canvas"].is_null());
+        assert_eq!(st_exp["page"], "face");
+        assert_eq!(
+            hub.console
+                .as_mut()
+                .unwrap()
+                .pop_next_canvas_wire_frame(Instant::now())
+                .as_deref(),
+            Some("{\"cmd\":\"canvas_clear\"}\n")
+        );
+    }
+
+    #[test]
+    fn console_canvas_incompressible_flow_control_retries_reconnect_clear_and_page_reconciliation()
+    {
+        let mut hub = HubState::new(
+            "replay".to_owned(),
+            Instant::now() - Duration::from_secs(10),
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            None,
+        );
+        hub.console = Some(ConsoleState::new("auto".to_owned()));
+        let lift = LiftInterlockState::default();
+
+        // Boot as 0.2 (non-canvas) -> MUST reject page:"canvas" and never report page:"canvas".
+        hub.console.as_mut().unwrap().connected = true;
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"boot","fw":"mouse-console-0.2","imu":true,"esc":true}"#,
+        );
+        let (code_02_page, _) = hub.console.as_mut().unwrap().apply_http_request(
+            ConsoleHttpBody {
+                page: Some("canvas".to_owned()),
+                ..Default::default()
+            },
+            1000,
+            &lift,
+        );
+        assert_eq!(code_02_page, 400);
+        let (code_02_cv, resp_02) = hub.console.as_mut().unwrap().apply_http_request(
+            ConsoleHttpBody {
+                canvas: Some(ConsoleCanvasHttpBody {
+                    palette_rgb565: vec![0x0000; CONSOLE_CANVAS_PALETTE_COLORS],
+                    pixels_b64: Some(crate::oled_pixel::base64_encode(
+                        &[0x12u8; CONSOLE_CANVAS_BYTES],
+                    )),
+                    show: Some(true),
+                    ttl_s: Some(30.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            1010,
+            &lift,
+        );
+        assert_eq!(code_02_cv, 200);
+        assert_eq!(resp_02["canvas_capable"], false);
+        assert_eq!(resp_02["page"], "face");
+
+        // Upgrade/boot as 0.3 with canvas_capable=true.
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"boot","fw":"mouse-console-0.3","imu":true,"esc":true,"canvas":true,"cw":104,"ch":104}"#,
+        );
+
+        // B2 + Q1: Full 5,408-byte incompressible pseudo-random image -> verify peak bytes per
+        // flow-control window stay strictly <= 2,048 B (well under 12,288 B RP2040 RX ring)!
+        let mut dense = [0u8; CONSOLE_CANVAS_BYTES];
+        let mut lcg = 0x1234_5678u32;
+        for b in &mut dense {
+            lcg = lcg.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (lcg >> 24) as u8;
+        }
+        let (code, _) = hub.console.as_mut().unwrap().apply_http_request(
+            ConsoleHttpBody {
+                canvas: Some(ConsoleCanvasHttpBody {
+                    title: Some("DENSE NOISE".to_owned()),
+                    palette_rgb565: (0..16u16).map(|i| i * 0x1111).collect(),
+                    pixels_b64: Some(crate::oled_pixel::base64_encode(&dense)),
+                    show: Some(true),
+                    ttl_s: Some(30.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            2000,
+            &lift,
+        );
+        assert_eq!(code, 200);
+        let dense_id = hub
+            .console
+            .as_ref()
+            .unwrap()
+            .active_canvas
+            .as_ref()
+            .unwrap()
+            .id;
+
+        let now = Instant::now();
+        let mut peak_window_bytes = 0usize;
+        let mut cur_window_bytes = 0usize;
+        let mut window_acks = 0usize;
+        let mut commit_line = None;
+        loop {
+            let Some(line) = hub
+                .console
+                .as_mut()
+                .unwrap()
+                .pop_next_canvas_wire_frame(now)
+            else {
+                break;
+            };
+            cur_window_bytes += line.len();
+            peak_window_bytes = peak_window_bytes.max(cur_window_bytes);
+            let v: Value = serde_json::from_str(line.trim()).unwrap();
+            match v["cmd"].as_str().unwrap() {
+                "canvas_chunk" if v.get("ack") == Some(&json!(true)) => {
+                    window_acks += 1;
+                    // Flow-control gate must block further chunks until ACK arrives.
+                    assert!(
+                        hub.console
+                            .as_mut()
+                            .unwrap()
+                            .pop_next_canvas_wire_frame(now)
+                            .is_none()
+                    );
+                    let off = v["off"].as_u64().unwrap();
+                    let _ = handle_incoming_line(
+                        &mut hub,
+                        &format!(
+                            r#"{{"ev":"canvas_ack","id":{dense_id},"off":{off},"ok":true,"ms":2100}}"#
+                        ),
+                    );
+                    cur_window_bytes = 0;
+                    // N1: Simulate physical swipe to Controls right before the final commit!
+                    if window_acks == 1 {
+                        let _ = handle_incoming_line(
+                            &mut hub,
+                            r#"{"ev":"page","page":"controls","ms":2105}"#,
+                        );
+                    }
+                }
+                "canvas_commit" => {
+                    commit_line = Some(v);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            window_acks >= 4,
+            "dense 5408B burst must span multiple ACK windows"
+        );
+        assert!(
+            peak_window_bytes <= 2048,
+            "peak window bytes {peak_window_bytes} must stay far below 12288B RX ring"
+        );
+        // N1: Deferred commit serialized from live state reflects physical swipe (show:false)!
+        assert_eq!(commit_line.as_ref().unwrap()["show"], false);
+
+        // B2: Negative commit ACK triggers bounded retries (2 retries), then reports ack_ok=false!
+        for _ in 0..=CANVAS_MAX_RETRIES {
+            let _ = handle_incoming_line(
+                &mut hub,
+                &format!(
+                    r#"{{"ev":"canvas","id":{dense_id},"ok":false,"page":"controls","ms":2200}}"#
+                ),
+            );
+        }
+        let st_fail = hub.console.as_mut().unwrap().status_json(2250, &lift);
+        assert_eq!(st_fail["canvas"]["ack_ok"], false);
+        assert!(hub.console.as_ref().unwrap().canvas_tx_chunks.is_empty());
+
+        // B3: Expire while disconnected (canvas_capable=false) -> reconnect boot MUST send canvas_clear!
+        hub.console.as_mut().unwrap().canvas_capable = false;
+        hub.console
+            .as_mut()
+            .unwrap()
+            .active_canvas
+            .as_mut()
+            .unwrap()
+            .expires_at = Some(Instant::now() - Duration::from_secs(1));
+        hub.console.as_mut().unwrap().expire_canvas(Instant::now());
+        assert!(hub.console.as_ref().unwrap().active_canvas.is_none());
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"boot","fw":"mouse-console-0.3","imu":true,"esc":true,"canvas":true,"cw":104,"ch":104}"#,
+        );
+        assert_eq!(
+            hub.console
+                .as_mut()
+                .unwrap()
+                .pop_next_canvas_wire_frame(Instant::now())
+                .as_deref(),
+            Some("{\"cmd\":\"canvas_clear\"}\n")
+        );
+
+        // B3: Explicit clear_canvas=true with empty host cache STILL emits idempotent canvas_clear!
+        let (clr_code, clr_resp) = hub.console.as_mut().unwrap().apply_http_request(
+            ConsoleHttpBody {
+                clear_canvas: Some(true),
+                ..Default::default()
+            },
+            2400,
+            &lift,
+        );
+        assert_eq!(clr_code, 200);
+        assert_eq!(clr_resp["canvas_cleared"], true);
+        assert_eq!(
+            hub.console
+                .as_mut()
+                .unwrap()
+                .pop_next_canvas_wire_frame(Instant::now())
+                .as_deref(),
+            Some("{\"cmd\":\"canvas_clear\"}\n")
+        );
+
+        // B4: Telemetry explicitly emits shutdown:true when operator shutdown is initiated!
+        hub.operator_shutdown_initiated = true;
+        let tf: Value = serde_json::from_str(&build_telemetry_frame(&mut hub, None)).unwrap();
+        assert_eq!(tf["shutdown"], true);
+        assert_eq!(tf["pill"], "POWER OFF");
     }
 }

@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "console_canvas.h"
 #include "portable_util.h"
 
 #define PROTO_MAX_SKIP_DEPTH 8U
@@ -39,6 +40,7 @@ static const char *const page_names[MOUSE_PAGE_COUNT] = {
 	[MOUSE_PAGE_CONTROLS] = "controls",
 	[MOUSE_PAGE_THOUGHT] = "thought",
 	[MOUSE_PAGE_IMU] = "imu",
+	[MOUSE_PAGE_CANVAS] = "canvas",
 };
 
 const char *mouse_mood_name(enum mouse_mood mood)
@@ -365,6 +367,35 @@ static bool parse_int(struct json_cursor *c, int32_t *out)
 	return true;
 }
 
+static bool parse_u32(struct json_cursor *c, uint32_t *out)
+{
+	skip_ws(c);
+	if (cur_eof(c) || !isdigit((unsigned char)*c->p)) {
+		return false;
+	}
+	/* Reject leading zeros like 01 (only bare "0" is valid JSON integer). */
+	if ((*c->p == '0') && ((c->p + 1) < c->end) && isdigit((unsigned char)c->p[1])) {
+		return false;
+	}
+	uint32_t val = 0U;
+	while (!cur_eof(c) && isdigit((unsigned char)*c->p)) {
+		const uint32_t digit = (uint32_t)(*c->p - '0');
+		if (val > ((UINT32_MAX - digit) / 10U)) {
+			return false;
+		}
+		val = (val * 10U) + digit;
+		++c->p;
+	}
+	/* Reject fractional or exponent forms so IDs/offsets/dimensions are exact integers. */
+	if (!cur_eof(c) && ((*c->p == '.') || (*c->p == 'e') || (*c->p == 'E'))) {
+		return false;
+	}
+	if (out != NULL) {
+		*out = val;
+	}
+	return true;
+}
+
 static bool parse_bool_like(struct json_cursor *c, bool *out)
 {
 	skip_ws(c);
@@ -513,6 +544,27 @@ static void cancel_gesture_on_host_page_change(struct mouse_console_state *s)
 	s->poweroff_hold_pct = 0U;
 }
 
+static bool parse_raw_string_slice(struct json_cursor *cur, const char **out_ptr, size_t *out_len)
+{
+	if (cur_peek(cur) != '"') {
+		return false;
+	}
+	++cur->p;
+	const char *start = cur->p;
+	while (!cur_eof(cur)) {
+		const unsigned char c = (unsigned char)*cur->p++;
+		if (c == '"') {
+			*out_ptr = start;
+			*out_len = (size_t)((cur->p - 1) - start);
+			return true;
+		}
+		if ((c == '\\') || (c < 0x20U)) {
+			return false;
+		}
+	}
+	return false;
+}
+
 bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data, size_t len,
 			     uint32_t now_ms, struct mouse_proto_result *out)
 {
@@ -537,6 +589,30 @@ bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data
 	bool clear_front_tof = false;
 	bool clear_rear_tof = false;
 	bool clear_lidar = false;
+
+	enum {
+		CANVAS_CMD_NONE = 0,
+		CANVAS_CMD_BEGIN,
+		CANVAS_CMD_CHUNK,
+		CANVAS_CMD_COMMIT,
+		CANVAS_CMD_CLEAR,
+	} canvas_cmd = CANVAS_CMD_NONE;
+	bool has_canvas_id = false;
+	uint32_t canvas_id = 0U;
+	bool has_canvas_w = false;
+	uint16_t canvas_w = 0U;
+	bool has_canvas_h = false;
+	uint16_t canvas_h = 0U;
+	bool has_canvas_off = false;
+	uint32_t canvas_off = 0U;
+	bool canvas_show = true;
+	bool canvas_chunk_ack = false;
+	const char *canvas_pal_ptr = NULL;
+	size_t canvas_pal_len = 0U;
+	const char *canvas_rle_ptr = NULL;
+	size_t canvas_rle_len = 0U;
+	char canvas_title[MOUSE_CANVAS_TITLE_MAX] = {0};
+	char canvas_sub[MOUSE_CANVAS_SUB_MAX] = {0};
 
 	skip_ws(&cur);
 	if (cur_peek(&cur) != '{') {
@@ -680,6 +756,13 @@ bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data
 					goto parse_fail;
 				}
 				next.host_lifted = b;
+				res.state_updated = true;
+			} else if (strcmp(key, "shutdown") == 0) {
+				bool b = false;
+				if (!parse_bool_like(&cur, &b)) {
+					goto parse_fail;
+				}
+				next.host_shutdown = b;
 				res.state_updated = true;
 			} else if (strcmp(key, "f_drop") == 0) {
 				bool b = false;
@@ -859,6 +942,72 @@ bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data
 					res.req_diag = true;
 				} else if (strcmp(cmd, "bootloader") == 0) {
 					res.req_bootloader = true;
+				} else if (strcmp(cmd, "canvas_begin") == 0) {
+					canvas_cmd = CANVAS_CMD_BEGIN;
+				} else if (strcmp(cmd, "canvas_chunk") == 0) {
+					canvas_cmd = CANVAS_CMD_CHUNK;
+				} else if (strcmp(cmd, "canvas_commit") == 0) {
+					canvas_cmd = CANVAS_CMD_COMMIT;
+				} else if (strcmp(cmd, "canvas_clear") == 0) {
+					canvas_cmd = CANVAS_CMD_CLEAR;
+				}
+			} else if (strcmp(key, "id") == 0) {
+				uint32_t v = 0U;
+				if (!parse_u32(&cur, &v)) {
+					goto parse_fail;
+				}
+				has_canvas_id = true;
+				canvas_id = v;
+			} else if (strcmp(key, "w") == 0) {
+				uint32_t v = 0U;
+				if (!parse_u32(&cur, &v) || (v > 65535U)) {
+					goto parse_fail;
+				}
+				has_canvas_w = true;
+				canvas_w = (uint16_t)v;
+			} else if (strcmp(key, "h") == 0) {
+				uint32_t v = 0U;
+				if (!parse_u32(&cur, &v) || (v > 65535U)) {
+					goto parse_fail;
+				}
+				has_canvas_h = true;
+				canvas_h = (uint16_t)v;
+			} else if (strcmp(key, "off") == 0) {
+				uint32_t v = 0U;
+				if (!parse_u32(&cur, &v)) {
+					goto parse_fail;
+				}
+				has_canvas_off = true;
+				canvas_off = v;
+			} else if (strcmp(key, "show") == 0) {
+				bool b = true;
+				if (!parse_bool_like(&cur, &b)) {
+					goto parse_fail;
+				}
+				canvas_show = b;
+			} else if (strcmp(key, "ack") == 0) {
+				bool b = false;
+				if (!parse_bool_like(&cur, &b)) {
+					goto parse_fail;
+				}
+				canvas_chunk_ack = b;
+			} else if (strcmp(key, "pal") == 0) {
+				if (!parse_raw_string_slice(&cur, &canvas_pal_ptr,
+							    &canvas_pal_len)) {
+					goto parse_fail;
+				}
+			} else if (strcmp(key, "rle") == 0) {
+				if (!parse_raw_string_slice(&cur, &canvas_rle_ptr,
+							    &canvas_rle_len)) {
+					goto parse_fail;
+				}
+			} else if (strcmp(key, "title") == 0) {
+				if (!parse_string(&cur, canvas_title, sizeof(canvas_title), true)) {
+					goto parse_fail;
+				}
+			} else if (strcmp(key, "sub") == 0) {
+				if (!parse_string(&cur, canvas_sub, sizeof(canvas_sub), false)) {
+					goto parse_fail;
 				}
 			} else {
 				if (!skip_json_value(&cur, 0U)) {
@@ -907,6 +1056,74 @@ bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data
 		memset(next.lidar_oct_mm, 0, sizeof(next.lidar_oct_mm));
 	}
 
+	switch (canvas_cmd) {
+	case CANVAS_CMD_BEGIN:
+		if (has_canvas_id && has_canvas_w && has_canvas_h && (canvas_pal_ptr != NULL)) {
+			if (mouse_canvas_begin(canvas_id, canvas_w, canvas_h, canvas_pal_ptr,
+					       canvas_pal_len, canvas_title, canvas_sub)) {
+				next.canvas_begin_page_seq = next.user_page_seq;
+			}
+		}
+		break;
+	case CANVAS_CMD_CHUNK:
+		if (has_canvas_id && has_canvas_off && (canvas_rle_ptr != NULL)) {
+			const bool ok = mouse_canvas_chunk_rle_b64(
+				canvas_id, canvas_off, canvas_rle_ptr, canvas_rle_len);
+			if (canvas_chunk_ack) {
+				res.has_canvas_chunk_ack = true;
+				res.canvas_ack_id = canvas_id;
+				res.canvas_ack_off = canvas_off;
+				res.canvas_ack_ok = ok;
+			}
+		}
+		break;
+	case CANVAS_CMD_COMMIT:
+		if (has_canvas_id) {
+			const bool ok = mouse_canvas_commit(canvas_id);
+			res.has_canvas_ack = true;
+			res.canvas_ack_id = canvas_id;
+			res.canvas_ack_ok = ok;
+			if (ok) {
+				next.canvas_has_image = true;
+				next.canvas_active_id = canvas_id;
+				res.state_updated = true;
+				/*
+				 * Never hijack an active touch, deferred STOP tap, power-off hold,
+				 * or manual page navigation performed since canvas_begin. The
+				 * completed image stays published in the active slot either way.
+				 */
+				const bool user_busy =
+					next.touch_down || next.poweroff_holding ||
+					(next.pending_tap_ctrl != MOUSE_CTRL_NONE);
+				const bool user_navigated =
+					(next.user_page_seq != next.canvas_begin_page_seq);
+				if (canvas_show && !user_busy && !user_navigated) {
+					next.page = MOUSE_PAGE_CANVAS;
+					next.last_interaction_ms = now_ms;
+					res.has_page = true;
+					res.page = MOUSE_PAGE_CANVAS;
+				}
+			}
+			res.canvas_ack_page = next.page;
+		}
+		break;
+	case CANVAS_CMD_CLEAR:
+		mouse_canvas_clear();
+		next.canvas_has_image = false;
+		next.canvas_active_id = 0U;
+		res.state_updated = true;
+		if (next.page == MOUSE_PAGE_CANVAS) {
+			cancel_gesture_on_host_page_change(&next);
+			next.page = MOUSE_PAGE_FACE;
+			res.has_page = true;
+			res.page = MOUSE_PAGE_FACE;
+		}
+		break;
+	case CANVAS_CMD_NONE:
+	default:
+		break;
+	}
+
 	next.host_linked = true;
 	next.host_ever_linked = true;
 	next.last_host_rx_ms = now_ms;
@@ -951,9 +1168,10 @@ size_t mouse_proto_fmt_boot(char *buf, size_t cap, bool imu_ok, uint8_t imu_addr
 {
 	const int n = snprintf(
 		buf, cap,
-		"{\"ev\":\"boot\",\"fw\":\"mouse-console-0.2\",\"w\":240,\"h\":280,"
-		"\"imu\":%s,\"imu_addr\":%u,\"esc\":true}\n",
-		imu_ok ? "true" : "false", (unsigned int)imu_addr);
+		"{\"ev\":\"boot\",\"fw\":\"mouse-console-0.3\",\"w\":240,\"h\":280,"
+		"\"imu\":%s,\"imu_addr\":%u,\"esc\":true,\"canvas\":true,\"cw\":%u,\"ch\":%u}\n",
+		imu_ok ? "true" : "false", (unsigned int)imu_addr, (unsigned int)MOUSE_CANVAS_W,
+		(unsigned int)MOUSE_CANVAS_H);
 	return clamp_written(n, cap);
 }
 
@@ -961,11 +1179,13 @@ size_t mouse_proto_fmt_pong(char *buf, size_t cap, const struct mouse_console_st
 {
 	const int n = snprintf(
 		buf, cap,
-		"{\"ev\":\"pong\",\"ms\":%lu,\"mood\":\"%s\",\"page\":\"%s\","
-		"\"bl\":%u,\"imu\":%s,\"audio_cpu_pct10\":%u}\n",
+		"{\"ev\":\"pong\",\"ms\":%lu,\"fw\":\"mouse-console-0.3\",\"mood\":\"%s\","
+		"\"page\":\"%s\",\"bl\":%u,\"imu\":%s,\"esc\":true,\"canvas\":true,"
+		"\"cw\":%u,\"ch\":%u,\"audio_cpu_pct10\":%u}\n",
 		(unsigned long)state->now_ms, mouse_mood_name(state->mood),
 		mouse_page_name(state->page), (unsigned int)state->backlight_pct,
-		state->imu_valid ? "true" : "false", (unsigned int)state->audio_cpu_pct10);
+		state->imu_valid ? "true" : "false", (unsigned int)MOUSE_CANVAS_W,
+		(unsigned int)MOUSE_CANVAS_H, (unsigned int)state->audio_cpu_pct10);
 	return clamp_written(n, cap);
 }
 

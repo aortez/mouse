@@ -529,3 +529,58 @@ void mouse_gfx_draw_text_centered(int16_t cx, int16_t y, const char *text, uint8
 	const uint16_t w = mouse_gfx_text_width(text, scale);
 	mouse_gfx_draw_text((int16_t)(cx - (int16_t)(w / 2U)), y, text, scale, color);
 }
+
+void mouse_gfx_blit_indexed4_2x(int16_t dst_x, int16_t dst_y, uint16_t src_w, uint16_t src_h,
+				const uint8_t *packed_4bit, const mouse_color_t palette[16])
+{
+	if ((packed_4bit == NULL) || (palette == NULL) || (src_w == 0U) || (src_h == 0U) ||
+	    ((src_w & 1U) != 0U)) {
+		return;
+	}
+
+	uint16_t pal_be[16];
+	uint32_t pal_pair[16];
+	for (size_t i = 0U; i < 16U; ++i) {
+		pal_be[i] = to_be16(palette[i]);
+		pal_pair[i] = ((uint32_t)pal_be[i] << 16) | (uint32_t)pal_be[i];
+	}
+
+	const bool aligned_fast =
+		(dst_x >= 0) && (dst_y >= 0) && ((dst_x & 1) == 0) &&
+		(((int32_t)dst_x + ((int32_t)src_w * 2)) <= (int32_t)MOUSE_GFX_WIDTH) &&
+		(((int32_t)dst_y + ((int32_t)src_h * 2)) <= (int32_t)MOUSE_GFX_HEIGHT);
+
+	const size_t row_bytes = src_w / 2U;
+	if (aligned_fast) {
+		const size_t pair_stride = MOUSE_GFX_WIDTH / 2U;
+		const size_t pair_x0 = (size_t)dst_x / 2U;
+		for (uint16_t sy = 0U; sy < src_h; ++sy) {
+			const uint8_t *src = &packed_4bit[(size_t)sy * row_bytes];
+			const size_t dy0 = (size_t)dst_y + ((size_t)sy * 2U);
+			uint32_t *out0 = &framebuffer.pairs[(dy0 * pair_stride) + pair_x0];
+			uint32_t *out1 = &framebuffer.pairs[((dy0 + 1U) * pair_stride) + pair_x0];
+			for (size_t bx = 0U; bx < row_bytes; ++bx) {
+				const uint8_t byte = src[bx];
+				const uint32_t p0 = pal_pair[(byte >> 4) & 0x0FU];
+				const uint32_t p1 = pal_pair[byte & 0x0FU];
+				out0[(bx * 2U) + 0U] = p0;
+				out0[(bx * 2U) + 1U] = p1;
+				out1[(bx * 2U) + 0U] = p0;
+				out1[(bx * 2U) + 1U] = p1;
+			}
+		}
+		return;
+	}
+
+	for (uint16_t sy = 0U; sy < src_h; ++sy) {
+		const uint8_t *src = &packed_4bit[(size_t)sy * row_bytes];
+		const int16_t py = (int16_t)(dst_y + (int16_t)(sy * 2U));
+		for (size_t bx = 0U; bx < row_bytes; ++bx) {
+			const uint8_t byte = src[bx];
+			const int16_t px0 = (int16_t)(dst_x + (int16_t)(bx * 4U));
+			mouse_gfx_fill_rect(px0, py, 2U, 2U, palette[(byte >> 4) & 0x0FU]);
+			mouse_gfx_fill_rect((int16_t)(px0 + 2), py, 2U, 2U,
+					    palette[byte & 0x0FU]);
+		}
+	}
+}

@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "chiptune.h"
+#include "console_canvas.h"
 #include "console_link.h"
 #include "console_proto.h"
 #include "console_state.h"
@@ -280,16 +281,19 @@ static void test_protocol(void)
 	assert(mouse_ui_effective_mood(&st) == MOUSE_MOOD_DROP);
 
 	/* Outgoing NDJSON formatters. */
-	char buf[160];
+	char buf[MOUSE_LINK_TX_FRAME_MAX];
 	const size_t n_boot = mouse_proto_fmt_boot(buf, sizeof(buf), true, 0x6bU);
 	assert((n_boot > 10U) && (strstr(buf, "\"ev\":\"boot\"") != NULL) &&
-	       (strstr(buf, "\"esc\":true") != NULL) && (buf[n_boot - 1U] == '\n'));
+	       (strstr(buf, "\"esc\":true") != NULL) &&
+	       (strstr(buf, "\"canvas\":true") != NULL) &&
+	       (strstr(buf, "\"cw\":104") != NULL) && (buf[n_boot - 1U] == '\n'));
 
 	const size_t n_act = mouse_proto_fmt_action(buf, sizeof(buf), MOUSE_ACT_STOP, 120, 70, 3000U);
 	assert((n_act > 10U) && (strstr(buf, "\"act\":\"stop\"") != NULL));
 
 	const size_t n_pong = mouse_proto_fmt_pong(buf, sizeof(buf), &st);
-	assert((n_pong > 10U) && (strstr(buf, "\"ev\":\"pong\"") != NULL));
+	assert((n_pong > 10U) && (strstr(buf, "\"ev\":\"pong\"") != NULL) &&
+	       (strstr(buf, "\"canvas\":true") != NULL) && (buf[n_pong - 1U] == '\n'));
 }
 
 static void test_touch_ownership_and_gestures(void)
@@ -471,7 +475,9 @@ static void test_imu_and_link_framing(void)
 	struct mouse_tx_queue tx;
 	mouse_tx_queue_init(&tx);
 	assert(mouse_tx_queue_enqueue(&tx, MOUSE_TX_PRIO_LOW, "{\"ev\":\"imu\"}\n", 13U));
-	assert(mouse_tx_queue_enqueue(&tx, MOUSE_TX_PRIO_LOW, "{\"ev\":\"pong\"}\n", 14U));
+	for (uint32_t i = 1U; i < MOUSE_LINK_TX_LO_SLOTS; ++i) {
+		assert(mouse_tx_queue_enqueue(&tx, MOUSE_TX_PRIO_LOW, "{\"ev\":\"pong\"}\n", 14U));
+	}
 	assert(!mouse_tx_queue_enqueue(&tx, MOUSE_TX_PRIO_LOW, "{\"ev\":\"imu\"}\n", 13U));
 	/* High priority still succeeds even when low priority is full! */
 	assert(mouse_tx_queue_enqueue(&tx, MOUSE_TX_PRIO_HIGH, "{\"ev\":\"action\",\"act\":\"stop\"}\n",
@@ -1321,10 +1327,339 @@ static int generate_previews(const char *dir)
 	return 0;
 }
 
+static size_t sim_b64_encode(const uint8_t *src, size_t len, char *dst, size_t cap)
+{
+	static const char tbl[] =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	size_t out = 0U;
+	for (size_t i = 0U; i < len; i += 3U) {
+		const uint32_t b0 = src[i];
+		const uint32_t b1 = ((i + 1U) < len) ? src[i + 1U] : 0U;
+		const uint32_t b2 = ((i + 2U) < len) ? src[i + 2U] : 0U;
+		const uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+		assert((out + 4U) < cap);
+		dst[out++] = tbl[(triple >> 18) & 0x3FU];
+		dst[out++] = tbl[(triple >> 12) & 0x3FU];
+		dst[out++] = ((i + 1U) < len) ? tbl[(triple >> 6) & 0x3FU] : '=';
+		dst[out++] = ((i + 2U) < len) ? tbl[triple & 0x3FU] : '=';
+	}
+	dst[out] = '\0';
+	return out;
+}
+
+static void test_color_canvas(void)
+{
+	struct mouse_console_state st;
+	struct mouse_proto_result res;
+	struct mouse_ui_events ev;
+	mouse_ui_init(&st);
+
+	/* 16-entry palette: index 0 = dark navy (0x0843), index 1 = bright cyan (0x07FF),
+	 * index 2 = warm amber (0xFD20), others = white (0xFFFF). */
+	const char *pal = "084307FFFD20FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+	char line[MOUSE_LINK_RX_LINE_MAX];
+	snprintf(line, sizeof(line),
+		 "{\"cmd\":\"canvas_begin\",\"id\":7,\"w\":104,\"h\":104,\"pal\":\"%s\","
+		 "\"title\":\"GOTO SEG 2/3\",\"sub\":\"0.42M LEFT\"}",
+		 pal);
+	assert(mouse_proto_apply_line(&st, line, 1000U, &res));
+	assert(!st.canvas_has_image);
+
+	/* Encode 5408 bytes via PackBits RLE across chunks: first 52 bytes = 0x12 (px0=1, px1=2),
+	 * remaining 5356 bytes = 0x00 (index 0). */
+	uint32_t off = 0U;
+	{
+		/* Repeat 0x12 52 times: ctrl = 257 - 52 = 205 (0xCD), val = 0x12. */
+		const uint8_t rle0[2] = {205U, 0x12U};
+		char b64[16];
+		sim_b64_encode(rle0, sizeof(rle0), b64, sizeof(b64));
+		snprintf(line, sizeof(line),
+			 "{\"cmd\":\"canvas_chunk\",\"id\":7,\"off\":%lu,\"rle\":\"%s\"}",
+			 (unsigned long)off, b64);
+		assert(mouse_proto_apply_line(&st, line, 1010U, &res));
+		off += 52U;
+	}
+	while (off < MOUSE_CANVAS_BYTES) {
+		uint8_t rle[128];
+		size_t rlen = 0U;
+		const uint32_t chunk_start = off;
+		while ((off < MOUSE_CANVAS_BYTES) && ((rlen + 2U) <= sizeof(rle))) {
+			uint32_t rem = MOUSE_CANVAS_BYTES - off;
+			if (rem > 128U) {
+				rem = 128U;
+			}
+			rle[rlen++] = (uint8_t)(257U - rem);
+			rle[rlen++] = 0x00U;
+			off += rem;
+		}
+		char b64[256];
+		sim_b64_encode(rle, rlen, b64, sizeof(b64));
+		snprintf(line, sizeof(line),
+			 "{\"cmd\":\"canvas_chunk\",\"id\":7,\"off\":%lu,\"rle\":\"%s\"}",
+			 (unsigned long)chunk_start, b64);
+		assert(mouse_proto_apply_line(&st, line, 1020U, &res));
+	}
+	assert(off == MOUSE_CANVAS_BYTES);
+
+	/* Commit id=7 -> activates canvas, switches to canvas page, emits ACK. */
+	assert(mouse_proto_apply_line(&st, "{\"cmd\":\"canvas_commit\",\"id\":7,\"show\":true}",
+				      1030U, &res));
+	assert(res.has_canvas_ack && (res.canvas_ack_id == 7U) && res.canvas_ack_ok);
+	assert(st.canvas_has_image && (st.canvas_active_id == 7U));
+	assert(st.page == MOUSE_PAGE_CANVAS);
+
+	/* Verify 2x pixel-crisp blit colors at top-left of viewport (16, 40). */
+	mouse_ui_render(&st);
+	assert(mouse_gfx_raster_get_pixel(16, 40) == 0x07FFU);
+	assert(mouse_gfx_raster_get_pixel(17, 41) == 0x07FFU);
+	assert(mouse_gfx_raster_get_pixel(18, 40) == 0xFD20U);
+	assert(mouse_gfx_raster_get_pixel(19, 41) == 0xFD20U);
+	assert(mouse_gfx_raster_get_pixel(16, 42) == 0x0843U);
+
+	/* Active canvas while linked must NOT auto-home to FACE after 30 s. */
+	st.last_host_rx_ms = 39000U;
+	mouse_ui_tick(&st, 40000U, &ev);
+	assert(st.page == MOUSE_PAGE_CANVAS);
+
+	/* Double-buffering safety: incomplete/out-of-order upload id=8 must NOT disturb id=7. */
+	snprintf(line, sizeof(line),
+		 "{\"cmd\":\"canvas_begin\",\"id\":8,\"w\":104,\"h\":104,\"pal\":\"%s\"}", pal);
+	assert(mouse_proto_apply_line(&st, line, 40050U, &res));
+	/* Wrong offset (10 instead of 0) invalidates staging id=8. */
+	assert(mouse_proto_apply_line(
+		&st, "{\"cmd\":\"canvas_chunk\",\"id\":8,\"off\":10,\"rle\":\"/wA=\"}", 40060U,
+		&res));
+	assert(mouse_proto_apply_line(&st, "{\"cmd\":\"canvas_commit\",\"id\":8,\"show\":true}",
+				      40070U, &res));
+	assert(res.has_canvas_ack && (res.canvas_ack_id == 8U) && !res.canvas_ack_ok);
+	assert(st.canvas_has_image && (st.canvas_active_id == 7U));
+
+	/* Malformed JSON carrying canvas_clear must leave active canvas untouched. */
+	assert(!mouse_proto_apply_line(&st, "{\"cmd\":\"canvas_clear\",\"bad\":}", 40080U, &res));
+	assert(st.canvas_has_image && (st.canvas_active_id == 7U));
+
+	/* Valid canvas_clear wipes active canvas and returns to FACE. */
+	assert(mouse_proto_apply_line(&st, "{\"cmd\":\"canvas_clear\"}", 40090U, &res));
+	assert(!st.canvas_has_image && (st.canvas_active_id == 0U));
+	assert(st.page == MOUSE_PAGE_FACE);
+
+	/* Helper to stream a minimal valid canvas (all 0x11) with explicit id + ack test. */
+	/* B1 (released STOP deferred tap): canvas_commit(show:true) must NOT cancel STOP! */
+	st.page = MOUSE_PAGE_CONTROLS;
+	snprintf(line, sizeof(line),
+		 "{\"cmd\":\"canvas_begin\",\"id\":9,\"w\":104,\"h\":104,\"pal\":\"%s\"}", pal);
+	assert(mouse_proto_apply_line(&st, line, 50000U, &res));
+	{
+		uint32_t boff = 0U;
+		while (boff < MOUSE_CANVAS_BYTES) {
+			uint8_t rle[128];
+			size_t rlen = 0U;
+			const uint32_t start_off = boff;
+			while ((boff < MOUSE_CANVAS_BYTES) && ((rlen + 2U) <= sizeof(rle))) {
+				uint32_t rem = MOUSE_CANVAS_BYTES - boff;
+				if (rem > 128U) {
+					rem = 128U;
+				}
+				rle[rlen++] = (uint8_t)(257U - rem);
+				rle[rlen++] = 0x11U;
+				boff += rem;
+			}
+			char b64[256];
+			sim_b64_encode(rle, rlen, b64, sizeof(b64));
+			snprintf(line, sizeof(line),
+				 "{\"cmd\":\"canvas_chunk\",\"id\":9,\"off\":%lu,\"rle\":\"%s\","
+				 "\"ack\":true}",
+				 (unsigned long)start_off, b64);
+			assert(mouse_proto_apply_line(&st, line, 50005U, &res));
+			assert(res.has_canvas_chunk_ack && (res.canvas_ack_id == 9U) &&
+			       (res.canvas_ack_off == start_off) && res.canvas_ack_ok);
+		}
+	}
+	/* Touch STOP at 50010, release STOP at 50050 (enters 35 ms deferred window). */
+	mouse_ui_touch_down(&st, 120, 76, 50010U, &ev);
+	mouse_ui_touch_up(&st, 50050U, &ev);
+	assert(st.pending_tap_ctrl == MOUSE_CTRL_STOP);
+	/* Receive canvas_commit(show:true) at 50060 BEFORE deferred tap commits! */
+	assert(mouse_proto_apply_line(&st, "{\"cmd\":\"canvas_commit\",\"id\":9,\"show\":true}",
+				      50060U, &res));
+	assert(res.has_canvas_ack && res.canvas_ack_ok &&
+	       (res.canvas_ack_page == MOUSE_PAGE_CONTROLS));
+	assert(st.canvas_has_image && (st.canvas_active_id == 9U));
+	assert(st.page == MOUSE_PAGE_CONTROLS);
+	assert(st.pending_tap_ctrl == MOUSE_CTRL_STOP);
+	/* Deferred tap fires cleanly at 50100 -> emits MOUSE_ACT_STOP! */
+	mouse_ui_tick(&st, 50100U, &ev);
+	assert(ev.action == MOUSE_ACT_STOP);
+
+	/* B1 (pressed STOP contact): canvas_commit(show:true) while finger is DOWN on STOP. */
+	snprintf(line, sizeof(line),
+		 "{\"cmd\":\"canvas_begin\",\"id\":10,\"w\":104,\"h\":104,\"pal\":\"%s\"}", pal);
+	assert(mouse_proto_apply_line(&st, line, 51000U, &res));
+	{
+		uint32_t boff = 0U;
+		while (boff < MOUSE_CANVAS_BYTES) {
+			uint8_t rle[128];
+			size_t rlen = 0U;
+			const uint32_t start_off = boff;
+			while ((boff < MOUSE_CANVAS_BYTES) && ((rlen + 2U) <= sizeof(rle))) {
+				uint32_t rem = MOUSE_CANVAS_BYTES - boff;
+				if (rem > 128U) {
+					rem = 128U;
+				}
+				rle[rlen++] = (uint8_t)(257U - rem);
+				rle[rlen++] = 0x22U;
+				boff += rem;
+			}
+			char b64[256];
+			sim_b64_encode(rle, rlen, b64, sizeof(b64));
+			snprintf(line, sizeof(line),
+				 "{\"cmd\":\"canvas_chunk\",\"id\":10,\"off\":%lu,\"rle\":\"%s\"}",
+				 (unsigned long)start_off, b64);
+			assert(mouse_proto_apply_line(&st, line, 51005U, &res));
+		}
+	}
+	mouse_ui_touch_down(&st, 120, 76, 51010U, &ev);
+	assert(mouse_proto_apply_line(&st, "{\"cmd\":\"canvas_commit\",\"id\":10,\"show\":true}",
+				      51020U, &res));
+	assert(res.has_canvas_ack && res.canvas_ack_ok &&
+	       (res.canvas_ack_page == MOUSE_PAGE_CONTROLS));
+	assert(st.page == MOUSE_PAGE_CONTROLS && st.touch_down && !st.touch_cancelled);
+	mouse_ui_touch_up(&st, 51040U, &ev);
+	mouse_ui_tick(&st, 51090U, &ev);
+	assert(ev.action == MOUSE_ACT_STOP);
+
+	/* N1 (user swipe after canvas_begin): commit(show:true) publishes without snapping back. */
+	snprintf(line, sizeof(line),
+		 "{\"cmd\":\"canvas_begin\",\"id\":11,\"w\":104,\"h\":104,\"pal\":\"%s\"}", pal);
+	assert(mouse_proto_apply_line(&st, line, 52000U, &res));
+	mouse_ui_cycle_page(&st, 1, 52005U, &ev); /* User leaves Controls -> Thought */
+	assert(st.page == MOUSE_PAGE_THOUGHT);
+	{
+		uint32_t boff = 0U;
+		while (boff < MOUSE_CANVAS_BYTES) {
+			uint8_t rle[128];
+			size_t rlen = 0U;
+			const uint32_t start_off = boff;
+			while ((boff < MOUSE_CANVAS_BYTES) && ((rlen + 2U) <= sizeof(rle))) {
+				uint32_t rem = MOUSE_CANVAS_BYTES - boff;
+				if (rem > 128U) {
+					rem = 128U;
+				}
+				rle[rlen++] = (uint8_t)(257U - rem);
+				rle[rlen++] = 0x11U;
+				boff += rem;
+			}
+			char b64[256];
+			sim_b64_encode(rle, rlen, b64, sizeof(b64));
+			snprintf(line, sizeof(line),
+				 "{\"cmd\":\"canvas_chunk\",\"id\":11,\"off\":%lu,\"rle\":\"%s\"}",
+				 (unsigned long)start_off, b64);
+			assert(mouse_proto_apply_line(&st, line, 52010U, &res));
+		}
+	}
+	assert(mouse_proto_apply_line(&st, "{\"cmd\":\"canvas_commit\",\"id\":11,\"show\":true}",
+				      52020U, &res));
+	assert(res.has_canvas_ack && res.canvas_ack_ok &&
+	       (res.canvas_ack_page == MOUSE_PAGE_THOUGHT));
+	assert(st.canvas_active_id == 11U);
+	assert(st.page == MOUSE_PAGE_THOUGHT);
+
+	/* B4: Canvas page renders distinct visuals for shutdown and local IMU lift toast! */
+	st.page = MOUSE_PAGE_CANVAS;
+	st.host_linked = true;
+	st.last_host_rx_ms = 53000U;
+	st.now_ms = 53000U;
+	st.host_lifted = false;
+	st.front_drop = false;
+	st.rear_drop = false;
+	st.host_shutdown = false;
+	st.mood = MOUSE_MOOD_SLEEPY;
+	mouse_ui_render(&st);
+	const uint32_t crc_standby = framebuffer_checksum();
+
+	assert(mouse_proto_apply_line(
+		&st, "{\"mood\":\"sleepy\",\"pill\":\"POWER OFF\",\"shutdown\":true}", 53010U,
+		&res));
+	assert(st.host_shutdown);
+	mouse_ui_render(&st);
+	const uint32_t crc_shutdown = framebuffer_checksum();
+	assert(crc_shutdown != crc_standby);
+
+	/* Clear shutdown and verify local IMU LIFTED! toast renders distinctly from plain surprise. */
+	assert(mouse_proto_apply_line(&st, "{\"mood\":\"surprised\",\"shutdown\":false}", 53020U,
+				      &res));
+	st.toast_until_ms = 0U;
+	st.toast[0] = '\0';
+	mouse_ui_render(&st);
+	const uint32_t crc_plain_surp = framebuffer_checksum();
+
+	struct mouse_imu_snapshot snap = {0};
+	snap.valid = true;
+	struct mouse_imu_events imu_ev = {0};
+	imu_ev.lift_detected = true;
+	mouse_ui_apply_imu_snapshot(&st, &snap, &imu_ev, 53030U, &ev);
+	st.now_ms = 53030U;
+	mouse_ui_render(&st);
+	const uint32_t crc_local_lift = framebuffer_checksum();
+	assert(crc_local_lift != crc_plain_surp);
+
+	/* N3: Checked uint32_t ID parsing does NOT alias INT32_MAX, INT32_MAX+1, UINT32_MAX,
+	 * and rejects overflow, negative, or fractional IDs. */
+	snprintf(line, sizeof(line),
+		 "{\"cmd\":\"canvas_begin\",\"id\":2147483647,\"w\":104,\"h\":104,\"pal\":\"%s\"}",
+		 pal);
+	assert(mouse_proto_apply_line(&st, line, 54000U, &res));
+	/* Chunk with INT32_MAX+1 (2147483648) must NOT match INT32_MAX staging slot! */
+	assert(mouse_proto_apply_line(
+		&st,
+		"{\"cmd\":\"canvas_chunk\",\"id\":2147483648,\"off\":0,\"rle\":\"/wA=\",\"ack\":true}",
+		54010U, &res));
+	assert(res.has_canvas_chunk_ack && (res.canvas_ack_id == 2147483648U) &&
+	       !res.canvas_ack_ok);
+	/* Commit with UINT32_MAX (4294967295) must NOT commit INT32_MAX! */
+	assert(mouse_proto_apply_line(
+		&st, "{\"cmd\":\"canvas_commit\",\"id\":4294967295,\"show\":true}", 54020U,
+		&res));
+	assert(res.has_canvas_ack && (res.canvas_ack_id == 4294967295U) && !res.canvas_ack_ok);
+	/* Overflow (UINT32_MAX+1), negative, and fractional IDs must fail parse. */
+	assert(!mouse_proto_apply_line(&st, "{\"cmd\":\"canvas_commit\",\"id\":4294967296}", 54030U,
+				       &res));
+	assert(!mouse_proto_apply_line(&st, "{\"cmd\":\"canvas_commit\",\"id\":-1}", 54031U, &res));
+	assert(!mouse_proto_apply_line(&st, "{\"cmd\":\"canvas_commit\",\"id\":1.5}", 54032U,
+				       &res));
+
+	/* N2: MED priority canvas ACK survives a full LOW queue while HIGH STOP preempts MED. */
+	struct mouse_tx_queue txq;
+	mouse_tx_queue_init(&txq);
+	for (uint32_t i = 0U; i < MOUSE_LINK_TX_LO_SLOTS; ++i) {
+		assert(mouse_tx_queue_enqueue(&txq, MOUSE_TX_PRIO_LOW, "{\"ev\":\"imu\"}\n", 13U));
+	}
+	assert(!mouse_tx_queue_enqueue(&txq, MOUSE_TX_PRIO_LOW, "{\"ev\":\"imu\"}\n", 13U));
+	assert(mouse_tx_queue_enqueue(&txq, MOUSE_TX_PRIO_MED,
+				      "{\"ev\":\"canvas\",\"id\":11,\"ok\":true}\n", 33U));
+	assert(mouse_tx_queue_enqueue(&txq, MOUSE_TX_PRIO_HIGH, "{\"ev\":\"action\",\"act\":\"stop\"}\n",
+				      29U));
+	const uint8_t *p = NULL;
+	size_t n = 0U;
+	assert(mouse_tx_queue_peek(&txq, &p, &n));
+	assert((n == 29U) && (memcmp(p, "{\"ev\":\"action\",\"act\":\"stop\"}\n", 29U) == 0));
+	mouse_tx_queue_advance(&txq, n);
+	assert(mouse_tx_queue_peek(&txq, &p, &n));
+	assert((n == 33U) && (memcmp(p, "{\"ev\":\"canvas\",\"id\":11,\"ok\":true}\n", 33U) == 0));
+
+	/* B3: Prolonged link loss clears stale cached canvas so reconnect cannot re-pin it. */
+	st.host_linked = false;
+	st.last_host_rx_ms = 53000U;
+	assert(st.canvas_has_image);
+	mouse_ui_tick(&st, 85000U, &ev);
+	assert(!st.canvas_has_image && (st.canvas_active_id == 0U));
+}
+
 int main(int argc, char **argv)
 {
 	if ((argc >= 2) && (strcmp(argv[1], "--test") == 0)) {
 		test_protocol();
+		test_color_canvas();
 		test_touch_ownership_and_gestures();
 		test_imu_and_link_framing();
 		test_render_and_stale_radar();
