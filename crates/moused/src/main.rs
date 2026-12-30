@@ -44,6 +44,7 @@ Options:
   --depth-profile FILE.json    Optional front ToF mount/calibration JSON (requires --tof)
   --rear-tof BY-ID|none        Optional rear Pico 8x8 depth reader (daemon only, explicit by-id)
   --rear-depth-profile FILE    Optional rear ToF mount/calibration JSON (requires --rear-tof)
+  --console auto|BY-ID|none    Optional RP2040-Touch-LCD-1.69 USB-CDC console bridge (implies --daemon)
   --terrain-calibration FILE   Three parked IMU references from mouse gym sensors
   --imu-flight STUDY DIR       Record private IMU transition clips (live daemon UART only)
   --camera-mount MODE          fixed or pan-tilt (defaults to the selected rig)
@@ -123,6 +124,7 @@ fn main() -> ExitCode {
     let mut rear_depth_profile_path: Option<PathBuf> = None;
     let mut tof = None;
     let mut rear_tof = None;
+    let mut console = None;
     let mut calibration = None;
     let mut imu_flight = None;
     let mut camera = String::from("/dev/video0");
@@ -202,6 +204,15 @@ fn main() -> ExitCode {
                 "--rear-tof" => {
                     let arg = val()?;
                     rear_tof = (arg != "none").then(|| arg.to_owned());
+                }
+                "--console" => {
+                    let arg = val()?;
+                    if arg == "none" {
+                        console = None;
+                    } else {
+                        console = Some(arg.to_owned());
+                        daemon_mode = true;
+                    }
                 }
                 "--depth-profile" => {
                     if depth_profile_path.is_some() {
@@ -364,6 +375,15 @@ fn main() -> ExitCode {
             }
             daemon_mode = true;
         }
+        if console.is_some() {
+            if stdio || max_clients.is_some() {
+                return Err(
+                    "--console requires persistent --daemon mode (not supported with --stdio or --max-clients)"
+                        .to_owned(),
+                );
+            }
+            daemon_mode = true;
+        }
         Ok(())
     })();
 
@@ -500,6 +520,7 @@ fn main() -> ExitCode {
             uart_dev: (uart != "none").then_some(uart),
             tof_dev: tof,
             rear_tof_dev: rear_tof,
+            console_dev: console,
             terrain_alignment,
             imu_flight,
             camera_dev: (camera != "none").then_some(camera),

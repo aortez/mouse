@@ -5523,6 +5523,7 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
         StreamEvent::Effectiveness { event, .. } => {
             let _ = tx.send(WorkerMsg::Effectiveness(event));
         }
+        StreamEvent::Console { .. } => {}
         StreamEvent::Acoustic {
             mono_ms,
             sensor,
