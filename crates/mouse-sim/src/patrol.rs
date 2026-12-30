@@ -439,9 +439,24 @@ impl DynamicRoom {
         right_mps: f64,
         dt_s: f64,
     ) -> (Pose, bool) {
+        self.step_drive_with_mount(pose, left_mps, right_mps, dt_s, None)
+    }
+
+    pub(crate) fn step_drive_with_mount(
+        &self,
+        pose: Pose,
+        left_mps: f64,
+        right_mps: f64,
+        dt_s: f64,
+        laser: Option<&Mount>,
+    ) -> (Pose, bool) {
         let linear = 0.5 * (left_mps + right_mps);
         let omega = (left_mps - right_mps) / TRACK_WIDTH_M;
-        crate::chassis::advance(self, pose, linear, omega, dt_s)
+        // Original moves the scanner forward and into the shelf's height band.
+        let extra_lid = laser
+            .filter(|m| self.lane.is_some() && **m == SensorRig::Original.lidar())
+            .map(|m| [m.right_offset_m, m.forward_offset_m]);
+        crate::chassis::advance(self, pose, linear, omega, dt_s, extra_lid)
     }
 }
 

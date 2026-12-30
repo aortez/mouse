@@ -341,6 +341,8 @@ pub struct Capture {
     pub ms: u64,
     pub pose: Pose,
     pub attitude: Attitude,
+    pub wheel_mps: (f64, f64),
+    pub yaw_dps: f64,
     pub front: Camera,
     pub rear: Option<Camera>,
 }
@@ -353,6 +355,8 @@ impl Capture {
             ms,
             pose,
             attitude: scene.attitude,
+            wheel_mps: (0., 0.),
+            yaw_dps: 0.,
             front: scene.camera(laser, if d03 { FRONT } else { tof::Mount::MOUSE }),
             rear: d03.then(|| scene.camera(laser, REAR)),
         }
@@ -422,6 +426,8 @@ mod tests {
             vec![0, 100, 200]
         );
         assert_ne!(window[0].pose, window[2].pose);
+        assert_eq!(window[2].wheel_mps, (0.1, -0.1));
+        assert!(window[2].yaw_dps > 60.);
         let mark = rt.checkpoint();
         rt.execute(RuntimeCommand::Reset);
         assert_eq!(rt.depth_window(), &window[..1]);

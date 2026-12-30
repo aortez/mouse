@@ -1,10 +1,12 @@
 //! Bridge from the Playground's virtual clock into the real three-frame
-//! terrain observer. Only raw readings, mounting geometry and gravity cross it.
+//! terrain observer. Only raw readings, mounting geometry and telemetry cross it.
 use crate::live::TerrainCellKind;
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, Stroke, Ui};
 use mouse_brain::{
     Config, Run, Source,
+    sensors::{Imu, Wheels},
     terrain::live::{LIVE_MAX_AGE_MS, LiveFrontHazard},
+    terrain::{Alignment, Gravity},
 };
 use mouse_sim::{
     chassis::{self, Wheel},
@@ -12,6 +14,7 @@ use mouse_sim::{
     occupancy::Pose,
     patrol::DynamicRoom,
     runtime::ExperimentRuntime,
+    tracking::GYRO_Z_LSB_PER_CW_DPS,
 };
 use std::sync::Arc;
 
@@ -20,14 +23,14 @@ pub const LOW: Color32 = Color32::from_rgb(255, 187, 83);
 pub const DROP: Color32 = Color32::from_rgb(255, 94, 121);
 const RAW: Color32 = Color32::from_rgb(149, 198, 227);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Observation {
     pub points: Vec<([f64; 3], TerrainCellKind)>,
     pub front: LiveFrontHazard,
     pub rear: Option<LiveFrontHazard>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Cache {
     inputs: Vec<Capture>,
     offset: [f64; 2],
@@ -45,17 +48,56 @@ impl Cache {
         let laser = rt.physical_mount();
         let offset = [laser.right_offset_m, laser.forward_offset_m];
         if self.inputs != frames || self.offset != offset {
-            self.observation = Some(Arc::new(Observation::observe(frames, offset)));
+            // Carry the previously accepted tilt through a turn or brake.
+            // A reset, rig switch or discontinuous capture starts uncalibrated.
+            let fallback = self
+                .inputs
+                .last()
+                .filter(|prev| self.offset == offset && frames.contains(prev) && prev.ms < frame.ms)
+                .and(self.observation.as_ref())
+                .filter(|obs| obs.front.available)
+                .map(|obs| obs.front.up_body);
+            self.observation = Some(Arc::new(Observation::observe(
+                frames, offset, now, fallback,
+            )));
             self.inputs.clear();
             self.inputs.extend_from_slice(frames);
             self.offset = offset;
+        } else if let Some(obs) = &mut self.observation {
+            // Age changes between captures, while classification and points do not.
+            let age = Some(now.saturating_sub(frame.ms));
+            if obs.front.age_ms != age {
+                let obs = Arc::make_mut(obs);
+                obs.front.age_ms = age;
+                if let Some(rear) = &mut obs.rear {
+                    rear.age_ms = age;
+                }
+            }
         }
         self.observation.clone()
     }
 }
 
+// The simulated IMU axes coincide with right, forward and up. Use the
+// production calibration fit with ideal level, front-up and left-up samples.
+const COUNTS_PER_G: f64 = 1000.;
+fn simulated_alignment() -> Alignment {
+    let gravity = |v: [f64; 3]| Gravity {
+        mean_counts: v.map(|a| a * COUNTS_PER_G),
+        samples: 30,
+        rms_fraction: 0.,
+    };
+    let (s, c) = 10_f64.to_radians().sin_cos();
+    Alignment::fit([
+        gravity([0., 0., 1.]),
+        gravity([0., s, c]),
+        gravity([-s, 0., c]),
+    ])
+    .expect("orthogonal simulated IMU")
+}
+
 impl Observation {
-    fn observe(frames: &[Capture], offset: [f64; 2]) -> Self {
+    fn observe(frames: &[Capture], offset: [f64; 2], now: u64, fallback: Option<[f64; 3]>) -> Self {
         let frame = frames.last().expect("non-empty capture window");
         let mut run = Run::open(
             Source::Simulation,
@@ -66,6 +108,20 @@ impl Observation {
         )
         .expect("valid depth-only run");
         for f in frames {
+            let gyro = (f.yaw_dps * GYRO_Z_LSB_PER_CW_DPS).round() as i64;
+            run.receive_telemetry(
+                f.ms,
+                Imu {
+                    accel_raw: Some(f.attitude.up_body.map(|a| a * COUNTS_PER_G)),
+                    ..Imu::gyro_only(gyro)
+                },
+                Wheels {
+                    l_mps: f.wheel_mps.0,
+                    r_mps: f.wheel_mps.1,
+                    ..Default::default()
+                },
+            )
+            .expect("ordered simulation telemetry");
             run.receive_depth_with_mount(f.ms, Some(f.front.raw_mm), f.front.mount, "sim_front")
                 .expect("ordered front frame");
             if let Some(rear) = f.rear {
@@ -73,11 +129,22 @@ impl Observation {
                     .expect("ordered rear frame");
             }
         }
-        let up = Some(frame.attitude.up_body);
-        let front =
-            LiveFrontHazard::observe_with_fallback(run.point(), None, offset[1], frame.ms, up);
+        let alignment = Some(simulated_alignment());
+        let front = LiveFrontHazard::observe_with_fallback(
+            run.point(),
+            alignment,
+            offset[1],
+            now,
+            fallback,
+        );
         let rear = frame.rear.map(|_| {
-            LiveFrontHazard::observe_rear_with_fallback(run.point(), None, offset[1], frame.ms, up)
+            LiveFrontHazard::observe_rear_with_fallback(
+                run.point(),
+                alignment,
+                offset[1],
+                now,
+                fallback,
+            )
         });
         let mut points = Vec::with_capacity(128);
         let mut camera = |cam: depth::Camera, hazard: &LiveFrontHazard| {
@@ -155,14 +222,20 @@ impl Observation {
     }
 
     pub fn summary(&self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui|{
-            for (name,sensor) in [("Front",Some(&self.front)),("Rear",self.rear.as_ref())]{
-                let Some(s)=sensor else {continue;};
-                let (color,reading)=if !s.available {(RAW,"warming up".into())}
-                else if let Some(d)=s.nearest_drop_m {(DROP,format!("brink {:.0} mm",d*1000.))}
-                else if let Some(d)=s.nearest_low_m {(LOW,format!("low {:.0} mm",d*1000.))}
-                else {(FLOOR,format!("{} floor cells",s.floor_points))};
-                ui.colored_label(color,format!("{name} · {reading}")).on_hover_text("Three-frame ToF observer. Ranges are from the axle midpoint. Missing returns give no clearance evidence.");
+        ui.horizontal_wrapped(|ui| {
+            for (name, sensor) in [("Front", Some(&self.front)), ("Rear", self.rear.as_ref())] {
+                let Some(s) = sensor else { continue };
+                let (color, reading) = if !s.available {
+                    (RAW, "warming up".into())
+                } else if let Some(d) = s.nearest_drop_m {
+                    (DROP, format!("brink {:.0} mm", d * 1000.))
+                } else if let Some(d) = s.nearest_low_m {
+                    (LOW, format!("low {:.0} mm", d * 1000.))
+                } else {
+                    (FLOOR, format!("{} floor cells", s.floor_points))
+                };
+                ui.colored_label(color, format!("{name} · {reading}"))
+                    .on_hover_text("Three-frame ToF observer. Ranges are from the axle midpoint. Missing returns give no clearance evidence.");
             }
         });
     }
@@ -261,10 +334,10 @@ pub fn lane_controls(ui: &mut Ui, mut lane: Lane, pose: Pose) -> Option<Lane> {
         ui.separator();
         ui.label("Doorway");
         ui.add(egui::Slider::new(&mut lane.opening_mm, 120..=800).suffix(" mm"));
-        let [l,r] = chassis::jamb_gaps(pose, f64::from(lane.opening_mm)*0.001);
+        let [l, r] = chassis::jamb_gaps(pose, f64::from(lane.opening_mm) * 0.001);
         let color = if l.min(r) < 0. { DROP } else { FLOOR };
-        let text=format!("Hull gaps  L {:+.1}  R {:+.1} mm",l*1000.,r*1000.);
-        ui.colored_label(color,text).on_hover_text(
+        let text = format!("Hull gaps  L {:+.1}  R {:+.1} mm", l * 1000., r * 1000.);
+        ui.colored_label(color, text).on_hover_text(
             "Current lateral position and yaw. Negative means overlap. Reflex checks a larger area.");
         ui.weak("Edits reset the lane");
     });
@@ -344,6 +417,47 @@ mod tests {
     use super::*;
     use mouse_sim::rig::SensorRig;
     #[test]
+    fn observer_uses_measured_tilt_motion_gates_and_virtual_frame_age() {
+        use mouse_sim::{patrol::RoomLayout, runtime::RuntimeConfig};
+        let room = DynamicRoom::test_lane(Lane {
+            front: Fixture::Ramp,
+            ..Default::default()
+        });
+        let pose = Pose {
+            y_m: 0.39,
+            ..Default::default()
+        };
+        let rig = SensorRig::Centered.lidar();
+        let mut frames = [0, 100, 200].map(|ms| Capture::new(&room, pose, &rig, ms));
+        let observe =
+            |frames: &[Capture], fallback| Observation::observe(frames, [0., 0.003], 240, fallback);
+        let stable = observe(&frames, None);
+        assert!(stable.front.tilt_applied && stable.rear.as_ref().unwrap().tilt_applied);
+        let up = stable.front.up_body;
+        assert!(up[1] > 0.1 && (up[1] - frames[2].attitude.up_body[1]).abs() < 1e-6);
+        assert_eq!(stable.front.age_ms, Some(40));
+        frames[2].yaw_dps = 45.;
+        let turn = observe(&frames, Some(up));
+        assert!(!turn.front.tilt_applied && !turn.rear.unwrap().tilt_applied);
+        assert_eq!(turn.front.up_body, up);
+        frames[2].yaw_dps = 0.;
+        frames[2].wheel_mps = (0.1, 0.1);
+        assert!(!observe(&frames, None).front.tilt_applied);
+        let mut cache = Cache::default();
+        let mut rt = ExperimentRuntime::new(RuntimeConfig {
+            simulate_depth: true,
+            physical_mount: rig,
+            ..RuntimeConfig::for_layout(RoomLayout::TestLane)
+        });
+        rt.step_ticks(10);
+        assert_eq!(cache.current(&rt).unwrap().front.age_ms, Some(0));
+        rt.step_ticks(2);
+        let cached = cache.current(&rt).unwrap();
+        assert_eq!(cached.front.age_ms, Some(40));
+        assert_eq!(cached.rear.as_ref().unwrap().age_ms, Some(40));
+    }
+
+    #[test]
     fn real_observer_sees_the_low_box_and_rear_brink_after_three_frames() {
         let mut lane = Lane::default();
         let rig = SensorRig::Centered.lidar();
@@ -351,11 +465,11 @@ mod tests {
             let room = DynamicRoom::test_lane(lane);
             let frames = [0, 100, 200].map(|ms| Capture::new(&room, Pose::default(), &rig, ms));
             assert!(
-                !Observation::observe(&frames[..2], [0., 0.003])
+                !Observation::observe(&frames[..2], [0., 0.003], 100, None)
                     .front
                     .available
             );
-            Observation::observe(&frames, [0., 0.003])
+            Observation::observe(&frames, [0., 0.003], 200, None)
         };
         let obs = observe(lane);
         assert!(obs.front.low_points.len() >= 2);

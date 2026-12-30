@@ -180,7 +180,8 @@ faces forward, the axis is 3 mm ahead of the turning center and the scan
 plane is 150 mm above the floor. All 360° are available. **Original** places
 the laser 58 mm forward with raw 270° facing forward and a rear gimbal mask
 from raw 66° to 148°. The selector changes the sensor setup on the same CAD
-body. Switching rigs restarts the room and clears the Playground checkpoint.
+body. For overhead clearance the simulator also checks the forward scanner
+position on Original. Switching rigs restarts the room and clears the Playground checkpoint.
 
 The calibration slider changes the Playground estimate. **Use physical
 calibration** restores the selected rig. The pink map dot and cyan Chase
@@ -221,7 +222,9 @@ a level floor. The dots beyond the brink are the actual depth samples.
   Original samples the front only. Rays return the nearest surface in axial
   millimetres. A missing return is 4000. These ideal samples omit optical
   noise and material effects. The desktop uses the rover's three-frame
-  terrain observer with simulated gravity. Depth warnings are observational.
+  terrain observer with simulated gravity, wheel speeds and yaw rate. A fast
+  turn or a change in wheel speed can suppress a tilt update. Depth warnings
+  are observational.
   The Playground drive supervisor and occupancy grid still use LiDAR.
   The ground-truth score counts the low box, table leg, shelf and drop as
   blocked. A false-free cell can reveal a gap in LiDAR coverage.
@@ -231,7 +234,13 @@ a level floor. The dots beyond the brink are the actual depth samples.
 Open **Depth bench** in Playground or Live Rover. Choose **Front** or **Rear**.
 For an offline capture, expand **Open a parked capture** and load a
 `terrain.ndjson` or `tof.ndjson` path. Use the frame slider to inspect a
-different sample. For files without sensor tags, choose the end before loading.
+different sample. The bench skips missing, invalid and unavailable frames.
+A recorded mount identifies the sensor when the tag is missing. For files
+with neither, choose the end before loading.
+
+Live comparisons require fresh wheel and gyro readings with Mouse at rest
+and the lift interlock clear. The front sensor also needs a parked terrain
+observation. A missing or stale reading leaves the preview unavailable.
 
 1. Select **Level floor** with a clear, flat floor in view. In Playground
    press **Clear lane** first. The highlighted bottom two rows provide the

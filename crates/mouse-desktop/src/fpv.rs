@@ -2013,11 +2013,11 @@ pub fn render_sim_fpv_3d(
             &mut any_depth_buf.values,
             &mut tall.values,
         );
+        fixtures::draw_columns(&p, &cam, room, &mut any_depth_buf);
     } else {
-        orbit::draw_room(&p, &cam, &segs, &mut any_depth_buf);
+        orbit::draw_room(&p, &cam, &segs, &mut any_depth_buf, room.fixtures());
     }
 
-    fixtures::draw(&p, &cam, room, &mut any_depth_buf);
     // 4. Keep the steering guides on the floor and sensor markers above the body.
     draw_vehicle_layer(&p, &cam, overlay, mount, laser_height_m);
 

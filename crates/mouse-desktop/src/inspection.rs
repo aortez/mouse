@@ -192,8 +192,9 @@ impl Inspection {
         mut line: impl FnMut(Point, Point, Stroke),
     ) {
         let Some(optics) = &self.optics else { return };
-        let at = |point| world(pose, self.level(point));
-        let local = &mut |a, b, stroke| line(at(a), at(b), stroke);
+        let at = |point| world(pose, point);
+        let level_line = &mut |a, b, stroke| line(at(a), at(b), stroke);
+        let local = &mut |a, b, stroke| level_line(self.level(a), self.level(b), stroke);
         let background = painter.add(Shape::Noop);
         let mut mesh = Mesh::default();
         let fill = &mut |polygon: &[Point], color| {
@@ -234,7 +235,8 @@ impl Inspection {
                         pt(deg, 0.40),
                         pt(deg + 3., 0.40),
                         pt(deg + 3., mount.min_range_m),
-                    ],
+                    ]
+                    .map(|p| self.level(p)),
                     color.gamma_multiply(if masked { 0.16 } else { 0.065 }),
                 );
                 local(
@@ -258,6 +260,9 @@ impl Inspection {
                 }
             }
         }
+        // Clip the lens rays to the level floor after moving the lens
+        // and rotating its directions with the chassis.
+        let direction = |ray| self.support.map_or(ray, |a| a.rotate(ray));
         if self.layers.depth {
             for depth in [optics.front, optics.rear].into_iter().flatten() {
                 let origin = [
@@ -266,12 +271,12 @@ impl Inspection {
                     depth.height_mm * 0.001,
                 ];
                 frustum(
-                    origin,
-                    |x, y| depth.ray_at(3.5 + x * 4., 3.5 + y * 4.),
+                    self.level(origin),
+                    |x, y| direction(depth.ray_at(3.5 + x * 4., 3.5 + y * 4.)),
                     0.36,
                     DEPTH,
                     overhead,
-                    local,
+                    level_line,
                     fill,
                 );
             }
@@ -285,20 +290,20 @@ impl Inspection {
                 |v| v * 0.5,
             );
             frustum(
-                origin,
+                self.level(origin),
                 |x, y| {
-                    tof::ray_direction(
+                    direction(tof::ray_direction(
                         x * half_h,
                         y * half_v,
                         cam.yaw_deg,
                         -cam.base_pitch_deg,
                         cam.roll_deg,
-                    )
+                    ))
                 },
                 0.48,
                 LENS,
                 overhead,
-                local,
+                level_line,
                 fill,
             );
         }
@@ -487,6 +492,39 @@ mod tests {
             assert_eq!(ground.len(), count);
             assert!(ground.iter().all(|p| p[2] == 0.));
         }
+    }
+
+    #[test]
+    fn tilted_lens_guides_land_on_the_level_floor() {
+        let ctx = eframe::egui::Context::default();
+        let view = Inspection {
+            optics: Some(Optics::d03()),
+            layers: Layers {
+                depth: true,
+                camera: true,
+                ..Default::default()
+            },
+            support: Some(mouse_sim::terrain::Attitude::from_wheels([
+                22., 22., 0., 0.,
+            ])),
+            ..Default::default()
+        };
+        let mut floor_hits = 0;
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            view.paint(
+                ui.painter(),
+                Pose::default(),
+                true,
+                |_| Vec::new(),
+                |a, b, _| {
+                    assert!(a[2] >= -1e-9 && b[2] >= -1e-9);
+                    if b[2].abs() < 1e-9 {
+                        floor_hits += 1;
+                    }
+                },
+            );
+        });
+        assert!(floor_hits >= 4);
     }
 
     #[test]

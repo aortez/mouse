@@ -9,7 +9,12 @@ use mouse_sim::{
     patrol::DynamicRoom,
 };
 
-pub(super) fn draw(p: &Painter, cam: &FpvCamera, room: &DynamicRoom, depth: &mut DepthBuffer) {
+pub(super) fn draw_columns(
+    p: &Painter,
+    cam: &FpvCamera,
+    room: &DynamicRoom,
+    depth: &mut DepthBuffer,
+) {
     if room.lane.is_none() {
         return;
     }
@@ -17,55 +22,55 @@ pub(super) fn draw(p: &Painter, cam: &FpvCamera, room: &DynamicRoom, depth: &mut
     let distance = |f: &Surface| (cam.pos_y - (f.min[1] + f.max[1]) * 0.5).abs();
     fixtures.sort_by(|a, b| distance(b).total_cmp(&distance(a)));
     for f in fixtures {
-        if cam.cylindrical {
-            columns(p, cam, f, depth);
-            continue;
-        }
-        let [x0, y0] = f.min;
-        let [x1, y1] = f.max;
-        let top = [
-            (x0, y0, f.z0),
-            (x1, y0, f.z0),
-            (x1, y1, f.z1),
-            (x0, y1, f.z1),
-        ];
-        let color = surface_color(f.kind);
-        let hole = f.kind == Fixture::StepDown;
-        let base = if hole { 0. } else { f.base };
-        let bottom = top.map(|(x, y, _)| (x, y, base));
-        if cam.pos_z > f.height(cam.pos_y) {
+        columns(p, cam, f, depth);
+    }
+}
+
+pub(super) fn draw_orbit(p: &Painter, cam: &FpvCamera, f: Surface, depth: &mut DepthBuffer) {
+    let [x0, y0] = f.min;
+    let [x1, y1] = f.max;
+    let top = [
+        (x0, y0, f.z0),
+        (x1, y0, f.z0),
+        (x1, y1, f.z1),
+        (x0, y1, f.z1),
+    ];
+    let color = surface_color(f.kind);
+    let hole = f.kind == Fixture::StepDown;
+    let base = if hole { 0. } else { f.base };
+    let bottom = top.map(|(x, y, _)| (x, y, base));
+    if cam.pos_z > f.height(cam.pos_y) {
+        orbit::face(
+            p,
+            cam,
+            depth,
+            top,
+            shade(color, if hole { 0.24 } else { 0.78 }),
+        );
+    } else if cam.pos_z < base {
+        orbit::face(p, cam, depth, bottom, shade(color, 0.34));
+    }
+    for (i, facing) in [
+        cam.pos_y < y0,
+        cam.pos_x > x1,
+        cam.pos_y > y1,
+        cam.pos_x < x0,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let j = (i + 1) % 4;
+        if facing != hole {
             orbit::face(
                 p,
                 cam,
                 depth,
-                top,
-                shade(color, if hole { 0.24 } else { 0.78 }),
+                [top[i], top[j], bottom[j], bottom[i]],
+                shade(color, if i % 2 == 0 { 0.56 } else { 0.40 }),
             );
-        } else if cam.pos_z < base {
-            orbit::face(p, cam, depth, bottom, shade(color, 0.34));
         }
-        for (i, facing) in [
-            cam.pos_y < y0,
-            cam.pos_x > x1,
-            cam.pos_y > y1,
-            cam.pos_x < x0,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let j = (i + 1) % 4;
-            if facing != hole {
-                orbit::face(
-                    p,
-                    cam,
-                    depth,
-                    [top[i], top[j], bottom[j], bottom[i]],
-                    shade(color, if i % 2 == 0 { 0.56 } else { 0.40 }),
-                );
-            }
-            let rim = if hole { bottom } else { top };
-            cam.draw_segment(p, rim[i], rim[j], Stroke::new(1.6_f32, color));
-        }
+        let rim = if hole { bottom } else { top };
+        cam.draw_segment(p, rim[i], rim[j], Stroke::new(1.6_f32, color));
     }
 }
 
@@ -83,7 +88,8 @@ fn columns(p: &Painter, cam: &FpvCamera, f: Surface, depth: &mut DepthBuffer) {
             continue;
         };
         let near = t.max(NEAR_PLANE_M + 1e-5);
-        if near >= far || near >= depth.values[i] {
+        let far = far.min(depth.values[i]);
+        if near >= far {
             continue;
         }
         let x = cam.rect.left() + i as f32 * depth.col_width();
@@ -109,9 +115,13 @@ fn columns(p: &Painter, cam: &FpvCamera, f: Surface, depth: &mut DepthBuffer) {
             if cam.pos_z > f.height(cam.pos_y) {
                 strip(near, h, far, back, 0.78);
             }
-            strip(near, f.base, near, h, 0.55);
-            if f.kind == Fixture::TableLeg {
-                depth.values[i] = near;
+            // The near clipping plane is not a vertical side of the
+            // target when the camera is inside its horizontal footprint.
+            if t > NEAR_PLANE_M {
+                strip(near, f.base, near, h, 0.55);
+                if f.kind == Fixture::TableLeg {
+                    depth.values[i] = near;
+                }
             }
         }
     }

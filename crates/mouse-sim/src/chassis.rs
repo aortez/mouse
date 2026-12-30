@@ -111,7 +111,7 @@ fn contact(body: &[[f64; 2]], min: [f64; 2], max: [f64; 2]) -> Option<[f64; 2]> 
     Some(delta)
 }
 
-fn correction(room: &DynamicRoom, pose: Pose) -> Option<[f64; 2]> {
+fn correction(room: &DynamicRoom, pose: Pose, extra_lid: Option<[f64; 2]>) -> Option<[f64; 2]> {
     let center = [pose.x_m, pose.y_m];
     let full = OnceLock::new();
     let shape = |points: &[[f64; 2]]| {
@@ -162,11 +162,17 @@ fn correction(room: &DynamicRoom, pose: Pose) -> Option<[f64; 2]> {
             }
             Fixture::Overhang => {
                 static LID: OnceLock<Vec<[f64; 2]>> = OnceLock::new();
-                contact(
-                    &shape(LID.get_or_init(|| hull(surface.base, f64::INFINITY))),
-                    min,
-                    max,
-                )
+                let cap = shape(LID.get_or_init(|| hull(surface.base, f64::INFINITY)));
+                contact(&cap, min, max).or_else(|| {
+                    let [x, y] = world_xy(
+                        Pose {
+                            heading_deg: pose.heading_deg,
+                            ..Default::default()
+                        },
+                        extra_lid?,
+                    );
+                    contact(&cap, [min[0] - x, min[1] - y], [max[0] - x, max[1] - y])
+                })
             }
             Fixture::TableLeg => contact(outline(), min, max),
             Fixture::StepDown => {
@@ -203,6 +209,7 @@ pub(crate) fn advance(
     linear: f64,
     omega: f64,
     dt: f64,
+    extra_lid: Option<[f64; 2]>,
 ) -> (Pose, bool) {
     let swept = (linear.abs() + MAX_RADIUS * omega.abs()) * dt;
     if !swept.is_finite() || dt <= 0. {
@@ -214,29 +221,44 @@ pub(crate) fn advance(
     for _ in 0..n {
         let turn = omega * h;
         let (s, c) = (pose.heading_deg.to_radians() + turn * 0.5).sin_cos();
-        let mut next = Pose {
+        let next = Pose {
             x_m: pose.x_m + linear * h * s,
             y_m: pose.y_m + linear * h * c,
             heading_deg: (pose.heading_deg + turn.to_degrees() + 180.).rem_euclid(360.) - 180.,
         };
-        let Some(mut shift) = correction(room, next) else {
+        let contact = |candidate| correction(room, candidate, extra_lid);
+        if contact(next).is_none() {
             pose = next;
             continue;
-        };
+        }
         touched = true;
-        if linear.abs() < 1e-9 {
+        if linear == 0. {
             break;
         }
-        for _ in 0..4 {
-            next.x_m += shift[0];
-            next.y_m += shift[1];
-            match correction(room, next) {
-                None => {
-                    pose = next;
-                    break;
-                }
-                Some(d) => shift = d,
-            }
+        // Resolve only translation at the current heading. Resolving an
+        // overlapping *rotated* hull can turn a tiny drive into a large shove.
+        let (s, c) = pose.heading_deg.to_radians().sin_cos();
+        let mut slide = Pose {
+            x_m: pose.x_m + linear * h * s,
+            y_m: pose.y_m + linear * h * c,
+            ..pose
+        };
+        for _ in 0..=4 {
+            let Some(shift) = contact(slide) else {
+                pose = slide;
+                break;
+            };
+            slide.x_m += shift[0];
+            slide.y_m += shift[1];
+        }
+        if turn != 0.
+            && contact(Pose {
+                heading_deg: next.heading_deg,
+                ..pose
+            })
+            .is_none()
+        {
+            pose.heading_deg = next.heading_deg;
         }
     }
     (pose, touched)
@@ -290,7 +312,7 @@ mod tests {
         assert!(!hit && (end.y_m - 1.14).abs() < 1e-6);
         let (end, hit) = doorway(170).step_drive_checked(pose, 1., 1., 1.);
         assert!(hit && end.y_m < 0.79);
-        assert!(correction(&doorway(170), end).is_none());
+        assert!(correction(&doorway(170), end, None).is_none());
     }
 
     #[test]
@@ -300,14 +322,14 @@ mod tests {
             y_m: 0.84,
             ..Default::default()
         };
-        assert!(correction(&room, pose).is_none());
+        assert!(correction(&room, pose, None).is_none());
         let (end, hit) = room.step_drive_checked(pose, 0.15, -0.15, 1.);
         assert!(
             hit && end.heading_deg > 0. && end.heading_deg < 25.,
             "{end:?}"
         );
         assert_eq!((end.x_m, end.y_m), (pose.x_m, pose.y_m));
-        assert!(correction(&room, end).is_none());
+        assert!(correction(&room, end, None).is_none());
         assert!(
             jamb_gaps(
                 Pose {
@@ -317,6 +339,48 @@ mod tests {
                 0.195
             )[0] < 0.
         );
+    }
+
+    #[test]
+    fn near_pivot_at_a_wall_cannot_make_the_axle_slide_sideways() {
+        let room = doorway(240);
+        let start = Pose {
+            x_m: f64::from(room.outer_max[0]) - 0.08614,
+            ..Default::default()
+        };
+        let (end, hit) = room.step_drive_checked(start, 0.1501, -0.15, 0.5);
+        assert!(hit);
+        assert!(
+            (end.x_m - start.x_m).hypot(end.y_m - start.y_m) <= 0.000026,
+            "{end:?}"
+        );
+        assert!(end.heading_deg.abs() < 0.01);
+    }
+
+    #[test]
+    fn a_blocked_turn_keeps_a_valid_forward_slide_between_jambs() {
+        let room = doorway(173);
+        let start = Pose {
+            y_m: 0.82,
+            ..Default::default()
+        };
+        let (end, hit) = room.step_drive_checked(start, 0.24, 0.04, 0.25);
+        assert!(hit);
+        assert!(end.y_m > start.y_m + 0.032, "{end:?}");
+        assert!(end.heading_deg.abs() < 1.);
+    }
+
+    #[test]
+    fn original_scanner_stops_before_its_origin_enters_the_shelf() {
+        let room = DynamicRoom::test_lane(Lane {
+            front: Fixture::Overhang,
+            ..Default::default()
+        });
+        let laser = crate::rig::SensorRig::Original.lidar();
+        let (end, hit) = room.step_drive_with_mount(Pose::default(), 0.3, 0.3, 1.5, Some(&laser));
+        assert!(hit && (0.30..0.31).contains(&end.y_m), "{end:?}");
+        let forward = room.simulate_scan_at(end, &laser, [laser.forward_deg])[0];
+        assert!((17..=21).contains(&forward.range_mm));
     }
 
     #[test]

@@ -381,6 +381,7 @@ struct RuntimeState {
     reflex_veto_ticks: u64,
     last_commanded_wheels: (f64, f64),
     actual_wheels: (f64, f64),
+    yaw_dps: f64,
     reflex_stop: Option<ReflexStop>,
     last_scan_pose: Pose,
     overrides: Vec<SensorOverride>,
@@ -450,6 +451,7 @@ impl ExperimentRuntime {
                 reflex_veto_ticks: 0,
                 last_commanded_wheels: (0.0, 0.0),
                 actual_wheels: (0.0, 0.0),
+                yaw_dps: 0.,
                 reflex_stop: None,
                 last_scan_pose: config.start_pose,
                 overrides: Vec::new(),
@@ -777,6 +779,7 @@ impl ExperimentRuntime {
         self.state.reflex_veto_ticks = 0;
         self.state.last_commanded_wheels = (0.0, 0.0);
         self.state.actual_wheels = (0.0, 0.0);
+        self.state.yaw_dps = 0.;
         self.state.reflex_stop = None;
         self.state.overrides = overrides;
         self.state.rng = SimRng::new(self.state.perturbation.seed);
@@ -990,18 +993,23 @@ impl ExperimentRuntime {
             actual_r += self.state.rng.next_normal() * pert.wheel_slip_std_mps;
         }
 
+        self.state.yaw_dps = 0.;
         let moving = actual_l.abs() > 1e-4 || actual_r.abs() > 1e-4;
         if moving {
             let prev = self.state.pose;
-            let (next_pose, contact) =
-                self.state
-                    .room
-                    .step_drive_checked(prev, actual_l, actual_r, FIXED_STEP_S);
+            let (next_pose, contact) = self.state.room.step_drive_with_mount(
+                prev,
+                actual_l,
+                actual_r,
+                FIXED_STEP_S,
+                Some(&self.state.physical_mount),
+            );
             let step_dist = (next_pose.x_m - prev.x_m).hypot(next_pose.y_m - prev.y_m);
             self.state.actual_travel_m += step_dist;
             self.state.travel_since_scan_m += step_dist;
-            self.state.actual_turn_deg +=
-                bearing_deg(next_pose.heading_deg, prev.heading_deg).abs();
+            let turn_deg = bearing_deg(next_pose.heading_deg, prev.heading_deg);
+            self.state.actual_turn_deg += turn_deg.abs();
+            self.state.yaw_dps = turn_deg / FIXED_STEP_S;
             if contact {
                 self.state.wall_contacts += 1;
             }
@@ -1086,12 +1094,15 @@ impl ExperimentRuntime {
             if depth.len() == 3 {
                 depth.remove(0);
             }
-            depth.push(crate::depth::Capture::new(
+            let mut capture = crate::depth::Capture::new(
                 &self.state.room,
                 self.state.pose,
                 &self.state.physical_mount,
                 ms,
-            ));
+            );
+            capture.wheel_mps = self.state.actual_wheels;
+            capture.yaw_dps = self.state.yaw_dps;
+            depth.push(capture);
         }
         self.state.scan_seq += 1;
         let seq = self.state.scan_seq;

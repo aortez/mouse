@@ -41,15 +41,12 @@ pub fn simulated(rt: &ExperimentRuntime, rear: bool) -> Option<Input> {
 }
 
 pub fn live(rover: &LiveRoverState, rear: bool) -> Option<Input> {
-    if !matches!(rover.status, crate::live::LiveStatus::Streaming(_))
-        || rover.is_actively_moving()
-        || rover.is_auto_stepping()
-    {
+    if !rover.parked_for_depth() {
         return None;
     }
     let (mount, raw_mm, age_ms) = if rear {
         let frame = rover.rear_terrain.as_ref()?;
-        if !frame.is_fresh(false) {
+        if frame.age_ms.is_none() || !frame.is_fresh(false) {
             return None;
         }
         (
@@ -59,7 +56,7 @@ pub fn live(rover: &LiveRoverState, rear: bool) -> Option<Input> {
         )
     } else {
         let frame = rover.terrain.as_ref()?;
-        if !frame.valid || !frame.available {
+        if !frame.valid || !frame.available || frame.state != "observed" {
             return None;
         }
         let age = frame
@@ -132,6 +129,12 @@ impl Recording {
             return Err("Choose a regular NDJSON file up to 64 MiB.".into());
         }
         let file = File::open(path).map_err(|e| e.to_string())?;
+        if !file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024 * 1024)
+        {
+            return Err("The capture changed while opening it.".into());
+        }
         // Bound this read even if another process keeps appending frames.
         Self::read(BufReader::new(file.take(metadata.len())), rear)
     }
@@ -146,7 +149,9 @@ impl Recording {
             let v: serde_json::Value = serde_json::from_str(&line)
                 .map_err(|_| format!("Invalid JSON at line {}", idx + 1))?;
             let sensor = v.pointer("/stamp/sensor").and_then(|v| v.as_str());
-            if v.pointer("/stamp/valid").and_then(|v| v.as_bool()) == Some(false)
+            if v.get("available").and_then(|v| v.as_bool()) == Some(false)
+                || v.pointer("/summary/state").and_then(|v| v.as_str()) == Some("unavailable")
+                || v.pointer("/stamp/valid").and_then(|v| v.as_bool()) == Some(false)
                 || sensor.is_some_and(|s| s != if rear { "rear_depth" } else { "front_depth" })
             {
                 continue;
@@ -154,20 +159,31 @@ impl Recording {
             let Some(rows) = v.pointer("/depth/raw_mm").or_else(|| v.get("raw_mm")) else {
                 continue;
             };
+            if rows.is_null() {
+                continue;
+            }
             let grid: Grid = serde_json::from_value(rows.clone())
                 .map_err(|_| format!("Expected 8 × 8 ranges at line {}", idx + 1))?;
             // A depth mount is defined from the laser axis. Only use an
             // identified rig or an explicit selection to recover the axle offset.
+            // The rear endpoint omits stamp.sensor. Never reinterpret a
+            // tagged or physically oriented frame as the opposite camera.
             let mount = v
                 .pointer("/depth/mount")
-                .and_then(|m| serde_json::from_value::<tof::Mount>(m.clone()).ok())
-                .filter(|m| {
-                    if rear {
-                        m.is_valid_rear()
-                    } else {
-                        m.is_valid()
-                    }
-                });
+                .or_else(|| v.get("mount"))
+                .filter(|m| !m.is_null())
+                .map(|m| serde_json::from_value::<tof::Mount>(m.clone()))
+                .transpose()
+                .map_err(|_| format!("Invalid mount at line {}", idx + 1))?;
+            if mount.is_some_and(|m| {
+                if rear {
+                    !m.is_valid_rear()
+                } else {
+                    !m.is_valid()
+                }
+            }) {
+                continue;
+            }
             let tag = v.pointer("/stamp/calibration").and_then(|v| v.as_str());
             let rig = [SensorRig::Original, SensorRig::Centered]
                 .into_iter()
@@ -448,7 +464,26 @@ impl Bench {
                 Some(Trial::from_mount(input.camera.mount, input.scanner_mm)),
             )
         } else {
-            ui.label("Park Mouse and wait for a fresh frame, or load a capture above.");
+            if let Some(rover) = rover {
+                let reason = if !rover.parked_for_depth() {
+                    "Waiting for fresh, stationary wheel and gyro readings with Mouse on the ground."
+                } else if self.rear {
+                    rover
+                        .rear_terrain
+                        .as_ref()
+                        .and_then(|f| f.reason.as_deref())
+                        .unwrap_or("Waiting for a valid rear frame with a known age and mount.")
+                } else {
+                    rover
+                        .terrain
+                        .as_ref()
+                        .and_then(|f| f.reason.as_deref())
+                        .unwrap_or("Waiting for a fresh parked front observation.")
+                };
+                ui.label(reason);
+            } else {
+                ui.label("Waiting for a fresh frame. Original has only a front depth sensor.");
+            }
             return;
         };
         let trial = &mut self.trials[self.rear as usize];
@@ -663,6 +698,7 @@ fn plot(ui: &mut Ui, fit: &Fit, baseline: &Fit, wall: bool) {
         ),
         DIM,
     );
+    let markers = p.with_clip_rect(area);
     for (points, nominal) in [(&base, true), (&trial, false)] {
         for v in points {
             let x = if wall {
@@ -675,9 +711,9 @@ fn plot(ui: &mut Ui, fit: &Fit, baseline: &Fit, wall: bool) {
                 area.center().y - (v.error / limit) as f32 * area.height() * 0.5,
             );
             if nominal {
-                p.circle_stroke(pt, 4.6, Stroke::new(1.4_f32, BLUE));
+                markers.circle_stroke(pt, 4.6, Stroke::new(1.4_f32, BLUE));
             } else {
-                p.circle_filled(pt, 2.7, FLOOR);
+                markers.circle_filled(pt, 2.7, FLOOR);
             }
         }
     }
@@ -726,6 +762,28 @@ mod tests {
                 .is_none()
         );
         assert!(Recording::read(&br#"{"raw_mm":[[1]]}"#[..], false).is_err());
+    }
+
+    #[test]
+    fn sensorless_mount_selects_the_correct_end_and_missing_polls_are_skipped() {
+        let grid = [[237u16; 8]; 8];
+        let rows = [
+            serde_json::json!({"raw_mm":null}),
+            serde_json::json!({"depth":{"raw_mm":null}}),
+            serde_json::json!({"available":false,"raw_mm":grid}),
+            serde_json::json!({"summary":{"state":"unavailable"},"stamp":{"valid":true},"depth":{"raw_mm":grid}}),
+            serde_json::json!({"available":true,"stamp":{"valid":true},"depth":{"raw_mm":grid,"mount":depth::REAR}}),
+        ];
+        let data = rows.map(|v| v.to_string()).join(
+            "
+",
+        );
+        assert!(Recording::read(data.as_bytes(), false).is_err());
+        let rear = Recording::read(data.as_bytes(), true).unwrap();
+        assert_eq!(rear.frames.len(), 1);
+        assert_eq!(rear.frames[0].mount, Some(depth::REAR));
+        let forward = serde_json::json!({"depth":{"raw_mm":grid,"mount":depth::FRONT}}).to_string();
+        assert!(Recording::read(forward.as_bytes(), true).is_err());
     }
 
     #[test]

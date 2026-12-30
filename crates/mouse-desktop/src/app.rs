@@ -236,7 +236,7 @@ pub struct MouseApp {
     patrol: TimelinePlayer,
     recorded: Option<TimelinePlayer>,
     runtime: ExperimentRuntime,
-    saved_checkpoint: Option<RuntimeCheckpoint>,
+    saved_checkpoint: Option<(RuntimeCheckpoint, depth_view::Cache)>,
     dragging_box: bool,
     live: LiveRoverState,
     poweroff_confirm_until: Option<Instant>,
@@ -2358,16 +2358,17 @@ impl MouseApp {
                     );
                 }
                 if ui.button("Checkpoint").clicked() {
-                    self.saved_checkpoint = Some(self.runtime.checkpoint());
+                    self.saved_checkpoint = Some((self.runtime.checkpoint(), self.depth_cache.clone()));
                     self.logger.record(
                         "runtime_checkpoint",
                         json!({"tick": snap.tick_count, "scan_seq": snap.scan_seq}),
                     );
                 }
-                if let Some(ckpt) = self.saved_checkpoint.clone()
+                if let Some((ckpt, cache)) = self.saved_checkpoint.clone()
                     && ui.button("Restore").clicked()
                 {
                     self.runtime.restore(ckpt);
+                    self.depth_cache = cache;
                     self.clear_playground_reflex();
                     self.candidates_key = None;
                     self.refresh_candidates();
@@ -7868,17 +7869,19 @@ impl MouseApp {
                     }
                     "checkpoint" => {
                         let snap = self.runtime.snapshot();
-                        self.saved_checkpoint = Some(self.runtime.checkpoint());
+                        self.saved_checkpoint =
+                            Some((self.runtime.checkpoint(), self.depth_cache.clone()));
                         self.logger.record(
                             "runtime_checkpoint",
                             json!({"tick": snap.tick_count, "scan_seq": snap.scan_seq}),
                         );
                     }
                     "restore" => {
-                        let ckpt = self.saved_checkpoint.clone().ok_or_else(|| {
+                        let (ckpt, cache) = self.saved_checkpoint.clone().ok_or_else(|| {
                             "no saved playground checkpoint to restore".to_owned()
                         })?;
                         self.runtime.restore(ckpt);
+                        self.depth_cache = cache;
                         self.clear_playground_reflex();
                         self.candidates_key = None;
                         self.refresh_candidates();
@@ -7897,6 +7900,9 @@ impl MouseApp {
                         let layout = RoomLayout::parse(slug)
                             .ok_or_else(|| format!("unknown layout '{slug}'"))?;
                         self.runtime.execute(RuntimeCommand::SetLayout(layout));
+                        if layout == RoomLayout::TestLane {
+                            self.inspect_lane();
+                        }
                         self.clear_playground_reflex();
                         self.saved_checkpoint = None;
                         self.candidates_key = None;
