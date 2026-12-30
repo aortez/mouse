@@ -11,11 +11,13 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, Stroke, Ui,
 };
 use playtime_chat_ui::{
-    ChatBackend, ChatCommand, ChatConfigView, ChatEvent, ChatPanel, ChatPreset, ChatTheme,
-    EndpointSource, MotionMode, MouseRunnerConfig, MouseSpatialAnnotation, PlaytimeRunner,
-    ProposalStatus, RunnerConfig, SurveyStopAnnotation, default_state_dir, derive_lock_label,
+    BehaviorId, ChatBackend, ChatCommand, ChatConfigView, ChatEvent, ChatPanel, ChatPreset,
+    ChatSessionSummary, ChatTheme, ChatTurn, EndpointSource, MissionSnapshot, MotionMode,
+    MouseRunnerConfig, MouseSpatialAnnotation, PlaytimeRunner, ProposalStatus, RunnerConfig,
+    SurveyStopAnnotation, ToolStatus, TurnStatus, default_state_dir, derive_lock_label,
     resolve_launcher, resolve_playtime_chat_bin,
 };
+use serde_json::{Value, json};
 
 /// Operator-picked map reference dropped into the Chat composer via `Shift+Click`,
 /// right-click context menu, or a landmark `Ask` button.
@@ -113,6 +115,16 @@ pub struct ChatDock {
     pending_prompt: Option<String>,
     map_pin: Option<ChatMapPin>,
     show_overlays: bool,
+    // Mirrored read-only view of backend events for external UI Control API queries.
+    config_received: bool,
+    sessions: Vec<ChatSessionSummary>,
+    active_turn_id: Option<String>,
+    status_banner: Option<String>,
+    notes_content: String,
+    last_error: Option<String>,
+    mission: MissionSnapshot,
+    rover_tether_state: Option<String>,
+    needs_recovery: bool,
 }
 
 impl ChatDock {
@@ -135,6 +147,15 @@ impl ChatDock {
             pending_prompt: None,
             map_pin: None,
             show_overlays: true,
+            config_received: false,
+            sessions: Vec::new(),
+            active_turn_id: None,
+            status_banner: None,
+            notes_content: String::new(),
+            last_error: None,
+            mission: MissionSnapshot::default(),
+            rover_tether_state: None,
+            needs_recovery: false,
         }
     }
 
@@ -143,9 +164,14 @@ impl ChatDock {
         self.runner.is_some()
     }
 
+    /// True once a runner has delivered its initial config and enabled interactive controls.
+    pub fn is_ready(&self) -> bool {
+        self.runner.is_some() && self.config_received && self.panel.config.controls_enabled
+    }
+
     /// True while a turn is actively streaming or a backend is connected and polling.
     pub fn is_busy(&self) -> bool {
-        self.runner.is_some() && (self.panel.is_busy() || self.panel.selected_session().is_none())
+        self.runner.is_some() && (self.panel.is_busy() || !self.config_received)
     }
 
     /// Short live activity label (e.g. `thinking`, `tool:survey_from_here`) while a
@@ -252,7 +278,122 @@ impl ChatDock {
     /// Forward a synthetic [`ChatEvent`] into the embedded panel (used by headless UI tests).
     #[doc(hidden)]
     pub fn apply_panel_event(&mut self, event: ChatEvent) {
+        self.observe_event(&event);
         self.panel.apply_event(event);
+    }
+
+    fn reset_observed_state(&mut self) {
+        self.config_received = false;
+        self.sessions.clear();
+        self.active_turn_id = None;
+        self.status_banner = None;
+        self.notes_content.clear();
+        self.last_error = None;
+        self.mission = MissionSnapshot::default();
+        self.rover_tether_state = None;
+        self.needs_recovery = false;
+    }
+
+    fn observe_event(&mut self, event: &ChatEvent) {
+        match event {
+            ChatEvent::ConfigUpdated(_) => {
+                self.config_received = true;
+            }
+            ChatEvent::SessionsListed { sessions, .. } => {
+                self.sessions = sessions.clone();
+            }
+            ChatEvent::HistoryLoaded {
+                session_id,
+                turns,
+                needs_recovery,
+                active_turn,
+                ..
+            } => {
+                if self.panel.selected_session() != Some(session_id.as_str()) {
+                    self.notes_content.clear();
+                    self.mission = MissionSnapshot::default();
+                    self.rover_tether_state = None;
+                }
+                if let Some(tether) = turns
+                    .iter()
+                    .rev()
+                    .find_map(|t| t.telemetry.as_ref()?.tether_state.as_ref())
+                {
+                    self.rover_tether_state = Some(tether.clone());
+                }
+                self.active_turn_id = active_turn.clone();
+                self.needs_recovery = *needs_recovery;
+                self.last_error = None;
+            }
+            ChatEvent::TurnUpdated { turn, .. } => {
+                if turn.status == TurnStatus::Running {
+                    self.active_turn_id = Some(turn.id.clone());
+                }
+                if let Some(tether) = turn
+                    .telemetry
+                    .as_ref()
+                    .and_then(|t| t.tether_state.as_ref())
+                {
+                    self.rover_tether_state = Some(tether.clone());
+                }
+            }
+            ChatEvent::TurnFinished {
+                session_id, turn, ..
+            } => {
+                if self.panel.selected_session() == Some(session_id.as_str()) {
+                    if self.active_turn_id.as_deref() == Some(turn.id.as_str()) {
+                        self.active_turn_id = None;
+                    }
+                    self.needs_recovery = turn.needs_recovery;
+                    if let Some(tether) = turn
+                        .telemetry
+                        .as_ref()
+                        .and_then(|t| t.tether_state.as_ref())
+                    {
+                        self.rover_tether_state = Some(tether.clone());
+                    }
+                }
+            }
+            ChatEvent::StatusBanner(banner) => {
+                self.status_banner = banner.clone();
+            }
+            ChatEvent::NotesUpdated {
+                session_id,
+                content,
+            } => {
+                if self.panel.selected_session() == Some(session_id.as_str()) {
+                    self.notes_content = content.clone();
+                }
+            }
+            ChatEvent::MissionUpdated(mission) => {
+                if self.panel.selected_session() == Some(mission.session_id.as_str())
+                    || mission.session_id.is_empty()
+                {
+                    self.mission = mission.clone();
+                }
+            }
+            ChatEvent::RoverTetherState(tether) => {
+                self.rover_tether_state = tether.clone();
+            }
+            ChatEvent::Error(err) => {
+                self.last_error = err.clone();
+            }
+            ChatEvent::ProposalUpdated { .. }
+            | ChatEvent::ScratchUpdated(_)
+            | ChatEvent::MemoryUpdated(_)
+            | ChatEvent::JournalUpdated(_) => {}
+        }
+    }
+
+    fn poll_runner(&mut self, ctx: &egui::Context) {
+        let events = match self.runner.as_mut() {
+            Some(runner) => runner.poll(ctx),
+            None => return,
+        };
+        for ev in events {
+            self.observe_event(&ev);
+            self.panel.apply_event(ev);
+        }
     }
 
     /// Start offline Demo mode if configured via `--chat-demo`.
@@ -266,11 +407,7 @@ impl ChatDock {
     /// Keep draining runner events while the drawer is collapsed so an in-flight
     /// turn or hold startup finishes cleanly without dropping the GPU hold.
     pub fn poll_background(&mut self, ctx: &egui::Context) {
-        if let Some(runner) = self.runner.as_mut() {
-            for ev in runner.poll(ctx) {
-                self.panel.apply_event(ev);
-            }
-        }
+        self.poll_runner(ctx);
     }
 
     /// Drop the active runner, immediately releasing any `run-strata.py --hold`.
@@ -278,7 +415,434 @@ impl ChatDock {
         self.runner = None;
         self.active_target_label = None;
         self.connect_error = None;
+        self.reset_observed_state();
         self.panel = ChatPanel::new(ChatConfigView::default()).with_theme(self.theme);
+    }
+
+    /// Compact chat dock summary embedded in the top-level UI API `state` snapshot.
+    pub fn api_summary(&self) -> Value {
+        json!({
+            "open": self.open,
+            "connected": self.is_connected(),
+            "ready": self.is_ready(),
+            "busy": self.panel.is_busy(),
+            "live_status": self.live_status(),
+            "profile": self.panel.config.profile_label.as_deref().or_else(|| {
+                (!self.profile.trim().is_empty()).then_some(self.profile.trim())
+            }),
+            "target_label": self.active_target_label,
+            "selected_session": self.panel.selected_session(),
+            "turns_count": self.panel.turns().len(),
+            "motion_mode": self.panel.config.motion_mode.map(motion_mode_str),
+            "status_banner": self.status_banner,
+            "connect_error": self.connect_error,
+            "error": self.last_error,
+            "mission_status": self.mission.active.then(|| self.mission.status.label()),
+        })
+    }
+
+    /// Detailed chat dock snapshot returned by the UI API `chat.state` command.
+    pub fn api_state(&self, include_turns: bool) -> Value {
+        let overlays = self.spatial_overlays();
+        let sessions: Vec<Value> = self
+            .sessions
+            .iter()
+            .map(|s| {
+                json!({
+                    "id": s.id,
+                    "title": s.title,
+                    "turns_count": s.turns_count,
+                    "updated_at": s.updated_at,
+                    "badge": s.badge,
+                    "needs_recovery": s.needs_recovery,
+                    "motion_mode": s.motion_mode.map(motion_mode_str),
+                })
+            })
+            .collect();
+
+        let mission = if self.mission.active || self.mission.behavior_id.is_some() {
+            json!({
+                "session_id": self.mission.session_id,
+                "active": self.mission.active,
+                "behavior": self.mission.behavior_id.map(BehaviorId::as_str),
+                "behavior_label": self.mission.behavior_label,
+                "status": self.mission.status.label(),
+                "phase_label": self.mission.phase_label,
+                "stops_documented": self.mission.stops_documented,
+                "max_stops": self.mission.max_stops,
+                "pending_candidates": self.mission.pending_candidates,
+                "last_note": self.mission.last_note,
+            })
+        } else {
+            Value::Null
+        };
+
+        let mut out = json!({
+            "open": self.open,
+            "connected": self.is_connected(),
+            "ready": self.is_ready(),
+            "busy": self.panel.is_busy(),
+            "controls_enabled": self.config_received && self.panel.config.controls_enabled,
+            "live_status": self.live_status(),
+            "active_turn_id": self.active_turn_id,
+            "profile": self.panel.config.profile_label.as_deref().or_else(|| {
+                (!self.profile.trim().is_empty()).then_some(self.profile.trim())
+            }),
+            "target_label": self.active_target_label,
+            "selected_session": self.panel.selected_session(),
+            "sessions": sessions,
+            "turns_count": self.panel.turns().len(),
+            "motion_mode": self.panel.config.motion_mode.map(motion_mode_str),
+            "behaviors_available": self.panel.config.behaviors_available,
+            "notes_available": self.panel.config.notes_available,
+            "notes_len": self.notes_content.len(),
+            "rover_tether_state": self.rover_tether_state,
+            "needs_recovery": self.needs_recovery,
+            "status_banner": self.status_banner,
+            "connect_error": self.connect_error,
+            "error": self.last_error,
+            "pending_prompt": self.pending_prompt,
+            "show_overlays": self.show_overlays,
+            "mission": mission,
+            "spatial_overlays": {
+                "has_survey": overlays.latest_survey.is_some(),
+                "survey_stops": overlays.latest_survey.as_ref().map(|s| s.stops.len()).unwrap_or(0),
+                "has_route": overlays.latest_route.is_some(),
+                "route_label": overlays.latest_route.as_ref().map(|r| r.label.as_str()),
+                "pending_proposal_label": overlays.pending_proposal_label,
+            },
+        });
+        if include_turns {
+            let turns: Vec<Value> = self.panel.turns().iter().map(turn_to_json).collect();
+            out["turns"] = Value::Array(turns);
+        }
+        out
+    }
+
+    pub fn api_notes(&self) -> Value {
+        json!({
+            "session_id": self.panel.selected_session(),
+            "notes_available": self.panel.config.notes_available,
+            "content": self.notes_content,
+        })
+    }
+
+    pub fn api_open(&mut self, open: bool) {
+        self.open = open;
+    }
+
+    pub fn api_connect(
+        &mut self,
+        ctx: &egui::Context,
+        profile: Option<String>,
+        demo: bool,
+        live_http_url: Option<&str>,
+    ) -> Result<Value, String> {
+        self.open = true;
+        if self.runner.is_some() {
+            if demo || profile.is_some() {
+                return Err(
+                    "Operator Chat is already connected; call chat.disconnect first to switch profile/mode"
+                        .into(),
+                );
+            }
+            let mut state = self.api_state(false);
+            state["already_connected"] = Value::Bool(true);
+            return Ok(state);
+        }
+        if let Some(p) = profile {
+            self.profile = p;
+        }
+        if demo {
+            self.connect_demo(ctx);
+        } else {
+            self.connect(ctx, live_http_url);
+        }
+        if let Some(err) = self.connect_error.clone() {
+            return Err(err);
+        }
+        self.poll_runner(ctx);
+        ctx.request_repaint();
+        Ok(self.api_state(false))
+    }
+
+    fn require_connected(&self) -> Result<(), String> {
+        if self.runner.is_none() {
+            return Err("Operator Chat is not connected (call chat.connect first)".into());
+        }
+        Ok(())
+    }
+
+    fn require_ready_idle(&self) -> Result<(), String> {
+        self.require_connected()?;
+        if !self.is_ready() {
+            return Err("Operator Chat is still connecting (controls not ready yet)".into());
+        }
+        if self.panel.is_busy() {
+            return Err("Operator Chat already has a running turn".into());
+        }
+        Ok(())
+    }
+
+    fn dispatch_and_poll(&mut self, ctx: &egui::Context, cmd: ChatCommand) -> Result<(), String> {
+        let runner = self
+            .runner
+            .as_mut()
+            .ok_or_else(|| "Operator Chat is not connected".to_owned())?;
+        runner.dispatch(ctx, cmd);
+        self.poll_runner(ctx);
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    pub fn api_new_session(&mut self, ctx: &egui::Context) -> Result<Value, String> {
+        self.require_ready_idle()?;
+        self.open = true;
+        self.dispatch_and_poll(ctx, ChatCommand::NewSession)?;
+        Ok(self.api_state(false))
+    }
+
+    pub fn api_select_session(
+        &mut self,
+        ctx: &egui::Context,
+        session_id: String,
+    ) -> Result<Value, String> {
+        self.require_ready_idle()?;
+        if !self.sessions.iter().any(|s| s.id == session_id) {
+            return Err(format!("unknown chat session id '{session_id}'"));
+        }
+        self.open = true;
+        self.dispatch_and_poll(ctx, ChatCommand::SelectSession(session_id))?;
+        Ok(self.api_state(false))
+    }
+
+    pub fn api_set_motion_mode(
+        &mut self,
+        ctx: &egui::Context,
+        mode: MotionMode,
+    ) -> Result<Value, String> {
+        self.require_ready_idle()?;
+        self.dispatch_and_poll(ctx, ChatCommand::SetMotionMode(mode))?;
+        Ok(self.api_state(false))
+    }
+
+    pub fn api_send_prompt(
+        &mut self,
+        ctx: &egui::Context,
+        prompt: String,
+        session_id: Option<String>,
+    ) -> Result<Value, String> {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return Err("prompt cannot be empty".into());
+        }
+        self.require_ready_idle()?;
+        self.open = true;
+        let target_session = match session_id {
+            Some(sid) => {
+                if !self.sessions.iter().any(|s| s.id == sid) {
+                    return Err(format!("unknown chat session id '{sid}'"));
+                }
+                Some(sid)
+            }
+            None => self.panel.selected_session().map(ToOwned::to_owned),
+        };
+        let prev_turns_count = self.panel.turns().len();
+        let prev_last_turn_id = self.panel.turns().last().map(|t| t.id.clone());
+        self.dispatch_and_poll(
+            ctx,
+            ChatCommand::SendPrompt {
+                session_id: target_session.clone(),
+                prompt: trimmed.to_owned(),
+            },
+        )?;
+        Ok(json!({
+            "dispatched": true,
+            "session_id": self.panel.selected_session().map(ToOwned::to_owned).or(target_session),
+            "prev_turns_count": prev_turns_count,
+            "prev_last_turn_id": prev_last_turn_id,
+            "busy": self.panel.is_busy(),
+            "live_status": self.live_status(),
+        }))
+    }
+
+    pub fn api_stop_turn(
+        &mut self,
+        ctx: &egui::Context,
+        turn_id: Option<String>,
+    ) -> Result<Value, String> {
+        self.require_connected()?;
+        let session_id = self
+            .panel
+            .selected_session()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "no active chat session".to_owned())?;
+        let turn_id = turn_id
+            .or_else(|| self.active_turn_id.clone())
+            .or_else(|| {
+                self.panel
+                    .turns()
+                    .iter()
+                    .rev()
+                    .find(|t| t.status == TurnStatus::Running)
+                    .map(|t| t.id.clone())
+            })
+            .ok_or_else(|| "no running chat turn to stop".to_owned())?;
+        self.dispatch_and_poll(
+            ctx,
+            ChatCommand::StopTurn {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+            },
+        )?;
+        Ok(json!({ "stopped": true, "session_id": session_id, "turn_id": turn_id }))
+    }
+
+    pub fn api_start_behavior(
+        &mut self,
+        ctx: &egui::Context,
+        behavior: BehaviorId,
+        max_stops: u32,
+        return_home: bool,
+    ) -> Result<Value, String> {
+        self.require_ready_idle()?;
+        if !self.panel.config.behaviors_available {
+            return Err("autonomous behaviors are not available in this chat session".into());
+        }
+        if max_stops == 0 {
+            return Err("max_stops must be >= 1".into());
+        }
+        self.open = true;
+        let session_id = self.panel.selected_session().map(ToOwned::to_owned);
+        self.dispatch_and_poll(
+            ctx,
+            ChatCommand::StartBehavior {
+                session_id,
+                behavior,
+                max_stops,
+                return_home,
+            },
+        )?;
+        Ok(self.api_state(false))
+    }
+
+    pub fn api_behavior_control(
+        &mut self,
+        ctx: &egui::Context,
+        action: &str,
+    ) -> Result<Value, String> {
+        self.require_connected()?;
+        let session_id = self
+            .panel
+            .selected_session()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "no active chat session".to_owned())?;
+        let cmd = match action {
+            "pause" => ChatCommand::PauseBehavior { session_id },
+            "resume" => ChatCommand::ResumeBehavior { session_id },
+            "stop" => ChatCommand::StopBehavior { session_id },
+            "dismiss" => ChatCommand::DismissBehavior { session_id },
+            other => {
+                return Err(format!(
+                    "unknown behavior action '{other}' (expected pause, resume, stop, or dismiss)"
+                ));
+            }
+        };
+        self.dispatch_and_poll(ctx, cmd)?;
+        Ok(self.api_state(false))
+    }
+
+    pub fn api_proposal_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: &str,
+        turn_id: String,
+        card_id: String,
+    ) -> Result<Value, String> {
+        self.require_connected()?;
+        let session_id = self
+            .panel
+            .selected_session()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "no active chat session".to_owned())?;
+        let card_exists = self
+            .panel
+            .turns()
+            .iter()
+            .any(|t| t.id == turn_id && t.proposals.iter().any(|c| c.id == card_id));
+        if !card_exists {
+            return Err(format!(
+                "proposal card '{card_id}' not found in turn '{turn_id}'"
+            ));
+        }
+        let cmd = match action {
+            "confirm" => ChatCommand::ConfirmProposal {
+                session_id,
+                turn_id,
+                card_id,
+            },
+            "refresh" => ChatCommand::RefreshProposal {
+                session_id,
+                turn_id,
+                card_id,
+            },
+            "discard" => ChatCommand::DiscardProposal {
+                session_id,
+                turn_id,
+                card_id,
+            },
+            other => {
+                return Err(format!(
+                    "unknown proposal action '{other}' (expected confirm, refresh, or discard)"
+                ));
+            }
+        };
+        self.dispatch_and_poll(ctx, cmd)?;
+        Ok(self.api_state(true))
+    }
+
+    pub fn api_save_notes(
+        &mut self,
+        ctx: &egui::Context,
+        content: String,
+    ) -> Result<Value, String> {
+        self.require_ready_idle()?;
+        let session_id = self
+            .panel
+            .selected_session()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "no active chat session".to_owned())?;
+        self.dispatch_and_poll(
+            ctx,
+            ChatCommand::SaveNotes {
+                session_id,
+                content,
+            },
+        )?;
+        Ok(self.api_notes())
+    }
+
+    pub fn api_clear_notes(&mut self, ctx: &egui::Context) -> Result<Value, String> {
+        self.require_ready_idle()?;
+        let session_id = self
+            .panel
+            .selected_session()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "no active chat session".to_owned())?;
+        self.dispatch_and_poll(ctx, ChatCommand::ClearNotes { session_id })?;
+        Ok(self.api_notes())
+    }
+
+    pub fn api_emergency_stop(&mut self, ctx: &egui::Context) -> Result<Value, String> {
+        self.require_connected()?;
+        self.dispatch_and_poll(ctx, ChatCommand::EmergencyStopRover)?;
+        Ok(json!({ "dispatched": true }))
+    }
+
+    pub fn api_confirm_unplugged(&mut self, ctx: &egui::Context) -> Result<Value, String> {
+        self.require_connected()?;
+        self.dispatch_and_poll(ctx, ChatCommand::ConfirmRoverUnplugged)?;
+        Ok(json!({ "dispatched": true }))
     }
 
     fn connect_demo(&mut self, ctx: &egui::Context) {
@@ -300,12 +864,14 @@ impl ChatDock {
             extra_args: Vec::new(),
             show_close_button: false,
         };
+        self.reset_observed_state();
         self.panel = ChatPanel::new(ChatConfigView::default()).with_theme(self.theme);
         if let Some(prompt) = self.pending_prompt.take() {
             self.panel.insert_prompt(&prompt);
         }
         self.runner = Some(PlaytimeRunner::start(runner_cfg, Some(ctx.clone())));
         self.active_target_label = Some("Demo (offline preview)".to_owned());
+        self.poll_runner(ctx);
     }
 
     fn connect(&mut self, ctx: &egui::Context, live_http_url: Option<&str>) {
@@ -370,12 +936,14 @@ impl ChatDock {
             extra_args: Vec::new(),
             show_close_button: false,
         };
+        self.reset_observed_state();
         self.panel = ChatPanel::new(ChatConfigView::default()).with_theme(self.theme);
         if let Some(prompt) = self.pending_prompt.take() {
             self.panel.insert_prompt(&prompt);
         }
         self.runner = Some(PlaytimeRunner::start(runner_cfg, Some(ctx.clone())));
         self.active_target_label = Some(target_label);
+        self.poll_runner(ctx);
     }
 
     /// Render the docked left-side drawer contents.
@@ -447,13 +1015,16 @@ impl ChatDock {
             return;
         }
 
-        if let Some(runner) = self.runner.as_mut() {
-            let cmds = self.panel.show(ui, runner);
-            if cmds
-                .iter()
-                .any(|cmd| matches!(cmd, ChatCommand::ClosePanel))
-            {
-                self.open = false;
+        if self.runner.is_some() {
+            self.poll_runner(&ctx);
+            let cmds = self.panel.draw_ui(ui);
+            for cmd in cmds {
+                if matches!(cmd, ChatCommand::ClosePanel) {
+                    self.open = false;
+                }
+                if let Some(runner) = self.runner.as_mut() {
+                    runner.dispatch(&ctx, cmd);
+                }
             }
         } else {
             self.render_disconnected_setup(ui, &ctx, live_http_url);
@@ -611,6 +1182,93 @@ impl ChatDock {
             self.connect_demo(ctx);
         }
     }
+}
+
+fn motion_mode_str(mode: MotionMode) -> &'static str {
+    match mode {
+        MotionMode::ReadOnly => "read_only",
+        MotionMode::Armed => "armed",
+    }
+}
+
+fn tool_status_str(status: ToolStatus) -> &'static str {
+    match status {
+        ToolStatus::Running => "running",
+        ToolStatus::Done => "done",
+        ToolStatus::Error => "error",
+    }
+}
+
+fn turn_to_json(turn: &ChatTurn) -> Value {
+    let tools: Vec<Value> = turn
+        .tools
+        .iter()
+        .map(|t| {
+            json!({
+                "index": t.index,
+                "name": t.name,
+                "status": tool_status_str(t.status),
+                "summary": t.summary,
+            })
+        })
+        .collect();
+    let proposals: Vec<Value> = turn
+        .proposals
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "action": p.action,
+                "label": p.label,
+                "status": p.status.label(),
+                "error": p.error,
+            })
+        })
+        .collect();
+    let images: Vec<Value> = turn
+        .images
+        .iter()
+        .map(|img| {
+            json!({
+                "id": img.id,
+                "label": img.label,
+                "mime": img.mime,
+                "bytes": img.bytes.len(),
+            })
+        })
+        .collect();
+    json!({
+        "id": turn.id,
+        "prompt": turn.prompt,
+        "status": turn.status.as_str(),
+        "started_at": turn.started_at,
+        "finished_at": turn.finished_at,
+        "assistant_text": turn.assistant_text,
+        "tools": tools,
+        "images": images,
+        "proposals": proposals,
+        "stop_reason": turn.stop_reason,
+        "error": turn.error,
+        "needs_recovery": turn.needs_recovery,
+        "usage": turn.usage.as_ref().map(|u| json!({
+            "context_input_tokens": u.context_input_tokens,
+            "context_tokens": u.context_tokens,
+            "generated_tokens": u.generated_tokens,
+            "model_calls": u.model_calls,
+            "elapsed_ms": u.elapsed_ms,
+            "compacted": u.compacted,
+        })),
+        "telemetry": turn.telemetry.as_ref().map(|t| json!({
+            "x_m": t.x_m,
+            "y_m": t.y_m,
+            "heading_deg": t.heading_deg,
+            "battery_v": t.battery_v,
+            "soc_pct": t.soc_pct,
+            "tether_state": t.tether_state,
+            "motion_armed": t.motion_armed,
+            "view_id": t.view_id,
+        })),
+    })
 }
 
 #[cfg(test)]

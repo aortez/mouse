@@ -1,6 +1,7 @@
 //! Native egui workbench for inspecting Mouse's evolving 2D world representation.
 
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Minimum interval between automatic frontier/viewpoint recomputations in Live mode.
@@ -30,9 +31,10 @@ use moused::teleop::{
     ClutchMode, ClutchRole, CockpitCommand, CockpitConfig, CockpitInput, CockpitMapper,
     GamepadDriveLayout, GamepadMonitor, GamepadSnapshot, Gear, apply_gimbal_deltas,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::chat_dock::{self, ChatDock, ChatDockConfig, ChatMapPin};
+use crate::control::{BindError, ControlServer};
 use crate::fpv::{
     self, FpvCameraGeometry, FpvOverlayState, LiveFpvSource, SensorCameraView, SensorFusionPoint,
     SensorLandmark, SensorTofView, SensorWorldScene,
@@ -110,6 +112,12 @@ pub struct DesktopConfig {
     /// Estimated sensor calibration used when interpreting scans and building belief maps.
     pub mount: Mount,
     pub screenshot_path: Option<PathBuf>,
+    /// Optional local Unix-socket path for the live UI Control API (`mouse-desktop ctl`).
+    /// Defaults to `None` so headless tests and screenshots stay hermetic.
+    pub control_socket: Option<PathBuf>,
+    /// When `true`, failing to bind `control_socket` (including already-in-use) aborts startup.
+    /// When `false`, an already-active default socket is left untouched and the UI API is skipped.
+    pub control_socket_required: bool,
     /// Optional JSON file path used to load and persist inspector card layout.
     /// Defaults to `None` so headless tests and screenshots stay hermetic.
     pub layout_path: Option<PathBuf>,
@@ -135,10 +143,18 @@ impl Default for DesktopConfig {
             physical_mount: Mount::mouse(),
             mount: Mount::mouse(),
             screenshot_path: None,
+            control_socket: None,
+            control_socket_required: false,
             layout_path: None,
             logger: Logger::noop(),
         }
     }
+}
+
+struct PendingApiScreenshot {
+    path: PathBuf,
+    reply_tx: mpsc::SyncSender<Value>,
+    requested_at: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +269,8 @@ pub struct MouseApp {
 
     screenshot_path: Option<PathBuf>,
     screenshot_requested: bool,
+    control_server: Option<ControlServer>,
+    pending_api_screenshot: Option<PendingApiScreenshot>,
     rendered_frames: u32,
     logger: Logger,
 
@@ -366,6 +384,31 @@ impl MouseApp {
             }),
         );
 
+        let control_server = match config.control_socket {
+            Some(path) => match ControlServer::bind(path) {
+                Ok(server) => {
+                    config.logger.record(
+                        "control_socket_ready",
+                        json!({"path": server.path().display().to_string()}),
+                    );
+                    Some(server)
+                }
+                Err(BindError::AlreadyInUse(path)) if !config.control_socket_required => {
+                    eprintln!(
+                        "mouse-desktop: control socket {} is already in use; disabling control API for this instance",
+                        path.display()
+                    );
+                    config.logger.record(
+                        "control_socket_skipped_in_use",
+                        json!({"path": path.display().to_string()}),
+                    );
+                    None
+                }
+                Err(err) => return Err(err.to_string()),
+            },
+            None => None,
+        };
+
         let inspector_layout = config
             .layout_path
             .as_deref()
@@ -426,6 +469,8 @@ impl MouseApp {
             theme_applied: false,
             screenshot_path: config.screenshot_path,
             screenshot_requested: false,
+            control_server,
+            pending_api_screenshot: None,
             rendered_frames: 0,
             logger: config.logger,
             gamepad: GamepadMonitor::spawn(),
@@ -447,6 +492,18 @@ impl MouseApp {
         };
         app.refresh_candidates();
         Ok(app)
+    }
+
+    /// Register the `egui::Context` with the UI control server so incoming CLI
+    /// commands immediately wake an idle window.
+    pub fn set_egui_ctx(&self, ctx: Context) {
+        if let Some(server) = &self.control_server {
+            server.set_egui_ctx(ctx);
+        }
+    }
+
+    pub fn control_socket_path(&self) -> Option<&std::path::Path> {
+        self.control_server.as_ref().map(ControlServer::path)
     }
 
     pub fn mode(&self) -> WorkbenchMode {
@@ -914,9 +971,11 @@ impl MouseApp {
         } else if self.live.is_connected() || self.chat_dock.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(66));
         }
-        if !self.chat_dock.open || self.zen_active() {
-            self.chat_dock.poll_background(ctx);
-        }
+        // Always drain background Operator Chat events before answering UI Control API
+        // queries so `chat.state` reflects the freshest turn/tool/session status even
+        // when the drawer is collapsed or in Zen mode.
+        self.chat_dock.poll_background(ctx);
+        self.poll_control_requests(ctx);
         let cam_rot = self.inspector_layout.camera_rotation_deg;
         if (self.live.camera_frame_gen != self.live_camera_texture_gen
             || cam_rot != self.live_camera_texture_rot)
@@ -1551,6 +1610,7 @@ impl MouseApp {
         let ctx = ui.ctx().clone();
         if !self.theme_applied {
             Self::apply_theme(&ctx);
+            self.set_egui_ctx(ctx.clone());
             let ctx_wake = ctx.clone();
             self.gamepad
                 .set_on_event(move || ctx_wake.request_repaint());
@@ -1778,6 +1838,7 @@ impl MouseApp {
                 }
             });
 
+        self.handle_api_screenshot(&ctx);
         self.handle_headless_screenshot(&ctx);
     }
 
@@ -7111,6 +7172,885 @@ impl MouseApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }
         ctx.request_repaint();
+    }
+
+    fn handle_api_screenshot(&mut self, ctx: &Context) {
+        let Some(pending) = self.pending_api_screenshot.take() else {
+            return;
+        };
+        let captured = ctx.input(|i| {
+            i.events.iter().find_map(|e| {
+                if let egui::Event::Screenshot { image, .. } = e {
+                    Some(image.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(img) = captured {
+            if let Some(parent) = pending.path.parent()
+                && !parent.as_os_str().is_empty()
+                && let Err(err) = std::fs::create_dir_all(parent)
+            {
+                let msg = format!(
+                    "cannot create screenshot directory {}: {err}",
+                    parent.display()
+                );
+                let _ = pending.reply_tx.send(json!({ "ok": false, "error": msg }));
+                return;
+            }
+            let bytes: Vec<u8> = img
+                .pixels
+                .iter()
+                .flat_map(|c| c.to_srgba_unmultiplied())
+                .collect();
+            match image::save_buffer(
+                &pending.path,
+                &bytes,
+                img.width() as u32,
+                img.height() as u32,
+                image::ColorType::Rgba8,
+            ) {
+                Ok(()) => {
+                    let result = json!({
+                        "path": pending.path.display().to_string(),
+                        "width": img.width(),
+                        "height": img.height(),
+                    });
+                    self.logger
+                        .record("control_screenshot_saved", result.clone());
+                    let _ = pending
+                        .reply_tx
+                        .send(json!({ "ok": true, "result": result }));
+                }
+                Err(err) => {
+                    let msg = format!("failed saving screenshot {}: {err}", pending.path.display());
+                    self.logger.record(
+                        "control_screenshot_failed",
+                        json!({"path": pending.path.display().to_string(), "error": msg}),
+                    );
+                    let _ = pending.reply_tx.send(json!({ "ok": false, "error": msg }));
+                }
+            }
+            return;
+        }
+
+        if pending.requested_at.elapsed() >= Duration::from_secs(10) {
+            let msg = "timed out waiting for viewport screenshot event";
+            self.logger.record(
+                "control_screenshot_failed",
+                json!({"path": pending.path.display().to_string(), "error": msg}),
+            );
+            let _ = pending.reply_tx.send(json!({ "ok": false, "error": msg }));
+            return;
+        }
+
+        self.pending_api_screenshot = Some(pending);
+        ctx.request_repaint();
+    }
+
+    fn poll_control_requests(&mut self, ctx: &Context) {
+        let requests = match &self.control_server {
+            Some(server) => server.drain_requests(),
+            None => return,
+        };
+        if requests.is_empty() {
+            return;
+        }
+        for pending in requests {
+            let cmd_name = pending
+                .request
+                .get("cmd")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+
+            if cmd_name == "screenshot" {
+                let Some(path_str) = pending
+                    .request
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    pending.respond_err("screenshot requires a non-empty string 'path'");
+                    continue;
+                };
+                if self.pending_api_screenshot.is_some() {
+                    pending.respond_err("another live screenshot capture is already in progress");
+                    continue;
+                }
+                let path = PathBuf::from(path_str);
+                let (_req, reply_tx) = pending.into_reply_sender();
+                self.pending_api_screenshot = Some(PendingApiScreenshot {
+                    path: path.clone(),
+                    reply_tx,
+                    requested_at: Instant::now(),
+                });
+                self.logger.record(
+                    "control_api",
+                    json!({"cmd": "screenshot", "path": path.display().to_string()}),
+                );
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                ctx.request_repaint();
+                continue;
+            }
+
+            if cmd_name == "quit" {
+                self.logger.record("control_api", json!({"cmd": "quit"}));
+                pending.respond_ok(json!({"quitting": true}));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
+                continue;
+            }
+
+            match self.execute_control_request(ctx, &pending.request) {
+                Ok(result) => {
+                    if cmd_name != "ping" && cmd_name != "state" && cmd_name != "chat.state" {
+                        self.logger
+                            .record("control_api", json!({"cmd": cmd_name, "ok": true}));
+                    }
+                    pending.respond_ok(result);
+                }
+                Err(err) => {
+                    self.logger.record(
+                        "control_api",
+                        json!({"cmd": cmd_name, "ok": false, "error": err}),
+                    );
+                    pending.respond_err(err);
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    /// Execute one JSON UI Control API request directly against `MouseApp` on the UI thread.
+    ///
+    /// Used both by the live Unix-socket control server and by in-process functional tests.
+    pub fn execute_control_request(&mut self, ctx: &Context, req: &Value) -> Result<Value, String> {
+        let cmd = req
+            .get("cmd")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "control request missing string 'cmd'".to_owned())?;
+
+        match cmd {
+            "ping" => Ok(json!({
+                "pid": std::process::id(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "socket": self.control_socket_path().map(|p| p.display().to_string()),
+            })),
+            "state" => Ok(self.api_state_snapshot()),
+            "set_mode" => {
+                let raw = req
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "set_mode requires string 'mode'".to_owned())?;
+                let next = parse_workbench_mode(raw)?;
+                if next == WorkbenchMode::Recorded && self.recorded.is_none() {
+                    return Err("cannot switch to recorded mode: no recording is loaded".into());
+                }
+                let prev = self.mode;
+                self.mode = next;
+                if matches!(
+                    next,
+                    WorkbenchMode::Playground | WorkbenchMode::Live | WorkbenchMode::MotionLab
+                ) {
+                    self.playing = false;
+                }
+                if prev != next {
+                    self.cockpit_cmd = CockpitCommand::default();
+                    self.cockpit_input = CockpitInput::default();
+                    self.clear_playground_reflex();
+                }
+                if next != WorkbenchMode::MotionLab {
+                    self.refresh_candidates();
+                }
+                self.logger
+                    .record("mode_change", json!({"mode": format!("{next:?}")}));
+                Ok(json!({ "mode": workbench_mode_slug(self.mode) }))
+            }
+            "set_view" => {
+                let raw = req
+                    .get("view")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "set_view requires string 'view'".to_owned())?;
+                let view = ViewportMode::parse(raw)
+                    .ok_or_else(|| format!("unknown view '{raw}' (expected map, split, or fpv)"))?;
+                self.viewport_mode = view;
+                self.logger
+                    .record("viewport_mode_change", json!({"view": format!("{view:?}")}));
+                Ok(json!({ "viewport": viewport_mode_slug(self.viewport_mode) }))
+            }
+            "set_live_fpv" => {
+                if let Some(src_raw) = req.get("source").and_then(Value::as_str) {
+                    let src = match src_raw {
+                        "camera" => LiveFpvSource::Camera,
+                        "sensors_3d" | "sensors3d" => LiveFpvSource::Sensors3d,
+                        other => {
+                            return Err(format!(
+                                "unknown source '{other}' (expected camera or sensors_3d)"
+                            ));
+                        }
+                    };
+                    self.set_live_fpv_source(src);
+                }
+                if let Some(cam_raw) = req.get("camera_view").and_then(Value::as_str) {
+                    let cam = match cam_raw {
+                        "first_person" | "1st_person" | "fpv" => SensorCameraView::FirstPerson,
+                        "chase" => SensorCameraView::Chase,
+                        "orbit" => SensorCameraView::Orbit,
+                        other => {
+                            return Err(format!(
+                                "unknown camera_view '{other}' (expected first_person, chase, or orbit)"
+                            ));
+                        }
+                    };
+                    self.set_sensor_camera_view(cam);
+                }
+                if let Some(pip) = req.get("pip").and_then(Value::as_bool) {
+                    self.inspector_layout.sensor_3d_camera_pip = pip;
+                    self.persist_inspector_layout("set_sensor_3d_pip");
+                }
+                Ok(json!({
+                    "live_fpv_source": live_fpv_source_slug(self.live_fpv_source),
+                    "sensor_camera_view": sensor_camera_view_slug(self.sensor_camera_view),
+                    "sensor_3d_camera_pip": self.inspector_layout.sensor_3d_camera_pip,
+                }))
+            }
+            "set_zen" => {
+                let enabled = req
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| "set_zen requires boolean 'enabled'".to_owned())?;
+                self.set_zen_cockpit(enabled);
+                Ok(json!({
+                    "zen_cockpit": self.zen_cockpit,
+                    "zen_active": self.zen_active(),
+                }))
+            }
+            "fit_view" => {
+                self.zoom = 1.0;
+                self.pan_px = Vec2::ZERO;
+                self.reset_virtual_camera();
+                Ok(json!({ "zoom": self.zoom, "pan_px": [self.pan_px.x, self.pan_px.y] }))
+            }
+            "set_layer" => {
+                let layer = req
+                    .get("layer")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "set_layer requires string 'layer'".to_owned())?;
+                let enabled = req
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| "set_layer requires boolean 'enabled'".to_owned())?;
+                match layer {
+                    "frontiers" => self.show_frontiers = enabled,
+                    "candidates" => self.show_candidates = enabled,
+                    "changes" => self.show_changes = enabled,
+                    "rays" => self.show_rays = enabled,
+                    "hits" => self.show_hits = enabled,
+                    "mask_wedge" => self.show_mask_wedge = enabled,
+                    "truth" => self.show_truth = enabled,
+                    "trail" => self.show_trail = enabled,
+                    "landmarks" => self.show_landmarks = enabled,
+                    "fusion" => self.show_fusion = enabled,
+                    "chat_overlays" => *self.chat_dock.show_overlays_mut() = enabled,
+                    "3d_lidar" => self.layers.lidar = enabled,
+                    "3d_depth" => self.layers.depth = enabled,
+                    "3d_camera" => self.layers.camera = enabled,
+                    "3d_clearance" => self.layers.clearance = enabled,
+                    "3d_reflex" => self.layers.reflex = enabled,
+                    other => return Err(format!("unknown layer '{other}'")),
+                }
+                Ok(json!({ "layer": layer, "enabled": enabled }))
+            }
+            "inspector.set" => {
+                if req.get("reset").and_then(Value::as_bool) == Some(true) {
+                    self.inspector_layout.reset();
+                }
+                if let Some(open) = req.get("secondary_open").and_then(Value::as_bool) {
+                    self.inspector_layout.secondary_column_open = open;
+                }
+                if let Some(obj) = req.get("collapse").and_then(Value::as_object) {
+                    let key = obj.get("card").and_then(Value::as_str).ok_or_else(|| {
+                        "inspector.set collapse requires string 'card'".to_owned()
+                    })?;
+                    let collapsed =
+                        obj.get("collapsed")
+                            .and_then(Value::as_bool)
+                            .ok_or_else(|| {
+                                "inspector.set collapse requires boolean 'collapsed'".to_owned()
+                            })?;
+                    let card = InspectorCard::from_key(key)
+                        .ok_or_else(|| format!("unknown inspector card '{key}'"))?;
+                    self.inspector_layout.set_collapsed(card, collapsed);
+                }
+                if let Some(key) = req.get("move_column").and_then(Value::as_str) {
+                    let card = InspectorCard::from_key(key)
+                        .ok_or_else(|| format!("unknown inspector card '{key}'"))?;
+                    self.inspector_layout.move_to_other_column(card);
+                }
+                if let Some(key) = req.get("move_up").and_then(Value::as_str) {
+                    let card = InspectorCard::from_key(key)
+                        .ok_or_else(|| format!("unknown inspector card '{key}'"))?;
+                    let vis: Vec<(InspectorCard, bool)> = InspectorCard::ALL
+                        .iter()
+                        .map(|&c| (c, self.card_is_visible(c)))
+                        .collect();
+                    self.inspector_layout
+                        .move_up(card, |c| vis.iter().any(|&(k, v)| k == c && v));
+                }
+                if let Some(key) = req.get("move_down").and_then(Value::as_str) {
+                    let card = InspectorCard::from_key(key)
+                        .ok_or_else(|| format!("unknown inspector card '{key}'"))?;
+                    let vis: Vec<(InspectorCard, bool)> = InspectorCard::ALL
+                        .iter()
+                        .map(|&c| (c, self.card_is_visible(c)))
+                        .collect();
+                    self.inspector_layout
+                        .move_down(card, |c| vis.iter().any(|&(k, v)| k == c && v));
+                }
+                if let Some(rot) = req.get("camera_rotation_deg").and_then(Value::as_u64) {
+                    if !matches!(rot, 0 | 90 | 180 | 270) {
+                        return Err("camera_rotation_deg must be 0, 90, 180, or 270".into());
+                    }
+                    self.inspector_layout.camera_rotation_deg = rot as u16;
+                }
+                self.persist_inspector_layout("control_api");
+                Ok(self.inspector_layout.to_json_value())
+            }
+            "timeline.step" => {
+                if !matches!(self.mode, WorkbenchMode::Patrol | WorkbenchMode::Recorded) {
+                    return Err("timeline.step requires patrol or recorded mode".into());
+                }
+                if let Some(playing) = req.get("playing").and_then(Value::as_bool) {
+                    self.playing = playing;
+                }
+                if let Some(speed) = req.get("speed").and_then(Value::as_f64) {
+                    if !speed.is_finite() || !(0.1..=16.0).contains(&speed) {
+                        return Err("timeline speed must be in 0.1..=16.0".into());
+                    }
+                    self.speed = speed;
+                }
+                let mount = self.mount.clone();
+                let target_step = {
+                    let player = self
+                        .active_timeline()
+                        .ok_or_else(|| "no active timeline".to_owned())?;
+                    let len = player.len().max(1);
+                    let cur = player.current_step();
+                    if let Some(step) = req.get("step").and_then(Value::as_u64) {
+                        Some((step as usize).clamp(1, len))
+                    } else if let Some(delta) = req.get("delta").and_then(Value::as_i64) {
+                        let next = (cur as i64 + delta).clamp(1, len as i64) as usize;
+                        Some(next)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(step) = target_step {
+                    if let Some(player) = self.active_timeline_mut() {
+                        player.seek(step, &mount);
+                    }
+                    self.refresh_candidates();
+                }
+                let player = self.active_timeline().unwrap();
+                Ok(json!({
+                    "step": player.current_step(),
+                    "total_steps": player.len(),
+                    "playing": self.playing,
+                    "speed": self.speed,
+                    "phase": player.current_frame().map(|f| f.phase.as_str()),
+                }))
+            }
+            "playground.action" => {
+                let action = req
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "playground.action requires string 'action'".to_owned())?;
+                match action {
+                    "single_scan" => {
+                        self.runtime.execute(RuntimeCommand::TriggerSingleScan {
+                            advance_time_s: SCAN_DT_S,
+                        });
+                        self.refresh_candidates();
+                    }
+                    "toggle_west_box" => {
+                        let present = self.runtime.snapshot().movable_box_present;
+                        self.runtime
+                            .execute(RuntimeCommand::SetMovableBoxPresent(!present));
+                        self.logger
+                            .record("obstacle_toggle", json!({"present": !present}));
+                    }
+                    "checkpoint" => {
+                        let snap = self.runtime.snapshot();
+                        self.saved_checkpoint = Some(self.runtime.checkpoint());
+                        self.logger.record(
+                            "runtime_checkpoint",
+                            json!({"tick": snap.tick_count, "scan_seq": snap.scan_seq}),
+                        );
+                    }
+                    "restore" => {
+                        let ckpt = self.saved_checkpoint.clone().ok_or_else(|| {
+                            "no saved playground checkpoint to restore".to_owned()
+                        })?;
+                        self.runtime.restore(ckpt);
+                        self.clear_playground_reflex();
+                        self.candidates_key = None;
+                        self.refresh_candidates();
+                    }
+                    "reset" => {
+                        self.runtime.execute(RuntimeCommand::Reset);
+                        self.clear_playground_reflex();
+                        self.candidates_key = None;
+                        self.refresh_candidates();
+                    }
+                    "set_layout" => {
+                        let slug = req
+                            .get("layout")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "set_layout requires string 'layout'".to_owned())?;
+                        let layout = RoomLayout::parse(slug)
+                            .ok_or_else(|| format!("unknown layout '{slug}'"))?;
+                        self.runtime.execute(RuntimeCommand::SetLayout(layout));
+                        self.clear_playground_reflex();
+                        self.saved_checkpoint = None;
+                        self.candidates_key = None;
+                        self.refresh_candidates();
+                        self.logger
+                            .record("layout_change", json!({"layout": layout.slug()}));
+                    }
+                    "set_controller" => {
+                        let slug =
+                            req.get("controller")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    "set_controller requires string 'controller'".to_owned()
+                                })?;
+                        let ctrl = match slug {
+                            "scripted" => NavControllerKind::Scripted,
+                            "learned" => NavControllerKind::Learned,
+                            other => {
+                                return Err(format!(
+                                    "unknown controller '{other}' (expected scripted or learned)"
+                                ));
+                            }
+                        };
+                        self.runtime.execute(RuntimeCommand::SetController(ctrl));
+                        self.logger
+                            .record("controller_change", json!({"controller": ctrl.slug()}));
+                    }
+                    "set_live_scanning" => {
+                        let enabled =
+                            req.get("enabled").and_then(Value::as_bool).ok_or_else(|| {
+                                "set_live_scanning requires boolean 'enabled'".to_owned()
+                            })?;
+                        self.runtime
+                            .execute(RuntimeCommand::SetLiveScanning(enabled));
+                    }
+                    "set_auto_explore" => {
+                        let enabled =
+                            req.get("enabled").and_then(Value::as_bool).ok_or_else(|| {
+                                "set_auto_explore requires boolean 'enabled'".to_owned()
+                            })?;
+                        self.runtime
+                            .execute(RuntimeCommand::SetAutoExplore(enabled));
+                        self.logger.record(
+                            "auto_explore",
+                            json!({"enabled": enabled, "policy": format!("{:?}", self.policy)}),
+                        );
+                    }
+                    "set_cruise" => {
+                        let enabled = req
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .ok_or_else(|| "set_cruise requires boolean 'enabled'".to_owned())?;
+                        self.runtime.execute(RuntimeCommand::SetCruise(enabled));
+                        self.logger
+                            .record("sim_cruise", json!({"enabled": enabled}));
+                    }
+                    other => return Err(format!("unknown playground action '{other}'")),
+                }
+                let snap = self.runtime.snapshot();
+                Ok(json!({
+                    "layout": snap.layout.slug(),
+                    "controller": snap.controller.slug(),
+                    "scan_seq": snap.scan_seq,
+                    "tick_count": snap.tick_count,
+                    "live_scanning": snap.live_scanning,
+                    "auto_explore": snap.auto_explore,
+                    "cruise": snap.cruise,
+                    "movable_box_present": snap.movable_box_present,
+                    "has_checkpoint": self.saved_checkpoint.is_some(),
+                }))
+            }
+            "live.connect" => {
+                if let Some(target) = req.get("target").and_then(Value::as_str) {
+                    if self.live.is_connected() {
+                        return Err(
+                            "live rover is already connected; call live.disconnect first".into(),
+                        );
+                    }
+                    self.live.target = target.to_owned();
+                }
+                self.last_stop = None;
+                self.live.connect();
+                self.logger
+                    .record("live_connect", json!({"target": self.live.target}));
+                Ok(json!({
+                    "target": self.live.target,
+                    "connected": self.live.is_connected(),
+                    "status": live_status_str(&self.live.status),
+                }))
+            }
+            "live.disconnect" => {
+                self.last_stop = None;
+                self.live.disconnect();
+                self.logger.record("live_disconnect", json!({}));
+                Ok(json!({
+                    "connected": self.live.is_connected(),
+                    "status": live_status_str(&self.live.status),
+                }))
+            }
+            "live.stop" => {
+                self.live.emergency_stop();
+                self.logger
+                    .record("live_estop", json!({"source": "control_api"}));
+                Ok(json!({ "stopped": true }))
+            }
+            "live.set" => {
+                if let Some(integrate) = req.get("integrate_map").and_then(Value::as_bool) {
+                    self.live.integrate_map = integrate;
+                }
+                if let Some(pose_obj) = req.get("pose").and_then(Value::as_object) {
+                    let x_m = pose_obj
+                        .get("x_m")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| "pose.x_m must be a finite number".to_owned())?;
+                    let y_m = pose_obj
+                        .get("y_m")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| "pose.y_m must be a finite number".to_owned())?;
+                    let heading_deg = pose_obj
+                        .get("heading_deg")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| "pose.heading_deg must be a finite number".to_owned())?;
+                    self.live.set_pose_with_label(
+                        Pose {
+                            x_m,
+                            y_m,
+                            heading_deg,
+                        },
+                        "Control API pose",
+                    );
+                    self.candidates_key = None;
+                    self.refresh_candidates();
+                }
+                let p = self.live.pose();
+                Ok(json!({
+                    "integrate_map": self.live.integrate_map,
+                    "pose": { "x_m": p.x_m, "y_m": p.y_m, "heading_deg": p.heading_deg },
+                }))
+            }
+            "chat.state" => {
+                let include_turns = req
+                    .get("include_turns")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Ok(self.chat_dock.api_state(include_turns))
+            }
+            "chat.open" => {
+                let open = req
+                    .get("open")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| "chat.open requires boolean 'open'".to_owned())?;
+                self.chat_dock.api_open(open);
+                Ok(self.chat_dock.api_summary())
+            }
+            "chat.connect" => {
+                let profile = req
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let demo = req.get("demo").and_then(Value::as_bool).unwrap_or(false);
+                let live_http_url = self
+                    .live
+                    .stage2_http_addr()
+                    .map(chat_dock::normalize_http_url);
+                self.chat_dock
+                    .api_connect(ctx, profile, demo, live_http_url.as_deref())
+            }
+            "chat.disconnect" => {
+                self.chat_dock.disconnect();
+                Ok(self.chat_dock.api_summary())
+            }
+            "chat.new_session" => self.chat_dock.api_new_session(ctx),
+            "chat.select_session" => {
+                let sid = req
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "chat.select_session requires string 'session_id'".to_owned())?;
+                self.chat_dock.api_select_session(ctx, sid.to_owned())
+            }
+            "chat.set_motion_mode" => {
+                let raw = req
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "chat.set_motion_mode requires string 'mode'".to_owned())?;
+                let mode = match raw {
+                    "read_only" => playtime_chat_ui::MotionMode::ReadOnly,
+                    "armed" => playtime_chat_ui::MotionMode::Armed,
+                    other => {
+                        return Err(format!(
+                            "unknown motion mode '{other}' (expected read_only or armed)"
+                        ));
+                    }
+                };
+                self.chat_dock.api_set_motion_mode(ctx, mode)
+            }
+            "chat.send" => {
+                let prompt = req
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "chat.send requires string 'prompt'".to_owned())?;
+                let session_id = req
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                self.chat_dock
+                    .api_send_prompt(ctx, prompt.to_owned(), session_id)
+            }
+            "chat.queue_prompt" => {
+                let prompt = req
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        "chat.queue_prompt requires non-empty string 'prompt'".to_owned()
+                    })?;
+                self.chat_dock
+                    .queue_prompt_from_map(prompt.to_owned(), None);
+                Ok(self.chat_dock.api_summary())
+            }
+            "chat.stop_turn" => {
+                let turn_id = req
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                self.chat_dock.api_stop_turn(ctx, turn_id)
+            }
+            "chat.start_behavior" => {
+                let raw = req
+                    .get("behavior")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "chat.start_behavior requires string 'behavior'".to_owned())?;
+                let behavior = match raw {
+                    "explorer" => playtime_chat_ui::BehaviorId::Explorer,
+                    "return_home" => playtime_chat_ui::BehaviorId::ReturnHome,
+                    other => {
+                        return Err(format!(
+                            "unknown behavior '{other}' (expected explorer or return_home)"
+                        ));
+                    }
+                };
+                let max_stops = req
+                    .get("max_stops")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(4)
+                    .clamp(1, 32) as u32;
+                let return_home = req
+                    .get("return_home")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                self.chat_dock
+                    .api_start_behavior(ctx, behavior, max_stops, return_home)
+            }
+            "chat.behavior_control" => {
+                let action = req
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "chat.behavior_control requires string 'action'".to_owned())?;
+                self.chat_dock.api_behavior_control(ctx, action)
+            }
+            "chat.proposal" => {
+                let action = req
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "chat.proposal requires string 'action'".to_owned())?;
+                let turn_id = req
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "chat.proposal requires string 'turn_id'".to_owned())?;
+                let card_id = req
+                    .get("card_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "chat.proposal requires string 'card_id'".to_owned())?;
+                self.chat_dock.api_proposal_action(
+                    ctx,
+                    action,
+                    turn_id.to_owned(),
+                    card_id.to_owned(),
+                )
+            }
+            "chat.notes" => Ok(self.chat_dock.api_notes()),
+            "chat.save_notes" => {
+                let content = req
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "chat.save_notes requires string 'content'".to_owned())?;
+                self.chat_dock.api_save_notes(ctx, content.to_owned())
+            }
+            "chat.clear_notes" => self.chat_dock.api_clear_notes(ctx),
+            "chat.emergency_stop" => self.chat_dock.api_emergency_stop(ctx),
+            "chat.confirm_unplugged" => self.chat_dock.api_confirm_unplugged(ctx),
+            other => Err(format!("unknown control command '{other}'")),
+        }
+    }
+
+    fn api_state_snapshot(&self) -> Value {
+        let pg = self.runtime.snapshot();
+        let pg_pose = self.runtime.pose();
+        let live_pose = self.live.pose();
+        let timeline = self.active_timeline().map(|t| {
+            json!({
+                "step": t.current_step(),
+                "total_steps": t.len(),
+                "playing": self.playing,
+                "speed": self.speed,
+                "phase": t.current_frame().map(|f| f.phase.as_str()),
+            })
+        });
+        json!({
+            "pid": std::process::id(),
+            "mode": workbench_mode_slug(self.mode),
+            "viewport": viewport_mode_slug(self.viewport_mode),
+            "live_fpv_source": live_fpv_source_slug(self.live_fpv_source),
+            "sensor_camera_view": sensor_camera_view_slug(self.sensor_camera_view),
+            "zen_cockpit": self.zen_cockpit,
+            "zen_active": self.zen_active(),
+            "zoom": self.zoom,
+            "pan_px": [self.pan_px.x, self.pan_px.y],
+            "layers": {
+                "frontiers": self.show_frontiers,
+                "candidates": self.show_candidates,
+                "changes": self.show_changes,
+                "rays": self.show_rays,
+                "hits": self.show_hits,
+                "mask_wedge": self.show_mask_wedge,
+                "truth": self.show_truth,
+                "trail": self.show_trail,
+                "landmarks": self.show_landmarks,
+                "fusion": self.show_fusion,
+                "chat_overlays": self.chat_dock.show_overlays(),
+                "3d_lidar": self.layers.lidar,
+                "3d_depth": self.layers.depth,
+                "3d_camera": self.layers.camera,
+                "3d_clearance": self.layers.clearance,
+                "3d_reflex": self.layers.reflex,
+            },
+            "inspector": self.inspector_layout.to_json_value(),
+            "timeline": timeline,
+            "playground": {
+                "layout": pg.layout.slug(),
+                "controller": pg.controller.slug(),
+                "scan_seq": pg.scan_seq,
+                "tick_count": pg.tick_count,
+                "live_scanning": pg.live_scanning,
+                "auto_explore": pg.auto_explore,
+                "cruise": pg.cruise,
+                "movable_box_present": pg.movable_box_present,
+                "pose": {
+                    "x_m": pg_pose.x_m,
+                    "y_m": pg_pose.y_m,
+                    "heading_deg": pg_pose.heading_deg,
+                },
+            },
+            "live": {
+                "target": self.live.target,
+                "status": live_status_str(&self.live.status),
+                "connected": self.live.is_connected(),
+                "scans_received": self.live.scans_received,
+                "integrate_map": self.live.integrate_map,
+                "stage2_http": self.live.stage2_http_addr(),
+                "stage2_motion_enabled": self.live.stage2_motion_enabled,
+                "step_armed": self.live.step_armed,
+                "stepping": self.live.is_stepping(),
+                "auto_stepping": self.live.is_auto_stepping(),
+                "roaming": self.live.is_roaming(),
+                "landmarks_count": self.live.landmarks.len(),
+                "pose": {
+                    "x_m": live_pose.x_m,
+                    "y_m": live_pose.y_m,
+                    "heading_deg": live_pose.heading_deg,
+                },
+            },
+            "motion_lab": {
+                "traces_count": self.motion_lab.traces.len(),
+                "selected": self.motion_lab.selected,
+                "current_label": self.motion_lab.current().map(|t| t.trace.label.as_str()),
+            },
+            "chat": self.chat_dock.api_summary(),
+            "control_socket": self.control_socket_path().map(|p| p.display().to_string()),
+            "log_path": self.logger.path().map(|p| p.display().to_string()),
+        })
+    }
+}
+
+fn parse_workbench_mode(raw: &str) -> Result<WorkbenchMode, String> {
+    match raw {
+        "patrol" => Ok(WorkbenchMode::Patrol),
+        "playground" => Ok(WorkbenchMode::Playground),
+        "recorded" => Ok(WorkbenchMode::Recorded),
+        "live" => Ok(WorkbenchMode::Live),
+        "motion-lab" | "motion_lab" => Ok(WorkbenchMode::MotionLab),
+        other => Err(format!(
+            "unknown mode '{other}' (expected patrol, playground, recorded, live, or motion-lab)"
+        )),
+    }
+}
+
+fn workbench_mode_slug(mode: WorkbenchMode) -> &'static str {
+    match mode {
+        WorkbenchMode::Patrol => "patrol",
+        WorkbenchMode::Playground => "playground",
+        WorkbenchMode::Recorded => "recorded",
+        WorkbenchMode::Live => "live",
+        WorkbenchMode::MotionLab => "motion-lab",
+    }
+}
+
+fn viewport_mode_slug(view: ViewportMode) -> &'static str {
+    match view {
+        ViewportMode::Map => "map",
+        ViewportMode::Split => "split",
+        ViewportMode::Fpv => "fpv",
+    }
+}
+
+fn live_fpv_source_slug(src: LiveFpvSource) -> &'static str {
+    match src {
+        LiveFpvSource::Camera => "camera",
+        LiveFpvSource::Sensors3d => "sensors_3d",
+    }
+}
+
+fn sensor_camera_view_slug(view: SensorCameraView) -> &'static str {
+    match view {
+        SensorCameraView::FirstPerson => "first_person",
+        SensorCameraView::Chase => "chase",
+        SensorCameraView::Orbit => "orbit",
+    }
+}
+
+fn live_status_str(status: &LiveStatus) -> String {
+    match status {
+        LiveStatus::Disconnected => "disconnected".to_owned(),
+        LiveStatus::Connecting => "connecting".to_owned(),
+        LiveStatus::Streaming(src) => format!("streaming:{src}"),
+        LiveStatus::Error(err) => format!("error:{err}"),
     }
 }
 

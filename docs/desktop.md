@@ -247,6 +247,54 @@ python3 scripts/export-mouse-d03.py work/cad/mouse-deck-d03-console \
   been cleared to `Free` after an object moved or was removed.
 - **Amber:** Frontier cells (known free cells 4-connected to unknown space).
 
+## Live UI Control API and CLI (`mouse-desktop ctl`)
+
+When running interactively, `mouse-desktop` binds a user-private (`0600`) Unix
+domain socket at `~/.local/state/mouse-desktop/control.sock` (override with
+`--control-socket PATH` or `MOUSE_DESKTOP_CONTROL_SOCKET`, or disable with
+`--no-control-socket`). Headless `--screenshot` runs and unit tests keep the
+socket disabled by default unless `--control-socket` is passed explicitly. If
+the default socket is already served by another active `mouse-desktop` window,
+a second interactive instance leaves the primary socket untouched and skips
+binding its own.
+
+The socket speaks newline-delimited JSON (`1` request object line -> `1`
+response envelope `{"ok": true, "result": ...}` or `{"ok": false, "error": "..."}`).
+Every mutating control request runs on the `egui` UI thread through the same
+state transitions as the interactive buttons and records a `control_api` event
+in `desktop.jsonl`.
+
+Use the built-in `ctl` subcommand to inspect or drive a running window:
+
+```sh
+# Query full workbench, viewport, layer, inspector, rover, and chat state
+mouse-desktop ctl state
+
+# Switch modes, viewports, 3D camera views, layers, and inspector cards
+mouse-desktop ctl mode playground
+mouse-desktop ctl view split
+mouse-desktop ctl fpv --source sensors_3d --camera-view chase --pip off
+mouse-desktop ctl layer rays on
+mouse-desktop ctl inspector --secondary off --collapse rover_status
+mouse-desktop ctl playground single-scan
+
+# Drive the docked Operator Chat live inside the open desktop window
+mouse-desktop ctl chat open
+mouse-desktop ctl chat connect --profile <verified-vl-profile> --wait
+mouse-desktop ctl chat motion-mode armed
+mouse-desktop ctl chat send "Survey the arena, pin landmarks, and sketch the room." --wait
+mouse-desktop ctl chat behavior start explorer --max-stops 3
+
+# Capture a live PNG screenshot of the open window without closing it
+mouse-desktop ctl screenshot /tmp/mouse-desktop-live.png
+
+# Close the window cleanly (useful for scripted functional tests)
+mouse-desktop ctl quit
+```
+
+Run `mouse-desktop ctl --help` for the complete subcommand reference, or pass
+`mouse-desktop ctl raw '{"cmd":"..."}'` to send any raw JSON request directly.
+
 ## Persistent logs and screenshots
 
 The desktop app writes structured JSONL diagnostic events to

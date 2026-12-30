@@ -30,6 +30,7 @@ Options:
   --chat-model-lock FILE         Reviewed model lock file for --chat-endpoint (env: MOUSE_CHAT_MODEL_LOCK)
   --chat-launcher PATH           Path to Playtime run-strata.py launcher (env: MOUSE_CHAT_LAUNCHER)
   --chat-bin PATH                Path to playtime-chat binary (env: PLAYTIME_CHAT_BIN)
+  --chat-state-dir DIR           Private Operator Chat session directory (default: ~/.local/state/playtime-chat-ui)
   --chat-demo                    Start the docked Operator Chat drawer in offline demo mode
   --chat-open                    Open the docked Operator Chat drawer on startup (still lazy)
   --session FILE.ndjson          Replay a saved first-class live session recording
@@ -44,9 +45,15 @@ Options:
   --mask START-END|none          Rear chassis occlusion mask in raw degrees (default: 66-148)
   --log-dir DIR                  Directory for persistent JSONL logs (default: work/desktop-logs)
   --layout-file FILE.json        Path to persist inspector card layout (default: ~/.config/mouse/desktop_layout.json)
+  --control-socket PATH          Bind local Unix UI Control API socket (env: MOUSE_DESKTOP_CONTROL_SOCKET,
+                                 default: ~/.local/state/mouse-desktop/control.sock)
+  --no-control-socket            Disable the local Unix UI Control API socket
   --screenshot FILE.png          Render the configured frame to a PNG and exit
   --size WxH                     Initial window dimensions in pixels (default: 1280x820)
-  -h, --help                     Print this help message";
+  -h, --help                     Print this help message
+
+Subcommands:
+  ctl [OPTIONS] <COMMAND>        Inspect or drive a running mouse-desktop window (run `mouse-desktop ctl --help`)";
 
 fn parse_station(spec: &str) -> Result<RecordingInput, String> {
     if spec.is_empty() {
@@ -120,6 +127,9 @@ fn parse_size(spec: &str) -> Result<[f32; 2], String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("ctl") {
+        return mouse_desktop::control::run_ctl(&args[1..]);
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{HELP}");
         return ExitCode::SUCCESS;
@@ -147,6 +157,8 @@ fn main() -> ExitCode {
         .map(PathBuf::from);
     let mut log_dir = PathBuf::from("work/desktop-logs");
     let mut explicit_layout_path: Option<PathBuf> = None;
+    let mut explicit_control_socket: Option<PathBuf> = None;
+    let mut disable_control_socket = false;
     let mut size = [1280.0_f32, 820.0_f32];
 
     let mut iter = args.iter().map(String::as_str);
@@ -199,6 +211,7 @@ fn main() -> ExitCode {
                 "--chat-model-lock" => config.chat.model_lock = Some(PathBuf::from(val()?)),
                 "--chat-launcher" => config.chat.launcher = Some(PathBuf::from(val()?)),
                 "--chat-bin" => config.chat.playtime_chat_bin = Some(PathBuf::from(val()?)),
+                "--chat-state-dir" => config.chat.state_dir = Some(PathBuf::from(val()?)),
                 "--chat-demo" => config.chat.demo = true,
                 "--chat-open" => config.chat.open_on_start = true,
                 "--session" => config.session_path = Some(PathBuf::from(val()?)),
@@ -246,6 +259,8 @@ fn main() -> ExitCode {
                 "--mask" => config.mount.masked_raw_deg = parse_mask(val()?)?,
                 "--log-dir" => log_dir = PathBuf::from(val()?),
                 "--layout-file" => explicit_layout_path = Some(PathBuf::from(val()?)),
+                "--control-socket" => explicit_control_socket = Some(PathBuf::from(val()?)),
+                "--no-control-socket" => disable_control_socket = true,
                 "--screenshot" => config.screenshot_path = Some(PathBuf::from(val()?)),
                 "--size" => size = parse_size(val()?)?,
                 other => return Err(format!("unknown option {other}")),
@@ -266,6 +281,17 @@ fn main() -> ExitCode {
     } else {
         mouse_desktop::inspector::InspectorLayout::default_config_path()
     };
+
+    if !disable_control_socket {
+        if let Some(path) = explicit_control_socket {
+            config.control_socket = Some(path);
+            config.control_socket_required = true;
+        } else if config.screenshot_path.is_none() {
+            config.control_socket = mouse_desktop::control::default_control_socket_path();
+            config.control_socket_required =
+                std::env::var_os("MOUSE_DESKTOP_CONTROL_SOCKET").is_some_and(|v| !v.is_empty());
+        }
+    }
 
     match Logger::open(&log_dir) {
         Ok(logger) => config.logger = logger,
@@ -294,7 +320,10 @@ fn main() -> ExitCode {
     if let Err(err) = eframe::run_native(
         "Mouse · World Belief Workbench",
         options,
-        Box::new(|_cc| Ok(Box::new(app))),
+        Box::new(|cc| {
+            app.set_egui_ctx(cc.egui_ctx.clone());
+            Ok(Box::new(app))
+        }),
     ) {
         eprintln!("desktop runtime error: {err}");
         return ExitCode::from(1);
