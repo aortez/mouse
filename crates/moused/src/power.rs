@@ -2391,6 +2391,29 @@ impl PowerTracker {
         self.operator_disconnect_block_reason_at(self.snapshot.last_mono_ms)
     }
 
+    /// Returns true only when we have a fresh, valid, non-critical battery reading so
+    /// physical standby wake never energizes USB VBUS on missing (`v=0`) or critically
+    /// low voltage (including during the 1 s critical-level classification debounce).
+    pub fn allows_physical_wake_at(&self, mono_ms: u64, raw_v_volts: Option<f64>) -> bool {
+        const FRESH_BATTERY_MAX_AGE_MS: u64 = 2_000;
+        let p = &self.snapshot;
+        if p.samples == 0
+            || mono_ms.saturating_sub(p.last_mono_ms) > FRESH_BATTERY_MAX_AGE_MS
+            || p.level == BatteryLevel::Critical
+            || p.critical_shutdown_in_s.is_some()
+            || !p.v_volts.is_finite()
+            || p.v_volts <= CRIT_ENTER_V + V_EPS
+        {
+            return false;
+        }
+        if let Some(v) = raw_v_volts
+            && (!v.is_finite() || !(5.0..=20.0).contains(&v) || v <= CRIT_ENTER_V + V_EPS)
+        {
+            return false;
+        }
+        true
+    }
+
     /// Single source of truth for wheel-motion tether/charger authorization across HTTP endpoints,
     /// active motion vetoes, and automatic replanning. Only recommends `POST /tether disconnected`
     /// when that request will actually be accepted.

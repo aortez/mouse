@@ -66,7 +66,10 @@ use crate::power::{
     PendingPowerIo, PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker, TetherState,
     append_jsonl_rotating, read_tether_gpio,
 };
-use crate::standby::{StandbyCoordinator, UsbPortPowerControl};
+use crate::standby::{
+    PhysicalWakeDetector, PhysicalWakeReason, PhysicalWakeSample, PhysicalWakeTrigger,
+    PickupWakeHold, StandbyCoordinator, UsbPortPowerControl,
+};
 use crate::teleop::{MAX_TELEOP_PACKET_BYTES, TeleopOp, TeleopPacket, TeleopReply};
 use crate::world::{LandmarkUpsert, MAX_TRAIL_POINTS, Navigation, PoseDto};
 use crate::{PROTOCOL_VERSION, RevolutionFramer, StreamEvent, hex_decode, hex_encode};
@@ -876,6 +879,9 @@ struct HubState {
     last_gpio_poll: Instant,
     on_safe_shutdown: Option<SafeShutdownHook>,
     operator_shutdown_initiated: bool,
+    standby_physical_wake: PhysicalWakeDetector,
+    pending_physical_wake: Option<(u64, PhysicalWakeTrigger)>,
+    pickup_wake_hold: PickupWakeHold,
     last_oled_refresh: Instant,
     oled_dirty: bool,
     oled_override: Option<OledOverride>,
@@ -1025,6 +1031,9 @@ impl HubState {
             last_gpio_poll: started_at,
             on_safe_shutdown: None,
             operator_shutdown_initiated: false,
+            standby_physical_wake: PhysicalWakeDetector::new(),
+            pending_physical_wake: None,
+            pickup_wake_hold: PickupWakeHold::new(),
             last_oled_refresh: started_at - OLED_REFRESH_INTERVAL,
             oled_dirty: true,
             oled_override: None,
@@ -1428,6 +1437,11 @@ impl HubState {
         if self.standby.is_standby() {
             return Some("low-power standby active".to_owned());
         }
+        if self.pickup_wake_hold.is_active() {
+            return Some(
+                "provisional hold after pickup wake: place rover flat on floor".to_owned(),
+            );
+        }
         if let Some(reason) = self.lift.block_reason() {
             return Some(reason);
         }
@@ -1553,6 +1567,8 @@ impl HubState {
         let stop_out = self.motion.stop(now_ms, StopReason::OperatorStop);
         self.apply_motion_outputs(now_ms, stop_out);
         self.operator_shutdown_initiated = true;
+        self.standby.set_physical_wake_inhibited_flag(true);
+        self.reset_standby_physical_wake();
         self.oled_dirty = true;
         if let Some(ref mut c) = self.console {
             c.dirty = true;
@@ -1928,6 +1944,25 @@ impl HubState {
         self.wake_uart_writer();
     }
 
+    fn reset_standby_physical_wake(&mut self) {
+        self.standby_physical_wake.reset();
+        self.pending_physical_wake = None;
+    }
+
+    fn take_pending_physical_wake(&mut self) -> Option<(u64, PhysicalWakeTrigger)> {
+        let (epoch, trigger) = self.pending_physical_wake.take()?;
+        let now_ms = self.mono_ms();
+        if self.operator_shutdown_initiated
+            || !self.power.allows_physical_wake_at(now_ms, None)
+            || !self.motion.is_idle()
+            || self.standby.settled_standby_epoch() != Some(epoch)
+        {
+            self.standby_physical_wake.reset();
+            return None;
+        }
+        Some((epoch, trigger))
+    }
+
     fn invalidate_oled_hardware_state(&mut self) {
         self.oled_actor.invalidate_written();
         self.oled_written_text = None;
@@ -2161,6 +2196,9 @@ impl HubState {
     }
 
     fn report_safe_shutdown_failure(&mut self, err: &str) {
+        if !self.operator_shutdown_initiated {
+            self.standby.set_physical_wake_inhibited_flag(false);
+        }
         let now_ms = self.mono_ms();
         let unix_s = now_unix_s();
         let fail_ev = self.power.report_safe_shutdown_failed(now_ms, unix_s, err);
@@ -2173,6 +2211,7 @@ impl HubState {
 
     fn report_operator_shutdown_failure(&mut self, err: &str) {
         self.operator_shutdown_initiated = false;
+        self.standby.set_physical_wake_inhibited_flag(false);
         self.oled_dirty = true;
         if let Some(ref mut c) = self.console {
             c.dirty = true;
@@ -2201,6 +2240,8 @@ impl HubState {
 
         // Check sustained critical-battery safe shutdown timer.
         if let Some(ev) = self.power.poll_safe_shutdown(now_ms, unix_s) {
+            self.standby.set_physical_wake_inhibited_flag(true);
+            self.reset_standby_physical_wake();
             log::error("power", &format!("{}: {}", ev.kind.as_str(), ev.detail));
             self.record_power_history(ev.clone());
             self.finish_roam(now_ms, "low_battery", None);
@@ -3133,6 +3174,7 @@ impl HubState {
                     }
                 }
 
+                let mut standby_accel_raw: Option<[f64; 3]> = None;
                 if esp32_reset {
                     self.pending_replan = None;
                     self.finish_roam(*mono_ms, "esp32_reset", None);
@@ -3142,6 +3184,7 @@ impl HubState {
                 } else {
                     let (imu, device_seq) = Imu::from_packet(*gz_raw, raw_esp32.as_deref())
                         .unwrap_or_else(|_| (Imu::gyro_only(*gz_raw), None));
+                    standby_accel_raw = imu.accel_raw;
                     let wheels = Wheels {
                         l_mps: *l_mps,
                         r_mps: *r_mps,
@@ -3192,6 +3235,57 @@ impl HubState {
                     bus_a,
                     bus_w,
                 );
+                let device_seq = frame_diag.as_ref().and_then(|d| d.esp32_seq);
+                let device_ms = frame_diag.as_ref().and_then(|d| d.esp32_ms);
+                let imu_gyro_samples = frame_diag.as_ref().and_then(|d| d.esp32_gyro_samples);
+                if self.pickup_wake_hold.is_active() {
+                    let tof_drop_active = self.is_dual_tof_drop_confirmed_at(*mono_ms);
+                    self.pickup_wake_hold.observe(
+                        *mono_ms,
+                        motors_idle,
+                        tof_drop_active,
+                        esp32_reset,
+                        standby_accel_raw,
+                        device_seq,
+                        device_ms,
+                        imu_gyro_samples,
+                    );
+                }
+                if let Some(standby_epoch) = self.standby.settled_standby_epoch()
+                    && !esp32_reset
+                    && !self.operator_shutdown_initiated
+                    && self.motion.is_idle()
+                    && self.power.allows_physical_wake_at(*mono_ms, Some(*v_volts))
+                {
+                    if self
+                        .pending_physical_wake
+                        .is_none_or(|(ep, _)| ep != standby_epoch)
+                    {
+                        self.pending_physical_wake = None;
+                        let wheel_pos_cm = match (*el_ticks, *er_ticks) {
+                            (Some(el), Some(er)) => (
+                                el as f64 * crate::motion::CM_PER_TICK,
+                                er as f64 * crate::motion::CM_PER_TICK,
+                            ),
+                            _ => (*odl_cm, *odr_cm),
+                        };
+                        if let Some(trigger) = self.standby_physical_wake.observe(
+                            standby_epoch,
+                            PhysicalWakeSample {
+                                mono_ms: *mono_ms,
+                                wheel_pos_cm,
+                                accel_raw: standby_accel_raw,
+                                device_seq,
+                                device_ms,
+                                imu_gyro_samples,
+                            },
+                        ) {
+                            self.pending_physical_wake = Some((standby_epoch, trigger));
+                        }
+                    }
+                } else {
+                    self.reset_standby_physical_wake();
+                }
                 if !esp32_reset {
                     self.enforce_tether_motion_veto(*mono_ms);
                 }
@@ -5014,15 +5108,20 @@ pub fn run_daemon_with_listeners(
                             .lock()
                             .map_or(true, |guard| guard.is_busy(cam_active));
                         if standby_status.should_auto_standby(busy) {
+                            let prev_epoch = standby_status.settled_standby_epoch();
                             let _ = standby_status.enter_standby(
                                 "idle_timeout",
                                 || cam_status.force_stop(),
                                 || cam_status.is_active(),
                                 &stop_status,
                             );
-                            if let Ok(mut guard) = hub_status.lock() {
+                            if standby_status.settled_standby_epoch() != prev_epoch
+                                && let Ok(mut guard) = hub_status.lock()
+                            {
                                 guard.invalidate_console_imu_session();
                                 guard.lift.dual_tof_pending_after_mono_ms = None;
+                                guard.pickup_wake_hold.clear();
+                                guard.reset_standby_physical_wake();
                                 guard.force_refresh_oled();
                             }
                         }
@@ -5600,6 +5699,9 @@ fn drain_uart_queue(
     };
     let dropped = drain_uart_outbox_with(hub, uart_rx, started_at, |line| port.write_line(line));
     if dropped {
+        if let Ok(mut guard) = hub.lock() {
+            guard.reset_standby_physical_wake();
+        }
         *uart = None;
     }
 }
@@ -5702,6 +5804,7 @@ fn run_live_serial_feed(
                     );
                     if let Ok(mut guard) = hub.lock() {
                         guard.devices.record_uart_open();
+                        guard.reset_standby_physical_wake();
                     }
                     if enable_motion {
                         let mut init_ok = true;
@@ -5804,6 +5907,7 @@ fn run_live_serial_feed(
                         guard
                             .devices
                             .record_uart_error("disconnected".to_owned(), true);
+                        guard.reset_standby_physical_wake();
                     }
                     uart = None;
                 }
@@ -5885,8 +5989,17 @@ fn run_live_serial_feed(
                     .devices
                     .record_uart_error("disconnected".to_owned(), true);
                 guard.invalidate_oled_hardware_state();
+                guard.reset_standby_physical_wake();
             }
             uart = None;
+        }
+
+        let pending_wake = hub
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take_pending_physical_wake());
+        if let Some((wake_epoch, trigger)) = pending_wake {
+            wake_from_standby_if_epoch(standby, hub, wake_epoch, trigger);
         }
 
         if enable_motion && last_oled_host_sample.elapsed() >= OLED_HOST_CACHE_INTERVAL {
@@ -6947,6 +7060,7 @@ fn wake_from_standby_if_needed(
     if standby.is_standby() {
         let (woke, _) = standby.wake(reason);
         if woke && let Ok(mut g) = hub.lock() {
+            g.reset_standby_physical_wake();
             g.force_refresh_oled();
         }
         true
@@ -6954,6 +7068,23 @@ fn wake_from_standby_if_needed(
         standby.note_activity();
         false
     }
+}
+
+fn wake_from_standby_if_epoch(
+    standby: &StandbyCoordinator,
+    hub: &Arc<Mutex<HubState>>,
+    expected_epoch: u64,
+    trigger: PhysicalWakeTrigger,
+) -> bool {
+    let (woke, _) = standby.wake_if_epoch(expected_epoch, trigger.reason.as_str());
+    if woke && let Ok(mut g) = hub.lock() {
+        g.reset_standby_physical_wake();
+        if trigger.reason == PhysicalWakeReason::PickupTilt {
+            g.pickup_wake_hold.arm(trigger.parked_gravity_unit);
+        }
+        g.force_refresh_oled();
+    }
+    woke
 }
 
 fn write_waking_503(stream: &mut TcpStream, standby: &StandbyCoordinator, head_only: bool) {
@@ -7030,6 +7161,7 @@ fn handle_http_conn(
                                     .into_bytes(),
                             )
                         } else {
+                            let prev_epoch = standby.settled_standby_epoch();
                             match standby.enter_standby(
                                 "operator",
                                 || camera.force_stop(),
@@ -7037,11 +7169,17 @@ fn handle_http_conn(
                                 stop,
                             ) {
                                 Ok(_) => {
+                                    let transitioned =
+                                        standby.settled_standby_epoch() != prev_epoch;
                                     let cam_active = camera.is_active();
                                     let busy = if let Ok(mut g) = hub.lock() {
-                                        g.invalidate_console_imu_session();
-                                        g.lift.dual_tof_pending_after_mono_ms = None;
-                                        g.force_refresh_oled();
+                                        if transitioned {
+                                            g.invalidate_console_imu_session();
+                                            g.lift.dual_tof_pending_after_mono_ms = None;
+                                            g.pickup_wake_hold.clear();
+                                            g.reset_standby_physical_wake();
+                                            g.force_refresh_oled();
+                                        }
                                         g.is_busy(cam_active)
                                     } else {
                                         false
@@ -7156,6 +7294,10 @@ fn handle_http_conn(
                             LiveSpawn(PendingPowerIo),
                         }
 
+                        // Synchronize shutdown cancellation under `standby.transition_lock`
+                        // BEFORE locking `hub` so an in-flight physical wake cannot restore USB
+                        // VBUS after shutdown has been accepted (no hub -> standby lock inversion).
+                        standby.inhibit_physical_wake();
                         let action = if let Ok(mut g) = hub.lock() {
                             if g.operator_shutdown_initiated {
                                 ShutdownAction::AlreadyShuttingDown
@@ -7184,15 +7326,20 @@ fn handle_http_conn(
                                 }))
                                 .unwrap_or_default(),
                             ),
-                            ShutdownAction::NotLive => (
-                                409u16,
-                                json!({
-                                    "ok": false,
-                                    "error": "host shutdown is only available on live rover"
-                                })
-                                .to_string()
-                                .into_bytes(),
-                            ),
+                            ShutdownAction::NotLive => {
+                                if hub.lock().is_ok_and(|g| !g.operator_shutdown_initiated) {
+                                    standby.allow_physical_wake();
+                                }
+                                (
+                                    409u16,
+                                    json!({
+                                        "ok": false,
+                                        "error": "host shutdown is only available on live rover"
+                                    })
+                                    .to_string()
+                                    .into_bytes(),
+                                )
+                            }
                             ShutdownAction::Hook(hook, detail, pending_io) => {
                                 pending_io.flush();
                                 camera.force_stop();
@@ -7212,6 +7359,10 @@ fn handle_http_conn(
                                     Err(err) => {
                                         if let Ok(mut g) = hub.lock() {
                                             g.report_operator_shutdown_failure(&err);
+                                        }
+                                        if hub.lock().is_ok_and(|g| !g.operator_shutdown_initiated)
+                                        {
+                                            standby.allow_physical_wake();
                                         }
                                         (
                                             500u16,
@@ -13975,5 +14126,240 @@ mod tests {
         assert_eq!(ok_json["map_epoch"], epoch_before + 1);
         assert!(ok_json["started_unix_s"].as_u64().is_some());
         assert!(hub.lock().unwrap().world.landmarks().is_empty());
+    }
+
+    #[test]
+    fn standby_physical_wake_triggers_on_wheel_nudge_and_pickup_tilt_and_respects_safety_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "moused-phys-wake-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let port_disable = dir.join("usb3_port2_disable");
+        std::fs::write(&port_disable, "0\n").unwrap();
+
+        let standby = Arc::new(StandbyCoordinator::new(
+            300,
+            UsbPortPowerControl::from_paths(vec![port_disable.clone()]),
+            false,
+            false,
+            false,
+        ));
+        let stop = AtomicBool::new(false);
+        let hub = Arc::new(Mutex::new(HubState::new(
+            "live".to_owned(),
+            Instant::now() - Duration::from_secs(10),
+            None,
+            None,
+            60,
+            None,
+            false,
+            None,
+            true,
+            None,
+        )));
+        hub.lock().unwrap().standby = Arc::clone(&standby);
+
+        let feed_tel = |mono_ms: u64,
+                        seq: u64,
+                        esp_ms: u64,
+                        gn: u64,
+                        v_volts: f64,
+                        el: i64,
+                        er: i64,
+                        ax: i64,
+                        ay: i64,
+                        az: i64| {
+            let v_cv = (v_volts * 100.0).round() as i64;
+            let odl = el as f64 * crate::motion::CM_PER_TICK;
+            let odr = er as f64 * crate::motion::CM_PER_TICK;
+            let raw = format!(
+                "{{\"T\":1001,\"seq\":{seq},\"ms\":{esp_ms},\"fw\":8,\"pl\":0,\"pr\":0,\"stall\":0,\"stalls\":0,\"rec_l\":0,\"rec_r\":0,\"L\":0,\"R\":0,\"ax\":{ax},\"ay\":{ay},\"az\":{az},\"gx\":0,\"gy\":0,\"gz\":0,\"gn\":{gn},\"odl\":{odl:.2},\"odr\":{odr:.2},\"el\":{el},\"er\":{er},\"v\":{v_cv},\"ma\":360,\"mw\":4320}}\r\n"
+            );
+            let ev = crate::parse_esp32_telemetry(&raw, mono_ms)
+                .expect("production parser must accept firmware-v8 fixture");
+            hub.lock().unwrap().observe_event(ev);
+        };
+
+        let drain_wake = || -> bool {
+            let pending = hub
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take_pending_physical_wake());
+            if let Some((ep, trigger)) = pending {
+                wake_from_standby_if_epoch(&standby, &hub, ep, trigger)
+            } else {
+                false
+            }
+        };
+
+        // N1: All-zero invalid voltage (`v=0`) must NOT permit physical wake.
+        standby
+            .enter_standby("idle_timeout", || {}, || false, &stop)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&port_disable).unwrap(), "1\n");
+        let mut t = hub.lock().unwrap().mono_ms();
+        let mut seq = 1u64;
+        let mut gn = 10u64;
+        for _ in 0..16 {
+            feed_tel(t, seq, 50_000 + t, gn, 0.0, 500, 500, 0, 0, 8_800);
+            assert!(!drain_wake());
+            t += 50;
+            seq += 1;
+            gn += 3;
+        }
+        for el in [660, 680] {
+            feed_tel(t, seq, 50_000 + t, gn, 0.0, el, 500, 0, 0, 8_800);
+            assert!(!drain_wake(), "invalid v=0 telemetry must block wake");
+            t += 50;
+            seq += 1;
+            gn += 3;
+        }
+
+        // Valid 12.0 V frames arm cleanly -> spin front left wheel >= 1.5 cm (~160 ticks) wakes.
+        for _ in 0..16 {
+            feed_tel(t, seq, 50_000 + t, gn, 12.0, 500, 500, 0, 0, 8_800);
+            assert!(!drain_wake());
+            t += 50;
+            seq += 1;
+            gn += 3;
+        }
+        // Single frame >= 1.5 cm does not wake yet; second distinct frame confirms and wakes.
+        feed_tel(t, seq, 50_000 + t, gn, 12.0, 660, 500, 0, 0, 8_800);
+        assert!(!drain_wake());
+        t += 50;
+        seq += 1;
+        gn += 3;
+        feed_tel(t, seq, 50_000 + t, gn, 12.0, 680, 500, 0, 0, 8_800);
+        assert!(drain_wake());
+        assert!(!standby.is_standby());
+        assert_eq!(std::fs::read_to_string(&port_disable).unwrap(), "0\n");
+        assert_eq!(
+            standby.snapshot(false).last_reason.as_deref(),
+            Some("wake:wheel_nudge")
+        );
+
+        // Epoch 2: ESP32 reset zeroes encoders -> must NOT wake; sustained 30 deg tilt wakes
+        // AND arms Q1 provisional pickup hold until placed flat & stationary.
+        standby
+            .enter_standby("operator", || {}, || false, &stop)
+            .unwrap();
+        for _ in 0..20 {
+            t += 50;
+            seq += 1;
+            gn += 3;
+            feed_tel(t, seq, 50_000 + t, gn, 12.0, 680, 500, 0, 0, 8_800);
+            assert!(!drain_wake());
+        }
+        // Simulate ESP32 reboot: esp_ms resets to 100 and encoders jump back to 0.
+        t += 50;
+        seq = 1;
+        gn = 3;
+        feed_tel(t, seq, 100, gn, 12.0, 0, 0, 0, 0, 8_800);
+        assert!(!drain_wake());
+        assert!(standby.is_standby());
+        // Re-arm after ESP32 reset.
+        for i in 1..=20u64 {
+            t += 50;
+            seq += 1;
+            gn += 3;
+            feed_tel(t, seq, 100 + i * 50, gn, 12.0, 0, 0, 0, 0, 8_800);
+            assert!(!drain_wake());
+        }
+        // Tilt 30 deg and hold for >= 400 ms -> wakes with pickup_tilt and arms provisional hold.
+        let mut tilt_woke = false;
+        for i in 21..=34u64 {
+            t += 50;
+            seq += 1;
+            gn += 3;
+            feed_tel(t, seq, 100 + i * 50, gn, 12.0, 0, 0, 4_400, 0, 7_620);
+            if drain_wake() {
+                tilt_woke = true;
+                break;
+            }
+        }
+        assert!(tilt_woke);
+        assert_eq!(
+            standby.snapshot(false).last_reason.as_deref(),
+            Some("wake:pickup_tilt")
+        );
+        // Q1: While still tilted, motion is blocked by the provisional pickup hold (distinct from lift).
+        {
+            let g = hub.lock().unwrap();
+            assert!(g.pickup_wake_hold.is_active());
+            assert_eq!(g.lift.event_id, 0);
+            let reason = g
+                .motion_block_reason_at(t)
+                .expect("tilted rover after pickup_tilt must block motion");
+            assert!(reason.contains("provisional hold"), "{reason}");
+        }
+        // Place flat & stationary for >= 400 ms with fresh `gn` -> provisional hold clears automatically.
+        for i in 35..=48u64 {
+            t += 50;
+            seq += 1;
+            gn += 3;
+            feed_tel(t, seq, 100 + i * 50, gn, 12.0, 0, 0, 0, 0, 8_800);
+        }
+        assert!(
+            !hub.lock().unwrap().pickup_wake_hold.is_active(),
+            "flat stationary placement must clear provisional pickup hold"
+        );
+
+        // Epoch 3: B3 deterministic race (gesture extracted -> operator shutdown -> wake_if_epoch
+        // must fail and keep USB VBUS off) + N1 immediate raw critical voltage drop (12.0 -> 9.2 V).
+        standby
+            .enter_standby("operator", || {}, || false, &stop)
+            .unwrap();
+        for i in 1..=20u64 {
+            t += 50;
+            seq += 1;
+            gn += 3;
+            feed_tel(t, seq, 5_000 + i * 50, gn, 12.0, 0, 0, 0, 0, 8_800);
+            assert!(!drain_wake());
+        }
+        // N1: Immediate raw drop to 9.2 V (before 1 s classification debounce) must block wake.
+        for (k, el) in [(21u64, 200i64), (22, 240)] {
+            t += 50;
+            seq += 1;
+            gn += 3;
+            feed_tel(t, seq, 5_000 + k * 50, gn, 9.2, el, 0, 0, 0, 8_800);
+            assert!(
+                !drain_wake(),
+                "raw critical voltage must immediately block physical wake during debounce"
+            );
+        }
+        // Recover to 12.0 V, re-arm, trigger wheel nudge, extract pending wake, THEN initiate shutdown!
+        for i in 23..=45u64 {
+            t += 50;
+            seq += 1;
+            gn += 3;
+            feed_tel(t, seq, 5_000 + i * 50, gn, 12.0, 240, 0, 0, 0, 8_800);
+            assert!(!drain_wake());
+        }
+        for (k, el) in [(46u64, 420i64), (47, 450)] {
+            t += 50;
+            seq += 1;
+            gn += 3;
+            feed_tel(t, seq, 5_000 + k * 50, gn, 12.0, el, 0, 0, 0, 8_800);
+        }
+        // Step 1 of B3 race: UART thread takes the pending gesture and releases `hub`.
+        let extracted = hub
+            .lock()
+            .unwrap()
+            .take_pending_physical_wake()
+            .expect("wheel nudge must have queued pending wake");
+        // Step 2 of B3 race: operator shutdown fires before `wake_if_epoch` runs.
+        standby.inhibit_physical_wake();
+        let _ = hub.lock().unwrap().begin_operator_shutdown("race_test");
+        // Step 3 of B3 race: UART thread now tries to execute `wake_from_standby_if_epoch`.
+        assert!(
+            !wake_from_standby_if_epoch(&standby, &hub, extracted.0, extracted.1),
+            "operator shutdown must defeat an already-extracted physical wake"
+        );
+        assert!(standby.is_standby());
+        assert_eq!(std::fs::read_to_string(&port_disable).unwrap(), "1\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
