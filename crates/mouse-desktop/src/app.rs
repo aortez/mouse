@@ -1035,8 +1035,14 @@ impl MouseApp {
         }
 
         if self.mode == WorkbenchMode::Live {
+            let editing_text = ctx
+                .memory(|m| m.focused())
+                .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
             let wants_kb = ctx.egui_wants_keyboard_input();
             let focused = ctx.input(|i| i.focused);
+            if self.live.is_lift_locked() {
+                self.live.step_armed = false;
+            }
             if pad_active && focused {
                 if d_gcenter > 0 {
                     if self.showing_3d_world() {
@@ -1047,7 +1053,11 @@ impl MouseApp {
                     }
                 }
                 if d_arm > 0 && self.live.stage2_motion_enabled {
-                    self.live.step_armed = !self.live.step_armed;
+                    if self.live.is_lift_locked() {
+                        self.live.step_armed = false;
+                    } else {
+                        self.live.step_armed = !self.live.step_armed;
+                    }
                     if !self.live.step_armed {
                         self.live.stop_manual_drive();
                     }
@@ -1061,9 +1071,14 @@ impl MouseApp {
                     }
                 }
             }
-            if !wants_kb
+            // B2: Reserve Space / Escape for emergency STOP whenever not typing in a TextEdit,
+            // consuming the key before any focused button (such as Acknowledge Lift) can activate.
+            if !editing_text
                 && self.live.can_control_motion()
-                && ctx.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Escape))
+                && ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, Key::Space)
+                        || i.consume_key(egui::Modifiers::NONE, Key::Escape)
+                })
             {
                 self.live.emergency_stop();
                 self.logger.record("live_emergency_stop", json!({}));
@@ -1075,6 +1090,7 @@ impl MouseApp {
                 return;
             }
             if self.live.stage2_motion_enabled
+                && !self.live.is_lift_locked()
                 && !self.live.is_stepping()
                 && !self.live.is_auto_stepping()
                 && !self.live.is_gliding()
@@ -2604,10 +2620,19 @@ impl MouseApp {
                     );
                 }
 
-                ui.checkbox(&mut self.live.step_armed, "Arm motion (WASD + glide)")
-                    .on_hover_text(
-                        "Enable Pi-supervised moves (0.16 m/s fwd, gyro pivot, 10 Hz LiDAR Reflex, 300 ms ESP32 watchdog; Stage 2 also unlocks smooth WASD/Arrow driving & waypoint gliding)",
-                    );
+                let lift_locked = self.live.is_lift_locked();
+                if lift_locked {
+                    self.live.step_armed = false;
+                }
+                ui.add_enabled(
+                    !lift_locked,
+                    egui::Checkbox::new(&mut self.live.step_armed, "Arm motion (WASD + glide)"),
+                )
+                .on_hover_text(if lift_locked {
+                    "Motion arming is locked while a lift cutout or ground-rest hold is active"
+                } else {
+                    "Enable Pi-supervised moves (0.16 m/s fwd, gyro pivot, 10 Hz LiDAR Reflex, 300 ms ESP32 watchdog; Stage 2 also unlocks smooth WASD/Arrow driving & waypoint gliding)"
+                });
                 if self.live.stage2_motion_enabled {
                     ui.checkbox(&mut self.live.click_to_go_enabled, "Click-to-Go")
                         .on_hover_text(
@@ -3513,15 +3538,20 @@ impl MouseApp {
                             && let Some(id) = lift_event_id
                         {
                             ui.add_space(3.0);
-                            if ui
-                                .small_button(format!("Acknowledge Lift (#{id})"))
-                                .on_hover_text(
-                                    "Send explicit POST /stop {\"acknowledge_lift\":true,\"lift_event_id\":...} once Mouse is flat and stationary",
-                                )
-                                .clicked()
-                            {
-                                self.live.acknowledge_lift();
-                            }
+                            // B1: Bind a stable widget identity per lift event ID so a new lift
+                            // arriving mid-press cannot transfer a pointer release from an older
+                            // button or from Reset Map into acknowledging the new event.
+                            ui.push_id(("live_acknowledge_lift", id), |ui| {
+                                if ui
+                                    .small_button(format!("Acknowledge Lift (#{id})"))
+                                    .on_hover_text(
+                                        "Send explicit POST /stop {\"acknowledge_lift\":true,\"lift_event_id\":...} once Mouse is flat and stationary (click or press Enter; Space always issues emergency STOP)",
+                                    )
+                                    .clicked()
+                                {
+                                    self.live.acknowledge_lift(id);
+                                }
+                            });
                         }
                     } else {
                         ui.label(
@@ -3563,22 +3593,24 @@ impl MouseApp {
                     );
                     ui.label(
                         RichText::new(
-                            "Mouse was lifted or relocated; occupancy map and landmarks may be offset until reset.",
+                            "Mouse was lifted or relocated; occupancy map may be offset until reset. Verify retained landmarks after physical relocation.",
                         )
                         .font(FontId::monospace(9.8))
                         .color(Color32::from_rgb(232, 214, 178)),
                     );
                     if self.live.stage2_http_addr().is_some() {
                         ui.add_space(3.0);
-                        if ui
-                            .small_button("Reset Map (Keep Landmarks)")
-                            .on_hover_text(
-                                "Reset the Pi occupancy map (POST /map/reset?keep_landmarks=1) and clear pose_uncertain",
-                            )
-                            .clicked()
-                        {
-                            self.live.reset_server_map();
-                        }
+                        ui.push_id("live_reset_server_map", |ui| {
+                            if ui
+                                .small_button("Reset Map (Keep Landmarks)")
+                                .on_hover_text(
+                                    "Reset the Pi occupancy map (POST /map/reset?keep_landmarks=1) and clear pose_uncertain; verify retained landmarks after relocation",
+                                )
+                                .clicked()
+                            {
+                                self.live.reset_server_map();
+                            }
+                        });
                     }
                 });
         }
@@ -3641,15 +3673,17 @@ impl MouseApp {
                     }
                     if self.live.stage2_motion_enabled {
                         ui.add_space(3.0);
-                        if ui
-                            .small_button("Acknowledge & Clear (POST /stop)")
-                            .on_hover_text(
-                                "Inspect wheels/encoders first, then send stationary POST /stop to clear the HTTP 409 latch",
-                            )
-                            .clicked()
-                        {
-                            self.live.acknowledge_fault_or_stall();
-                        }
+                        ui.push_id("live_acknowledge_fault_or_stall", |ui| {
+                            if ui
+                                .small_button("Acknowledge & Clear (POST /stop)")
+                                .on_hover_text(
+                                    "Inspect wheels/encoders first, then send stationary POST /stop to clear the HTTP 409 latch",
+                                )
+                                .clicked()
+                            {
+                                self.live.acknowledge_fault_or_stall();
+                            }
+                        });
                     }
                 });
         }
@@ -3713,7 +3747,7 @@ impl MouseApp {
                 String::new()
             };
             let mod_note = if surf.rough_active {
-                " · ROUGH (0.8× cruise)"
+                " · ROUGH (~0.8× cruise)"
             } else {
                 ""
             };
@@ -4907,17 +4941,27 @@ impl MouseApp {
             };
             let drive_lockout = if !self.live.stage2_motion_enabled || roaming {
                 None
+            } else if self.live.motion_diag.lift_latched {
+                let id_str = self
+                    .live
+                    .motion_diag
+                    .lift_event_id
+                    .map(|id| format!(" (#{id})"))
+                    .unwrap_or_default();
+                Some(format!("LIFT LATCHED{id_str} — set flat & acknowledge"))
+            } else if self.live.motion_diag.lift_hold_active {
+                Some("LIFT HOLD — waiting for flat ground rest".to_owned())
             } else if self
                 .live
                 .power
                 .as_ref()
                 .is_some_and(|p| p.tether_state != moused::power::TetherState::Disconnected)
             {
-                Some("TETHER LOCKED — Confirm Unplugged")
+                Some("TETHER LOCKED — Confirm Unplugged".to_owned())
             } else if !self.live.step_armed {
-                Some("DISARMED — check Arm motion")
+                Some("DISARMED — check Arm motion".to_owned())
             } else if self.cockpit_gear == Gear::Park {
-                Some("IN PARK — shift to G1–G3")
+                Some("IN PARK — shift to G1–G3".to_owned())
             } else {
                 None
             };
@@ -5056,7 +5100,7 @@ impl MouseApp {
                 ),
                 fps: None,
                 drive_lockout: (!autonomous && self.cockpit_gear == Gear::Park)
-                    .then_some("IN PARK — shift to G1–G3"),
+                    .then(|| "IN PARK — shift to G1–G3".to_owned()),
             }
         }
     }

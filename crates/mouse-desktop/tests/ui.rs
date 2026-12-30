@@ -1874,8 +1874,105 @@ fn docked_chat_with_multiple_images_preserves_ultrawide_split_viewport() {
 
 #[test]
 fn live_console_lift_pose_uncertain_surface_and_tactile_ui_renders() {
-    use mouse_desktop::live::{LiveConsoleSurface, LiveTactileObstacle};
-    use std::time::Instant;
+    use eframe::egui;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let http_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_addr = http_l.local_addr().unwrap();
+    let _ = http_l.set_nonblocking(true);
+    let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = tcp_l.local_addr().unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let reqs_bg = Arc::clone(&requests);
+    let server = thread::spawn(move || {
+        while !done_bg.load(Ordering::Relaxed) {
+            let Ok((mut s, _)) = http_l.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = s.set_nonblocking(false);
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let line0 = raw.lines().next().unwrap_or("").to_owned();
+            let body = raw
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b.to_owned())
+                .unwrap_or_default();
+            if let Ok(mut g) = reqs_bg.lock() {
+                g.push((line0.clone(), body));
+            }
+            let resp = if line0.starts_with("POST /stop") {
+                r#"{"ok":true,"lift_acknowledged":true}"#.to_owned()
+            } else if line0.starts_with("POST /map/reset") {
+                r#"{"ok":true,"pose_uncertain":false}"#.to_owned()
+            } else if line0.starts_with("GET /motion") {
+                r#"{"ok":true,"motion_enabled":true,"gimbal":{"pan_deg":0.0,"tilt_deg":0.0}}"#
+                    .to_owned()
+            } else if line0.starts_with("GET /status") {
+                serde_json::json!({
+                    "started_unix_s": 1000,
+                    "motion": {
+                        "motion_enabled": true,
+                        "lift_latched": true,
+                        "lift_event_id": 42
+                    },
+                    "console": {
+                        "enabled": true,
+                        "connected": true,
+                        "lift_latched": true,
+                        "lift_hold_active": true,
+                        "lift_event_id": 42,
+                        "surface": {
+                            "surface": "rough",
+                            "vib_rms_mg": 145,
+                            "vib_ema_mg": 120.0,
+                            "rough_streak_ms": 500,
+                            "rough_transitions": 2,
+                            "rough_active": true,
+                            "age_ms": 100
+                        }
+                    },
+                    "world": {
+                        "map_epoch": 1,
+                        "mono_ms": 5000,
+                        "pose": { "x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0 },
+                        "pose_uncertain": true,
+                        "pose_uncertain_reason": "console_lift",
+                        "tactile_obstacles": [{
+                            "id": 1,
+                            "x_m": 0.0,
+                            "y_m": 0.45,
+                            "radius_m": 0.08,
+                            "dir": "front",
+                            "peak_mg": 560,
+                            "hits": 2,
+                            "expires_mono_ms": 95000
+                        }]
+                    },
+                    "host": {}
+                })
+                .to_string()
+            } else {
+                r#"{"ok":true,"landmarks":[],"tracked_low_obstacles":[]}"#.to_owned()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                resp.len()
+            );
+            let _ = s.write_all(reply.as_bytes());
+        }
+    });
 
     let app = MouseApp::new(DesktopConfig {
         mode: WorkbenchMode::Live,
@@ -1890,39 +1987,108 @@ fn live_console_lift_pose_uncertain_surface_and_tactile_ui_renders() {
 
     {
         let live = harness.state_mut().live_state_mut();
-        live.stage2_motion_enabled = true;
-        live.motion_diag.lift_latched = true;
-        live.motion_diag.lift_hold_active = true;
-        live.motion_diag.lift_event_id = Some(42);
-        live.motion_diag.pose_uncertain = true;
-        live.motion_diag.pose_uncertain_reason = Some("console_lift".to_owned());
-        live.motion_diag.console_connected = true;
-        live.motion_diag.console_surface = Some(LiveConsoleSurface {
-            surface: "rough".to_owned(),
-            vib_rms_mg: 145,
-            vib_ema_mg: 120.0,
-            rough_streak_ms: 500,
-            rough_transitions: 2,
-            rough_active: true,
-            age_ms: 100,
-            received_at: Instant::now(),
-        });
-        live.tactile_obstacles.push(LiveTactileObstacle {
-            id: 1,
-            x_m: 0.0,
-            y_m: 0.45,
-            radius_m: 0.08,
-            dir: "front".to_owned(),
-            peak_mg: 560,
-            hits: 2,
-        });
+        live.target = tcp_addr.to_string();
+        live.set_http_control_addr_override(Some(http_addr.to_string()));
+        live.connect();
     }
-    harness.run_steps(3);
+
+    // Wait for DiagnosticsWorker + Stage2Client Probe to populate live lift/surface/tactile state.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        harness.step();
+        let live = harness.state().live_state();
+        if live.stage2_motion_enabled
+            && live.motion_diag.lift_latched
+            && live.motion_diag.lift_event_id == Some(42)
+            && !live.tactile_obstacles.is_empty()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    harness.run_steps(2);
 
     harness.get_by_label("Acknowledge Lift (#42)");
     harness.get_by_label("LATCHED LIFT CUTOUT (#42)");
     harness.get_by_label("POSE UNCERTAIN (console_lift)");
-    harness
-        .get_by_label("Surface: rough · 145 mg (EMA 120 mg) · 2 rough edges · ROUGH (0.8× cruise)");
+    harness.get_by_label(
+        "Surface: rough · 145 mg (EMA 120 mg) · 2 rough edges · ROUGH (~0.8× cruise)",
+    );
     harness.get_by_label("Tactile bumps: 1 active on map");
+
+    // B2: Focusing Acknowledge Lift (#42) and pressing Space MUST send ordinary STOP (`{}`),
+    // never AcknowledgeLift!
+    harness.get_by_label("Acknowledge Lift (#42)").focus();
+    harness.run_steps(2);
+    harness.key_press(egui::Key::Space);
+    harness.run_steps(3);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_plain_stop = false;
+    while Instant::now() < deadline && !saw_plain_stop {
+        harness.step();
+        if let Ok(g) = requests.lock() {
+            for (line0, body) in g.iter() {
+                if line0.starts_with("POST /stop ")
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
+                {
+                    assert_ne!(
+                        v.get("acknowledge_lift").and_then(|b| b.as_bool()),
+                        Some(true),
+                        "Space with focused Acknowledge Lift must NEVER acknowledge lift"
+                    );
+                    saw_plain_stop = true;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_plain_stop, "Space should dispatch plain POST /stop");
+
+    // Explicit click on Acknowledge Lift (#42) and Reset Map (Keep Landmarks) dispatches both.
+    harness.get_by_label("Acknowledge Lift (#42)").click();
+    harness.run_steps(2);
+    harness.get_by_label("Reset Map (Keep Landmarks)").click();
+    harness.run_steps(2);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_ack_42 = false;
+    let mut saw_reset = false;
+    while Instant::now() < deadline && !(saw_ack_42 && saw_reset) {
+        harness.step();
+        if let Ok(g) = requests.lock() {
+            for (line0, body) in g.iter() {
+                if line0.starts_with("POST /stop ")
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
+                    && v["acknowledge_lift"] == true
+                    && v["lift_event_id"] == 42
+                {
+                    saw_ack_42 = true;
+                }
+                if line0.starts_with("POST /map/reset?keep_landmarks=1 ") {
+                    saw_reset = true;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_ack_42,
+        "clicking Acknowledge Lift (#42) should POST explicit ack"
+    );
+    assert!(
+        saw_reset,
+        "clicking Reset Map should POST /map/reset?keep_landmarks=1"
+    );
+
+    // Exercise Sensors 3D + Full Cockpit rendering with lift warning and tactile obstacles.
+    harness.get_by_label("Sensors 3D").click();
+    harness.run_steps(2);
+    harness.get_by_label("Full Cockpit").click();
+    harness.run_steps(2);
+
+    harness.state_mut().live_state_mut().disconnect();
+    drop(tcp_l);
+    done.store(true, Ordering::SeqCst);
+    let _ = server.join();
 }

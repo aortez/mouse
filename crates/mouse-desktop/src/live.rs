@@ -288,6 +288,13 @@ pub struct LiveTactileObstacle {
     pub dir: String,
     pub peak_mg: u16,
     pub hits: u32,
+    pub expires_at: Option<Instant>,
+}
+
+impl LiveTactileObstacle {
+    pub fn is_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|exp| now >= exp)
+    }
 }
 
 /// Rolling console IMU surface/vibration summary parsed from `/status` (`console.surface` or `motion.surface`).
@@ -600,6 +607,10 @@ enum Stage2Reply {
     RoamUpdated(LiveRoamStatus),
     RoamRejected(String),
     Notice(String),
+    ServerMapReset {
+        ok: bool,
+        message: String,
+    },
     LastTrace {
         label: String,
         json: String,
@@ -630,7 +641,8 @@ impl Stage2Client {
         let motion_gen_bg = Arc::clone(&motion_gen);
         let addr_bg = http_addr.clone();
         let handle = thread::spawn(move || {
-            while let Ok(cmd) = cmd_rx.recv() {
+            let mut pending = VecDeque::<Stage2Cmd>::new();
+            while let Some(cmd) = pending.pop_front().or_else(|| cmd_rx.recv().ok()) {
                 match cmd {
                     Stage2Cmd::Probe => {
                         if let Ok((200, body)) =
@@ -780,36 +792,52 @@ impl Stage2Client {
                         mut issued_at,
                         mut motion_gen,
                     } => {
-                        // Coalesce queued Drive renewals and preempt immediately if Stop arrived.
-                        let mut preempted_stop = false;
+                        // Drain ready commands without ever discarding non-Drive controls
+                        // (AcknowledgeLift, ResetServerMap, Gimbal, SetTether, Shutdown, etc.).
                         while let Ok(next_cmd) = cmd_rx.try_recv() {
-                            match next_cmd {
-                                Stage2Cmd::Drive {
-                                    v_mps: nv,
-                                    omega_rps: nw,
-                                    lease_ms: nl,
-                                    allow_reverse: nr,
-                                    soft_wall: ns,
-                                    issued_at: nt,
-                                    motion_gen: ng,
-                                } => {
-                                    v_mps = nv;
-                                    omega_rps = nw;
-                                    lease_ms = nl;
-                                    allow_reverse = nr;
-                                    soft_wall = ns;
-                                    issued_at = nt;
-                                    motion_gen = ng;
-                                }
-                                Stage2Cmd::Stop => {
-                                    preempted_stop = true;
-                                }
-                                _ => {}
-                            }
+                            pending.push_back(next_cmd);
                         }
-                        if preempted_stop {
+                        // Preempt immediately if a Stop is queued, discarding Drive renewals ahead
+                        // of it while preserving every other command in original relative order.
+                        if let Some(stop_pos) =
+                            pending.iter().position(|c| matches!(c, Stage2Cmd::Stop))
+                        {
+                            let mut kept = VecDeque::with_capacity(pending.len());
+                            for (idx, c) in pending.drain(..).enumerate() {
+                                if idx == stop_pos {
+                                    continue;
+                                }
+                                if idx < stop_pos && matches!(c, Stage2Cmd::Drive { .. }) {
+                                    continue;
+                                }
+                                kept.push_back(c);
+                            }
+                            pending = kept;
                             let _ = stage2_http_request(&addr_bg, "POST", "/stop", Some("{}"));
+                            let _ = rep_tx.send(Stage2Reply::RefreshDiagnostics);
                             continue;
+                        }
+                        // Coalesce only leading consecutive Drive renewals so ordering relative
+                        // to non-Drive commands stays intact.
+                        while matches!(pending.front(), Some(Stage2Cmd::Drive { .. })) {
+                            if let Some(Stage2Cmd::Drive {
+                                v_mps: nv,
+                                omega_rps: nw,
+                                lease_ms: nl,
+                                allow_reverse: nr,
+                                soft_wall: ns,
+                                issued_at: nt,
+                                motion_gen: ng,
+                            }) = pending.pop_front()
+                            {
+                                v_mps = nv;
+                                omega_rps = nw;
+                                lease_ms = nl;
+                                allow_reverse = nr;
+                                soft_wall = ns;
+                                issued_at = nt;
+                                motion_gen = ng;
+                            }
                         }
                         // B5: Drop queued drives from before a disarm/cutout generation bump.
                         if motion_gen != motion_gen_bg.load(Ordering::Acquire) {
@@ -930,24 +958,27 @@ impl Stage2Client {
                             Some("{}"),
                         ) {
                             Ok((200, _)) => {
-                                let _ = rep_tx.send(Stage2Reply::Notice(
-                                    "Server map reset (landmarks preserved) — pose_uncertain cleared"
+                                let _ = rep_tx.send(Stage2Reply::ServerMapReset {
+                                    ok: true,
+                                    message: "Server map reset (landmarks preserved) — pose_uncertain cleared; verify retained landmarks after relocation"
                                         .to_owned(),
-                                ));
+                                });
                             }
                             Ok((code, resp)) => {
                                 let err = serde_json::from_str::<serde_json::Value>(&resp)
                                     .ok()
                                     .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
                                     .unwrap_or_else(|| format!("HTTP {code}"));
-                                let _ = rep_tx.send(Stage2Reply::Notice(format!(
-                                    "Server map reset error: {err}"
-                                )));
+                                let _ = rep_tx.send(Stage2Reply::ServerMapReset {
+                                    ok: false,
+                                    message: format!("Server map reset error: {err}"),
+                                });
                             }
                             Err(err) => {
-                                let _ = rep_tx.send(Stage2Reply::Notice(format!(
-                                    "Server map reset error: {err}"
-                                )));
+                                let _ = rep_tx.send(Stage2Reply::ServerMapReset {
+                                    ok: false,
+                                    message: format!("Server map reset error: {err}"),
+                                });
                             }
                         }
                         let _ = rep_tx.send(Stage2Reply::RefreshDiagnostics);
@@ -2686,6 +2717,9 @@ fn parse_console_surface(v: &serde_json::Value) -> Option<LiveConsoleSurface> {
 }
 
 fn parse_tactile_obstacles(v: &serde_json::Value) -> Vec<LiveTactileObstacle> {
+    const MAX_TACTILE_TTL_MS: u64 = 90_000;
+    let world_mono_ms = v.get("mono_ms").and_then(serde_json::Value::as_u64);
+    let now = Instant::now();
     v.get("tactile_obstacles")
         .and_then(serde_json::Value::as_array)
         .map(|arr| {
@@ -2707,6 +2741,20 @@ fn parse_tactile_obstacles(v: &serde_json::Value) -> Vec<LiveTactileObstacle> {
                     {
                         return None;
                     }
+                    let expires_at = match (
+                        world_mono_ms,
+                        item.get("expires_mono_ms")
+                            .and_then(serde_json::Value::as_u64),
+                    ) {
+                        (Some(now_ms), Some(exp_ms)) => {
+                            if exp_ms <= now_ms {
+                                return None;
+                            }
+                            let rem_ms = exp_ms.saturating_sub(now_ms).min(MAX_TACTILE_TTL_MS);
+                            Some(now + Duration::from_millis(rem_ms))
+                        }
+                        _ => None,
+                    };
                     let dir = item
                         .get("dir")
                         .and_then(serde_json::Value::as_str)
@@ -2731,6 +2779,7 @@ fn parse_tactile_obstacles(v: &serde_json::Value) -> Vec<LiveTactileObstacle> {
                             .and_then(serde_json::Value::as_u64)
                             .unwrap_or(1)
                             .min(u64::from(u32::MAX)) as u32,
+                        expires_at,
                     })
                 })
                 .collect()
@@ -3391,6 +3440,9 @@ pub struct LiveRoverState {
     teleop_udp: Option<TeleopUdpClient>,
     stage2_http_override: Option<String>,
     stage2_active_step: Option<(u64, String)>,
+    pre_step_integrate_map: Option<bool>,
+    map_reset_pending: bool,
+    map_reset_min_frame: Option<(u64, u64)>,
     live_drive_active: bool,
     last_drive_sent: Option<Instant>,
     last_drive_cmd: (f64, f64),
@@ -3494,6 +3546,9 @@ impl LiveRoverState {
             teleop_udp: None,
             stage2_http_override: None,
             stage2_active_step: None,
+            pre_step_integrate_map: None,
+            map_reset_pending: false,
+            map_reset_min_frame: None,
             live_drive_active: false,
             last_drive_sent: None,
             last_drive_cmd: (0.0, 0.0),
@@ -3517,6 +3572,16 @@ impl LiveRoverState {
 
     pub fn can_control_motion(&self) -> bool {
         self.stage2_motion_enabled && self.stage2_client.is_some()
+    }
+
+    /// True while either a mid-motion lift latch or an idle lift ground-rest hold blocks wheel motion.
+    pub fn is_lift_locked(&self) -> bool {
+        self.motion_diag.lift_latched || self.motion_diag.lift_hold_active
+    }
+
+    pub fn prune_expired_tactile_obstacles(&mut self) {
+        let now = Instant::now();
+        self.tactile_obstacles.retain(|o| !o.is_expired(now));
     }
 
     pub fn is_stepping(&self) -> bool {
@@ -3558,6 +3623,10 @@ impl LiveRoverState {
     pub fn start_roam(&mut self, mode: RoamMode, duration_s: f64) -> Result<(), String> {
         if !self.stage2_motion_enabled {
             return Err("Drive Around requires Stage 2 moused (--enable-motion)".into());
+        }
+        if self.is_lift_locked() {
+            self.step_armed = false;
+            return Err("motion locked while lift cutout/hold is active".into());
         }
         if !self.step_armed {
             return Err("arm motion controls before starting Drive Around".into());
@@ -3655,6 +3724,10 @@ impl LiveRoverState {
         if !self.stage2_motion_enabled {
             return Err("smooth glide requires Stage 2 moused (--enable-motion)".into());
         }
+        if self.is_lift_locked() {
+            self.step_armed = false;
+            return Err("motion locked while lift cutout/hold is active".into());
+        }
         if !self.step_armed {
             return Err("arm motion controls before starting smooth glide".into());
         }
@@ -3694,6 +3767,10 @@ impl LiveRoverState {
     ) -> Result<String, String> {
         if !self.stage2_motion_enabled {
             return Err("smooth explore requires Stage 2 moused (--enable-motion)".into());
+        }
+        if self.is_lift_locked() {
+            self.step_armed = false;
+            return Err("motion locked while lift cutout/hold is active".into());
         }
         if !self.step_armed {
             return Err("arm motion controls before starting Smooth Explore".into());
@@ -3759,10 +3836,14 @@ impl LiveRoverState {
     ) {
         if !self.stage2_motion_enabled
             || !self.step_armed
+            || self.is_lift_locked()
             || self.is_stepping()
             || self.is_auto_stepping()
             || self.is_gliding()
         {
+            if self.is_lift_locked() {
+                self.step_armed = false;
+            }
             if self.live_drive_active {
                 self.stop_manual_drive();
             }
@@ -4013,31 +4094,63 @@ impl LiveRoverState {
     }
 
     /// Explicitly acknowledge a latched console lift cutout (`POST /stop` with
-    /// `{"acknowledge_lift":true,"lift_event_id":<id>}`). Deliberately separate from
-    /// automatic `emergency_stop()` so automated stops can never clear a latched lift.
-    pub fn acknowledge_lift(&mut self) {
-        let Some(lift_event_id) = self.motion_diag.lift_event_id else {
+    /// `{"acknowledge_lift":true,"lift_event_id":<id>}`). Requires the caller's displayed
+    /// `expected_lift_event_id` to match the currently latched lift event so a newly arriving
+    /// lift event can never be acknowledged inadvertently.
+    pub fn acknowledge_lift(&mut self, expected_lift_event_id: u64) {
+        if !self.motion_diag.lift_latched
+            || self.motion_diag.lift_event_id != Some(expected_lift_event_id)
+        {
             return;
-        };
-        if let Some(client) = &self.stage2_client {
-            let _ = client.tx.send(Stage2Cmd::AcknowledgeLift { lift_event_id });
+        }
+        match &self.stage2_client {
+            Some(client) => {
+                if client
+                    .tx
+                    .send(Stage2Cmd::AcknowledgeLift {
+                        lift_event_id: expected_lift_event_id,
+                    })
+                    .is_err()
+                {
+                    self.saved_notice = Some(format!(
+                        "Acknowledge lift (#{expected_lift_event_id}) failed: motion client disconnected"
+                    ));
+                }
+            }
+            None => {
+                self.saved_notice = Some(format!(
+                    "Acknowledge lift (#{expected_lift_event_id}) failed: motion client unavailable"
+                ));
+            }
         }
     }
 
-    /// Reset the Pi-side occupancy map while keeping saved landmarks (`POST /map/reset?keep_landmarks=1`),
-    /// clearing `pose_uncertain` and transient tactile/tracked hazards after a lift/relocation.
+    /// Request a Pi-side occupancy map reset while keeping saved landmarks
+    /// (`POST /map/reset?keep_landmarks=1`), clearing `pose_uncertain` and transient
+    /// tactile/tracked hazards after confirmation (preserving local map if HTTP fails).
     pub fn reset_server_map(&mut self) {
         let was_moving = self.is_actively_moving();
         self.disarm_console_motion(
             "Resetting server map (keeping landmarks)...".to_owned(),
             was_moving,
         );
-        self.clear_map();
+        self.map_reset_pending = true;
         self.tracked_low_obstacles.clear();
         self.tactile_obstacles.clear();
         self.fusion = None;
-        if let Some(client) = &self.stage2_client {
-            let _ = client.tx.send(Stage2Cmd::ResetServerMap);
+        match &self.stage2_client {
+            Some(client) => {
+                if client.tx.send(Stage2Cmd::ResetServerMap).is_err() {
+                    self.map_reset_pending = false;
+                    self.saved_notice =
+                        Some("Server map reset error: motion client disconnected".to_owned());
+                }
+            }
+            None => {
+                self.map_reset_pending = false;
+                self.saved_notice =
+                    Some("Server map reset error: motion client unavailable".to_owned());
+            }
         }
     }
 
@@ -4060,6 +4173,19 @@ impl LiveRoverState {
         self.last_drive_sent = None;
         self.active_glide = None;
         self.step_armed = false;
+        // N2: Clear provisional (not-yet-accepted) steps whose queued worker command was just
+        // invalidated by the generation bump, and restore map integration state.
+        if self
+            .stage2_active_step
+            .as_ref()
+            .is_some_and(|(id, _)| *id == 0)
+        {
+            self.stage2_active_step = None;
+            self.click_waypoint_world = None;
+            if let Some(prev) = self.pre_step_integrate_map.take() {
+                self.integrate_map = prev;
+            }
+        }
         if let Some(r) = &mut self.roam {
             r.active = false;
             r.escaping = false;
@@ -4092,6 +4218,10 @@ impl LiveRoverState {
         policy: ExplorePolicy,
         mount: &Mount,
     ) -> Result<String, String> {
+        if self.is_lift_locked() {
+            self.step_armed = false;
+            return Err("motion locked while lift cutout/hold is active".into());
+        }
         if !self.step_armed {
             return Err("arm motion controls before starting Auto-Step".into());
         }
@@ -4131,6 +4261,10 @@ impl LiveRoverState {
         if !self.stage2_motion_enabled {
             return Err("Click-to-Go requires Stage 2 moused (--enable-motion)".into());
         }
+        if self.is_lift_locked() {
+            self.step_armed = false;
+            return Err("motion locked while lift cutout/hold is active".into());
+        }
         if !self.step_armed {
             return Err("arm motion controls before using Click-to-Go".into());
         }
@@ -4157,6 +4291,7 @@ impl LiveRoverState {
 
         self.stop_manual_drive();
         if let Some(client) = &self.stage2_client {
+            self.pre_step_integrate_map = Some(self.integrate_map);
             self.integrate_map = false;
             self.stage2_active_step = Some((0, label.clone()));
             self.saved_notice = Some(format!("Planning route `{label}` on Pi..."));
@@ -4174,6 +4309,10 @@ impl LiveRoverState {
 
     /// SSH may relay scans, but only the persistent Pi supervisor owns motion.
     pub fn start_supervised_step(&mut self, move_spec: impl Into<String>) -> Result<(), String> {
+        if self.is_lift_locked() {
+            self.step_armed = false;
+            return Err("motion locked while lift cutout/hold is active".into());
+        }
         if !self.step_armed {
             return Err("arm motion controls before executing a step".into());
         }
@@ -4196,6 +4335,7 @@ impl LiveRoverState {
                 motion_gen: client.motion_gen.load(Ordering::Acquire),
             })
             .map_err(|_| "motion client disconnected")?;
+        self.pre_step_integrate_map = Some(self.integrate_map);
         self.integrate_map = false;
         self.saved_notice = Some(format!("Stage 2 step `{move_spec}`..."));
         self.stage2_active_step = Some((0, move_spec));
@@ -4355,6 +4495,8 @@ impl LiveRoverState {
             self.tracked_low_obstacles.clear();
             self.tactile_obstacles.clear();
             self.fusion = None;
+            self.map_reset_pending = false;
+            self.map_reset_min_frame = None;
             self.last_pi_pose_mono_ms = None;
             self.clear_map();
             self.trail.clear();
@@ -4597,6 +4739,9 @@ impl LiveRoverState {
         self.cancel_auto_steps();
         self.stage2_motion_enabled = false;
         self.stage2_active_step = None;
+        self.pre_step_integrate_map = None;
+        self.map_reset_pending = false;
+        self.map_reset_min_frame = None;
         self.click_waypoint_world = None;
         self.active_glide = None;
         self.camera_error = None;
@@ -4651,6 +4796,9 @@ impl LiveRoverState {
         self.cancel_auto_steps();
         self.stage2_motion_enabled = false;
         self.stage2_active_step = None;
+        self.pre_step_integrate_map = None;
+        self.map_reset_pending = false;
+        self.map_reset_min_frame = None;
         self.click_waypoint_world = None;
         self.pi_pose = None;
         self.last_pi_pose_mono_ms = None;
@@ -4788,9 +4936,16 @@ impl LiveRoverState {
     }
 
     fn accepts_http_frame(&self, frame: Option<(u64, u64)>) -> bool {
+        if self.map_reset_pending {
+            return false;
+        }
+        if let Some((min_s, min_ep)) = self.map_reset_min_frame {
+            return matches!(frame, Some((s, ep)) if s != min_s || ep >= min_ep);
+        }
         match (self.pi_frame, frame) {
             (Some(active), Some(incoming)) => active == incoming,
-            _ => true,
+            (Some(_), None) => false,
+            (None, _) => true,
         }
     }
 
@@ -4899,6 +5054,7 @@ impl LiveRoverState {
             &centered
         };
         self.sync_session_controls(mount);
+        self.prune_expired_tactile_obstacles();
         let mut updated = false;
 
         // Sync live camera toggle (pausing automatically while rover is in standby) and
@@ -5005,6 +5161,28 @@ impl LiveRoverState {
                         if let Some(rig) = sensor_rig {
                             self.apply_sensor_rig(rig);
                         }
+                        // B4: If the server's map epoch advanced (e.g. after POST /map/reset while
+                        // airborne scans are suppressed), adopt the new epoch immediately and drop
+                        // stale pre-reset overlays instead of keeping old bumps stuck on screen.
+                        if !self.map_reset_pending
+                            && let Some((inc_s, inc_ep)) = frame
+                        {
+                            if let Some((min_s, min_ep)) = self.map_reset_min_frame
+                                && (inc_s != min_s || inc_ep >= min_ep)
+                            {
+                                self.pi_frame = Some((inc_s, inc_ep));
+                                self.map_reset_min_frame = None;
+                            } else if let Some((cur_s, cur_ep)) = self.pi_frame
+                                && inc_s == cur_s
+                                && inc_ep > cur_ep
+                            {
+                                self.pi_frame = Some((inc_s, inc_ep));
+                                self.clear_map();
+                                self.tracked_low_obstacles.clear();
+                                self.tactile_obstacles.clear();
+                                self.fusion = None;
+                            }
+                        }
                         if self.accepts_http_frame(frame) {
                             if let Some(p) = pi_pose {
                                 self.accept_http_pi_pose(p, mono_ms);
@@ -5082,23 +5260,26 @@ impl LiveRoverState {
                         for ev in recent_effectiveness {
                             self.motion_diag.push_effectiveness(ev);
                         }
-                        // B3: Consume server `lift_latched` from diagnostics so a missed stream
-                        // event during a network hiccup still disarms Desktop without sending /stop.
-                        if lift_latched
+                        // B3/B5: Consume server `lift_latched` AND `lift_hold_active` from
+                        // diagnostics so a missed stream event during a network hiccup still
+                        // disarms Desktop without sending /stop.
+                        if (lift_latched || lift_hold_active)
                             && (self.step_armed
                                 || self.active_glide.is_some()
                                 || self.live_drive_active
                                 || self.auto_steps_remaining > 0)
                         {
-                            let id_suffix = lift_event_id
-                                .map(|id| format!(" (#{id})"))
-                                .unwrap_or_default();
-                            self.disarm_console_motion(
+                            let msg = if lift_latched {
+                                let id_suffix = lift_event_id
+                                    .map(|id| format!(" (#{id})"))
+                                    .unwrap_or_default();
                                 format!(
                                     "Halted by latched server LIFT cutout{id_suffix} — controls disarmed"
-                                ),
-                                false,
-                            );
+                                )
+                            } else {
+                                "Halted by server LIFT hold — controls disarmed".to_owned()
+                            };
+                            self.disarm_console_motion(msg, false);
                         }
                     }
                     DiagMsg::Devices {
@@ -5168,6 +5349,9 @@ impl LiveRoverState {
                 Stage2Reply::StepRejected { move_spec, error } => {
                     self.stage2_active_step = None;
                     self.click_waypoint_world = None;
+                    if let Some(prev) = self.pre_step_integrate_map.take() {
+                        self.integrate_map = prev;
+                    }
                     if self.auto_steps_remaining > 0 {
                         self.auto_steps_remaining = 0;
                         self.auto_step_cooldown_until = None;
@@ -5201,6 +5385,22 @@ impl LiveRoverState {
                 }
                 Stage2Reply::Notice(msg) => {
                     self.saved_notice = Some(msg);
+                }
+                Stage2Reply::ServerMapReset { ok, message } => {
+                    self.map_reset_pending = false;
+                    self.saved_notice = Some(message);
+                    if ok {
+                        if let Some((s, ep)) = self.pi_frame {
+                            self.map_reset_min_frame = Some((s, ep.saturating_add(1)));
+                        }
+                        self.clear_map();
+                        self.tracked_low_obstacles.clear();
+                        self.tactile_obstacles.clear();
+                        self.fusion = None;
+                        if let Some(client) = &self.stage2_client {
+                            let _ = client.tx.send(Stage2Cmd::FetchLandmarks);
+                        }
+                    }
                 }
                 Stage2Reply::LastTrace { label, json } => {
                     self.captured_step_reports.push((label, json));
@@ -5550,6 +5750,7 @@ impl LiveRoverState {
                 continue;
             }
             self.stage2_active_step = None;
+            self.pre_step_integrate_map = None;
             self.click_waypoint_world = None;
             let post_raw = s2_step.post_scan_hex.as_deref().and_then(hex_decode);
             let post_samples = post_raw
@@ -8808,27 +9009,38 @@ mod tests {
             dir: "front".to_owned(),
             peak_mg: 510,
             hits: 1,
+            expires_at: None,
         });
 
-        // Explicit acknowledge_lift sends {"acknowledge_lift":true,"lift_event_id":9}.
-        live.acknowledge_lift();
-        // Reset server map clears local tactile obstacles and posts /map/reset?keep_landmarks=1.
+        // B1: Stale event ID must NOT queue an acknowledgement for lift #9.
+        live.acknowledge_lift(8);
+        // Ordinary emergency_stop sends POST /stop with empty `{}` (no acknowledge_lift).
+        live.emergency_stop();
+        // Explicit acknowledge_lift(9) sends {"acknowledge_lift":true,"lift_event_id":9}.
+        live.acknowledge_lift(9);
+        // Reset server map suspends local tactile obstacles and posts /map/reset?keep_landmarks=1.
         live.reset_server_map();
         assert!(live.tactile_obstacles.is_empty());
 
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_plain_stop = false;
         let mut got_ack = false;
+        let mut got_wrong_ack = false;
         let mut got_reset = false;
-        while Instant::now() < deadline && !(got_ack && got_reset) {
+        while Instant::now() < deadline && !(got_plain_stop && got_ack && got_reset) {
             live.poll(&mount);
             if let Ok(g) = requests.lock() {
                 for (line0, body) in g.iter() {
                     if line0.starts_with("POST /stop ")
                         && let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
-                        && v["acknowledge_lift"] == true
-                        && v["lift_event_id"] == 9
                     {
-                        got_ack = true;
+                        if v.get("acknowledge_lift").is_none() && v.get("lift_event_id").is_none() {
+                            got_plain_stop = true;
+                        } else if v["acknowledge_lift"] == true && v["lift_event_id"] == 9 {
+                            got_ack = true;
+                        } else {
+                            got_wrong_ack = true;
+                        }
                     }
                     if line0.starts_with("POST /map/reset?keep_landmarks=1 ") {
                         got_reset = true;
@@ -8837,17 +9049,282 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
+        assert!(got_plain_stop, "expected plain POST /stop with empty body");
         assert!(got_ack, "expected explicit lift acknowledgement POST /stop");
+        assert!(!got_wrong_ack, "must never acknowledge mismatched lift ID");
         assert!(got_reset, "expected POST /map/reset?keep_landmarks=1");
         assert!(
-            live.saved_notice
-                .as_deref()
-                .is_some_and(|n| n.contains("Server map reset") || n.contains("acknowledged")),
-            "expected operator confirmation notice, got {:?}",
+            live.saved_notice.as_deref().is_some_and(|n| {
+                n.contains("Server map reset (landmarks preserved)") && !n.contains("error")
+            }),
+            "expected successful reset notice, got {:?}",
             live.saved_notice
         );
 
         done.store(true, Ordering::SeqCst);
         let _ = server.join();
+    }
+
+    #[test]
+    fn queued_drive_preserves_acknowledge_and_reset_and_failed_reset_keeps_local_map() {
+        // B3 + N1 + N2: Block the Stage2Client worker on initial GET /motion while queueing
+        // Drive + AcknowledgeLift + ResetServerMap, verify neither control is dropped, and
+        // verify a failed HTTP 500 map reset does NOT destroy the local map/trail.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _ = listener.set_nonblocking(true);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let release = Arc::new(AtomicBool::new(false));
+        let release_bg = Arc::clone(&release);
+        let probe_in_flight = Arc::new(AtomicBool::new(false));
+        let probe_bg = Arc::clone(&probe_in_flight);
+        let seen_ack = Arc::new(AtomicBool::new(false));
+        let seen_ack_bg = Arc::clone(&seen_ack);
+        let seen_reset = Arc::new(AtomicBool::new(false));
+        let seen_reset_bg = Arc::clone(&seen_reset);
+        let seen_drive = Arc::new(AtomicBool::new(false));
+        let seen_drive_bg = Arc::clone(&seen_drive);
+        let server = thread::spawn(move || {
+            while !done_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line0 = raw.lines().next().unwrap_or("").to_owned();
+                let body = raw
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.to_owned())
+                    .unwrap_or_default();
+                let (code, resp) = if line0.starts_with("GET /motion") {
+                    probe_bg.store(true, Ordering::SeqCst);
+                    while !release_bg.load(Ordering::SeqCst) && !done_bg.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    ("200 OK", r#"{"ok":true,"motion_enabled":true}"#)
+                } else if line0.starts_with("POST /drive") {
+                    seen_drive_bg.store(true, Ordering::SeqCst);
+                    ("200 OK", r#"{"ok":true}"#)
+                } else if line0.starts_with("POST /stop") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+                        && v["acknowledge_lift"] == true
+                        && v["lift_event_id"] == 12
+                    {
+                        seen_ack_bg.store(true, Ordering::SeqCst);
+                    }
+                    ("200 OK", r#"{"ok":true,"lift_acknowledged":true}"#)
+                } else if line0.starts_with("POST /map/reset") {
+                    seen_reset_bg.store(true, Ordering::SeqCst);
+                    (
+                        "500 Internal Server Error",
+                        r#"{"error":"simulated failure"}"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"ok":true,"landmarks":[],"tracked_low_obstacles":[]}"#,
+                    )
+                };
+                let reply = format!(
+                    "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(6.0, DEFAULT_CELL_M, None);
+        live.stage2_client = Some(Stage2Client::spawn(addr.to_string()));
+        live.stage2_motion_enabled = true;
+        live.step_armed = true;
+        live.trail.push(Pose {
+            x_m: 0.4,
+            y_m: 0.5,
+            heading_deg: 10.0,
+        });
+
+        let wait = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait && !probe_in_flight.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(probe_in_flight.load(Ordering::SeqCst));
+
+        // Queue a Drive renewal while worker is blocked, then simulate lift cutout + ack + reset.
+        live.update_manual_drive(0.14, 0.0);
+        live.motion_diag.lift_latched = true;
+        live.motion_diag.lift_event_id = Some(12);
+        live.disarm_console_motion("Halted by lift".to_owned(), false);
+        live.acknowledge_lift(12);
+        live.reset_server_map();
+
+        release.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !(seen_ack.load(Ordering::SeqCst)
+                && seen_reset.load(Ordering::SeqCst)
+                && !live.map_reset_pending)
+        {
+            live.poll(&mount);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !seen_drive.load(Ordering::SeqCst),
+            "stale Drive must be dropped"
+        );
+        assert!(
+            seen_ack.load(Ordering::SeqCst),
+            "AcknowledgeLift behind Drive must NOT be dropped"
+        );
+        assert!(
+            seen_reset.load(Ordering::SeqCst),
+            "ResetServerMap behind Drive must NOT be dropped"
+        );
+        assert_eq!(
+            live.trail.len(),
+            2,
+            "failed HTTP 500 map reset must preserve local trail/map"
+        );
+        assert!(
+            live.saved_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Server map reset error")),
+            "expected reset error notice, got {:?}",
+            live.saved_notice
+        );
+
+        // N2: Provisional step cancelled by disarm restores integrate_map and clears active step.
+        live.motion_diag.lift_latched = false;
+        live.step_armed = true;
+        live.integrate_map = true;
+        live.start_supervised_step("pivot:45").unwrap();
+        assert!(live.is_stepping());
+        assert!(!live.integrate_map);
+        live.disarm_console_motion("Disarmed".to_owned(), false);
+        assert!(!live.is_stepping(), "provisional step must clear on disarm");
+        assert!(
+            live.integrate_map,
+            "integrate_map must restore after provisional cancel"
+        );
+
+        done.store(true, Ordering::SeqCst);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn map_reset_epoch_gating_lift_hold_lockout_and_tactile_expiry() {
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(6.0, DEFAULT_CELL_M, None);
+        live.pi_frame = Some((1000, 1));
+        live.stage2_motion_enabled = true;
+        live.step_armed = true;
+
+        // N3: Parse bump with 25 ms remaining TTL, verify it expires locally without another status.
+        let status_ep1 = serde_json::json!({
+            "started_unix_s": 1000,
+            "motion": { "lift_latched": false },
+            "console": { "connected": true, "lift_latched": false, "lift_hold_active": true },
+            "world": {
+                "map_epoch": 1,
+                "mono_ms": 5000,
+                "pose": { "x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0 },
+                "pose_uncertain": true,
+                "tactile_obstacles": [{
+                    "id": 7, "x_m": 0.0, "y_m": 0.4, "radius_m": 0.08,
+                    "dir": "front", "peak_mg": 520, "hits": 1, "expires_mono_ms": 5025
+                }]
+            },
+            "host": {}
+        });
+        let (diag_tx, diag_rx) = mpsc::sync_channel::<DiagMsg>(8);
+        live.diagnostics_worker = Some(DiagnosticsWorker {
+            stop: Arc::new(AtomicBool::new(true)),
+            poll_terrain: Arc::new(AtomicBool::new(false)),
+            fast_terrain: Arc::new(AtomicBool::new(false)),
+            fast_status: Arc::new(AtomicBool::new(false)),
+            refresh_now: Arc::new(AtomicBool::new(false)),
+            rx: diag_rx,
+            _handle: thread::spawn(|| {}),
+        });
+        diag_tx.send(parse_status_diag(&status_ep1)).unwrap();
+        live.poll(&mount);
+
+        // B5: Idle lift_hold_active MUST disarm Desktop and block motion initiation.
+        assert!(!live.step_armed, "lift_hold_active must disarm Desktop");
+        assert!(live.is_lift_locked());
+        live.step_armed = true;
+        assert!(live.start_supervised_step("pivot:30").is_err());
+        assert!(!live.step_armed);
+        assert_eq!(live.tactile_obstacles.len(), 1);
+
+        // Wait past 25 ms expiry -> poll prunes expired obstacle locally even without a new status.
+        thread::sleep(Duration::from_millis(45));
+        live.poll(&mount);
+        assert!(
+            live.tactile_obstacles.is_empty(),
+            "expired tactile bump must prune locally without waiting for diagnostics"
+        );
+
+        // B4: Simulate completed epoch-1 -> epoch-2 reset: delayed epoch-1 and unidentified frames
+        // must be rejected, while epoch-2 advances pi_frame and clears pose_uncertain cleanly.
+        live.map_reset_min_frame = Some((1000, 2));
+        let stale_ep1 = serde_json::json!({
+            "started_unix_s": 1000,
+            "motion": {},
+            "world": {
+                "map_epoch": 1,
+                "mono_ms": 6000,
+                "tactile_obstacles": [{
+                    "id": 8, "x_m": 0.1, "y_m": 0.3, "radius_m": 0.08,
+                    "dir": "front", "peak_mg": 500, "hits": 1, "expires_mono_ms": 90000
+                }]
+            },
+            "host": {}
+        });
+        diag_tx.send(parse_status_diag(&stale_ep1)).unwrap();
+        live.poll(&mount);
+        assert!(
+            live.tactile_obstacles.is_empty(),
+            "delayed pre-reset epoch-1 status must not restore old bumps"
+        );
+
+        let no_frame = serde_json::json!({
+            "motion": {},
+            "world": {
+                "mono_ms": 6100,
+                "tactile_obstacles": [{
+                    "id": 9, "x_m": 0.1, "y_m": 0.3, "radius_m": 0.08,
+                    "dir": "left", "peak_mg": 500, "hits": 1, "expires_mono_ms": 90000
+                }]
+            },
+            "host": {}
+        });
+        diag_tx.send(parse_status_diag(&no_frame)).unwrap();
+        live.poll(&mount);
+        assert!(
+            live.tactile_obstacles.is_empty(),
+            "status missing frame metadata must not populate obstacles once pi_frame is established"
+        );
+
+        let fresh_ep2 = serde_json::json!({
+            "started_unix_s": 1000,
+            "motion": {},
+            "world": {
+                "map_epoch": 2,
+                "mono_ms": 6200,
+                "pose_uncertain": false,
+                "tactile_obstacles": []
+            },
+            "host": {}
+        });
+        diag_tx.send(parse_status_diag(&fresh_ep2)).unwrap();
+        live.poll(&mount);
+        assert_eq!(live.pi_frame, Some((1000, 2)));
+        assert!(!live.motion_diag.pose_uncertain);
+        assert!(live.tactile_obstacles.is_empty());
     }
 }
