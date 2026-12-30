@@ -264,7 +264,7 @@ static void test_protocol(void)
 	char buf[160];
 	const size_t n_boot = mouse_proto_fmt_boot(buf, sizeof(buf), true, 0x6bU);
 	assert((n_boot > 10U) && (strstr(buf, "\"ev\":\"boot\"") != NULL) &&
-	       (buf[n_boot - 1U] == '\n'));
+	       (strstr(buf, "\"esc\":true") != NULL) && (buf[n_boot - 1U] == '\n'));
 
 	const size_t n_act = mouse_proto_fmt_action(buf, sizeof(buf), MOUSE_ACT_STOP, 120, 70, 3000U);
 	assert((n_act > 10U) && (strstr(buf, "\"act\":\"stop\"") != NULL));
@@ -802,10 +802,29 @@ static void test_imu_and_link_framing(void)
 	}
 	mouse_imu_filter_update(&f, 0, 480, -1000, 0, 0, 0, 4U, t_ms, &iev);
 	assert(iev.bump_detected && (iev.bump_dir == MOUSE_BUMP_LEFT) && (iev.bump_mg >= 340U));
-	/* Immediate follow-up sample within 450 ms cooldown must NOT re-trigger. */
+	/* Immediate similar-magnitude sample within 450 ms cooldown must NOT re-trigger. */
 	t_ms += 4U;
 	mouse_imu_filter_update(&f, 0, 500, -1000, 0, 0, 0, 4U, t_ms, &iev);
 	assert(!iev.bump_detected);
+	/* B1 regression: stronger frontal impact 4 ms after lateral chatter MUST escalate immediately. */
+	t_ms += 4U;
+	mouse_imu_filter_update(&f, -1050, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	assert(iev.bump_detected && (iev.bump_dir == MOUSE_BUMP_FRONT) && (iev.bump_mg >= 900U));
+	/* Subsequent decaying tail below peak must NOT re-trigger. */
+	t_ms += 4U;
+	mouse_imu_filter_update(&f, -950, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	assert(!iev.bump_detected);
+	/* B1 regression: 450 mg frontal leading edge followed 4 ms later by 1004 mg peak escalates. */
+	mouse_imu_filter_init(&f);
+	t_ms = 15000U;
+	for (int i = 0; i < 30; ++i, t_ms += 4U) {
+		mouse_imu_filter_update(&f, 0, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	}
+	mouse_imu_filter_update(&f, -480, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	assert(iev.bump_detected && (iev.bump_dir == MOUSE_BUMP_FRONT) && (iev.bump_mg >= 420U));
+	t_ms += 4U;
+	mouse_imu_filter_update(&f, -1100, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);
+	assert(iev.bump_detected && (iev.bump_dir == MOUSE_BUMP_FRONT) && (iev.bump_mg >= 950U));
 	/* N4: 4 g impact after cooldown must report > 3000 mg (not silently clamp at 2000 mg). */
 	for (int i = 0; i < 130; ++i, t_ms += 4U) {
 		mouse_imu_filter_update(&f, 0, 0, -1000, 0, 0, 0, 4U, t_ms, &iev);

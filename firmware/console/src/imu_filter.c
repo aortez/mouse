@@ -26,8 +26,9 @@
 #define IMU_CAL_MAX_JITTER_DDPS  18   /* <= 1.8 dps sample-to-sample gyro stability */
 #define IMU_CAL_TRACK_MAX_DDPS   25   /* <= 2.5 dps bias-corrected residual for slow drift */
 #define IMU_CAL_LOCK_SAMPLES     75U  /* ~0.3 s quiet window to lock initial bias */
-#define IMU_BUMP_THRESH_MG       340U /* High-pass shock spike threshold */
-#define IMU_BUMP_MIN_AMAG_MG     820U /* Reject low-g unloading/freefall as a bump */
+#define IMU_BUMP_THRESH_MG         340U /* High-pass shock spike threshold */
+#define IMU_BUMP_ESCALATE_DELTA_MG 150U /* Minimum jump to escalate a stronger shock during cooldown */
+#define IMU_BUMP_MIN_AMAG_MG       820U /* Reject low-g unloading/freefall as a bump */
 #define IMU_BUMP_COOLDOWN_MS     450U
 #define IMU_LIFT_MAG_MG          680U /* |a| < 0.68 g freefall/lift threshold */
 #define IMU_LIFT_STREAK_MIN      12U  /* ~48 ms continuous low-g */
@@ -477,7 +478,7 @@ void mouse_imu_filter_update(struct mouse_imu_filter *f, int16_t ax_mg, int16_t 
 	 */
 	const bool bump_cooled = (f->last_bump_ms == 0U) ||
 				 ((uint32_t)(now_ms - f->last_bump_ms) >= IMU_BUMP_COOLDOWN_MS);
-	if ((h_mag >= IMU_BUMP_THRESH_MG) && (a_mag >= IMU_BUMP_MIN_AMAG_MG) && bump_cooled) {
+	if ((h_mag >= IMU_BUMP_THRESH_MG) && (a_mag >= IMU_BUMP_MIN_AMAG_MG)) {
 		const int32_t ahx = abs(hx);
 		const int32_t ahy = abs(hy);
 		const int32_t ahz = abs(hz);
@@ -489,13 +490,28 @@ void mouse_imu_filter_update(struct mouse_imu_filter *f, int16_t ax_mg, int16_t 
 			/* Impact on left pushes board toward +Y; right impact pushes -Y. */
 			dir = (hy > 0) ? MOUSE_BUMP_LEFT : MOUSE_BUMP_RIGHT;
 		}
-		f->last_bump_ms = (now_ms == 0U) ? 1U : now_ms;
-		f->last_bump_dir = dir;
-		f->last_bump_mg = (uint16_t)MOUSE_MIN(h_mag, 8000U);
-		if (ev != NULL) {
-			ev->bump_detected = true;
-			ev->bump_dir = dir;
-			ev->bump_mg = f->last_bump_mg;
+		const uint16_t clamped_mg = (uint16_t)MOUSE_MIN(h_mag, 8000U);
+		/*
+		 * Allow immediate escalation during cooldown when a stronger impact arrives
+		 * (e.g. a 450 mg ramp leading into a 1000 mg peak 4 ms later, or lateral/vertical
+		 * chatter preceding a genuine frontal hit) so cooldown never hides real collisions.
+		 */
+		const bool escalate_peak =
+			!bump_cooled &&
+			((uint32_t)clamped_mg >=
+			 ((uint32_t)f->last_bump_mg + IMU_BUMP_ESCALATE_DELTA_MG));
+		const bool escalate_vert_to_horiz =
+			!bump_cooled && (f->last_bump_dir == MOUSE_BUMP_VERT) &&
+			(dir != MOUSE_BUMP_VERT) && (clamped_mg >= IMU_BUMP_THRESH_MG);
+		if (bump_cooled || escalate_peak || escalate_vert_to_horiz) {
+			f->last_bump_ms = (now_ms == 0U) ? 1U : now_ms;
+			f->last_bump_dir = dir;
+			f->last_bump_mg = clamped_mg;
+			if (ev != NULL) {
+				ev->bump_detected = true;
+				ev->bump_dir = dir;
+				ev->bump_mg = f->last_bump_mg;
+			}
 		}
 	}
 

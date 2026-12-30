@@ -438,7 +438,7 @@ impl Navigation {
         peak_mg: u16,
     ) -> Option<TactileObstacle> {
         // Place tactile disk center just outside Mouse's ±0.105 m × ±0.125 m chassis box so
-        // driving further into the collision is vetoed while backing/pivoting away stays unblocked.
+        // driving or turning further into the collision is vetoed while straight retreat stays clear.
         let (bx_right_m, by_fwd_m) = match dir {
             "front" => (0.0_f64, 0.19_f64),
             "rear" => (0.0_f64, -0.19_f64),
