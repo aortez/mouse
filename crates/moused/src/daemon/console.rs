@@ -67,25 +67,49 @@ const IMU_FRESH_MS: u64 = 1_500;
 const LIFT_IDLE_HOLD_MS: u64 = 2_000;
 const LIFT_GROUND_REST_MS: u64 = 1_000;
 // Measured D03 4WD carpet baseline: 86-134 mg RMS vibration with 370-460 mg lateral
-// motor-breakaway / skid-steer chatter on the rear console tray. Gate bump reflexes above
-// drivetrain chatter while still stopping on genuine impacts.
+// motor-breakaway / skid-steer chatter on the rear console tray. Escalation-capable firmware
+// (`esc: true`, mouse-console-0.2+) re-emits stronger shocks during cooldown so moused can
+// gate longitudinal impacts at 700 mg + 4x vib_rms SNR; legacy 0.1 firmware suppresses peaks
+// during its 450 ms cooldown, so keep a conservative 420 mg longitudinal floor on legacy 0.1.
 const BUMP_REFLEX_LONGITUDINAL_MIN_MG: u16 = 700;
+const BUMP_REFLEX_LEGACY_LONGITUDINAL_MIN_MG: u16 = 420;
 const BUMP_REFLEX_LATERAL_MIN_MG: u16 = 950;
 const BUMP_REFLEX_VIB_SNR_MULT: u16 = 4;
+const BUMP_DEVICE_MS_REORDER_TOL_MS: u32 = 250;
 const TACTILE_RETREAT_WINDOW_MS: u64 = 1_000;
+const TACTILE_SIDE_RETREAT_WINDOW_MS: u64 = 1_800;
 const SURFACE_ROUGH_VIB_MG: u16 = 160;
 const SURFACE_SMOOTH_CLEAR_VIB_MG: u16 = 120;
 const SURFACE_STILL_MAX_VIB_MG: u16 = 22;
 const SURFACE_ROUGH_STREAK_MS: u64 = 400;
 const DEFAULT_OVERRIDE_TTL_S: f64 = 30.0;
 
-fn bump_reflex_threshold_mg(dir: &str, vib_rms_mg: u16) -> Option<u16> {
-    let base = match dir {
-        "front" | "rear" => BUMP_REFLEX_LONGITUDINAL_MIN_MG,
-        "left" | "right" => BUMP_REFLEX_LATERAL_MIN_MG,
-        _ => return None,
-    };
-    Some(base.max(vib_rms_mg.saturating_mul(BUMP_REFLEX_VIB_SNR_MULT)))
+fn bump_reflex_threshold_mg(dir: &str, vib_rms_mg: u16, bump_escalation: bool) -> Option<u16> {
+    match dir {
+        "front" | "rear" => {
+            if bump_escalation {
+                Some(
+                    BUMP_REFLEX_LONGITUDINAL_MIN_MG
+                        .max(vib_rms_mg.saturating_mul(BUMP_REFLEX_VIB_SNR_MULT)),
+                )
+            } else {
+                // Legacy firmware cannot escalate a 1 g peak behind a 450 mg leading edge.
+                Some(BUMP_REFLEX_LEGACY_LONGITUDINAL_MIN_MG)
+            }
+        }
+        "left" | "right" => Some(
+            BUMP_REFLEX_LATERAL_MIN_MG.max(vib_rms_mg.saturating_mul(BUMP_REFLEX_VIB_SNR_MULT)),
+        ),
+        _ => None,
+    }
+}
+
+fn device_ms_within_window(event_ms: u64, sample_ms: u64, max_age_ms: u64) -> bool {
+    let ev = event_ms as u32;
+    let sm = sample_ms as u32;
+    let fwd = ev.wrapping_sub(sm);
+    let rev = sm.wrapping_sub(ev);
+    u64::from(fwd) <= max_age_ms || rev <= BUMP_DEVICE_MS_REORDER_TOL_MS
 }
 
 #[cfg(target_os = "linux")]
@@ -280,6 +304,11 @@ impl ConsoleSurfaceTracker {
             } else if sample_calm {
                 self.rough_streak_ms = 0;
                 self.was_rough = false;
+            } else if self.rough_streak_ms < SURFACE_ROUGH_STREAK_MS {
+                // Only hold hysteresis once rough_active has activated; isolated spikes separated
+                // by deadband samples (120..160 mg) must not accumulate into rough activation.
+                self.rough_streak_ms = 0;
+                self.was_rough = false;
             }
         }
     }
@@ -326,6 +355,7 @@ pub struct ConsoleState {
     pub session_ready: bool,
     pub simulated_transport: bool,
     pub fw: Option<String>,
+    pub bump_escalation: bool,
     pub page: String,
     pub backlight_pct: u8,
     pub imu_ok: bool,
@@ -373,6 +403,7 @@ impl ConsoleState {
             session_ready: false,
             simulated_transport,
             fw: None,
+            bump_escalation: false,
             page: "face".to_owned(),
             backlight_pct: 75,
             imu_ok: false,
@@ -435,6 +466,11 @@ impl ConsoleState {
             self.lift_ground_rest_since_mono_ms = None;
             self.dirty = true;
         }
+    }
+
+    fn invalidate_imu_session(&mut self) {
+        self.last_imu = None;
+        self.surface.reset_transient();
     }
 
     pub fn surface_snapshot(&self, now_ms: u64) -> Option<ConsoleSurfaceSnapshot> {
@@ -1471,10 +1507,13 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
                 .and_then(Value::as_u64)
                 .and_then(|v| u8::try_from(v).ok())
                 .filter(|&a| a != 0);
+            let bump_escalation = parsed.get("esc").and_then(Value::as_bool).unwrap_or(false);
             if let Some(ref mut c) = hub.console {
                 c.fw = fw.clone();
+                c.bump_escalation = bump_escalation;
                 c.imu_ok = imu_ok;
                 c.imu_addr = imu_addr;
+                c.invalidate_imu_session();
                 c.session_ready = true;
                 c.dirty = true;
             }
@@ -1501,6 +1540,9 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
                 }
                 if let Some(ok) = parsed.get("imu").and_then(Value::as_bool) {
                     c.imu_ok = ok;
+                    if !ok {
+                        c.invalidate_imu_session();
+                    }
                 }
                 if let Some(cpu) = parsed.get("audio_cpu_pct10").and_then(Value::as_u64) {
                     c.audio_cpu_pct10 = cpu.min(1000) as u16;
@@ -1618,19 +1660,31 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
                 .min(u64::from(u16::MAX)) as u16;
-            let session_ready = hub.console.as_ref().is_some_and(|c| c.session_ready);
+            let (session_ready, bump_escalation, fresh_vib_rms_mg) =
+                hub.console.as_ref().map_or((false, false, 0), |c| {
+                    let vib = if c.session_ready && c.imu_ok {
+                        c.last_imu
+                            .as_ref()
+                            .filter(|imu| {
+                                now_ms.saturating_sub(imu.mono_ms) <= IMU_FRESH_MS
+                                    && device_ms_within_window(
+                                        device_ms,
+                                        imu.device_ms,
+                                        IMU_FRESH_MS,
+                                    )
+                            })
+                            .map_or(0, |imu| imu.vib_rms_mg)
+                    } else {
+                        0
+                    };
+                    (c.session_ready, c.bump_escalation, vib)
+                });
             // B1: Handle qualifying horizontal bumps throughout an active maneuver, including
             // StepPhase::Settling so physical contact always cancels pending_replan and records
             // the obstacle before step completion can launch a replacement step.
             let in_maneuver = !hub.motion.is_idle() || hub.active_roam.is_some();
             let is_roam = hub.active_roam.is_some();
-            let fresh_vib_rms_mg = hub
-                .console
-                .as_ref()
-                .and_then(|c| c.last_imu.as_ref())
-                .filter(|imu| now_ms.saturating_sub(imu.mono_ms) <= IMU_FRESH_MS)
-                .map_or(0, |imu| imu.vib_rms_mg);
-            let threshold_mg = bump_reflex_threshold_mg(&dir, fresh_vib_rms_mg);
+            let threshold_mg = bump_reflex_threshold_mg(&dir, fresh_vib_rms_mg, bump_escalation);
             let mut reflex_triggered = false;
             let mut marked_obs = None;
 
@@ -1642,11 +1696,16 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
                     hub.apply_motion_outputs(now_ms, stop_out);
                     if let Some(r) = hub.active_roam.as_mut() {
                         r.controller.notify_blocked();
-                        // B6: Queue a brief straight directional retreat away from front/rear
-                        // contacts so Cruise opens swept-corner clearance before pivoting.
+                        // B6/B2: Queue a straight directional retreat away from contacts before
+                        // pivoting. Side contacts sit slightly forward (+0.02 m) on the flank, so
+                        // reversing straight parallel to the flank clears swept-corner margin
+                        // without weakening contact-local obstacle geometry.
                         r.tactile_retreat = match dir.as_str() {
                             "front" => Some((-1, now_ms.saturating_add(TACTILE_RETREAT_WINDOW_MS))),
                             "rear" => Some((1, now_ms.saturating_add(TACTILE_RETREAT_WINDOW_MS))),
+                            "left" | "right" => {
+                                Some((-1, now_ms.saturating_add(TACTILE_SIDE_RETREAT_WINDOW_MS)))
+                            }
                             _ => None,
                         };
                     }
@@ -2388,7 +2447,8 @@ pub(super) fn run(
             {
                 c.connected = false;
                 c.session_ready = false;
-                c.surface.reset_transient();
+                c.bump_escalation = false;
+                c.invalidate_imu_session();
             }
             thread::sleep(Duration::from_millis(40));
             continue;
@@ -2407,7 +2467,8 @@ pub(super) fn run(
                     }
                     c.connected = true;
                     c.session_ready = false;
-                    c.surface.reset_transient();
+                    c.bump_escalation = false;
+                    c.invalidate_imu_session();
                     c.simulated_transport = port.is_pty;
                     c.resolved_path = Some(resolved_str.clone());
                     c.dirty = true;
@@ -2423,6 +2484,8 @@ pub(super) fn run(
                 {
                     c.connected = false;
                     c.session_ready = false;
+                    c.bump_escalation = false;
+                    c.invalidate_imu_session();
                 }
 
                 if stop.load(Ordering::Relaxed) {
@@ -3479,7 +3542,10 @@ mod tests {
     #[test]
     fn bump_reflex_stops_drive_stamps_tactile_obstacle_and_triggers_roam_escape() {
         let (mut hub, _uart_rx) = make_driving_test_hub();
-        let _ = handle_incoming_line(&mut hub, r#"{"ev":"boot","fw":"mouse-console-0.1"}"#);
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"boot","fw":"mouse-console-0.2","imu":true,"esc":true}"#,
+        );
 
         // 1. Parked bump must NOT trigger reflex or stamp an obstacle.
         let _ = handle_incoming_line(&mut hub, r#"{"ev":"bump","dir":"front","mg":850,"ms":100}"#);
@@ -3487,7 +3553,7 @@ mod tests {
         assert_eq!(hub.console.as_ref().unwrap().bump_reflex_count, 0);
 
         // 2. Active drive + vertical bump (carpet seam) or normal carpet chatter (< threshold)
-        // must NOT trigger reflex or stamp an obstacle.
+        // must NOT trigger reflex or stamp an obstacle on escalation-capable 0.2 firmware.
         let now_ms = hub.mono_ms();
         let out = hub
             .motion
@@ -3518,22 +3584,26 @@ mod tests {
         assert!(hub.world.tactile_obstacles_at(hub.mono_ms()).is_empty());
         assert_eq!(hub.console.as_ref().unwrap().bump_reflex_count, 0);
 
-        // High ambient vibration (200 mg RMS) lifts the longitudinal SNR floor to 800 mg.
+        // High ambient vibration (200 mg RMS) lifts the longitudinal SNR floor to 800 mg;
+        // a 4 ms escalated peak (750 -> 1004 mg, realistic under 0.2 firmware) crosses and stops.
         let _ = handle_incoming_line(
             &mut hub,
-            r#"{"ev":"imu","p":0,"r":0,"yr":0,"vib":200,"surf":"rough","cal":true,"ax":0,"ay":0,"az":-1000,"ms":135}"#,
+            r#"{"ev":"imu","p":0,"r":0,"yr":0,"vib":200,"surf":"rough","cal":true,"ax":0,"ay":0,"az":-1000,"ms":400}"#,
         );
-        let _ = handle_incoming_line(&mut hub, r#"{"ev":"bump","dir":"front","mg":750,"ms":138}"#);
+        let _ = handle_incoming_line(&mut hub, r#"{"ev":"bump","dir":"front","mg":750,"ms":404}"#);
         assert!(
             hub.motion.is_actively_driving(),
             "750 mg spike during 200 mg RMS vibration must stay below 4x SNR floor"
         );
         assert_eq!(hub.console.as_ref().unwrap().bump_reflex_count, 0);
 
-        // 3. Active drive + qualifying horizontal front bump -> immediate TactileBump stop,
+        // 3. Active drive + escalated horizontal front bump (1004 mg) -> immediate TactileBump stop,
         // cancels replan, stamps front tactile obstacle, vetoes forward drive (including 0.01 m/s!),
         // vetoes colliding in-place pivots (B6), and allows straight reverse escape.
-        let _ = handle_incoming_line(&mut hub, r#"{"ev":"bump","dir":"front","mg":820,"ms":140}"#);
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"bump","dir":"front","mg":1004,"ms":408}"#,
+        );
         assert!(hub.motion.is_idle());
         assert_eq!(
             hub.motion.status(hub.mono_ms()).last_stop_reason,
@@ -3622,7 +3692,7 @@ mod tests {
             },
             remaining_attempts: 1,
         });
-        let _ = handle_incoming_line(&mut hub, r#"{"ev":"bump","dir":"front","mg":820,"ms":180}"#);
+        let _ = handle_incoming_line(&mut hub, r#"{"ev":"bump","dir":"front","mg":820,"ms":450}"#);
         assert!(
             hub.pending_replan.is_none(),
             "bump during StepPhase::Settling must cancel pending_replan"
@@ -3631,10 +3701,52 @@ mod tests {
         let settle_done = hub.motion.stop(now_ms + 20, StopReason::OperatorStop);
         hub.apply_motion_outputs(now_ms + 20, settle_done);
 
-        // 5. Cruise + rear bump -> queues forward tactile_retreat (+1) so Cruise retreats away
+        // 5. B1 legacy-firmware rollout safety: pre-escalation 0.1 firmware (no `esc:true`)
+        // still stops on a 450 mg frontal ramp leading edge (420 mg floor) while rejecting
+        // 454 mg lateral carpet chatter (950 mg floor).
+        let (mut legacy_hub, _rx_leg) = make_driving_test_hub();
+        let _ = handle_incoming_line(
+            &mut legacy_hub,
+            r#"{"ev":"boot","fw":"mouse-console-0.1","imu":true}"#,
+        );
+        let t_leg = legacy_hub.mono_ms();
+        let out = legacy_hub
+            .motion
+            .set_drive(
+                t_leg,
+                crate::motion::DriveRequest {
+                    v_mps: 0.12,
+                    omega_rps: 0.0,
+                    lease_ms: 400,
+                    allow_reverse: false,
+                },
+            )
+            .unwrap();
+        legacy_hub.apply_motion_outputs(t_leg, out);
+        let _ = handle_incoming_line(
+            &mut legacy_hub,
+            r#"{"ev":"bump","dir":"left","mg":454,"ms":300}"#,
+        );
+        assert!(
+            legacy_hub.motion.is_actively_driving(),
+            "legacy 0.1 lateral chatter (454 mg) must not halt drive"
+        );
+        let _ = handle_incoming_line(
+            &mut legacy_hub,
+            r#"{"ev":"bump","dir":"front","mg":450,"ms":400}"#,
+        );
+        assert!(
+            legacy_hub.motion.is_idle(),
+            "legacy 0.1 frontal leading edge (450 mg) must stop safely"
+        );
+
+        // 6. Cruise + rear bump -> queues forward tactile_retreat (+1) so Cruise retreats away
         // from the rear contact instead of pivoting through it.
         let (mut roam_hub, _rx2) = make_driving_test_hub();
-        let _ = handle_incoming_line(&mut roam_hub, r#"{"ev":"boot","fw":"mouse-console-0.1"}"#);
+        let _ = handle_incoming_line(
+            &mut roam_hub,
+            r#"{"ev":"boot","fw":"mouse-console-0.2","imu":true,"esc":true}"#,
+        );
         let t0 = roam_hub.mono_ms();
         let (code, _) = roam_hub.start_roam(t0, default_roam_config());
         assert_eq!(code, 202);
@@ -3667,50 +3779,137 @@ mod tests {
         assert_eq!(last_ev.detail["roam_escaping"], true);
         assert_eq!(last_ev.detail["obstacle_marked"], true);
 
-        // 6. Qualifying lateral side bump (>= 950 mg) stamps a flank obstacle outside Mouse's
-        // swept-corner pivot radius so an in-place escape pivot is NOT deadlocked.
-        let (mut side_hub, _rx3) = make_driving_test_hub();
-        let _ = handle_incoming_line(&mut side_hub, r#"{"ev":"boot","fw":"mouse-console-0.1"}"#);
-        let t_side = side_hub.mono_ms();
-        let out = side_hub
-            .motion
-            .set_drive(
-                t_side,
+        // 7. B2 regression: qualifying lateral side bump (>= 950 mg) keeps contact-local
+        // geometry (±0.17 m) so translating turns back into either flank ARE vetoed, straight
+        // parallel reverse escape IS allowed with real reverse wheel output, and Cruise queues
+        // straight reverse tactile_retreat (-1) to clear the flank before pivoting.
+        for (dir, turn_into_omega) in [("right", 1.0_f64), ("left", -1.0_f64)] {
+            let (mut side_hub, _rx3) = make_driving_test_hub();
+            let _ = handle_incoming_line(
+                &mut side_hub,
+                r#"{"ev":"boot","fw":"mouse-console-0.2","imu":true,"esc":true}"#,
+            );
+            let t_side = side_hub.mono_ms();
+            let (code, _) = side_hub.start_roam(t_side, default_roam_config());
+            assert_eq!(code, 202);
+            let _ = handle_incoming_line(
+                &mut side_hub,
+                &format!(r#"{{"ev":"bump","dir":"{dir}","mg":980,"ms":220}}"#),
+            );
+            assert_eq!(
+                side_hub
+                    .world
+                    .tactile_obstacles_at(side_hub.mono_ms())
+                    .len(),
+                1
+            );
+            assert_eq!(
+                side_hub
+                    .active_roam
+                    .as_ref()
+                    .unwrap()
+                    .tactile_retreat
+                    .map(|(d, _)| d),
+                Some(-1),
+                "{dir} bump during Cruise must queue straight reverse retreat"
+            );
+            // Translating forward turn into the contacted flank MUST be vetoed.
+            let into_res = side_hub.motion.set_drive(
+                side_hub.mono_ms(),
                 crate::motion::DriveRequest {
                     v_mps: 0.12,
-                    omega_rps: 0.0,
-                    lease_ms: 400,
+                    omega_rps: turn_into_omega,
+                    lease_ms: 300,
                     allow_reverse: false,
                 },
-            )
-            .unwrap();
-        side_hub.apply_motion_outputs(t_side, out);
-        let _ = handle_incoming_line(
-            &mut side_hub,
-            r#"{"ev":"bump","dir":"right","mg":980,"ms":220}"#,
-        );
-        assert_eq!(
-            side_hub
-                .world
-                .tactile_obstacles_at(side_hub.mono_ms())
-                .len(),
-            1
-        );
-        assert!(
-            side_hub
+            );
+            assert!(
+                into_res.is_err(),
+                "forward turn into {dir} flank contact must be vetoed: {into_res:?}"
+            );
+            // Straight reverse parallel to the flank MUST succeed AND emit non-zero reverse wheels.
+            let rev_out = side_hub
                 .motion
                 .set_drive(
                     side_hub.mono_ms(),
                     crate::motion::DriveRequest {
-                        v_mps: 0.0,
-                        omega_rps: 1.0,
+                        v_mps: -0.08,
+                        omega_rps: 0.0,
                         lease_ms: 300,
+                        allow_reverse: true,
+                    },
+                )
+                .expect("straight parallel reverse away from flank must be allowed");
+            side_hub.apply_motion_outputs(side_hub.mono_ms(), rev_out);
+            let st = side_hub.motion.status(side_hub.mono_ms());
+            assert!(
+                st.cmd_left_mps < -0.01 && st.cmd_right_mps < -0.01,
+                "straight reverse escape must emit non-zero reverse wheel commands: {st:?}"
+            );
+        }
+
+        // 8. B3 regression: stale/previous-session IMU vibration must NEVER raise the bump
+        // threshold after boot/reboot, IMU unhealthy pong, or delayed device_ms gap.
+        for case in ["boot_reset", "pong_unhealthy", "delayed_device_ms"] {
+            let (mut b3_hub, _rx_b3) = make_driving_test_hub();
+            let _ = handle_incoming_line(
+                &mut b3_hub,
+                r#"{"ev":"boot","fw":"mouse-console-0.2","imu":true,"esc":true}"#,
+            );
+            let t_b3 = b3_hub.mono_ms();
+            let out = b3_hub
+                .motion
+                .set_drive(
+                    t_b3,
+                    crate::motion::DriveRequest {
+                        v_mps: 0.12,
+                        omega_rps: 0.0,
+                        lease_ms: 400,
                         allow_reverse: false,
                     },
                 )
-                .is_ok(),
-            "flank tactile bump must not deadlock in-place escape pivot"
-        );
+                .unwrap();
+            b3_hub.apply_motion_outputs(t_b3, out);
+            // Seed 200 mg RMS vibration (would raise longitudinal floor to 800 mg if still valid).
+            let _ = handle_incoming_line(
+                &mut b3_hub,
+                r#"{"ev":"imu","p":0,"r":0,"yr":0,"vib":200,"surf":"rough","cal":true,"ax":0,"ay":0,"az":-1000,"ms":2000}"#,
+            );
+            let bump_ms = match case {
+                "boot_reset" => {
+                    let _ = handle_incoming_line(
+                        &mut b3_hub,
+                        r#"{"ev":"boot","fw":"mouse-console-0.2","imu":true,"esc":true}"#,
+                    );
+                    30
+                }
+                "pong_unhealthy" => {
+                    let _ = handle_incoming_line(&mut b3_hub, r#"{"ev":"pong","imu":false}"#);
+                    2010
+                }
+                "delayed_device_ms" => 4200,
+                _ => unreachable!(),
+            };
+            let _ = handle_incoming_line(
+                &mut b3_hub,
+                &format!(r#"{{"ev":"bump","dir":"front","mg":750,"ms":{bump_ms}}}"#),
+            );
+            assert!(
+                b3_hub.motion.is_idle(),
+                "B3 case {case}: 750 mg front bump must fall back to 700 mg base and stop"
+            );
+            let ev = b3_hub
+                .console
+                .as_ref()
+                .unwrap()
+                .recent_events
+                .back()
+                .unwrap();
+            assert_eq!(
+                ev.detail["threshold_mg"], 700,
+                "B3 case {case}: threshold must fall back to 700 mg"
+            );
+        }
     }
 
     #[test]
@@ -3802,6 +4001,67 @@ mod tests {
         );
         assert!((after_gap.vib_ema_mg - 5.0).abs() < 1e-6);
         assert_eq!(after_gap.rough_transitions, 1);
+
+        // N1 regression: deterministic streak activation while EMA < 160, hysteresis retention
+        // at 120 mg, clearing at 119 mg, and non-accumulation of isolated spikes across 130 mg.
+        let mk = |t_ms: u64, vib_rms_mg: u16| ConsoleImuSample {
+            mono_ms: t_ms,
+            device_ms: t_ms,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            yaw_dps: 0.0,
+            vib_rms_mg,
+            surface: "rough".to_owned(),
+            cal_locked: true,
+            ax_mg: 0,
+            ay_mg: 0,
+            az_mg: -1000,
+            gx_ddps: None,
+            gy_ddps: None,
+            gz_ddps: None,
+        };
+        let mut tr = ConsoleSurfaceTracker::default();
+        let s0 = mk(1_000, 115);
+        tr.observe(1_000, &s0, true);
+        assert!(!tr.snapshot(1_000, Some(&s0)).unwrap().rough_active);
+        let s1 = mk(1_200, 160);
+        tr.observe(1_200, &s1, true);
+        assert!(!tr.snapshot(1_200, Some(&s1)).unwrap().rough_active);
+        let s2 = mk(1_400, 160);
+        tr.observe(1_400, &s2, true);
+        let snap_act = tr.snapshot(1_400, Some(&s2)).unwrap();
+        assert!(
+            snap_act.vib_ema_mg < 160.0 && snap_act.rough_active,
+            "400 ms consecutive streak must activate rough_active while EMA < 160: {snap_act:?}"
+        );
+        let s3 = mk(1_600, 120);
+        tr.observe(1_600, &s3, true);
+        assert!(
+            tr.snapshot(1_600, Some(&s3)).unwrap().rough_active,
+            "120 mg deadband must retain active rough hysteresis"
+        );
+        let s4 = mk(1_800, 119);
+        tr.observe(1_800, &s4, true);
+        assert!(
+            !tr.snapshot(1_800, Some(&s4)).unwrap().rough_active,
+            "119 mg calm sample must clear rough_active"
+        );
+
+        // Separated 185 mg spikes interrupted by 130 mg deadband samples must NOT accumulate.
+        let mut tr_sep = ConsoleSurfaceTracker::default();
+        for (i, vib) in [115_u16, 185, 130, 130, 130, 185, 130]
+            .into_iter()
+            .enumerate()
+        {
+            let t = 1_000 + (i as u64) * 200;
+            let s = mk(t, vib);
+            tr_sep.observe(t, &s, true);
+            let sn = tr_sep.snapshot(t, Some(&s)).unwrap();
+            assert!(
+                !sn.rough_active,
+                "isolated spike at step {i} (vib={vib}) must not activate rough_active: {sn:?}"
+            );
+        }
 
         // N1 regression: trigger a real NoEncoderProgress fault inside MotionSupervisor while rough
         // surface context is active and verify stream output, recent_effectiveness_events,

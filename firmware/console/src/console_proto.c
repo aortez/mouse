@@ -944,8 +944,8 @@ size_t mouse_proto_fmt_boot(char *buf, size_t cap, bool imu_ok, uint8_t imu_addr
 {
 	const int n = snprintf(
 		buf, cap,
-		"{\"ev\":\"boot\",\"fw\":\"mouse-console-0.1\",\"w\":240,\"h\":280,"
-		"\"imu\":%s,\"imu_addr\":%u}\n",
+		"{\"ev\":\"boot\",\"fw\":\"mouse-console-0.2\",\"w\":240,\"h\":280,"
+		"\"imu\":%s,\"imu_addr\":%u,\"esc\":true}\n",
 		imu_ok ? "true" : "false", (unsigned int)imu_addr);
 	return clamp_written(n, cap);
 }
