@@ -10,7 +10,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +23,551 @@ pub const WAKE_GRACE_DURATION: Duration = Duration::from_secs(6);
 /// Maximum time `enter_standby` waits for USB workers to close file descriptors
 /// before cutting USB VBUS power.
 const WORKER_PAUSE_WAIT_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Post-standby settle window before locking wheel/gravity baselines so stopping
+/// vibrations or operator taps cannot immediately re-wake the rover.
+const PHYSICAL_WAKE_ARM_DELAY_MS: u64 = 600;
+/// Maximum telemetry gap allowed before invalidating established baselines and
+/// restarting arming (protects against silent ESP32 resets during UART dropouts).
+const PHYSICAL_WAKE_MAX_GAP_MS: u64 = 500;
+/// Minimum host inter-frame spacing when legacy firmware lacks `seq` and `ms`.
+const LEGACY_MIN_FRAME_INTERVAL_MS: u64 = 15;
+/// Maximum single-frame wheel travel considered stationary when locking the baseline.
+const WHEEL_QUIET_MAX_STEP_CM: f64 = 0.15;
+/// Wheel roll displacement (~125 raw ticks on 8 cm tires) required to wake by hand.
+const WHEEL_NUDGE_WAKE_CM: f64 = 1.5;
+/// Consecutive distinct frames above `WHEEL_NUDGE_WAKE_CM` required to filter corruption.
+const WHEEL_NUDGE_CONFIRM_FRAMES: u8 = 2;
+/// Plausible raw ICM-20948 1 g vector norm bounds (parked Mouse reads ~8,800 counts).
+const ACCEL_NORM_MIN: f64 = 2_000.0;
+const ACCEL_NORM_MAX: f64 = 40_000.0;
+/// Consistent fresh frames (~250 ms at 20 Hz) averaged to lock the parked gravity direction.
+const ACCEL_BASELINE_SAMPLES: u8 = 5;
+const ACCEL_BASELINE_MAX_SPREAD_DEG: f64 = 5.0;
+const ACCEL_BASELINE_NORM_TOL: f64 = 0.15;
+/// Sustained gravity rotation relative to the parked standby pose required to wake.
+const PICKUP_TILT_WAKE_DEG: f64 = 20.0;
+const PICKUP_TILT_SUSTAIN_MS: u64 = 400;
+const PICKUP_TILT_MIN_FRAMES: u8 = 5;
+/// Minimum cosine alignment between lateral tilt directions during a sustained tilt streak
+/// (`0.5` = within +-60 deg azimuth), rejecting back-and-forth horizontal shaking.
+const PICKUP_TILT_MIN_DIR_DOT: f64 = 0.5;
+/// Plausible `|a| / |a_base|` band while evaluating tilt so sharp bumps cannot fake tilt.
+const PICKUP_TILT_NORM_MIN_RATIO: f64 = 0.55;
+const PICKUP_TILT_NORM_MAX_RATIO: f64 = 1.60;
+/// Provisional hold clear band after a `pickup_tilt` wake: upright stationary placement.
+const PICKUP_HOLD_CLEAR_MAX_TILT_DEG: f64 = 12.0;
+const PICKUP_HOLD_CLEAR_SUSTAIN_MS: u64 = 400;
+const PICKUP_HOLD_CLEAR_MIN_FRAMES: u8 = 5;
+const PICKUP_HOLD_UPRIGHT_GRAVITY: [f64; 3] = [0.0, 0.0, 1.0];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhysicalWakeReason {
+    WheelNudge,
+    PickupTilt,
+}
+
+impl PhysicalWakeReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WheelNudge => "wheel_nudge",
+            Self::PickupTilt => "pickup_tilt",
+        }
+    }
+}
+
+/// Triggered physical wake gesture paired with the parked gravity vector (when known).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhysicalWakeTrigger {
+    pub reason: PhysicalWakeReason,
+    pub parked_gravity_unit: Option<[f64; 3]>,
+}
+
+/// One ESP32 telemetry observation fed to [`PhysicalWakeDetector`] while in settled standby.
+#[derive(Clone, Copy, Debug)]
+pub struct PhysicalWakeSample {
+    pub mono_ms: u64,
+    pub wheel_pos_cm: (f64, f64),
+    pub accel_raw: Option<[f64; 3]>,
+    pub device_seq: Option<u64>,
+    pub device_ms: Option<u64>,
+    pub imu_gyro_samples: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AccelBaselineAccum {
+    seed_unit: [f64; 3],
+    seed_norm: f64,
+    sum: [f64; 3],
+    count: u8,
+}
+
+impl AccelBaselineAccum {
+    fn new(unit: [f64; 3], norm: f64, raw: [f64; 3]) -> Self {
+        Self {
+            seed_unit: unit,
+            seed_norm: norm,
+            sum: raw,
+            count: 1,
+        }
+    }
+}
+
+fn unit_and_norm(raw: [f64; 3]) -> Option<([f64; 3], f64)> {
+    if !raw.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let norm = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+    if !norm.is_finite() || !(ACCEL_NORM_MIN..=ACCEL_NORM_MAX).contains(&norm) {
+        return None;
+    }
+    Some(([raw[0] / norm, raw[1] / norm, raw[2] / norm], norm))
+}
+
+fn angle_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]).clamp(-1.0, 1.0);
+    dot.acos().to_degrees()
+}
+
+fn lateral_tilt_dir(unit: [f64; 3], base_unit: [f64; 3]) -> Option<[f64; 3]> {
+    let dot =
+        (unit[0] * base_unit[0] + unit[1] * base_unit[1] + unit[2] * base_unit[2]).clamp(-1.0, 1.0);
+    let px = unit[0] - dot * base_unit[0];
+    let py = unit[1] - dot * base_unit[1];
+    let pz = unit[2] - dot * base_unit[2];
+    let norm = (px * px + py * py + pz * pz).sqrt();
+    if !norm.is_finite() || norm < 1e-6 {
+        return None;
+    }
+    Some([px / norm, py / norm, pz / norm])
+}
+
+/// Detects deliberate physical wake gestures from always-on ESP32 telemetry during
+/// USB-off standby: rolling a front wheel (`>= 1.5 cm` for 2 distinct frames) or picking
+/// up / tilting the chassis (`>= 20 deg` in a consistent direction from the parked gravity
+/// vector for `>= 400 ms` of host and device time with fresh IMU samples).
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalWakeDetector {
+    active_epoch: Option<u64>,
+    standby_seen_ms: Option<u64>,
+    last_mono_ms: Option<u64>,
+    last_device_seq: Option<u64>,
+    last_device_ms: Option<u64>,
+    last_imu_gyro_samples: Option<u64>,
+    wheel_quiet_prev: Option<(f64, f64)>,
+    wheel_baseline: Option<(f64, f64)>,
+    wheel_confirm_frames: u8,
+    accel_accum: Option<AccelBaselineAccum>,
+    accel_baseline: Option<([f64; 3], f64)>,
+    tilt_since_mono_ms: Option<u64>,
+    tilt_since_dev_ms: Option<u64>,
+    tilt_ref_perp: Option<[f64; 3]>,
+    tilt_frames: u8,
+}
+
+impl PhysicalWakeDetector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn restart_epoch(&mut self, standby_epoch: u64, sample: PhysicalWakeSample) {
+        self.reset();
+        self.active_epoch = Some(standby_epoch);
+        self.standby_seen_ms = Some(sample.mono_ms);
+        self.last_mono_ms = Some(sample.mono_ms);
+        self.last_device_seq = sample.device_seq;
+        self.last_device_ms = sample.device_ms;
+        self.last_imu_gyro_samples = sample.imu_gyro_samples;
+    }
+
+    fn reset_tilt_streak(&mut self) {
+        self.tilt_since_mono_ms = None;
+        self.tilt_since_dev_ms = None;
+        self.tilt_ref_perp = None;
+        self.tilt_frames = 0;
+    }
+
+    pub fn observe(
+        &mut self,
+        standby_epoch: u64,
+        sample: PhysicalWakeSample,
+    ) -> Option<PhysicalWakeTrigger> {
+        if standby_epoch == 0 {
+            self.reset();
+            return None;
+        }
+        if self.active_epoch != Some(standby_epoch) {
+            self.restart_epoch(standby_epoch, sample);
+            return None;
+        }
+
+        // Continuity checks against host receipt time and device counters.
+        if let Some(prev_ms) = self.last_mono_ms {
+            if sample.mono_ms < prev_ms {
+                return None;
+            }
+            if sample.mono_ms.saturating_sub(prev_ms) > PHYSICAL_WAKE_MAX_GAP_MS {
+                self.restart_epoch(standby_epoch, sample);
+                return None;
+            }
+        }
+        if sample
+            .device_seq
+            .zip(self.last_device_seq)
+            .is_some_and(|(cur, prev)| cur < prev)
+            || sample
+                .device_ms
+                .zip(self.last_device_ms)
+                .is_some_and(|(cur, prev)| {
+                    cur < prev || cur.saturating_sub(prev) > PHYSICAL_WAKE_MAX_GAP_MS
+                })
+            || sample
+                .imu_gyro_samples
+                .zip(self.last_imu_gyro_samples)
+                .is_some_and(|(cur, prev)| cur < prev)
+        {
+            self.restart_epoch(standby_epoch, sample);
+            return None;
+        }
+
+        // Reject duplicated reports or zero-spacing legacy bursts so one reading cannot satisfy
+        // multi-frame confirmation.
+        let dup_seq = sample
+            .device_seq
+            .zip(self.last_device_seq)
+            .is_some_and(|(cur, prev)| cur == prev);
+        let dup_dev_ms = sample.device_seq.is_none()
+            && sample
+                .device_ms
+                .zip(self.last_device_ms)
+                .is_some_and(|(cur, prev)| cur == prev);
+        let legacy_burst = sample.device_seq.is_none()
+            && sample.device_ms.is_none()
+            && self.last_mono_ms.is_some_and(|prev| {
+                sample.mono_ms.saturating_sub(prev) < LEGACY_MIN_FRAME_INTERVAL_MS
+            });
+        if dup_seq || dup_dev_ms || legacy_burst {
+            return None;
+        }
+
+        // Firmware v4+ exports cumulative DMP FIFO sample count (`gn`); require it to advance so
+        // frozen accelerometer values cannot accumulate tilt duration while telemetry keeps ticking.
+        let imu_fresh = match (sample.imu_gyro_samples, self.last_imu_gyro_samples) {
+            (Some(cur), Some(prev)) => cur > prev,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+
+        self.last_mono_ms = Some(sample.mono_ms);
+        if sample.device_seq.is_some() {
+            self.last_device_seq = sample.device_seq;
+        }
+        if sample.device_ms.is_some() {
+            self.last_device_ms = sample.device_ms;
+        }
+        if sample.imu_gyro_samples.is_some() {
+            self.last_imu_gyro_samples = sample.imu_gyro_samples;
+        }
+
+        let seen_ms = self.standby_seen_ms.unwrap_or(sample.mono_ms);
+        if sample.mono_ms.saturating_sub(seen_ms) < PHYSICAL_WAKE_ARM_DELAY_MS {
+            return None;
+        }
+
+        // 1. Front-wheel nudge / spin detection (works with raw ticks or cm odometers).
+        let (wl, wr) = sample.wheel_pos_cm;
+        if wl.is_finite() && wr.is_finite() {
+            if let Some((bl, br)) = self.wheel_baseline {
+                let delta_cm = (wl - bl).abs().max((wr - br).abs());
+                if delta_cm >= WHEEL_NUDGE_WAKE_CM {
+                    self.wheel_confirm_frames = self.wheel_confirm_frames.saturating_add(1);
+                    if self.wheel_confirm_frames >= WHEEL_NUDGE_CONFIRM_FRAMES {
+                        let parked_gravity_unit = self.accel_baseline.map(|(u, _)| u);
+                        self.reset();
+                        return Some(PhysicalWakeTrigger {
+                            reason: PhysicalWakeReason::WheelNudge,
+                            parked_gravity_unit,
+                        });
+                    }
+                } else {
+                    self.wheel_confirm_frames = 0;
+                }
+            } else if let Some((pl, pr)) = self.wheel_quiet_prev {
+                let step_cm = (wl - pl).abs().max((wr - pr).abs());
+                if step_cm <= WHEEL_QUIET_MAX_STEP_CM {
+                    self.wheel_baseline = Some((wl, wr));
+                    self.wheel_quiet_prev = None;
+                } else {
+                    self.wheel_quiet_prev = Some((wl, wr));
+                }
+            } else {
+                self.wheel_quiet_prev = Some((wl, wr));
+            }
+        } else {
+            self.wheel_quiet_prev = None;
+            self.wheel_confirm_frames = 0;
+        }
+
+        // 2. Sustained pickup / chassis tilt relative to the settled standby gravity vector.
+        if imu_fresh
+            && let Some(raw) = sample.accel_raw
+            && let Some((unit, norm)) = unit_and_norm(raw)
+        {
+            if let Some((base_unit, base_norm)) = self.accel_baseline {
+                let norm_ratio = norm / base_norm;
+                if (PICKUP_TILT_NORM_MIN_RATIO..=PICKUP_TILT_NORM_MAX_RATIO).contains(&norm_ratio)
+                    && angle_deg(unit, base_unit) >= PICKUP_TILT_WAKE_DEG
+                    && let Some(perp) = lateral_tilt_dir(unit, base_unit)
+                {
+                    let dev_presence_matches = self.tilt_since_mono_ms.is_none()
+                        || (self.tilt_since_dev_ms.is_some() == sample.device_ms.is_some());
+                    let dir_matches = self.tilt_ref_perp.is_none_or(|r| {
+                        (perp[0] * r[0] + perp[1] * r[1] + perp[2] * r[2])
+                            >= PICKUP_TILT_MIN_DIR_DOT
+                    });
+                    if !dev_presence_matches || !dir_matches {
+                        self.tilt_since_mono_ms = Some(sample.mono_ms);
+                        self.tilt_since_dev_ms = sample.device_ms;
+                        self.tilt_ref_perp = Some(perp);
+                        self.tilt_frames = 1;
+                    } else {
+                        if self.tilt_since_mono_ms.is_none() {
+                            self.tilt_since_mono_ms = Some(sample.mono_ms);
+                            self.tilt_since_dev_ms = sample.device_ms;
+                            self.tilt_ref_perp = Some(perp);
+                        }
+                        self.tilt_frames = self.tilt_frames.saturating_add(1);
+                    }
+
+                    let host_ok = self.tilt_since_mono_ms.is_some_and(|since| {
+                        sample.mono_ms.saturating_sub(since) >= PICKUP_TILT_SUSTAIN_MS
+                    });
+                    let dev_ok = match (sample.device_ms, self.tilt_since_dev_ms) {
+                        (Some(cur_d), Some(since_d)) => {
+                            cur_d.saturating_sub(since_d) >= PICKUP_TILT_SUSTAIN_MS
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if self.tilt_frames >= PICKUP_TILT_MIN_FRAMES && host_ok && dev_ok {
+                        self.reset();
+                        return Some(PhysicalWakeTrigger {
+                            reason: PhysicalWakeReason::PickupTilt,
+                            parked_gravity_unit: Some(base_unit),
+                        });
+                    }
+                } else {
+                    self.reset_tilt_streak();
+                }
+            } else if let Some(acc) = &mut self.accel_accum {
+                let spread_ok = angle_deg(unit, acc.seed_unit) <= ACCEL_BASELINE_MAX_SPREAD_DEG;
+                let norm_ok =
+                    ((norm - acc.seed_norm).abs() / acc.seed_norm) <= ACCEL_BASELINE_NORM_TOL;
+                if spread_ok && norm_ok {
+                    acc.sum[0] += raw[0];
+                    acc.sum[1] += raw[1];
+                    acc.sum[2] += raw[2];
+                    acc.count = acc.count.saturating_add(1);
+                    if acc.count >= ACCEL_BASELINE_SAMPLES {
+                        let denom = f64::from(acc.count);
+                        let avg = [acc.sum[0] / denom, acc.sum[1] / denom, acc.sum[2] / denom];
+                        if let Some(base) = unit_and_norm(avg) {
+                            self.accel_baseline = Some(base);
+                        }
+                        self.accel_accum = None;
+                    }
+                } else {
+                    self.accel_accum = Some(AccelBaselineAccum::new(unit, norm, raw));
+                }
+            } else {
+                self.accel_accum = Some(AccelBaselineAccum::new(unit, norm, raw));
+            }
+        } else {
+            self.accel_accum = None;
+            self.reset_tilt_streak();
+        }
+
+        None
+    }
+}
+
+/// Provisional motion hold armed after a `pickup_tilt` standby wake while USB lift sensors
+/// are still reconnecting. Kept distinct from `LiftInterlockState` (does not claim a confirmed
+/// lift/relocation) and clears automatically once fresh stationary ESP32 IMU telemetry confirms
+/// the rover is back upright on a surface without dual-ToF drop.
+#[derive(Clone, Debug, Default)]
+pub struct PickupWakeHold {
+    active: bool,
+    parked_gravity_unit: [f64; 3],
+    last_mono_ms: Option<u64>,
+    last_device_seq: Option<u64>,
+    last_device_ms: Option<u64>,
+    last_imu_gyro_samples: Option<u64>,
+    flat_since_mono_ms: Option<u64>,
+    flat_since_dev_ms: Option<u64>,
+    flat_frames: u8,
+}
+
+impl PickupWakeHold {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn arm(&mut self, parked_gravity_unit: Option<[f64; 3]>) {
+        *self = Self {
+            active: true,
+            parked_gravity_unit: parked_gravity_unit.unwrap_or(PICKUP_HOLD_UPRIGHT_GRAVITY),
+            ..Self::default()
+        };
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn reset_flat_streak(&mut self) {
+        self.flat_since_mono_ms = None;
+        self.flat_since_dev_ms = None;
+        self.flat_frames = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe(
+        &mut self,
+        mono_ms: u64,
+        motors_idle: bool,
+        tof_drop_active: bool,
+        esp32_reset: bool,
+        accel_raw: Option<[f64; 3]>,
+        device_seq: Option<u64>,
+        device_ms: Option<u64>,
+        imu_gyro_samples: Option<u64>,
+    ) {
+        if !self.active {
+            return;
+        }
+        if esp32_reset {
+            self.last_mono_ms = Some(mono_ms);
+            self.last_device_seq = device_seq;
+            self.last_device_ms = device_ms;
+            self.last_imu_gyro_samples = imu_gyro_samples;
+            self.reset_flat_streak();
+            return;
+        }
+        if let Some(prev_ms) = self.last_mono_ms {
+            if mono_ms < prev_ms {
+                return;
+            }
+            if mono_ms.saturating_sub(prev_ms) > PHYSICAL_WAKE_MAX_GAP_MS {
+                self.reset_flat_streak();
+            }
+        }
+        if device_seq
+            .zip(self.last_device_seq)
+            .is_some_and(|(cur, prev)| cur < prev)
+            || device_ms
+                .zip(self.last_device_ms)
+                .is_some_and(|(cur, prev)| {
+                    cur < prev || cur.saturating_sub(prev) > PHYSICAL_WAKE_MAX_GAP_MS
+                })
+            || imu_gyro_samples
+                .zip(self.last_imu_gyro_samples)
+                .is_some_and(|(cur, prev)| cur < prev)
+        {
+            self.last_mono_ms = Some(mono_ms);
+            self.last_device_seq = device_seq;
+            self.last_device_ms = device_ms;
+            self.last_imu_gyro_samples = imu_gyro_samples;
+            self.reset_flat_streak();
+            return;
+        }
+
+        let dup_seq = device_seq
+            .zip(self.last_device_seq)
+            .is_some_and(|(cur, prev)| cur == prev);
+        let dup_dev_ms = device_seq.is_none()
+            && device_ms
+                .zip(self.last_device_ms)
+                .is_some_and(|(cur, prev)| cur == prev);
+        let legacy_burst = device_seq.is_none()
+            && device_ms.is_none()
+            && self
+                .last_mono_ms
+                .is_some_and(|prev| mono_ms.saturating_sub(prev) < LEGACY_MIN_FRAME_INTERVAL_MS);
+        if dup_seq || dup_dev_ms || legacy_burst {
+            return;
+        }
+
+        let imu_fresh = match (imu_gyro_samples, self.last_imu_gyro_samples) {
+            (Some(cur), Some(prev)) => cur > prev,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        self.last_mono_ms = Some(mono_ms);
+        if device_seq.is_some() {
+            self.last_device_seq = device_seq;
+        }
+        if device_ms.is_some() {
+            self.last_device_ms = device_ms;
+        }
+        if imu_gyro_samples.is_some() {
+            self.last_imu_gyro_samples = imu_gyro_samples;
+        }
+
+        if !motors_idle || tof_drop_active || !imu_fresh {
+            self.reset_flat_streak();
+            return;
+        }
+        let Some((unit, _norm)) = accel_raw.and_then(unit_and_norm) else {
+            self.reset_flat_streak();
+            return;
+        };
+        let near_upright =
+            angle_deg(unit, PICKUP_HOLD_UPRIGHT_GRAVITY) <= PICKUP_HOLD_CLEAR_MAX_TILT_DEG;
+        let near_parked_upright = self.parked_gravity_unit[2] > 0.7
+            && angle_deg(unit, self.parked_gravity_unit) <= PICKUP_HOLD_CLEAR_MAX_TILT_DEG;
+        if !(near_upright || near_parked_upright) {
+            self.reset_flat_streak();
+            return;
+        }
+
+        let dev_presence_matches = self.flat_since_mono_ms.is_none()
+            || (self.flat_since_dev_ms.is_some() == device_ms.is_some());
+        if !dev_presence_matches {
+            self.flat_since_mono_ms = Some(mono_ms);
+            self.flat_since_dev_ms = device_ms;
+            self.flat_frames = 1;
+        } else {
+            if self.flat_since_mono_ms.is_none() {
+                self.flat_since_mono_ms = Some(mono_ms);
+                self.flat_since_dev_ms = device_ms;
+            }
+            self.flat_frames = self.flat_frames.saturating_add(1);
+        }
+
+        let host_ok = self
+            .flat_since_mono_ms
+            .is_some_and(|since| mono_ms.saturating_sub(since) >= PICKUP_HOLD_CLEAR_SUSTAIN_MS);
+        let dev_ok = match (device_ms, self.flat_since_dev_ms) {
+            (Some(cur_d), Some(since_d)) => {
+                cur_d.saturating_sub(since_d) >= PICKUP_HOLD_CLEAR_SUSTAIN_MS
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if self.flat_frames >= PICKUP_HOLD_CLEAR_MIN_FRAMES && host_ok && dev_ok {
+            self.clear();
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -233,6 +778,8 @@ struct StandbyInner {
 /// HTTP endpoints, and the TCP accept loop.
 pub struct StandbyCoordinator {
     standby_requested: Arc<AtomicBool>,
+    settled_standby_epoch: AtomicU64,
+    physical_wake_inhibited: AtomicBool,
     lidar_paused: Arc<AtomicBool>,
     depth_paused: Arc<AtomicBool>,
     rear_depth_paused: Arc<AtomicBool>,
@@ -257,6 +804,8 @@ impl StandbyCoordinator {
     ) -> Self {
         Self {
             standby_requested: Arc::new(AtomicBool::new(false)),
+            settled_standby_epoch: AtomicU64::new(0),
+            physical_wake_inhibited: AtomicBool::new(false),
             lidar_paused: Arc::new(AtomicBool::new(!has_lidar)),
             depth_paused: Arc::new(AtomicBool::new(!has_depth)),
             rear_depth_paused: Arc::new(AtomicBool::new(true)),
@@ -284,6 +833,14 @@ impl StandbyCoordinator {
 
     pub fn is_standby(&self) -> bool {
         self.standby_requested.load(Ordering::Acquire)
+    }
+
+    /// Returns the monotonic standby entry epoch (`>= 1`) once `enter_standby` has
+    /// finished pausing workers and entering `PowerMode::Standby`, or `None` while
+    /// active or mid-transition.
+    pub fn settled_standby_epoch(&self) -> Option<u64> {
+        let epoch = self.settled_standby_epoch.load(Ordering::Acquire);
+        (epoch > 0).then_some(epoch)
     }
 
     pub fn standby_flag(&self) -> Arc<AtomicBool> {
@@ -444,6 +1001,8 @@ impl StandbyCoordinator {
             g.entered_at = Some(Instant::now());
             g.entries_total += 1;
             g.last_reason = Some(reason.to_owned());
+            self.settled_standby_epoch
+                .store(g.entries_total, Ordering::Release);
             (usb_off, ports_n)
         } else {
             return Err("standby state lock poisoned".to_owned());
@@ -465,6 +1024,46 @@ impl StandbyCoordinator {
         let Ok(_tx) = self.transition_lock.lock() else {
             return (false, self.snapshot(false));
         };
+        self.wake_locked(reason)
+    }
+
+    /// Synchronize with `transition_lock` and inhibit physical wake (used before shutdown).
+    /// Must never be called while holding `HubState` lock.
+    pub fn inhibit_physical_wake(&self) {
+        let _tx = self.transition_lock.lock();
+        self.physical_wake_inhibited.store(true, Ordering::Release);
+    }
+
+    /// Synchronize with `transition_lock` and re-allow physical wake (after a rejected/failed
+    /// shutdown attempt). Must never be called while holding `HubState` lock.
+    pub fn allow_physical_wake(&self) {
+        let _tx = self.transition_lock.lock();
+        self.physical_wake_inhibited.store(false, Ordering::Release);
+    }
+
+    /// Lock-free flag toggle safe to call under `HubState` lock alongside `operator_shutdown_initiated`.
+    pub fn set_physical_wake_inhibited_flag(&self, inhibit: bool) {
+        self.physical_wake_inhibited
+            .store(inhibit, Ordering::Release);
+    }
+
+    /// Wake from low-power standby only if the rover is still in the exact
+    /// settled standby `expected_epoch` that triggered the wake and physical wake
+    /// has not been inhibited (e.g. by host shutdown).
+    pub fn wake_if_epoch(&self, expected_epoch: u64, reason: &str) -> (bool, StandbySnapshot) {
+        let Ok(_tx) = self.transition_lock.lock() else {
+            return (false, self.snapshot(false));
+        };
+        if self.physical_wake_inhibited.load(Ordering::Acquire)
+            || expected_epoch == 0
+            || self.settled_standby_epoch.load(Ordering::Acquire) != expected_epoch
+        {
+            return (false, self.snapshot(false));
+        }
+        self.wake_locked(reason)
+    }
+
+    fn wake_locked(&self, reason: &str) -> (bool, StandbySnapshot) {
         let was_standby = self.standby_requested.load(Ordering::Acquire);
         if !was_standby {
             self.note_activity();
@@ -489,6 +1088,7 @@ impl StandbyCoordinator {
             (0.0, false)
         };
 
+        self.settled_standby_epoch.store(0, Ordering::Release);
         // Release USB workers AFTER VBUS has been restored.
         self.standby_requested.store(false, Ordering::Release);
 
@@ -504,6 +1104,7 @@ impl StandbyCoordinator {
 
     /// Unconditionally restore USB VBUS on daemon shutdown.
     pub fn restore_on_shutdown(&self) {
+        self.settled_standby_epoch.store(0, Ordering::Release);
         if let Ok(mut g) = self.inner.lock()
             && g.usb_control.is_vbus_off()
         {
@@ -684,5 +1285,384 @@ mod tests {
         assert!(!woke2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standby_coordinator_settled_epoch_and_wake_if_epoch_reject_stale_epochs() {
+        let dir = std::env::temp_dir().join(format!(
+            "moused-standby-epoch-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("usb1_disable");
+        fs::write(&p1, "0\n").unwrap();
+
+        let coord = StandbyCoordinator::new(
+            1,
+            UsbPortPowerControl::from_paths(vec![p1.clone()]),
+            false,
+            false,
+            false,
+        );
+        let stop = AtomicBool::new(false);
+        assert_eq!(coord.settled_standby_epoch(), None);
+
+        coord
+            .enter_standby("operator", || {}, || false, &stop)
+            .unwrap();
+        assert_eq!(coord.settled_standby_epoch(), Some(1));
+        assert!(!coord.wake_if_epoch(0, "wheel_nudge").0);
+        assert!(!coord.wake_if_epoch(2, "wheel_nudge").0);
+        assert_eq!(coord.settled_standby_epoch(), Some(1));
+
+        let (woke1, snap1) = coord.wake_if_epoch(1, "wheel_nudge");
+        assert!(woke1);
+        assert_eq!(snap1.last_reason.as_deref(), Some("wake:wheel_nudge"));
+        assert_eq!(coord.settled_standby_epoch(), None);
+
+        coord
+            .enter_standby("idle_timeout", || {}, || false, &stop)
+            .unwrap();
+        assert_eq!(coord.settled_standby_epoch(), Some(2));
+        // A stale trigger from epoch 1 must NEVER wake epoch 2.
+        assert!(!coord.wake_if_epoch(1, "wheel_nudge").0);
+        assert_eq!(coord.settled_standby_epoch(), Some(2));
+        assert_eq!(fs::read_to_string(&p1).unwrap(), "1\n");
+
+        let (woke2, snap2) = coord.wake_if_epoch(2, "pickup_tilt");
+        assert!(woke2);
+        assert_eq!(snap2.last_reason.as_deref(), Some("wake:pickup_tilt"));
+        assert_eq!(fs::read_to_string(&p1).unwrap(), "0\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn physical_wake_wheel_nudge_requires_arm_delay_and_two_confirmed_frames() {
+        let mut det = PhysicalWakeDetector::new();
+        let flat = Some([0.0, 0.0, 8_800.0]);
+        let mut seq = 1u64;
+        let mut dev_ms = 10_000u64;
+        let mut gn = 100u64;
+        let mut mk = |mono_ms: u64, pos: (f64, f64), accel: Option<[f64; 3]>| {
+            seq += 1;
+            dev_ms += 50;
+            gn += 3;
+            PhysicalWakeSample {
+                mono_ms,
+                wheel_pos_cm: pos,
+                accel_raw: accel,
+                device_seq: Some(seq),
+                device_ms: Some(dev_ms),
+                imu_gyro_samples: Some(gn),
+            }
+        };
+
+        // Frames inside the 600 ms post-standby arming window never trigger even if coasting.
+        for (i, pos) in [0.0, 0.5, 1.8, 2.5].into_iter().enumerate() {
+            assert_eq!(
+                det.observe(1, mk(1_000 + i as u64 * 150, (pos, 0.0), flat)),
+                None
+            );
+        }
+
+        // Still coasting at t=1650..1750 -> baseline waits until 2 quiet frames (<= 0.15 cm).
+        assert_eq!(det.observe(1, mk(1_650, (3.0, 0.0), flat)), None);
+        assert_eq!(det.observe(1, mk(1_700, (3.4, 0.0), flat)), None);
+        // Two stationary frames lock baseline at (3.45, 0.0).
+        assert_eq!(det.observe(1, mk(1_750, (3.45, 0.0), flat)), None);
+
+        // Small tooth jitter (+0.08 cm) and single-frame corrupted spike (+5.0 cm) do NOT wake.
+        assert_eq!(det.observe(1, mk(1_800, (3.53, 0.0), flat)), None);
+        assert_eq!(det.observe(1, mk(1_850, (8.5, 0.0), flat)), None);
+        assert_eq!(det.observe(1, mk(1_900, (3.45, 0.0), flat)), None);
+
+        // B2: Duplicated report with identical seq & ms must NOT satisfy both confirmation frames.
+        let first_nudge = mk(1_950, (3.45, 1.6), None);
+        assert_eq!(det.observe(1, first_nudge), None);
+        assert_eq!(
+            det.observe(
+                1,
+                PhysicalWakeSample {
+                    mono_ms: 2_000,
+                    ..first_nudge
+                }
+            ),
+            None,
+            "duplicate seq/ms report must not confirm wheel nudge"
+        );
+
+        // Second distinct frame confirms and triggers WheelNudge.
+        assert_eq!(
+            det.observe(1, mk(2_050, (3.45, 1.9), None))
+                .map(|t| t.reason),
+            Some(PhysicalWakeReason::WheelNudge)
+        );
+    }
+
+    #[test]
+    fn physical_wake_rejects_gap_reset_frozen_imu_short_dev_time_shaking_and_mid_confirm_epoch_switch()
+     {
+        let mut det = PhysicalWakeDetector::new();
+        let flat = Some([0.0, 0.0, 8_800.0]);
+        let tilted = Some([4_400.0, 0.0, 7_620.0]); // 30 deg
+
+        // Arm baseline at wheel=6.0 cm, flat gravity, seq=10, dev_ms=4000, gn=100.
+        for i in 0..20u64 {
+            assert_eq!(
+                det.observe(
+                    1,
+                    PhysicalWakeSample {
+                        mono_ms: 1_000 + i * 50,
+                        wheel_pos_cm: (6.0, 6.0),
+                        accel_raw: flat,
+                        device_seq: Some(10 + i),
+                        device_ms: Some(4_000 + i * 50),
+                        imu_gyro_samples: Some(100 + i * 3),
+                    }
+                ),
+                None
+            );
+        }
+
+        // B1: Gap > 500 ms + silent ESP32 reset (encoders 6.0 -> 0.0, small ms regression 4950 -> 4000)
+        // must invalidate baselines and restart arming instead of firing wheel_nudge.
+        for i in 0..4u64 {
+            assert_eq!(
+                det.observe(
+                    1,
+                    PhysicalWakeSample {
+                        mono_ms: 6_100 + i * 50,
+                        wheel_pos_cm: (0.0, 0.0),
+                        accel_raw: flat,
+                        device_seq: Some(i),
+                        device_ms: Some(4_000 + i * 50),
+                        imu_gyro_samples: Some(10 + i * 3),
+                    }
+                ),
+                None,
+                "post-gap silent ESP32 reset must not trigger wheel_nudge"
+            );
+        }
+
+        // Re-arm cleanly at (0.0, 0.0) and flat gravity.
+        for i in 4..24u64 {
+            assert_eq!(
+                det.observe(
+                    1,
+                    PhysicalWakeSample {
+                        mono_ms: 6_100 + i * 50,
+                        wheel_pos_cm: (0.0, 0.0),
+                        accel_raw: flat,
+                        device_seq: Some(i),
+                        device_ms: Some(4_000 + i * 50),
+                        imu_gyro_samples: Some(10 + i * 3),
+                    }
+                ),
+                None
+            );
+        }
+
+        // B2: Frozen `gn` (same imu_gyro_samples) with repeated tilted accel must NEVER wake.
+        for i in 24..40u64 {
+            assert_eq!(
+                det.observe(
+                    1,
+                    PhysicalWakeSample {
+                        mono_ms: 6_100 + i * 50,
+                        wheel_pos_cm: (0.0, 0.0),
+                        accel_raw: tilted,
+                        device_seq: Some(i),
+                        device_ms: Some(4_000 + i * 50),
+                        imu_gyro_samples: Some(10 + 23 * 3),
+                    }
+                ),
+                None,
+                "frozen DMP gn must not satisfy pickup_tilt"
+            );
+        }
+
+        // B2: 5 tilted samples spanning >= 400 ms host time but only 200 ms device time must NOT wake.
+        for (idx, (host_off, dev_off)) in
+            [(0u64, 0u64), (100, 50), (200, 100), (300, 150), (450, 200)]
+                .into_iter()
+                .enumerate()
+        {
+            assert_eq!(
+                det.observe(
+                    1,
+                    PhysicalWakeSample {
+                        mono_ms: 8_150 + host_off,
+                        wheel_pos_cm: (0.0, 0.0),
+                        accel_raw: tilted,
+                        device_seq: Some(40 + idx as u64),
+                        device_ms: Some(6_050 + dev_off),
+                        imu_gyro_samples: Some(100 + idx as u64 * 3),
+                    }
+                ),
+                None,
+                "short device elapsed time must not satisfy pickup_tilt"
+            );
+        }
+
+        // Q2: Alternating +-4000 horizontal shaking at az=8800 must NOT satisfy pickup_tilt.
+        for i in 0..16u64 {
+            let ax = if i % 2 == 0 { 4_000.0 } else { -4_000.0 };
+            assert_eq!(
+                det.observe(
+                    1,
+                    PhysicalWakeSample {
+                        mono_ms: 8_650 + i * 50,
+                        wheel_pos_cm: (0.0, 0.0),
+                        accel_raw: Some([ax, 0.0, 8_800.0]),
+                        device_seq: Some(50 + i),
+                        device_ms: Some(6_300 + i * 50),
+                        imu_gyro_samples: Some(120 + i * 3),
+                    }
+                ),
+                None,
+                "alternating horizontal vibration must not trigger pickup_tilt"
+            );
+        }
+
+        // Q2: Mid-confirmation epoch switch resets partial wheel confirmation cleanly.
+        assert_eq!(
+            det.observe(
+                1,
+                PhysicalWakeSample {
+                    mono_ms: 9_450,
+                    wheel_pos_cm: (2.0, 0.0),
+                    accel_raw: flat,
+                    device_seq: Some(70),
+                    device_ms: Some(7_100),
+                    imu_gyro_samples: Some(200),
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            det.observe(
+                2,
+                PhysicalWakeSample {
+                    mono_ms: 9_500,
+                    wheel_pos_cm: (2.2, 0.0),
+                    accel_raw: flat,
+                    device_seq: Some(71),
+                    device_ms: Some(7_150),
+                    imu_gyro_samples: Some(203),
+                }
+            ),
+            None,
+            "switching standby epoch mid-confirmation must reset detector"
+        );
+    }
+
+    #[test]
+    fn physical_wake_pickup_tilt_uses_relative_baseline_rejects_impacts_and_arms_hold() {
+        let mut det = PhysicalWakeDetector::new();
+        // Parked on a steady 30 deg slope: gravity vector rotated 30 deg from Z.
+        let rad30 = 30.0_f64.to_radians();
+        let parked_slope = [8_800.0 * rad30.sin(), 0.0, 8_800.0 * rad30.cos()];
+        let mut seq = 1u64;
+        let mut dev_ms = 1_000u64;
+        let mut gn = 10u64;
+        let mut mk = |mono_ms: u64, accel: [f64; 3]| {
+            seq += 1;
+            dev_ms += 50;
+            gn += 3;
+            PhysicalWakeSample {
+                mono_ms,
+                wheel_pos_cm: (0.0, 0.0),
+                accel_raw: Some(accel),
+                device_seq: Some(seq),
+                device_ms: Some(dev_ms),
+                imu_gyro_samples: Some(gn),
+            }
+        };
+
+        // Arm after 600 ms and lock 5-frame accel baseline at 30 deg slope.
+        for i in 0..20u64 {
+            assert_eq!(
+                det.observe(1, mk(1_000 + i * 50, parked_slope)),
+                None,
+                "steady parked slope must never wake"
+            );
+        }
+
+        // Brief 250 ms wobble (+30 deg further tilt) does NOT meet 400 ms sustain.
+        let rad60 = 60.0_f64.to_radians();
+        let tilted_further = [8_800.0 * rad60.sin(), 0.0, 8_800.0 * rad60.cos()];
+        for i in 0..5u64 {
+            assert_eq!(det.observe(1, mk(2_000 + i * 50, tilted_further)), None);
+        }
+        assert_eq!(det.observe(1, mk(2_250, parked_slope)), None);
+
+        // Impact spike (2.5 g norm) rotated 60 deg is rejected by norm plausibility band.
+        let impact_spike = [22_000.0 * rad60.sin(), 0.0, 22_000.0 * rad60.cos()];
+        for i in 0..10u64 {
+            assert_eq!(det.observe(1, mk(2_300 + i * 50, impact_spike)), None);
+        }
+
+        // Sustained 30 deg tilt relative to parked baseline triggers at >= 400 ms.
+        let mut trigger = None;
+        for i in 0..12u64 {
+            if let Some(t) = det.observe(1, mk(2_850 + i * 50, tilted_further)) {
+                trigger = Some(t);
+                assert!(i * 50 >= PICKUP_TILT_SUSTAIN_MS);
+                break;
+            }
+        }
+        let trigger = trigger.expect("sustained pickup tilt must wake");
+        assert_eq!(trigger.reason, PhysicalWakeReason::PickupTilt);
+
+        // Q1: Provisional pickup hold stays armed while tilted or under ToF drop, and clears once
+        // placed flat & stationary with fresh advancing IMU samples for >= 400 ms.
+        let mut hold = PickupWakeHold::new();
+        hold.arm(trigger.parked_gravity_unit);
+        assert!(hold.is_active());
+        let flat = [0.0, 0.0, 8_800.0];
+        // Still tilted -> stays active.
+        for i in 0..10u64 {
+            hold.observe(
+                4_000 + i * 50,
+                true,
+                false,
+                false,
+                Some(tilted_further),
+                Some(200 + i),
+                Some(10_000 + i * 50),
+                Some(500 + i * 3),
+            );
+            assert!(hold.is_active());
+        }
+        // Level in midair (ToF drop active) -> stays active.
+        for i in 10..20u64 {
+            hold.observe(
+                4_000 + i * 50,
+                true,
+                true,
+                false,
+                Some(flat),
+                Some(200 + i),
+                Some(10_000 + i * 50),
+                Some(500 + i * 3),
+            );
+            assert!(hold.is_active());
+        }
+        // Placed flat & stationary with no ToF drop -> clears after >= 400 ms.
+        for i in 20..32u64 {
+            hold.observe(
+                4_000 + i * 50,
+                true,
+                false,
+                false,
+                Some(flat),
+                Some(200 + i),
+                Some(10_000 + i * 50),
+                Some(500 + i * 3),
+            );
+        }
+        assert!(!hold.is_active());
     }
 }

@@ -644,5 +644,141 @@ fn console_cli_flag_derives_daemon_mode_from_final_value() {
     let _ = std::fs::remove_file(&empty_replay);
 }
 
+#[test]
+fn live_standby_physical_wake_over_pty_handles_negative_guards_and_wakes_on_wheel_nudge() {
+    use moused::daemon::{DaemonConfig, run_daemon_with_listeners};
+    use std::io::Read;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+
+    let fetch_status = |addr: SocketAddr| -> serde_json::Value {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(s, "GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut response = String::new();
+        s.read_to_string(&mut response).unwrap();
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let post_json = |addr: SocketAddr, path: &str, body: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            s,
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        s.read_to_string(&mut response).unwrap();
+        response
+    };
+
+    let (_lidar, lidar_path) = pseudo_terminal();
+    let (mut uart, uart_path) = pseudo_terminal();
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = http.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let cfg = DaemonConfig {
+        lidar_dev: lidar_path,
+        uart_dev: Some(uart_path),
+        camera_dev: None,
+        usb_power_control: false,
+        status_interval_secs: 0,
+        idle_standby_secs: 1,
+        enable_motion: false,
+        ..Default::default()
+    };
+    let daemon = thread::spawn(move || run_daemon_with_listeners(cfg, tcp, Some(http), stop_bg));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fetch_status(addr)["standby"]["mode"] != "standby" {
+        assert!(Instant::now() < deadline, "daemon did not enter standby");
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    // Discard-sync line plus settled parked frames across the 600 ms arming delay.
+    writeln!(uart).unwrap();
+    let mut state = (1u64, 4_000u64, 100u64); // (seq, dev_ms, gn)
+    let mut send_frame =
+        |st: &mut (u64, u64, u64), el: i64, er: i64, ax: i64, az: i64, bump_gn: bool, dup: bool| {
+            if !dup {
+                st.0 += 1;
+                st.1 += 50;
+                if bump_gn {
+                    st.2 += 3;
+                }
+            }
+            let p = serde_json::json!({
+                "T": 1001, "seq": st.0, "ms": st.1, "fw": 8,
+                "pl": 0, "pr": 0, "stall": 0, "stalls": 0, "rec_l": 0, "rec_r": 0,
+                "L": 0, "R": 0, "el": el, "er": er, "gn": st.2,
+                "ax": ax, "ay": 0, "az": az, "gx": 0, "gy": 0, "gz": 0,
+                "v": 1200, "ma": 360, "mw": 4320, "odl": 0, "odr": 0
+            });
+            writeln!(uart, "{p}").unwrap();
+            thread::sleep(Duration::from_millis(50));
+        };
+
+    for _ in 0..18 {
+        send_frame(&mut state, 500, 500, 0, 8800, true, false);
+    }
+    assert_eq!(fetch_status(addr)["standby"]["mode"], "standby");
+
+    // B2 negative: repeated tilted accel with frozen `gn` must NOT wake.
+    for _ in 0..12 {
+        send_frame(&mut state, 500, 500, 4400, 7620, false, false);
+    }
+    assert_eq!(
+        fetch_status(addr)["standby"]["mode"],
+        "standby",
+        "frozen gn must not trigger pickup_tilt over live PTY"
+    );
+
+    // B2 negative: duplicate seq/ms wheel nudge must NOT confirm wake.
+    send_frame(&mut state, 680, 500, 0, 8800, true, false);
+    send_frame(&mut state, 680, 500, 0, 8800, true, true);
+    send_frame(&mut state, 500, 500, 0, 8800, true, false);
+    assert_eq!(
+        fetch_status(addr)["standby"]["mode"],
+        "standby",
+        "duplicate seq/ms report must not trigger wheel_nudge over live PTY"
+    );
+
+    // B1 negative: >500 ms silence + encoder reset 500 -> 0 with small ms regression must NOT wake.
+    thread::sleep(Duration::from_millis(650));
+    state = (1, 4_000, 10);
+    for _ in 0..18 {
+        send_frame(&mut state, 0, 0, 0, 8800, true, false);
+    }
+    assert_eq!(
+        fetch_status(addr)["standby"]["mode"],
+        "standby",
+        "post-gap silent ESP32 reset must not trigger wheel_nudge over live PTY"
+    );
+
+    // N2 negative: repeated POST /standby {"enabled":true} must NOT disarm the already-armed detector.
+    let rep = post_json(addr, "/standby", r#"{"enabled":true}"#);
+    assert!(rep.starts_with("HTTP/1.1 200"), "{rep}");
+
+    // Roll front left wheel >= 1.5 cm (~170 ticks) for 2 distinct frames -> wakes cleanly!
+    send_frame(&mut state, 170, 0, 0, 8800, true, false);
+    send_frame(&mut state, 190, 0, 0, 8800, true, false);
+
+    let wake_deadline = Instant::now() + Duration::from_secs(3);
+    let final_st = loop {
+        let st = fetch_status(addr);
+        if st["standby"]["mode"] == "active" || Instant::now() >= wake_deadline {
+            break st;
+        }
+        thread::sleep(Duration::from_millis(40));
+    };
+    assert_eq!(final_st["standby"]["mode"], "active");
+    assert_eq!(final_st["standby"]["last_reason"], "wake:wheel_nudge");
+
+    stop.store(true, Ordering::Relaxed);
+    daemon.join().unwrap().unwrap();
+}
+
 #[path = "live_telemetry/imu_flight.rs"]
 mod imu_flight;
