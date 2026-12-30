@@ -1677,4 +1677,30 @@ mod tests {
         }
         assert!(!hold.is_active());
     }
+
+    #[test]
+    fn standby_elapsed_secs_tracks_minutes_and_resets_on_wake() {
+        let stop = AtomicBool::new(false);
+        let coord =
+            StandbyCoordinator::new(0, UsbPortPowerControl::disabled(), false, false, false);
+        assert_eq!(coord.standby_elapsed_secs(), 0);
+        coord
+            .enter_standby("operator", || {}, || false, &stop)
+            .unwrap();
+        assert!(coord.is_standby());
+        // Backdate entered_at to simulate 14 minutes + 5 seconds in standby.
+        {
+            let mut g = coord.inner.lock().unwrap();
+            g.entered_at = Instant::now().checked_sub(Duration::from_secs(14 * 60 + 5));
+        }
+        assert!(coord.standby_elapsed_secs() >= 14 * 60);
+        assert_eq!(coord.standby_elapsed_secs() / 60, 14);
+        let (woke, _) = coord.wake("operator");
+        assert!(woke);
+        assert_eq!(coord.standby_elapsed_secs(), 0);
+        coord
+            .enter_standby("operator", || {}, || false, &stop)
+            .unwrap();
+        assert!(coord.standby_elapsed_secs() < 5);
+    }
 }

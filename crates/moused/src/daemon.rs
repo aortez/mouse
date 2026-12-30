@@ -59,8 +59,8 @@ use crate::motion::{
 #[cfg(unix)]
 use crate::motion::{ESP32_INIT_COMMANDS, ESP32_RESTORE_WATCHDOG_CMD, ESP32_ZERO_CMD};
 use crate::oled_pixel::{
-    OLED_BYTES, OledMouseActor, OledScene, base64_encode, decode_oled_raw_bitmap_b64,
-    decode_oled_rle_bitmap_b64,
+    OLED_BYTES, OLED_MOVING_MAX_WIRE_BYTES, OledMouseActor, OledScene, base64_encode,
+    decode_oled_raw_bitmap_b64, decode_oled_rle_bitmap_b64,
 };
 use crate::power::{
     PendingPowerIo, PowerEvent, PowerEventKind, PowerSnapshot, PowerTracker, TetherState,
@@ -85,13 +85,13 @@ const OLED_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const OLED_PIXEL_IDLE_INTERVAL: Duration = Duration::from_secs(1);
 const OLED_PIXEL_MOVING_INTERVAL: Duration = Duration::from_millis(500);
 const OLED_PIXEL_STANDBY_INTERVAL: Duration = Duration::from_secs(5);
+const OLED_PIXEL_CRITICAL_INTERVAL: Duration = Duration::from_millis(500);
 const OLED_STANDBY_SHIFT_INTERVAL_SECS: u64 = 60;
 const OLED_MAX_ANIMATION_FRAMES: usize = 32;
 const OLED_ANIM_MIN_FRAME_MS: u64 = 100;
 const OLED_ANIM_MAX_FRAME_MS: u64 = 2_000;
 const OLED_ANIM_DEFAULT_FRAME_MS: u64 = 200;
 const OLED_HOST_CACHE_INTERVAL: Duration = Duration::from_secs(5);
-const OLED_MOVING_MAX_WIRE_BYTES: usize = 460;
 const OLED_MIN_PIXEL_FW: u64 = 8;
 const FAULT_LOG_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_HTTP_HEADER_BYTES: usize = 4096;
@@ -2241,7 +2241,12 @@ impl HubState {
         let unix_s = now_unix_s();
 
         // Check sustained critical-battery safe shutdown timer.
-        if let Some(ev) = self.power.poll_safe_shutdown(now_ms, unix_s) {
+        let prev_shutdown_in_s = self.power.snapshot().critical_shutdown_in_s;
+        let safe_shutdown_ev = self.power.poll_safe_shutdown(now_ms, unix_s);
+        if self.power.snapshot().critical_shutdown_in_s != prev_shutdown_in_s {
+            self.mark_oled_dirty();
+        }
+        if let Some(ev) = safe_shutdown_ev {
             self.standby.set_physical_wake_inhibited_flag(true);
             self.reset_standby_physical_wake();
             log::error("power", &format!("{}: {}", ev.kind.as_str(), ev.detail));
@@ -2388,7 +2393,12 @@ impl HubState {
             power_state: p.state.as_str(),
             battery_level: p.level.as_str(),
             tether_state: p.tether_state.as_str(),
-            power_w: self.esp32_diag.as_ref().and_then(|d| d.power_w),
+            power_w: self
+                .esp32_diag
+                .as_ref()
+                .filter(|d| d.ina219_overflow != Some(true))
+                .and_then(|d| d.power_w)
+                .filter(|w| w.is_finite() && *w >= 0.0),
             ipv4: cached_host.as_ref().and_then(|h| h.ipv4.as_deref()),
             wifi_rssi_dbm: cached_host.as_ref().and_then(|h| h.wifi_rssi_dbm),
             cpu_temp_c: cached_host.as_ref().and_then(|h| h.cpu_temp_c),
@@ -2559,22 +2569,22 @@ impl HubState {
             }
             let now = Instant::now();
             self.expire_oled_override(now);
+            let p = self.power.snapshot();
+            let is_critical = p.level.as_str() == "critical" || p.critical_shutdown_in_s.is_some();
             if let Some(ov) = &self.oled_override
                 && let Some(anim) = &ov.animation
+                && !is_critical
             {
-                let p = self.power.snapshot();
-                let is_critical =
-                    p.level.as_str() == "critical" || p.critical_shutdown_in_s.is_some();
-                if !is_critical {
-                    if anim.is_due(now, driving) {
-                        self.oled_frame = self.oled_frame.wrapping_add(1);
-                        self.refresh_oled_inner(true);
-                    }
-                    return;
+                if anim.is_due(now, driving) {
+                    self.oled_frame = self.oled_frame.wrapping_add(1);
+                    self.refresh_oled_inner(true);
                 }
+                return;
             }
             let standby = self.standby.is_standby() && self.oled_override.is_none() && !driving;
-            let interval = if driving {
+            let interval = if is_critical {
+                OLED_PIXEL_CRITICAL_INTERVAL
+            } else if driving {
                 OLED_PIXEL_MOVING_INTERVAL
             } else if standby {
                 OLED_PIXEL_STANDBY_INTERVAL
@@ -2634,6 +2644,13 @@ impl HubState {
         let mut resp = json!({
             "ok": true,
             "mode": if pixel_capable { "pixel" } else { "text" },
+            "layout": if !pixel_capable {
+                "text_4line"
+            } else if has_bitmap {
+                "custom_bitmap"
+            } else {
+                "instrument_single_row"
+            },
             "pixel_capable": pixel_capable,
             "lines": self.oled_last_lines,
             "speech_text": speech_text,
@@ -3230,6 +3247,9 @@ impl HubState {
                     .as_ref()
                     .filter(|d| d.ina219_overflow != Some(true))
                     .map_or((None, None), |d| (d.current_a, d.power_w));
+                let prev_power = self.power.snapshot();
+                let prev_critical = prev_power.level.as_str() == "critical"
+                    || prev_power.critical_shutdown_in_s.is_some();
                 self.power
                     .set_low_power_standby(self.standby.is_standby(), *mono_ms);
                 let emitted = self.power.observe_with_bus(
@@ -3240,6 +3260,16 @@ impl HubState {
                     bus_a,
                     bus_w,
                 );
+                let cur_power = self.power.snapshot();
+                let cur_critical = cur_power.level.as_str() == "critical"
+                    || cur_power.critical_shutdown_in_s.is_some();
+                if prev_critical != cur_critical
+                    || prev_power.critical_shutdown_in_s != cur_power.critical_shutdown_in_s
+                    || prev_power.state != cur_power.state
+                    || prev_power.level != cur_power.level
+                {
+                    self.mark_oled_dirty();
+                }
                 let device_seq = frame_diag.as_ref().and_then(|d| d.esp32_seq);
                 let device_ms = frame_diag.as_ref().and_then(|d| d.esp32_ms);
                 let imu_gyro_samples = frame_diag.as_ref().and_then(|d| d.esp32_gyro_samples);
@@ -5574,7 +5604,7 @@ fn is_nonzero_drive_cmd(line: &str) -> bool {
 ///      nonzero drive commands sitting in `uart_rx`.
 ///   1. Normal motion, init, gimbal, and LED commands (`uart_rx`).
 ///   2. Single replaceable OLED slot (`pending_oled_tx`), only after Tiers 0 & 1
-///      are empty and deferring oversized (> 460 B) frames while actively driving.
+///      are empty and deferring oversized (> 500 B) frames while actively driving.
 ///
 /// Commits `oled_actor.mark_written` / `oled_written_text` strictly AFTER a
 /// successful serial write so dropped/failed frames automatically self-heal.
@@ -5629,7 +5659,7 @@ where
         if !guard.urgent_uart_queue.is_empty() {
             None
         } else {
-            if guard.oled_dirty && guard.pending_oled_tx.is_none() {
+            if guard.oled_dirty {
                 guard.refresh_oled_inner(false);
             }
             let driving = guard.motion.is_actively_driving();
@@ -13849,7 +13879,7 @@ mod tests {
             now_ms
         };
 
-        // 1. While actively driving, dense >460 B bitmap must be deferred (not written on wire).
+        // 1. While actively driving, dense >500 B bitmap must be deferred (not written on wire).
         let mut during_drive = Vec::new();
         drain_uart_outbox_with(&hub, Some(&uart_rx), started_at, |line| {
             during_drive.push(line.to_owned());
@@ -14406,7 +14436,22 @@ mod tests {
             "expected normal dark-background Variant A frame, got {idle_lit} lit pixels"
         );
 
-        // Trigger a lift cutout: OLED must mark dirty and render the full inverted `! LIFTED !` banner.
+        // Trigger a lift cutout while a dense custom bitmap is still pending in the outbox (B2):
+        // the lift alert MUST replace the stale custom bitmap and be the very first T=31 frame!
+        let mut dense = [0u8; OLED_BYTES];
+        for (i, b) in dense.iter_mut().enumerate() {
+            *b = ((i * 73 + 19) & 0xFF) as u8;
+        }
+        let dense_b64 = base64_encode(&dense);
+        let (code_bm, _) = hub.apply_oled_request(OledHttpBody {
+            bitmap_b64: Some(dense_b64),
+            ttl_s: Some(0.0),
+            source: Some("llm".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(code_bm, 200);
+        assert!(hub.pending_oled_tx.is_some());
+
         let lift_ms = hub.mono_ms();
         let unix_s = now_unix_s();
         hub.trigger_lift_cutout(lift_ms, unix_s, 1000, "console_imu");
@@ -14414,20 +14459,152 @@ mod tests {
             hub.oled_dirty,
             "lift cutout must mark OLED dirty immediately"
         );
-        hub.refresh_oled_inner(false);
-        let lifted_fb = *hub.oled_actor.last_frame().unwrap();
-        let lifted_lit: u32 = lifted_fb.iter().map(|b| b.count_ones()).sum();
-        assert!(
-            lifted_lit > 2500,
-            "expected full-width inverted ! LIFTED ! alert, got {lifted_lit} lit pixels"
-        );
-        assert_eq!(hub.oled_last_lines[0], "!! LIFTED !!");
 
-        // Clearing the lift interlock restores the normal Variant A instrument bar.
-        hub.lift.clear_interlock();
-        hub.mark_oled_dirty();
+        let hub_arc = Arc::new(Mutex::new(hub));
+        let mut out_lines = Vec::new();
+        drain_uart_outbox_with(&hub_arc, None, started_at, |line| {
+            out_lines.push(line.to_owned());
+            Ok(())
+        });
+        let first_t31 = out_lines
+            .iter()
+            .find(|l| l.starts_with("{\"T\":31,"))
+            .expect("expected T=31 lift alert frame on first drain");
+        assert!(
+            first_t31.len() < 400,
+            "first OLED frame on lift must be compact ! LIFTED ! alert, not stale 700 B bitmap ({} B)",
+            first_t31.len()
+        );
+        {
+            let g = hub_arc.lock().unwrap();
+            let lifted_fb = *g.oled_actor.last_frame().unwrap();
+            let lifted_lit: u32 = lifted_fb.iter().map(|b| b.count_ones()).sum();
+            assert!(
+                lifted_lit > 2500,
+                "expected full-width inverted ! LIFTED ! alert, got {lifted_lit} lit pixels"
+            );
+            assert_eq!(g.oled_last_lines[0], "!! LIFTED !!");
+        }
+
+        // Clearing via production stationary acknowledgement path restores the OLED cleanly.
+        {
+            let mut g = hub_arc.lock().unwrap();
+            let ack_ms = g.mono_ms() + 300;
+            g.observe_event(StreamEvent::Telemetry {
+                mono_ms: ack_ms,
+                l_mps: 0.0,
+                r_mps: 0.0,
+                odl_cm: 0.0,
+                odr_cm: 0.0,
+                v_volts: 11.84,
+                pan_deg: Some(0.0),
+                tilt_deg: Some(0.0),
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                gz_raw: 0,
+                raw_esp32: Some(r#"{"T":1001,"v":1184,"mw":4200,"fw":8,"ms":1300}"#.to_owned()),
+            });
+            g.oled_override = None;
+            assert!(g.acknowledge_lift_if_stationary(None));
+            assert!(g.oled_dirty, "lift acknowledgement must mark OLED dirty");
+            g.refresh_oled_inner(false);
+            let restored_fb = *g.oled_actor.last_frame().unwrap();
+            assert_eq!(restored_fb, idle_fb);
+        }
+    }
+
+    #[test]
+    fn critical_battery_countdown_marks_oled_dirty_even_in_standby() {
+        // B3: Entering critical battery during standby must immediately mark OLED dirty and
+        // refresh on every countdown second without being suppressed by the 5s standby interval.
+        let (uart_tx, _uart_rx) = mpsc::sync_channel::<String>(UART_QUEUE_CAP);
+        let started_at = Instant::now() - Duration::from_secs(10);
+        let mut hub = HubState::new(
+            "test".into(),
+            started_at,
+            None,
+            None,
+            10,
+            None,
+            false,
+            None,
+            true,
+            Some(uart_tx),
+        );
+        hub.on_safe_shutdown = Some(Arc::new(|_| Ok(())));
+        hub.esp32_diag = Some(Esp32Diag {
+            fw: Some(8),
+            power_w: Some(4.0),
+            ..Default::default()
+        });
+        let stop = AtomicBool::new(false);
+        let standby = hub.standby.clone();
+        standby
+            .enter_standby("operator", || {}, || false, &stop)
+            .unwrap();
         hub.refresh_oled_inner(false);
-        let restored_fb = *hub.oled_actor.last_frame().unwrap();
-        assert_eq!(restored_fb, idle_fb);
+        assert!(!hub.oled_dirty);
+
+        // Drive critical voltage past the debounce threshold so countdown starts.
+        let mut t = 20_000u64;
+        for _ in 0..8 {
+            t += 500;
+            hub.observe_event(StreamEvent::Telemetry {
+                mono_ms: t,
+                l_mps: 0.0,
+                r_mps: 0.0,
+                odl_cm: 0.0,
+                odr_cm: 0.0,
+                v_volts: 9.4,
+                pan_deg: Some(0.0),
+                tilt_deg: Some(0.0),
+                el_ticks: Some(0),
+                er_ticks: Some(0),
+                gz_raw: 0,
+                raw_esp32: Some(r#"{"T":1001,"v":940,"mw":4000,"fw":8}"#.to_owned()),
+            });
+        }
+        assert!(
+            hub.oled_dirty,
+            "entering critical battery state during standby must immediately mark OLED dirty"
+        );
+        hub.refresh_oled_inner(false);
+        assert!(!hub.oled_dirty);
+        let first_rem = hub.power.snapshot().critical_shutdown_in_s;
+        assert!(
+            first_rem.is_some_and(|r| r >= 2),
+            "expected active countdown > 1s, got {first_rem:?}"
+        );
+
+        // Advancing 1.1 s must tick the countdown down and mark OLED dirty again during standby.
+        t += 1_100;
+        hub.observe_event(StreamEvent::Telemetry {
+            mono_ms: t,
+            l_mps: 0.0,
+            r_mps: 0.0,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            v_volts: 9.4,
+            pan_deg: Some(0.0),
+            tilt_deg: Some(0.0),
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            gz_raw: 0,
+            raw_esp32: Some(r#"{"T":1001,"v":940,"mw":4000,"fw":8}"#.to_owned()),
+        });
+        let _ = hub.power.poll_safe_shutdown(t, now_unix_s());
+        assert!(
+            hub.power.snapshot().critical_shutdown_in_s < first_rem,
+            "countdown should decrement from {first_rem:?} to {:?}",
+            hub.power.snapshot().critical_shutdown_in_s
+        );
+        assert!(
+            hub.oled_dirty,
+            "countdown decrement during standby must mark OLED dirty immediately"
+        );
+        hub.refresh_oled_inner(false);
+        let crit_fb = *hub.oled_actor.last_frame().unwrap();
+        let lit: u32 = crit_fb.iter().map(|b| b.count_ones()).sum();
+        assert!(lit > 2500, "critical countdown must render inverted alert");
     }
 }

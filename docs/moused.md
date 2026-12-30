@@ -60,13 +60,17 @@ and resuming a stock background service on every connection.
   - Supports safe pan/tilt gimbal control (`POST /gimbal` → `T=133`, clamped to
     `pan ∈ [-90°, 90°]`, `tilt ∈ [-25°, 80°]`) while keeping `module 0` active,
     plus an always-on single-row instrument display on the 0.91" `128×32`
-    SSD1306 OLED (ESP32 fw v8+ `T=31` RLE pixel canvas showing a vertical
+    SSD1306 OLED (ESP32 fw v8+ `T=31` RLE pixel canvas, reported as
+    `"layout": "instrument_single_row"` in `GET /oled`). It displays a vertical
     battery gauge, bold 20 px `%` remaining, live power draw in watts, and a
     bold state icon for idle, standby `Zz` with gentle `±2 px` minute-scale
     burn-in shifting, tethered plug, charging bolt, full check, driving `>>`,
-    active star, or low-battery `!`, plus full-width inverted `! LIFTED !`,
-    critical-battery, and `OFF...` alerts; falls back to 4-line `T=3` ASCII
-    text on fw ≤ v7).
+    active star (shown when text/mood `/oled` overrides are active rather than
+    cramped speech bubbles), or low-battery `!`, plus full-width inverted
+    `! LIFTED !`, critical-battery, and `OFF...` alerts. Explicit raw bitmap or
+    frame-animation uploads (`bitmap_b64` / `bitmap_rle_b64` / `frames`,
+    `"layout": "custom_bitmap"`) still render pixel-for-pixel; ESP32 fw ≤ v7
+    falls back to 4-line `T=3` ASCII text (`"layout": "text_4line"`).
 - **Low-power standby & automatic inactivity timer (`--idle-standby-secs N`, #22):**
   Enabled by default in `deploy/moused.service` (`--idle-standby-secs 300` =
   5 minutes; standalone `moused` CLI defaults to `0`/disabled). When no TCP

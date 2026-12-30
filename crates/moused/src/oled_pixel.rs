@@ -17,6 +17,11 @@ pub const OLED_WIDTH: usize = 128;
 pub const OLED_HEIGHT: usize = 32;
 pub const OLED_BYTES: usize = (OLED_WIDTH * OLED_HEIGHT) / 8;
 
+/// Maximum `T=31` wire bytes permitted while actively driving (~43 ms @ 115200 baud,
+/// leaving headroom inside the 50 ms 20 Hz drive cadence while deferring dense ~695 B
+/// custom bitmaps until idle).
+pub const OLED_MOVING_MAX_WIRE_BYTES: usize = 500;
+
 /// Gentle 14-step `±2 px` pixel-shift orbit used during standby to prevent OLED burn-in.
 const STANDBY_SHIFT_ORBIT: [(i32, i32); 14] = [
     (0, 0),
@@ -407,9 +412,11 @@ impl OledMouseActor {
             OledScene::CriticalBattery => {
                 let text = match status.critical_shutdown_in_s {
                     Some(0) => "OFF...".to_owned(),
-                    Some(rem) => format!("OFF {}S", rem.min(99)),
-                    None => match status.v_volts.filter(|v| v.is_finite()) {
-                        Some(v) => format!("! {:.1}V !", v.clamp(0.0, 99.9)),
+                    Some(rem) if rem <= 99 => format!("OFF {rem}S"),
+                    Some(rem) if rem < 600 => format!("OFF {}M", rem.div_ceil(60)),
+                    Some(_) => "! CRIT !".to_owned(),
+                    None => match status.v_volts.filter(|v| v.is_finite() && *v >= 0.0) {
+                        Some(v) => format!("! {:.1}V !", (v + 0.0).clamp(0.0, 99.9)),
                         None => "! CRIT !".to_owned(),
                     },
                 };
@@ -429,7 +436,17 @@ impl OledMouseActor {
                 let icon = select_icon(status, scene);
                 draw_variant_a(&mut canvas, status, icon, dx, dy);
             }
-            OledScene::Moving { .. } | OledScene::Speech { .. } | OledScene::Idle => {
+            OledScene::Moving { .. } => {
+                let icon = select_icon(status, scene);
+                draw_variant_a(&mut canvas, status, icon, 0, 0);
+                // Safety net: guarantee built-in driving frames always fit the active
+                // motion UART wire budget so they are never deferred until stop (B1).
+                if canvas.encode_t31_uart_line().len() > OLED_MOVING_MAX_WIRE_BYTES {
+                    canvas.clear();
+                    draw_variant_a_compact(&mut canvas, status, icon);
+                }
+            }
+            OledScene::Speech { .. } | OledScene::Idle => {
                 let icon = select_icon(status, scene);
                 draw_variant_a(&mut canvas, status, icon, 0, 0);
             }
@@ -510,33 +527,84 @@ fn select_icon(status: &OledStatus<'_>, scene: &OledScene<'_>) -> StateIcon {
     }
 }
 
+fn valid_soc_pct(status: &OledStatus<'_>) -> Option<f64> {
+    status.soc_pct.filter(|v| v.is_finite())
+}
+
+fn valid_volts(status: &OledStatus<'_>) -> Option<f64> {
+    status
+        .v_volts
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| (v + 0.0).clamp(0.0, 99.9))
+}
+
+fn valid_watts(status: &OledStatus<'_>) -> Option<f64> {
+    status
+        .power_w
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| (v + 0.0).clamp(0.0, 99.0))
+}
+
 fn format_primary_battery(status: &OledStatus<'_>) -> (String, Option<u8>) {
-    if let Some(soc) = status.soc_pct.filter(|v| v.is_finite()) {
-        let pct = soc.round().clamp(0.0, 100.0) as u8;
+    if let Some(soc) = valid_soc_pct(status) {
+        let pct = (soc + 0.0).round().clamp(0.0, 100.0) as u8;
         (format!("{pct}%"), Some(pct))
-    } else if let Some(v) = status.v_volts.filter(|v| v.is_finite()) {
-        let clamped = v.clamp(0.0, 99.9);
-        (format!("{clamped:.1}V"), None)
+    } else if let Some(v) = valid_volts(status) {
+        (format!("{v:.1}V"), None)
     } else {
         ("--%".to_owned(), None)
     }
 }
 
 fn format_power_readout(status: &OledStatus<'_>) -> String {
-    if let Some(w) = status.power_w.filter(|v| v.is_finite()) {
-        let clamped = w.clamp(0.0, 99.0);
-        if clamped < 9.95 {
-            format!("{clamped:.1}W")
+    if let Some(w) = valid_watts(status) {
+        if w < 9.95 {
+            format!("{w:.1}W")
         } else {
-            format!("{clamped:.0}W")
+            format!("{w:.0}W")
         }
-    } else if status.soc_pct.is_some()
-        && let Some(v) = status.v_volts.filter(|v| v.is_finite())
+    } else if valid_soc_pct(status).is_some()
+        && let Some(v) = valid_volts(status)
     {
-        format!("{:.1}V", v.clamp(0.0, 99.9))
+        if v < 9.95 {
+            format!("{v:.1}V")
+        } else {
+            format!("{v:.0}V")
+        }
     } else {
         "--W".to_owned()
     }
+}
+
+/// Compact Variant A fallback omitting the vertical gauge if a moving frame ever
+/// needed extra RLE compression headroom under [`OLED_MOVING_MAX_WIRE_BYTES`].
+fn draw_variant_a_compact(canvas: &mut OledCanvas, status: &OledStatus<'_>, icon: StateIcon) {
+    let (batt_text, _) = format_primary_battery(status);
+    let power_text = format_power_readout(status);
+    const DIGIT_W: i32 = 9;
+    const DIGIT_H: i32 = 20;
+    const STROKE: i32 = 2;
+    const GAP: i32 = 2;
+    let pw = measure_bold_text(&batt_text, DIGIT_W, STROKE, GAP);
+    let ww = measure_bold_text(&power_text, DIGIT_W, STROKE, GAP);
+    let sep = 8;
+    let total = pw + sep + ww;
+    let start_x = 4 + ((98 - total) / 2).max(0);
+    draw_bold_text(
+        canvas, start_x, 6, &batt_text, DIGIT_W, DIGIT_H, STROKE, GAP, true,
+    );
+    draw_bold_text(
+        canvas,
+        start_x + pw + sep,
+        6,
+        &power_text,
+        DIGIT_W,
+        DIGIT_H,
+        STROKE,
+        GAP,
+        true,
+    );
+    draw_state_icon(canvas, 106, 5, 20, 22, icon);
 }
 
 /// Render Variant A:
@@ -613,7 +681,7 @@ fn bold_glyph_width(ch: char, digit_w: i32, stroke: i32) -> i32 {
         'I' => (stroke + 4).max(digit_w - 3),
         '.' => stroke,
         '%' => digit_w.max(8),
-        'W' => digit_w + 2,
+        'W' | 'M' => digit_w + 2,
         ' ' => (digit_w / 3).max(3),
         '!' => stroke + 1,
         '-' => digit_w - 2,
@@ -717,6 +785,15 @@ fn draw_bold_glyph(
             let mx = x + (w - wt) / 2;
             canvas.fill_rect(mx, y + h / 3, wt, h - h / 3 - 1, on);
             canvas.fill_rect(x + 1, y + h - t, w - 2, t, on);
+            return w;
+        }
+        'M' => {
+            let wt = if w <= 12 { (t - 1).max(2) } else { t };
+            canvas.fill_rect(x, y + 2, wt, h - 2, on);
+            canvas.fill_rect(x + w - wt, y + 2, wt, h - 2, on);
+            let mx = x + (w - wt) / 2;
+            canvas.fill_rect(mx, y + 1, wt, (h * 2) / 3, on);
+            canvas.fill_rect(x + 1, y, w - 2, t, on);
             return w;
         }
         'T' => {
@@ -1100,17 +1177,125 @@ mod tests {
             "9.9W"
         );
 
-        // Missing or non-finite telemetry falls back cleanly without panicking.
-        let missing = actor.step_and_render(
-            &OledStatus {
+        // Missing, negative, -0.0, or non-finite telemetry falls back cleanly without
+        // panicking, duplicating voltage, or overlapping the battery/icon columns (N2).
+        for st in [
+            OledStatus {
                 v_volts: Some(f64::NAN),
                 soc_pct: None,
                 power_w: Some(f64::INFINITY),
                 ..base
             },
-            &OledScene::Idle,
+            OledStatus {
+                v_volts: Some(20.0),
+                soc_pct: Some(f64::NAN),
+                power_w: None,
+                ..base
+            },
+            OledStatus {
+                v_volts: Some(-0.0),
+                soc_pct: Some(-0.0),
+                power_w: Some(-2.5),
+                ..base
+            },
+        ] {
+            let f = actor.step_and_render(&st, &OledScene::Idle);
+            assert!(count_lit(&f) > 40);
+            // Verify clear vertical gutter between text band (x<=103) and right icon (x>=106).
+            for y in 0..OLED_HEIGHT as i32 {
+                assert!(!f.get_px(104, y), "text leaked into gutter x=104 at y={y}");
+                assert!(!f.get_px(105, y), "text leaked into gutter x=105 at y={y}");
+            }
+        }
+        assert_eq!(
+            format_power_readout(&OledStatus {
+                power_w: Some(-2.5),
+                v_volts: None,
+                ..base
+            }),
+            "--W"
         );
-        assert!(count_lit(&missing) > 40);
+        // NaN SoC with missing watts must NOT duplicate voltage in the right column.
+        assert_eq!(
+            format_power_readout(&OledStatus {
+                soc_pct: Some(f64::NAN),
+                v_volts: Some(20.0),
+                power_w: None,
+                ..base
+            }),
+            "--W"
+        );
+    }
+
+    #[test]
+    fn exhaustive_driving_combinations_fit_moving_wire_budget() {
+        // B1: Sweep every integer percentage (0..=100) × wattage display (0.0..=9.9 + 10..=99)
+        // plus voltage-fallback and every moving icon to guarantee zero deferred driving frames.
+        let mut actor = OledMouseActor::new();
+        let base = sample_status();
+        let scene = OledScene::Moving {
+            label: "FWD",
+            l_mps: 0.15,
+            r_mps: 0.15,
+        };
+        let mut worst = 0usize;
+        for pct in 0..=100u8 {
+            for tenths in 0..=99u32 {
+                let w = f64::from(tenths) / 10.0;
+                let c = actor.render_frame(
+                    &OledStatus {
+                        soc_pct: Some(f64::from(pct)),
+                        power_w: Some(w),
+                        ..base
+                    },
+                    &scene,
+                    false,
+                );
+                let n = c.encode_t31_uart_line().len();
+                worst = worst.max(n);
+                assert!(
+                    n <= OLED_MOVING_MAX_WIRE_BYTES,
+                    "moving frame {pct}% {w:.1}W exceeded budget: {n} > {OLED_MOVING_MAX_WIRE_BYTES}"
+                );
+            }
+            for whole in 10..=99u32 {
+                let c = actor.render_frame(
+                    &OledStatus {
+                        soc_pct: Some(f64::from(pct)),
+                        power_w: Some(f64::from(whole)),
+                        ..base
+                    },
+                    &scene,
+                    false,
+                );
+                let n = c.encode_t31_uart_line().len();
+                worst = worst.max(n);
+                assert!(n <= OLED_MOVING_MAX_WIRE_BYTES);
+            }
+            // Voltage fallback (missing watts) and low-battery / charging moving icons.
+            for (power_state, battery_level, v_volts) in [
+                ("discharging", "ok", Some(12.2)),
+                ("discharging", "low", Some(10.5)),
+                ("charging", "ok", Some(12.6)),
+            ] {
+                let c = actor.render_frame(
+                    &OledStatus {
+                        soc_pct: Some(f64::from(pct)),
+                        v_volts,
+                        power_w: None,
+                        power_state,
+                        battery_level,
+                        ..base
+                    },
+                    &scene,
+                    false,
+                );
+                let n = c.encode_t31_uart_line().len();
+                worst = worst.max(n);
+                assert!(n <= OLED_MOVING_MAX_WIRE_BYTES);
+            }
+        }
+        assert!(worst <= OLED_MOVING_MAX_WIRE_BYTES);
     }
 
     #[test]
@@ -1168,27 +1353,33 @@ mod tests {
         assert_ne!(off.as_bytes(), crit.as_bytes());
 
         // Dirty suppression: once marked written, identical render produces None.
+        let crit_99 = actor.render_frame(
+            &OledStatus {
+                v_volts: Some(9.6),
+                battery_level: "critical",
+                critical_shutdown_in_s: Some(99),
+                ..base
+            },
+            &OledScene::CriticalBattery,
+            false,
+        );
+        let crit_300 = actor.render_frame(
+            &OledStatus {
+                v_volts: Some(9.6),
+                battery_level: "critical",
+                critical_shutdown_in_s: Some(300),
+                ..base
+            },
+            &OledScene::CriticalBattery,
+            false,
+        );
+        assert_ne!(
+            crit_99.as_bytes(),
+            crit_300.as_bytes(),
+            "300s countdown must render as OFF 5M rather than clamping to OFF 99S (N3)"
+        );
+
         let idle = actor.render_frame(&base, &OledScene::Idle, false);
-        for (soc, watts) in [(79.0, 12.4), (100.0, 9.94), (88.0, 8.8)] {
-            let driving = actor.render_frame(
-                &OledStatus {
-                    soc_pct: Some(soc),
-                    power_w: Some(watts),
-                    ..base
-                },
-                &OledScene::Moving {
-                    label: "FWD",
-                    l_mps: 0.15,
-                    r_mps: 0.15,
-                },
-                false,
-            );
-            let wire_len = driving.encode_t31_uart_line().len();
-            assert!(
-                wire_len <= 460,
-                "Variant A driving frame ({soc}%, {watts}W) exceeded moving UART budget: {wire_len} B"
-            );
-        }
         assert!(actor.encode_if_dirty(&idle).is_some());
         actor.mark_written(*idle.as_bytes());
         assert!(actor.encode_if_dirty(&idle).is_none());
