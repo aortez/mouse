@@ -59,7 +59,8 @@ def simplify(xyz, faces, budget):
     v = vtk_to_numpy(out.GetPoints().GetData()).copy()
     f = vtk_to_numpy(out.GetPolys().GetConnectivityArray()).reshape(-1, 3).copy()
     # Constrain the reduced mesh to the original extrema in each axis.
-    v = xyz.min(0) + (v - v.min(0)) * np.ptp(xyz, axis=0) / np.ptp(v, axis=0)
+    span = np.ptp(v, axis=0)
+    v = xyz.min(0) + (v - v.min(0)) * np.ptp(xyz, axis=0) / np.where(span > 0, span, 1.0)
     return v, f
 
 

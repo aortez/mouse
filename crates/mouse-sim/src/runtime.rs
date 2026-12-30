@@ -761,6 +761,7 @@ impl ExperimentRuntime {
         self.state.overrides = overrides;
         self.state.rng = SimRng::new(self.state.perturbation.seed);
         self.state.pending_scans.clear();
+        self.state.last_scan_pose = self.state.initial_pose;
         self.capture_scan_inner(true);
     }
 

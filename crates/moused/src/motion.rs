@@ -212,6 +212,7 @@ const SOFT_WALL_CURVED_FRONT_START_M: f64 = 0.24;
 pub const SOFT_WALL_ARC_START_M: f64 = 0.085;
 /// Minimum LD19 return confidence accepted for obstacle Reflex (rejects weak glass/multipath glints).
 pub const MIN_LIDAR_CONFIDENCE: u8 = 15;
+pub const MIN_ARC_LIDAR_RETURNS: usize = 2;
 #[cfg(test)]
 const FORWARD_DEG: f64 = 270.0;
 
@@ -944,6 +945,17 @@ pub fn curved_arc_min_margin_m(
     scan_age_s: f64,
 ) -> Option<f64> {
     curved_arc_margin_detail(near_points, v_mps, omega_rps, scan_age_s, 1, false).map(|(m, _, _)| m)
+}
+
+/// Margin for depth-derived keep-outs, including the supervisor's exception
+/// for a rover already inside a keep-out and moving strictly away from it.
+pub fn virtual_arc_min_margin_m(
+    points: &[(f32, f32)],
+    v_mps: f64,
+    omega_rps: f64,
+    age_s: f64,
+) -> Option<f64> {
+    curved_arc_margin_detail(points, v_mps, omega_rps, age_s, 1, true).map(|(m, _, _)| m)
 }
 
 /// Signed motion is applied separately to this braking-inclusive horizon.
@@ -2110,8 +2122,15 @@ impl MotionSupervisor {
         omega_rps: f64,
         arc_len_m: f64,
     ) -> Option<(f64, &'static str, f32, f32)> {
-        let a = curved_arc_margin_horizon(near_points, v_mps, omega_rps, arc_len_m, 2, false)
-            .map(|(m, x, y)| (m, "lidar", x, y));
+        let a = curved_arc_margin_horizon(
+            near_points,
+            v_mps,
+            omega_rps,
+            arc_len_m,
+            MIN_ARC_LIDAR_RETURNS,
+            false,
+        )
+        .map(|(m, x, y)| (m, "lidar", x, y));
         let b = curved_arc_margin_horizon(
             &self.virtual_obstacles,
             v_mps,
@@ -2138,8 +2157,15 @@ impl MotionSupervisor {
     ) -> Option<(f64, &'static str, f32, f32)> {
         // Require 2 corroborating LiDAR rays so a single glass-refraction multipath glint never
         // false-vetoes, while keeping strict single-point protection on synthetic virtual keep-outs.
-        let a = curved_arc_margin_detail(near_points, v_mps, omega_rps, scan_age_s, 2, false)
-            .map(|(m, x, y)| (m, "lidar", x, y));
+        let a = curved_arc_margin_detail(
+            near_points,
+            v_mps,
+            omega_rps,
+            scan_age_s,
+            MIN_ARC_LIDAR_RETURNS,
+            false,
+        )
+        .map(|(m, x, y)| (m, "lidar", x, y));
         let b = curved_arc_margin_detail(
             &self.virtual_obstacles,
             v_mps,
@@ -5298,8 +5324,15 @@ fn combined_arc_margin_detail_for(
     omega_rps: f64,
     age_s: f64,
 ) -> Option<(f64, &'static str, f32, f32)> {
-    let a = curved_arc_margin_detail(near_points, v_mps, omega_rps, age_s, 2, false)
-        .map(|(m, x, y)| (m, "lidar", x, y));
+    let a = curved_arc_margin_detail(
+        near_points,
+        v_mps,
+        omega_rps,
+        age_s,
+        MIN_ARC_LIDAR_RETURNS,
+        false,
+    )
+    .map(|(m, x, y)| (m, "lidar", x, y));
     let b = curved_arc_margin_detail(virtual_obstacles, v_mps, omega_rps, age_s, 1, true)
         .map(|(m, x, y)| (m, "virtual", x, y));
     match (a, b) {

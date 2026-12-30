@@ -5072,6 +5072,19 @@ impl LiveRoverState {
         }
     }
 
+    // Each connection has its own evidence window. A short reconnect must not
+    // make old reports look current. Keep independent fault and lift latches.
+    fn clear_reflex_evidence(&mut self) {
+        self.last_scan_received_at = None;
+        self.last_lidar_clearance = None;
+        self.last_tel_received_at = None;
+        self.motion_diag.status_received_at = None;
+        self.motion_diag.reflex_blocker = None;
+        self.motion_diag.effective_forward_clearance_m = None;
+        self.teleop_status = LiveTeleopStatus::default();
+        self.fusion = None;
+    }
+
     pub fn disconnect(&mut self) {
         self.stop_manual_drive();
         self.active_glide = None;
@@ -5080,7 +5093,7 @@ impl LiveRoverState {
         self.diagnostics_worker = None;
         self.stage2_client = None;
         self.teleop_udp = None;
-        self.teleop_status = LiveTeleopStatus::default();
+        self.clear_reflex_evidence();
         self.step_armed = false;
         self.cancel_auto_steps();
         self.stage2_motion_enabled = false;
@@ -5096,7 +5109,6 @@ impl LiveRoverState {
         self.pi_pose = None;
         self.last_pi_pose_mono_ms = None;
         self.landmarks.clear();
-        self.fusion = None;
         self.tracked_low_obstacles.clear();
         self.tactile_obstacles.clear();
         self.last_landmarks_poll = None;
@@ -5778,8 +5790,7 @@ impl LiveRoverState {
                         let was_connecting = matches!(self.status, LiveStatus::Connecting);
                         self.stream_source = src.clone();
                         self.stream_clock = StreamClock::default();
-                        self.last_tel_received_at = None;
-                        self.last_scan_received_at = None;
+                        self.clear_reflex_evidence();
                         if was_connecting && let Some(client) = &self.stage2_client {
                             let _ = client.tx.send(Stage2Cmd::Probe);
                         }
@@ -6062,9 +6073,9 @@ impl LiveRoverState {
             self.last_http_ok_at = None;
             self.last_probe_retry_at = None;
             self.connection_seq = self.connection_seq.wrapping_add(1);
-            self.teleop_status = LiveTeleopStatus::default();
             self.map_reset_pending = false;
             self.restore_pending_reset_backup();
+            self.clear_reflex_evidence();
             self.step_armed = false;
         }
         for s2_step in completed_stage2_steps {
@@ -7252,6 +7263,42 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_and_stream_end_discard_reflex_evidence() {
+        use crate::inspection::Explanation;
+        let mut live = LiveRoverState::new(3.5, DEFAULT_CELL_M, None);
+        for stream_ends in [false, true] {
+            let tx = attach_mock_worker(&mut live);
+            live.status = LiveStatus::Connecting;
+            live.last_scan_received_at = Some(Instant::now());
+            live.last_lidar_clearance = Some(LidarClearance {
+                forward_clearance_m: Some(0.12),
+                forward_coverage_ok: true,
+                reflex_veto: true,
+            });
+            live.motion_diag.status_received_at = Some(Instant::now());
+            live.motion_diag.reflex_blocker = Some("lidar".into());
+            live.motion_diag.effective_forward_clearance_m = Some(0.12);
+            live.motion_diag.lift_latched = true;
+            assert!(Explanation::live(&live, Some(0.12), (0.1, 0.)).is_some());
+            if stream_ends {
+                tx.send(WorkerMsg::Status(LiveStatus::Disconnected))
+                    .unwrap();
+                live.poll(&Mount::mouse());
+                assert!(live.motion_diag.lift_latched);
+            } else {
+                live.disconnect();
+            }
+            assert!(live.last_scan_received_at.is_none() && live.last_lidar_clearance.is_none());
+            assert!(live.motion_diag.fresh_reflex().is_none());
+            assert!(live.motion_diag.effective_forward_clearance_m.is_none());
+            assert!(live.motion_diag.reflex_blocker.is_none());
+            let _next = attach_mock_worker(&mut live);
+            live.status = LiveStatus::Connecting;
+            assert!(Explanation::live(&live, None, (0.1, 0.)).is_none());
+        }
+    }
+
+    #[test]
     fn reflex_matches_only_fresh_depth_contacts_from_the_reported_source() {
         use crate::inspection::Explanation;
         let mut live = LiveRoverState::new(3.5, DEFAULT_CELL_M, None);
@@ -7288,6 +7335,26 @@ mod tests {
                 .unwrap()
                 .point
                 .is_none()
+        );
+        let fusion = live.fusion.as_mut().unwrap();
+        fusion.low_points_body_m.clear();
+        fusion.drop_points_body_m = vec![[0., 0.21, -0.06]];
+        let drop = Explanation::live(&live, Some(0.152), (0.1, 0.)).unwrap();
+        assert!(drop.point.is_some() && drop.detail.contains("brink"));
+        live.teleop_status.reflex_blocker = Some("arc".into());
+        live.fusion.as_mut().unwrap().drop_points_body_m = vec![[0.099, -0.035, 0.]];
+        assert!(
+            Explanation::live(&live, None, (0.07, 0.))
+                .unwrap()
+                .point
+                .is_none()
+        );
+        live.fusion.as_mut().unwrap().drop_points_body_m = vec![[0.099, 0.035, 0.]];
+        assert!(
+            Explanation::live(&live, None, (0.07, 0.))
+                .unwrap()
+                .point
+                .is_some()
         );
         live.teleop_status.reflex_blocker = Some("rear_drop".into());
         let rear = Explanation::live(&live, None, (-0.1, 0.)).unwrap();

@@ -1,58 +1,86 @@
 //! Perspective inspection view. A pitched lens sees the tops of boxes and
 //! projects vertical edges at different angles across the screen, so the
 //! cylindrical windshield's vertical wall columns don't apply here.
-use super::{FpvCamera, NEAR_PLANE_M, SENSOR_WALL_HEIGHT_M, WallKind, WallSeg, shade_wall_color};
-use eframe::egui::{Color32, Painter, Shape, Stroke};
+use super::{
+    DepthBuffer, FpvCamera, NEAR_PLANE_M, SENSOR_WALL_HEIGHT_M, WallKind, WallSeg, shade_wall_color,
+};
+use eframe::egui::{Color32, Painter, Pos2, Shape, Stroke};
 use mouse_sim::occupancy::{CellState, OccupancyGrid};
 
 type Point = (f64, f64, f64);
 
-/// Clip the face against the lens near plane before the perspective divide.
-fn face(p: &Painter, cam: &FpvCamera, corners: [Point; 4], color: Color32) {
-    let view = corners.map(|(x, y, z)| cam.world_to_cam(x, y, z));
-    let near = NEAR_PLANE_M + 1e-5;
-    let mut polygon = Vec::with_capacity(5);
-    let mut a = view[3];
-    for b in view {
-        if (a.2 < near) != (b.2 < near) {
-            let t = (near - a.2) / (b.2 - a.2);
-            polygon.extend(cam.project_cam(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, near));
-        }
-        if b.2 >= near {
-            polygon.extend(cam.project_cam(b.0, b.1, b.2));
-        }
-        a = b;
-    }
-    if polygon.len() >= 3 {
-        p.add(Shape::convex_polygon(polygon, color, Stroke::NONE));
+impl FpvCamera {
+    /// Perspective wall and guide fills share one clip before perspective divide.
+    pub(super) fn project_polygon(&self, points: &[[f64; 3]]) -> Vec<(Pos2, f64)> {
+        let view: Vec<_> = points
+            .iter()
+            .map(|&[x, y, z]| self.world_to_cam(x, y, z).into())
+            .collect();
+        crate::inspection::clip_z(&view, NEAR_PLANE_M + 1e-5)
+            .into_iter()
+            .filter_map(|[r, u, d]| self.project_cam(r, u, d).map(|pt| (pt, d)))
+            .collect()
     }
 }
 
-/// Keep the existing marker occlusion test in camera depth at scan height.
-/// Reciprocal depth varies linearly along a projected edge.
-fn record_depth(cam: &FpvCamera, a: Point, b: Point, buf: &mut [f64]) {
-    let project = |(x, y, z)| {
-        cam.project_world(x, y, z).map(|(pt, d)| {
-            (
-                f64::from((pt.x - cam.rect.left()) / cam.rect.width()) * buf.len() as f64,
-                d.recip(),
-            )
-        })
-    };
-    let (Some(mut left), Some(mut right)) = (project(a), project(b)) else {
-        return;
-    };
-    if left.0 > right.0 {
-        std::mem::swap(&mut left, &mut right);
+fn face(
+    p: &Painter,
+    cam: &FpvCamera,
+    depth: &mut DepthBuffer,
+    corners: [Point; 4],
+    color: Color32,
+) {
+    let polygon = cam.project_polygon(&corners.map(Into::into));
+    if polygon.len() >= 3 {
+        depth.rasterize(&polygon);
+        p.add(Shape::convex_polygon(
+            polygon.into_iter().map(|(pt, _)| pt).collect(),
+            color,
+            Stroke::NONE,
+        ));
     }
-    let start = left.0.floor() as usize;
-    let end = (right.0.ceil() as usize).min(buf.len());
-    if start >= end {
-        return;
-    }
-    for (i, slot) in buf[start..end].iter_mut().enumerate() {
-        let t = (((i + start) as f64 + 0.5 - left.0) / (right.0 - left.0).max(1e-8)).clamp(0., 1.);
-        *slot = slot.min((left.1 + (right.1 - left.1) * t).recip());
+}
+
+impl DepthBuffer {
+    /// Scan-convert each convex face at cell centers. Interpolate reciprocal
+    /// depth on both edges and spans, which is linear after perspective divide.
+    pub(super) fn rasterize(&mut self, face: &[(Pos2, f64)]) {
+        let pts: Vec<_> = face
+            .iter()
+            .map(|&(p, d)| (self.cell(p), d.recip()))
+            .collect();
+        let mut top = self.rows;
+        let mut bottom = 0;
+        for (p, _) in &pts {
+            top = top.min(p.y as usize);
+            bottom = bottom.max(p.y.ceil() as usize);
+        }
+        for row in top..bottom.min(self.rows) {
+            let y = row as f32 + 0.5;
+            let mut left = (f32::INFINITY, 0.);
+            let mut right = (f32::NEG_INFINITY, 0.);
+            let (mut a, mut za) = pts[pts.len() - 1];
+            for &(b, zb) in &pts {
+                if (a.y > y) != (b.y > y) {
+                    let t = (y - a.y) / (b.y - a.y);
+                    let hit = (a.x + (b.x - a.x) * t, za + (zb - za) * f64::from(t));
+                    if hit.0 < left.0 {
+                        left = hit;
+                    }
+                    if hit.0 > right.0 {
+                        right = hit;
+                    }
+                }
+                (a, za) = (b, zb);
+            }
+            let start = (left.0 - 0.5).ceil() as usize;
+            let end = (right.0 - 0.5).ceil() as usize;
+            for col in start..end.min(self.cols) {
+                let t = f64::from((col as f32 + 0.5 - left.0) / (right.0 - left.0));
+                let slot = &mut self.values[row * self.cols + col];
+                *slot = slot.min((left.1 + (right.1 - left.1) * t).recip());
+            }
+        }
     }
 }
 
@@ -82,14 +110,7 @@ impl Block {
     }
 }
 
-fn draw(
-    p: &Painter,
-    cam: &FpvCamera,
-    mut blocks: Vec<Block>,
-    laser_height: f64,
-    depth: &mut [f64],
-    mut tall: Option<&mut [f64]>,
-) {
+fn draw(p: &Painter, cam: &FpvCamera, mut blocks: Vec<Block>, depth: &mut DepthBuffer) {
     blocks.sort_by(|a, b| b.distance(cam).total_cmp(&a.distance(cam)));
     for block in blocks {
         let Block {
@@ -104,7 +125,7 @@ fn draw(
         } = block;
         let top = [(x0, y0, h), (x1, y0, h), (x1, y1, h), (x0, y1, h)];
         if !inside && cam.pos_z > h {
-            face(p, cam, top, color);
+            face(p, cam, depth, top, color);
         }
         for (i, visible) in [
             cam.pos_y < y0,
@@ -124,17 +145,11 @@ fn draw(
             face(
                 p,
                 cam,
+                depth,
                 [a, b, (b.0, b.1, 0.), (a.0, a.1, 0.)],
                 shade(color, strength),
             );
-            cam.draw_segment(p, a, b, Stroke::new(1.35, edge));
-            let (l, r) = ((a.0, a.1, laser_height), (b.0, b.1, laser_height));
-            record_depth(cam, l, r, depth);
-            if h >= 0.45
-                && let Some(buf) = tall.as_deref_mut()
-            {
-                record_depth(cam, l, r, buf);
-            }
+            cam.draw_segment(p, a, b, Stroke::new(1.35_f32, edge));
         }
     }
 }
@@ -143,13 +158,13 @@ pub(super) fn draw_room(
     p: &Painter,
     cam: &FpvCamera,
     segments: &[WallSeg],
-    laser_height: f64,
-    depth: &mut [f64],
-    tall: &mut [f64],
+    depth: &mut DepthBuffer,
 ) {
     // collect_room_segments emits the four sides of each rectangle in order.
     let blocks = segments
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|s| {
             let (a, c) = (s[0], s[2]);
             let range = ((a.x0 + c.x0) * 0.5 - cam.pos_x).hypot((a.y0 + c.y0) * 0.5 - cam.pos_y);
@@ -165,15 +180,14 @@ pub(super) fn draw_room(
             }
         })
         .collect();
-    draw(p, cam, blocks, laser_height, depth, Some(tall));
+    draw(p, cam, blocks, depth);
 }
 
 pub(super) fn draw_grid(
     p: &Painter,
     cam: &FpvCamera,
     grid: &OccupancyGrid,
-    laser_height: f64,
-    depth: &mut [f64],
+    depth: &mut DepthBuffer,
 ) {
     let mut blocks = vec![];
     let cell = grid.cell_m();
@@ -217,5 +231,5 @@ pub(super) fn draw_grid(
             });
         }
     }
-    draw(p, cam, blocks, laser_height, depth, None);
+    draw(p, cam, blocks, depth);
 }

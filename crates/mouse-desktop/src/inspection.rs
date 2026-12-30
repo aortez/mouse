@@ -14,7 +14,7 @@ mod stops;
 pub(crate) use stops::Explanation;
 
 type Point = [f64; 3];
-type Surface<'a> = dyn FnMut([Point; 4], Color32) + 'a;
+type Surface<'a> = dyn FnMut(&[Point], Color32) + 'a;
 type Line<'a> = dyn FnMut(Point, Point, Stroke) + 'a;
 
 const LASER: Color32 = Color32::from_rgb(83, 232, 220);
@@ -148,6 +148,8 @@ pub struct Inspection {
     pub(crate) optics: Option<Optics>,
     pub(crate) orbit: Orbit,
     pub(crate) motion: (f64, f64),
+    /// Pose at capture can lag the current chassis during a turn or a delayed scan.
+    pub(crate) scan_pose: Option<Pose>,
     pub(crate) scan_age_s: f64,
     pub(crate) explanation: Option<Explanation>,
 }
@@ -158,28 +160,35 @@ fn world(pose: Pose, [x, y, z]: Point) -> Point {
 }
 
 impl Inspection {
+    pub(crate) fn scan_origin(&self, mount: &Mount, current: Pose) -> Pose {
+        mount.scanner_pose(self.scan_pose.unwrap_or(current))
+    }
+
     pub(crate) fn paint(
         &self,
         painter: &Painter,
         pose: Pose,
         overhead: bool,
-        project: impl Fn(Point) -> Option<Pos2>,
+        project: impl Fn(&[Point]) -> Vec<Pos2>,
         mut line: impl FnMut(Point, Point, Stroke),
     ) {
         let Some(optics) = &self.optics else { return };
         let local = &mut |a, b, stroke| line(world(pose, a), world(pose, b), stroke);
         let background = painter.add(Shape::Noop);
         let mut mesh = Mesh::default();
-        let fill = &mut |quad: [Point; 4], color| {
-            let [Some(a), Some(b), Some(c), Some(d)] = quad.map(|q| project(world(pose, q))) else {
+        let fill = &mut |polygon: &[Point], color| {
+            let points: Vec<_> = polygon.iter().map(|&q| world(pose, q)).collect();
+            let screen = project(&points);
+            if screen.len() < 3 {
                 return;
-            };
+            }
             let i = mesh.vertices.len() as u32;
-            for v in [a, b, c, d] {
+            for &v in &screen {
                 mesh.colored_vertex(v, color);
             }
-            mesh.add_triangle(i, i + 1, i + 2);
-            mesh.add_triangle(i, i + 2, i + 3);
+            for n in 2..screen.len() as u32 {
+                mesh.add_triangle(i, i + n - 1, i + n);
+            }
         };
         if self.layers.clearance {
             envelope(self.motion, self.scan_age_s, local);
@@ -200,7 +209,7 @@ impl Inspection {
                 };
                 let color = if masked { BLIND } else { LASER };
                 fill(
-                    [
+                    &[
                         pt(deg, mount.min_range_m),
                         pt(deg, 0.40),
                         pt(deg + 3., 0.40),
@@ -211,20 +220,20 @@ impl Inspection {
                 local(
                     pt(deg, 0.40),
                     pt(deg + 3., 0.40),
-                    Stroke::new(1.3, color.gamma_multiply(0.8)),
+                    Stroke::new(1.3_f32, color.gamma_multiply(0.8)),
                 );
                 if i % 2 == 0 {
                     local(
                         pt(deg, mount.min_range_m),
                         pt(deg + 3., mount.min_range_m),
-                        Stroke::new(1., color),
+                        Stroke::new(1.0_f32, color),
                     );
                 }
                 if i % 10 == 0 || (masked && i % 2 == 0) {
                     local(
                         pt(deg, mount.min_range_m),
                         pt(deg, 0.40),
-                        Stroke::new(1., color.gamma_multiply(0.36)),
+                        Stroke::new(1.0_f32, color.gamma_multiply(0.36)),
                     );
                 }
             }
@@ -279,8 +288,31 @@ impl Inspection {
     }
 }
 
-// Draw nominal angular coverage, not a range measurement. Intersect the lower
-// rays with z=0 and continue along the floor to the far plane.
+fn intersect_z(a: Point, b: Point, z: f64) -> Point {
+    let t = (z - a[2]) / (b[2] - a[2]);
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, z]
+}
+
+/// Clip a convex polygon to z >= plane in either body or camera coordinates.
+pub(crate) fn clip_z(points: &[Point], plane: f64) -> Vec<Point> {
+    let mut out = Vec::with_capacity(points.len() + 1);
+    let Some(mut a) = points.last().copied() else {
+        return out;
+    };
+    for &b in points {
+        if (a[2] < plane && b[2] > plane) || (a[2] > plane && b[2] < plane) {
+            out.push(intersect_z(a, b, plane));
+        }
+        if b[2] >= plane {
+            out.push(b);
+        }
+        a = b;
+    }
+    out
+}
+
+// Nominal angular coverage. The floor cuts both the four rays and the far
+// rectangle, including when the lens is rolled or all four rays hit ground.
 fn frustum(
     origin: Point,
     ray: impl Fn(f64, f64) -> Point,
@@ -290,47 +322,42 @@ fn frustum(
     line: &mut Line<'_>,
     fill: &mut Surface<'_>,
 ) {
-    let edge = Stroke::new(1.35, color.gamma_multiply(0.92));
-    let far = Stroke::new(1., color.gamma_multiply(0.55));
-    let at = |d: Point, t: f64| std::array::from_fn(|i| origin[i] + d[i] * t);
-    let mut last = None;
-    for side in [-1., 1.] {
-        let top = ray(side, -1.);
-        let bottom = ray(side, 1.);
-        let clip = |d: Point| {
-            if d[2] < 0. {
-                range.min(-origin[2] / d[2])
-            } else {
-                range
-            }
-        };
-        let upper = at(top, clip(top));
-        let lower = at(bottom, clip(bottom));
-        let end = if clip(bottom) < range && clip(top) == range {
-            let frac = (-origin[2] / range - top[2]) / (bottom[2] - top[2]);
-            at(
-                std::array::from_fn(|i| top[i] + frac * (bottom[i] - top[i])),
-                range,
-            )
+    let edge = Stroke::new(1.35_f32, color.gamma_multiply(0.92));
+    let far = Stroke::new(1.0_f32, color.gamma_multiply(0.55));
+    let corners = [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)].map(|(x, y)| {
+        let d = ray(x, y);
+        std::array::from_fn(|i| origin[i] + d[i] * range)
+    });
+    let mut ground = Vec::with_capacity(5);
+    for (idx, corner) in corners.into_iter().enumerate() {
+        let end = if corner[2] < 0. {
+            let hit = intersect_z(origin, corner, 0.);
+            ground.push(hit);
+            hit
         } else {
-            lower
+            corner
         };
-        line(origin, upper, edge);
-        line(origin, lower, if overhead { far } else { edge });
-        line(lower, end, far);
-        line(end, upper, far);
-        if let Some((a, b, c)) = last {
-            line(a, upper, far);
-            line(b, lower, edge);
-            if lower != end {
-                line(c, end, far);
-                fill([b, lower, end, c], color.gamma_multiply(0.16));
-            }
-            if !overhead {
-                fill([a, upper, end, c], color.gamma_multiply(0.055));
-            }
+        line(origin, end, if overhead && idx >= 2 { far } else { edge });
+    }
+    let face = clip_z(&corners, 0.);
+    for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
+        line(a, b, far);
+        if a[2] == 0. {
+            ground.push(a);
         }
-        last = Some((upper, lower, end));
+    }
+    if !overhead && face.len() >= 3 {
+        fill(&face, color.gamma_multiply(0.055));
+    }
+    if ground.len() >= 3 {
+        let mean = |i: usize| ground.iter().map(|p| p[i]).sum::<f64>() / ground.len() as f64;
+        let (x, y) = (mean(0), mean(1));
+        let angle = |p: &Point| (p[1] - y).atan2(p[0] - x);
+        ground.sort_by(|a, b| angle(a).total_cmp(&angle(b)));
+        for (&a, &b) in ground.iter().zip(ground.iter().cycle().skip(1)) {
+            line(a, b, edge);
+        }
+        fill(&ground, color.gamma_multiply(0.16));
     }
 }
 
@@ -342,7 +369,7 @@ fn envelope((v, w): (f64, f64), age: f64, line: &mut Line<'_>) {
         line(
             [x, y, 0.002],
             [u, t, 0.002],
-            Stroke::new(1.4, Color32::WHITE),
+            Stroke::new(1.4_f32, Color32::WHITE),
         );
     }
     let corners = |(x, y, c, s): (f64, f64, f64, f64)| {
@@ -353,7 +380,7 @@ fn envelope((v, w): (f64, f64), age: f64, line: &mut Line<'_>) {
     };
     let mut prev = corners((0., 0., 1., 0.));
     for i in 0..4 {
-        line(prev[i], prev[(i + 1) % 4], Stroke::new(1.6, MARGIN));
+        line(prev[i], prev[(i + 1) % 4], Stroke::new(1.6_f32, MARGIN));
     }
     if !v.is_finite() || !w.is_finite() || (v.abs() <= 1e-4 && w.abs() <= 1e-4) {
         return;
@@ -370,12 +397,16 @@ fn envelope((v, w): (f64, f64), age: f64, line: &mut Line<'_>) {
     for station in stations {
         let next = corners(station);
         for i in 0..4 {
-            line(prev[i], next[i], Stroke::new(1.2, PATH.gamma_multiply(0.8)));
+            line(
+                prev[i],
+                next[i],
+                Stroke::new(1.2_f32, PATH.gamma_multiply(0.8)),
+            );
         }
         prev = next;
     }
     for i in 0..4 {
-        line(prev[i], prev[(i + 1) % 4], Stroke::new(1.4, PATH));
+        line(prev[i], prev[(i + 1) % 4], Stroke::new(1.4_f32, PATH));
     }
 }
 
@@ -408,7 +439,7 @@ mod tests {
                 DEPTH,
                 true,
                 &mut |a, b, _| points.extend([a, b]),
-                &mut |quad, _| ground.extend(quad),
+                &mut |quad, _| ground.extend_from_slice(quad),
             );
             assert_eq!(ground.len(), 4);
             assert!(
@@ -417,6 +448,24 @@ mod tests {
                     .all(|p| p[2].abs() < 1e-8 && (p[1] - y) * sign > 0.1)
             );
             assert!(points.iter().all(|p| p[2] >= -1e-8 && p[1] * sign > 0.));
+        }
+    }
+
+    #[test]
+    fn pitched_and_rolled_lenses_clip_all_or_one_corner_to_the_floor() {
+        for (pitch, roll, count) in [(80., 0., 4), (0., 45., 3)] {
+            let mut ground = vec![];
+            frustum(
+                [0., 0., 0.12],
+                |x, y| tof::ray_direction(x * 22., y * 22., 0., pitch, roll),
+                0.48,
+                LENS,
+                true,
+                &mut |a, b, _| assert!(a[2] >= 0. && b[2] >= 0.),
+                &mut |v, _| ground.extend_from_slice(v),
+            );
+            assert_eq!(ground.len(), count);
+            assert!(ground.iter().all(|p| p[2] == 0.));
         }
     }
 

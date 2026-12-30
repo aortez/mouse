@@ -8,6 +8,7 @@ use mouse_sim::{
     occupancy::{Pose, RayKind},
     polar::PolarBin,
     reflex::ReflexVeto,
+    rig::SensorRig,
     runtime::ReflexStop,
 };
 use moused::motion;
@@ -141,14 +142,7 @@ impl Explanation {
             && let Some(age) = fresh_age
             && let Some(scan) = live.point().scan()
         {
-            matches.lidar(
-                scan,
-                age,
-                live.sensor_rig().laser_height_mm() * 0.001,
-                reason,
-                clearance,
-                motion_cmd,
-            );
+            matches.lidar(scan, age, live.sensor_rig(), reason, clearance, motion_cmd);
         }
         let (point, detail) = if reason == "blind" {
             (
@@ -179,8 +173,8 @@ impl Explanation {
         let color = if self.veto { BLIND } else { MARGIN };
         let bg = Color32::from_rgba_unmultiplied(7, 15, 23, 235);
         if let Some(pt) = projected.filter(|q| rect.contains(*q)) {
-            p.circle_stroke(pt, 9., Stroke::new(4., bg));
-            p.circle_stroke(pt, 9., Stroke::new(2., color));
+            p.circle_stroke(pt, 9., Stroke::new(4.0_f32, bg));
+            p.circle_stroke(pt, 9., Stroke::new(2.0_f32, color));
             p.circle_filled(pt, 2.7, color);
         }
         if !show_text || rect.width() < 145. || rect.height() < 150. {
@@ -199,7 +193,7 @@ impl Explanation {
         p.rect_filled(card, 4., bg);
         p.line_segment(
             [card.left_top(), card.left_bottom()],
-            Stroke::new(2., color),
+            Stroke::new(2.0_f32, color),
         );
         p.galley(
             anchor + vec2(10., 6. + title.size().y + 3.),
@@ -215,14 +209,28 @@ impl Explanation {
 #[derive(Default)]
 struct Matches {
     contact: Option<(Point, String)>,
+    candidates: Vec<[f64; 2]>,
+    nearest_m: f64,
     ambiguous: bool,
 }
 
 impl Matches {
-    fn consider(&mut self, point: Point, label: impl FnOnce() -> String) {
-        if let Some(([x, y, _], _)) = self.contact {
-            self.ambiguous |= (point[0] - x).hypot(point[1] - y) > 0.04;
-        } else {
+    fn consider(&mut self, point: Point, range_m: f64, label: impl FnOnce() -> String) {
+        if self.ambiguous {
+            return;
+        }
+        if self
+            .candidates
+            .iter()
+            .any(|&[x, y]| (point[0] - x).hypot(point[1] - y) > 0.04)
+        {
+            self.ambiguous = true;
+            self.contact = None;
+            return;
+        }
+        self.candidates.push([point[0], point[1]]);
+        if self.contact.is_none() || range_m < self.nearest_m {
+            self.nearest_m = range_m;
             self.contact = Some((point, label()));
         }
     }
@@ -237,27 +245,48 @@ impl Matches {
         let Some(fusion) = &live.fusion else { return };
         let moving = live.is_actively_moving();
         let rear = matches!(reason, "rear" | "rear_drop") || (reason == "arc" && cmd.0 < 0.);
-        let (age, points) = if rear && fusion.is_rear_fresh(moving) {
-            let pts = if reason == "rear_drop" {
-                &fusion.rear_drop_points_body_m
+        let (age, hits, drops) = if rear && fusion.is_rear_fresh(moving) {
+            if reason == "rear_drop" {
+                (
+                    fusion.rear_age_ms,
+                    &[][..],
+                    fusion.rear_drop_points_body_m.as_slice(),
+                )
             } else {
-                &fusion.rear_low_points_body_m
-            };
-            (fusion.rear_age_ms, pts)
+                (
+                    fusion.rear_age_ms,
+                    fusion.rear_low_points_body_m.as_slice(),
+                    &[][..],
+                )
+            }
         } else if !rear && fusion.is_fresh(moving) {
-            (fusion.age_ms, &fusion.low_points_body_m)
+            (
+                fusion.age_ms,
+                fusion.low_points_body_m.as_slice(),
+                fusion.drop_points_body_m.as_slice(),
+            )
         } else {
             return;
         };
         let Some(age) = age else { return };
         let ms = age.saturating_add(fusion.received_at.elapsed().as_millis() as u64);
-        for &[x, y, z] in points {
+        for (&[x, y, z], kind) in hits
+            .iter()
+            .map(|p| (p, "hit"))
+            .chain(drops.iter().map(|p| (p, "brink")))
+        {
             let plausible = match reason {
                 "rear_drop" => y < -0.05 && x.abs() <= 0.16,
                 "rear" => {
                     y < -0.10 && x.abs() <= 0.125 && x.hypot(y) < motion::MIN_REVERSE_CLEARANCE_M
                 }
-                "arc" => near_arc(x, y, cmd, ms),
+                "arc" => motion::virtual_arc_min_margin_m(
+                    &[(x as f32, y as f32)],
+                    cmd.0,
+                    cmd.1,
+                    ms as f64 * 0.001,
+                )
+                .is_some_and(|m| m < motion::SOFT_WALL_ARC_START_M),
                 "low_tof" => {
                     y > 0.11
                         && x.abs() <= 0.125
@@ -269,12 +298,7 @@ impl Matches {
             };
             if plausible {
                 let (wx, wy) = live.fusion_point_desktop_xy(fusion, x, y);
-                let kind = if reason == "rear_drop" {
-                    "brink"
-                } else {
-                    "hit"
-                };
-                self.consider([wx, wy, z.max(0.)], || {
+                self.consider([wx, wy, z.max(0.)], x.hypot(y), || {
                     format!(
                         "Possible ToF {kind} · {:.3} m from center · {ms} ms",
                         x.hypot(y)
@@ -288,12 +312,16 @@ impl Matches {
         &mut self,
         scan: &Scan,
         ms: u64,
-        height: f64,
+        rig: SensorRig,
         reason: &str,
         clearance: Option<f64>,
         cmd: (f64, f64),
     ) {
-        let mount = &scan.mount;
+        // Mapping can use edited calibration. The rover evaluated the raw
+        // scan with the hardware mount, including its physical mask.
+        let mount = rig.lidar();
+        let height = rig.laser_height_mm() * 0.001;
+        let mut candidates = Vec::new();
         let scanner = mount.scanner_pose(scan.pose);
         let setback = (motion::SCANNER_FORWARD_OFFSET_M - mount.forward_offset_m).max(0.);
         for &sample in &scan.samples {
@@ -346,9 +374,20 @@ impl Matches {
                 _ => false,
             };
             if plausible {
-                self.consider(hit(scanner, b, r, height), || {
-                    format!("Possible LiDAR hit · {r:.3} m · ≥{ms} ms")
-                });
+                candidates.push((b, r));
+            }
+        }
+        if reason == "arc" && candidates.len() < motion::MIN_ARC_LIDAR_RETURNS {
+            return;
+        }
+        for (b, r) in candidates {
+            let point = hit(scanner, b, r, height);
+            let range = (point[0] - scan.pose.x_m).hypot(point[1] - scan.pose.y_m);
+            self.consider(point, range, || {
+                format!("Possible LiDAR hit · {r:.3} m · ≥{ms} ms")
+            });
+            if self.ambiguous {
+                break;
             }
         }
     }
@@ -362,7 +401,7 @@ fn near_arc(x: f64, y: f64, (v, w): (f64, f64), ms: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mouse_sim::{ld19::Sample, polar::PolarObservation, reflex, rig::SensorRig};
+    use mouse_sim::{ld19::Sample, polar::PolarObservation, reflex};
 
     fn scan() -> Scan {
         let mount = SensorRig::Centered.lidar();
@@ -435,11 +474,58 @@ mod tests {
     }
 
     #[test]
+    fn hardware_mask_and_forward_offset_take_precedence_over_edited_calibration() {
+        let mut scan = scan();
+        scan.mount = SensorRig::Original.lidar();
+        scan.mount.masked_raw_deg.clear();
+        scan.mount.forward_offset_m = 0.;
+        scan.samples[27].range_mm = 180;
+        scan.samples[9].range_mm = 120;
+        let mut hits = Matches::default();
+        hits.lidar(
+            &scan,
+            45,
+            SensorRig::Original,
+            "lidar",
+            Some(0.18),
+            (0.1, 0.),
+        );
+        assert!((hits.contact.unwrap().0[0] - 1.238).abs() < 1e-6);
+        let mut rear = Matches::default();
+        rear.lidar(&scan, 45, SensorRig::Original, "rear", None, (-0.1, 0.));
+        assert!(rear.contact.is_none());
+    }
+
+    #[test]
+    fn live_turn_requires_two_lidar_hits_and_a_tight_cluster() {
+        let mut scan = scan();
+        let matches = |scan: &Scan| {
+            let mut m = Matches::default();
+            m.lidar(scan, 45, SensorRig::Centered, "arc", None, (0.2, 0.4));
+            m
+        };
+        scan.samples[9].range_mm = 170;
+        scan.samples.last_mut().unwrap().range_mm = 1200;
+        assert!(matches(&scan).contact.is_none());
+        scan.samples.push(Sample {
+            angle_deg: 91.,
+            range_mm: 151,
+            confidence: 200,
+        });
+        assert!(matches(&scan).contact.unwrap().1.contains("0.151 m"));
+        let mut m = Matches::default();
+        for x in [0., -0.03, 0.03] {
+            m.consider([x, 0.2, 0.], 0.2, String::new);
+        }
+        assert!(m.ambiguous && m.contact.is_none());
+    }
+
+    #[test]
     fn live_lidar_uses_the_corrected_clearance_and_rejects_separate_candidates() {
         let mut scan = scan();
         let matched = |scan: &Scan, clr| {
             let mut hits = Matches::default();
-            hits.lidar(scan, 45, 0.15, "lidar", Some(clr), (0.2, 0.));
+            hits.lidar(scan, 45, SensorRig::Centered, "lidar", Some(clr), (0.2, 0.));
             hits
         };
         assert!(matched(&scan, 0.242).contact.is_none());

@@ -28,7 +28,7 @@ pub struct SupervisedCommand {
     pub left_mps: f64,
     pub right_mps: f64,
     pub veto: Option<ReflexVeto>,
-    /// First sector that tripped the gate, absent for a stale scan.
+    /// Nearest blocking return or first blind sector, absent for a stale scan.
     pub blocking_bin: Option<PolarBin>,
 }
 
@@ -108,32 +108,36 @@ pub fn supervise_with_motion(
 
         // Preserve the original braking envelope when the laser moves aft.
         let setback_m = (SCANNER_FORWARD_OFFSET_M - obs.scanner_forward_m).max(0.0);
-        let forward_blocked = obs.bins.iter().find(|b| {
-            let Some(r) = b.range_m else {
-                return false;
-            };
-            let front_range = (r - setback_m).max(0.0);
-            let eff_r = (front_range - clearance_loss_m).max(0.0);
-            if (-35.0..=35.0).contains(&b.bearing_deg)
-                && (front_range < STOP_CLEARANCE_M || eff_r < MIN_EFFECTIVE_RANGE_M)
-            {
-                return true;
-            }
-            if b.bearing_deg.abs() <= 95.0 {
-                let (sin, cos) = b.bearing_deg.to_radians().sin_cos();
-                let ox = r * sin;
-                let oy_eff = r * cos + obs.scanner_forward_m - clearance_loss_m;
-                if oy_eff > -0.02 && ox.abs() < SWEPT_SHOULDER_RADIUS_M {
-                    let chord = (SWEPT_SHOULDER_RADIUS_M * SWEPT_SHOULDER_RADIUS_M - ox * ox)
-                        .max(0.0)
-                        .sqrt();
-                    if oy_eff - chord < SWEPT_FORWARD_MARGIN_M {
-                        return true;
+        let forward_blocked = obs
+            .bins
+            .iter()
+            .filter(|b| {
+                let Some(r) = b.range_m else {
+                    return false;
+                };
+                let front_range = (r - setback_m).max(0.0);
+                let eff_r = (front_range - clearance_loss_m).max(0.0);
+                if (-35.0..=35.0).contains(&b.bearing_deg)
+                    && (front_range < STOP_CLEARANCE_M || eff_r < MIN_EFFECTIVE_RANGE_M)
+                {
+                    return true;
+                }
+                if b.bearing_deg.abs() <= 95.0 {
+                    let (sin, cos) = b.bearing_deg.to_radians().sin_cos();
+                    let ox = r * sin;
+                    let oy_eff = r * cos + obs.scanner_forward_m - clearance_loss_m;
+                    if oy_eff > -0.02 && ox.abs() < SWEPT_SHOULDER_RADIUS_M {
+                        let chord = (SWEPT_SHOULDER_RADIUS_M * SWEPT_SHOULDER_RADIUS_M - ox * ox)
+                            .max(0.0)
+                            .sqrt();
+                        if oy_eff - chord < SWEPT_FORWARD_MARGIN_M {
+                            return true;
+                        }
                     }
                 }
-            }
-            false
-        });
+                false
+            })
+            .min_by(|a, b| a.range_m.unwrap().total_cmp(&b.range_m.unwrap()));
         if let Some(bin) = forward_blocked {
             return pivot_only(ReflexVeto::ForwardObstacle, bin);
         }
@@ -151,12 +155,13 @@ pub fn supervise_with_motion(
             .bins
             .iter()
             .filter(|b| b.bearing_deg.abs() >= 145.0)
-            .find(|b| {
+            .filter(|b| {
                 b.range_m.is_some_and(|r| {
                     let eff_r = (r - clearance_loss_m).max(0.0);
                     r < STOP_CLEARANCE_M || eff_r < MIN_EFFECTIVE_RANGE_M
                 })
-            });
+            })
+            .min_by(|a, b| a.range_m.unwrap().total_cmp(&b.range_m.unwrap()));
         if let Some(bin) = rear_blocked {
             return pivot_only(ReflexVeto::ReverseObstacle, bin);
         }
@@ -184,6 +189,22 @@ mod tests {
                 confidence: 220,
             })
             .collect()
+    }
+
+    #[test]
+    fn stop_evidence_selects_the_closest_violating_sector_in_each_direction() {
+        let mount = crate::rig::SensorRig::Centered.lidar();
+        let mut obs =
+            PolarObservation::from_scan(Pose::default(), &mount, &uniform_scan(1800), None);
+        for (i, range) in [(3, 0.205), (35, 0.15), (15, 0.205), (18, 0.15)] {
+            obs.bins[i].range_m = Some(range);
+        }
+        for (v, idx) in [(0.1, 35), (-0.1, 18)] {
+            assert_eq!(
+                supervise(v, v, Some(&obs), 0.05).blocking_bin,
+                Some(obs.bins[idx])
+            );
+        }
     }
 
     #[test]

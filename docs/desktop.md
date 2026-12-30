@@ -185,9 +185,10 @@ body. Switching rigs restarts the room and clears the Playground checkpoint.
 The calibration slider changes the Playground estimate. **Use physical
 calibration** restores the selected rig. The pink map dot and cyan Chase
 ring follow the estimate. The coverage guides stay on the simulated hardware.
-Patrol and recordings keep their own calibrations. Live guides use the rig
-and sensor mounts reported by Mouse. Older sessions with only a rig identifier
-use its default optics and omit unrecorded rear sensors.
+Patrol and recordings keep their own calibrations. Live coverage and Reflex
+matches use the mounts reported by Mouse. Editing the desktop calibration can
+move the mapped scan dots away from those hardware positions. Older sessions
+with only a rig identifier use its default optics and omit unrecorded rear sensors.
 
 ### Read the overlays
 

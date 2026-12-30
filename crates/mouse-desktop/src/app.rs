@@ -1088,6 +1088,9 @@ impl MouseApp {
         }
 
         if self.mode == WorkbenchMode::Live {
+            // Only this frame's accepted inputs may supply a manual preview.
+            self.cockpit_cmd = CockpitCommand::default();
+            self.cockpit_input = CockpitInput::default();
             let editing_text = ctx
                 .memory(|m| m.focused())
                 .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
@@ -1342,7 +1345,7 @@ impl MouseApp {
             let pad_wheel_intent =
                 pad_active && (pad_cmd.v_mps.abs() > 1e-4 || pad_cmd.omega_rps.abs() > 1e-4);
 
-            let (mut lin, turn) = if pad_wheel_intent {
+            let (lin, turn) = if pad_wheel_intent {
                 self.cockpit_input = pad_input;
                 self.cockpit_cmd = pad_cmd;
                 (pad_cmd.v_mps, pad_cmd.omega_rps)
@@ -1392,48 +1395,8 @@ impl MouseApp {
                 (0.0, 0.0)
             };
 
-            // Preview soft-wall proportional Reflex in Playground so desk testing feels like real Mouse!
-            let snap_before = self.runtime.snapshot();
-            let polar = self.runtime.polar_observation(None);
-            let limiting = polar
-                .bins
-                .into_iter()
-                .filter(|b| b.bearing_deg.abs() <= 20.0 && !b.masked && !b.missing)
-                .filter_map(|b| Some((f64::from(b.range_m?), b)))
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            let fwd_clr = limiting.map_or(f64::INFINITY, |(r, _)| r);
-            self.soft_limit = None;
-            self.playground_fwd_clearance_m = fwd_clr.is_finite().then_some(fwd_clr);
-            if lin > 0.0 && fwd_clr.is_finite() {
-                let scale = if fwd_clr <= 0.200 {
-                    0.0
-                } else if fwd_clr >= 0.36 {
-                    1.0
-                } else {
-                    ((fwd_clr - 0.200) / (0.36 - 0.200)).clamp(0.0, 1.0).sqrt()
-                };
-                self.playground_reflex_scale = scale;
-                if scale < 0.98
-                    && let Some((_, bin)) = limiting
-                {
-                    self.soft_limit = Some((
-                        self.runtime
-                            .estimated_mount()
-                            .scanner_pose(self.runtime.last_scan_pose()),
-                        bin,
-                        snap_before.scan_age_s,
-                    ));
-                }
-                lin *= scale;
-                self.cockpit_cmd.v_mps = lin;
-            } else {
-                self.playground_reflex_scale = if snap_before.last_veto.is_some() {
-                    0.0
-                } else {
-                    1.0
-                };
-            }
-
+            // Keep cockpit_cmd in operator units for the swept-path preview.
+            let lin = self.playground_soft_wall(lin);
             let half_diff = 0.5 * turn * TRACK_WIDTH_M;
             let manual_l = lin + half_diff;
             let manual_r = lin - half_diff;
@@ -1497,6 +1460,41 @@ impl MouseApp {
             tl.seek(next, &mount);
         }
         self.refresh_candidates();
+    }
+
+    fn playground_soft_wall(&mut self, requested: f64) -> f64 {
+        self.soft_limit = None;
+        self.playground_reflex_scale = 1.;
+        self.playground_fwd_clearance_m = None;
+        let age = self.runtime.scan_age_s();
+        if !(0.0..=mouse_sim::reflex::MAX_SCAN_AGE_S).contains(&age) {
+            // Leave the request intact so Reflex can halt both wheels and
+            // attribute the stop to freshness, with no stale obstacle pin.
+            return requested;
+        }
+        let polar = self.runtime.polar_observation(None);
+        let Some((range, bin)) = polar
+            .bins
+            .into_iter()
+            .filter(|b| b.bearing_deg.abs() <= 20.0 && !b.masked && !b.missing)
+            .filter_map(|b| Some((f64::from(b.range_m?), b)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+        else {
+            return requested;
+        };
+        let mount = self.runtime.estimated_mount();
+        let setback = (moused::motion::SCANNER_FORWARD_OFFSET_M - mount.forward_offset_m).max(0.);
+        let clearance = (range - setback).max(0.);
+        self.playground_fwd_clearance_m = Some(clearance);
+        if requested <= 0. {
+            return requested;
+        }
+        let scale = ((clearance - 0.200) / (0.36 - 0.200)).clamp(0., 1.).sqrt();
+        self.playground_reflex_scale = scale;
+        if scale < 0.98 {
+            self.soft_limit = Some((mount.scanner_pose(self.runtime.last_scan_pose()), bin, age));
+        }
+        requested * scale
     }
 
     fn clear_playground_reflex(&mut self) {
@@ -2058,6 +2056,7 @@ impl MouseApp {
     }
 
     fn render_top_bar(&mut self, ui: &mut Ui) {
+        let previous_mode = self.mode;
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("MOUSE")
@@ -2156,6 +2155,12 @@ impl MouseApp {
             });
         });
 
+        if previous_mode != self.mode {
+            self.cockpit_cmd = CockpitCommand::default();
+            self.cockpit_input = CockpitInput::default();
+            self.clear_playground_reflex();
+        }
+
         ui.add_space(6.0);
         if self.mode == WorkbenchMode::MotionLab {
             self.motion_lab.render_top_bar(ui);
@@ -2227,7 +2232,7 @@ impl MouseApp {
                     && ui.button("Restore").clicked()
                 {
                     self.runtime.restore(ckpt);
-self.clear_playground_reflex();
+                    self.clear_playground_reflex();
                     self.candidates_key = None;
                     self.refresh_candidates();
                     let restored = self.runtime.snapshot();
@@ -2238,7 +2243,7 @@ self.clear_playground_reflex();
                 }
                 if ui.button("Reset playground").clicked() {
                     self.runtime.execute(RuntimeCommand::Reset);
-self.clear_playground_reflex();
+                    self.clear_playground_reflex();
                     self.candidates_key = None;
                     self.refresh_candidates();
                 }
@@ -2263,7 +2268,7 @@ self.clear_playground_reflex();
                         .clicked()
                     {
                         self.runtime.execute(RuntimeCommand::SetLayout(layout));
-self.clear_playground_reflex();
+                        self.clear_playground_reflex();
                         self.saved_checkpoint = None;
                         self.candidates_key = None;
                         self.refresh_candidates();
@@ -2289,11 +2294,15 @@ self.clear_playground_reflex();
                 }
                 ui.separator();
                 ui.label("Rig");
-                for (rig, name) in [(SensorRig::Centered, "D03"), (SensorRig::Original, "Original")] {
+                for (rig, name) in [
+                    (SensorRig::Centered, "D03"),
+                    (SensorRig::Original, "Original"),
+                ] {
                     let selected = self.runtime.physical_mount() == &rig.lidar();
-                    if ui.selectable_label(selected, name)
-                        .on_hover_text("Switch simulated hardware and reset this playground, including its checkpoint.")
-                        .clicked() && !selected {
+                    let button = ui.selectable_label(selected, name).on_hover_text(
+                        "Switch simulated hardware and reset the playground and its checkpoint.",
+                    );
+                    if button.clicked() && !selected {
                         self.set_playground_rig(rig);
                     }
                 }
@@ -2425,10 +2434,12 @@ self.clear_playground_reflex();
             );
             if self.live.is_connected() {
                 if ui.button("Disconnect").clicked() {
+                    self.last_stop = None;
                     self.live.disconnect();
                     self.logger.record("live_disconnect", json!({}));
                 }
             } else if ui.button("Connect").clicked() {
+                self.last_stop = None;
                 self.live.connect();
                 self.logger
                     .record("live_connect", json!({"target": self.live.target}));
@@ -5104,9 +5115,7 @@ self.clear_playground_reflex();
         optics.laser = self.active_mount().clone();
         match self.mode {
             WorkbenchMode::Live => {
-                if self.live.point().scan().is_none() {
-                    optics.laser = self.live.sensor_rig().lidar();
-                }
+                optics.laser = self.live.sensor_rig().lidar();
                 optics.height_m = self.live.sensor_rig().laser_height_mm() * 0.001;
                 optics.front = Some(self.live.depth_mount());
                 optics.rear = self.live.rear_depth_mount();
@@ -5115,8 +5124,11 @@ self.clear_playground_reflex();
                     optics.camera.yaw_deg += f64::from(self.live.gimbal_pan_deg);
                     optics.camera.base_pitch_deg += f64::from(self.live.gimbal_tilt_deg);
                 }
+                inspection.scan_pose = self.live.point().scan().map(|scan| scan.pose);
                 inspection.scan_age_s = self.live.lidar_age_ms().unwrap_or(0) as f64 * 0.001;
-                if self.live.is_live_driving()
+                if !self.live.is_connected() {
+                    inspection.motion = (0., 0.);
+                } else if self.live.is_live_driving()
                     || self.cockpit_cmd.v_mps.abs() > 1e-4
                     || self.cockpit_cmd.omega_rps.abs() > 1e-4
                 {
@@ -5140,6 +5152,7 @@ self.clear_playground_reflex();
                 };
                 optics.laser = physical.clone();
                 overlay.camera_geom = optics.camera;
+                inspection.scan_pose = Some(self.runtime.last_scan_pose());
                 inspection.scan_age_s = snap.scan_age_s;
                 if let Some(stop) = snap.reflex_stop.filter(|_| self.runtime.is_active()) {
                     let (l, r) = stop.requested_wheels;
@@ -5159,6 +5172,9 @@ self.clear_playground_reflex();
                         optics.height_m,
                         overlay.reflex_veto,
                     ));
+                }
+                if self.playground_reflex_scale < 1.0 {
+                    inspection.motion = (self.cockpit_cmd.v_mps, self.cockpit_cmd.omega_rps);
                 }
             }
             _ => {
@@ -5191,18 +5207,22 @@ self.clear_playground_reflex();
     fn base_fpv_overlay(&self) -> FpvOverlayState {
         if self.mode == WorkbenchMode::Live {
             let ts = &self.live.teleop_status;
+            let connected = self.live.is_connected();
+            let ts_fresh = connected && ts.is_fresh();
             let roaming = self.live.is_roaming();
             let manual_active = self.live.is_live_driving()
                 || self.cockpit_cmd.v_mps.abs() > 1e-4
                 || self.cockpit_cmd.omega_rps.abs() > 1e-4;
-            let (v_mps, omega_rps, reflex_scale) = if roaming && !manual_active {
+            let (v_mps, omega_rps, reflex_scale) = if !connected {
+                (0., 0., 1.)
+            } else if roaming && !manual_active {
                 let v = self
                     .live
                     .telemetry
                     .map_or(0.0, |t| 0.5 * (t.l_mps + t.r_mps));
                 let w = self.live.yaw_rate_dps().to_radians();
                 (v, w, 1.0)
-            } else if ts.is_fresh() {
+            } else if ts_fresh {
                 (ts.applied_v_mps, ts.applied_omega_rps, ts.reflex_scale)
             } else {
                 (self.cockpit_cmd.v_mps, self.cockpit_cmd.omega_rps, 1.0)
@@ -5270,13 +5290,14 @@ self.clear_playground_reflex();
                 .filter(|f| f.width > 0 && f.height > 0)
                 .map_or(4.0 / 3.0, |f| f.width as f64 / f.height as f64);
             let scan = self.live.last_lidar_clearance.filter(|_| {
-                self.live
-                    .lidar_age_ms()
-                    .is_some_and(|ms| ms <= moused::motion::MAX_LIDAR_AGE_MS)
+                connected
+                    && self
+                        .live
+                        .lidar_age_ms()
+                        .is_some_and(|ms| ms <= moused::motion::MAX_LIDAR_AGE_MS)
             });
             let lidar_fwd_clr = scan.and_then(|c| c.forward_clearance_m);
-            let status = self.live.motion_diag.fresh_reflex();
-            let ts_fresh = ts.is_fresh();
+            let status = self.live.motion_diag.fresh_reflex().filter(|_| connected);
             let eff_fwd_clr = if ts_fresh && ts.forward_clearance_m.is_some() {
                 ts.forward_clearance_m
             } else {
@@ -5369,7 +5390,10 @@ self.clear_playground_reflex();
                 let (wl, wr) = snap.last_commanded_wheels;
                 (0.5 * (wl + wr), (wl - wr) / TRACK_WIDTH_M)
             } else {
-                (self.cockpit_cmd.v_mps, self.cockpit_cmd.omega_rps)
+                (
+                    self.cockpit_cmd.v_mps * self.playground_reflex_scale,
+                    self.cockpit_cmd.omega_rps,
+                )
             };
             let clutch_label = if snap.cruise && !manual_active {
                 "CRUISE"
@@ -5385,7 +5409,8 @@ self.clear_playground_reflex();
                 omega_rps,
                 forward_clearance_m: self.playground_fwd_clearance_m,
                 reflex_scale: self.playground_reflex_scale,
-                reflex_veto: self.playground_reflex_scale <= 0.01 || snap.last_veto.is_some(),
+                reflex_veto: self.playground_reflex_scale <= 0.01
+                    || (self.runtime.is_active() && snap.last_veto.is_some()),
                 reflex_blocker_label: None,
                 gimbal_pan_deg: self.sim_gimbal_pan_deg,
                 gimbal_tilt_deg: self.sim_gimbal_tilt_deg,
@@ -6257,6 +6282,8 @@ self.clear_playground_reflex();
         }
 
         if self.show_rays || self.show_hits {
+            let origin = inspection.scan_origin(&active_mount, pose);
+            let ray_start = to_screen(origin.x_m, origin.y_m);
             let ray_stroke =
                 Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(105, 227, 206, 28));
             for &s in samples {
@@ -6265,11 +6292,11 @@ self.clear_playground_reflex();
                     range_m,
                 } = active_mount.classify(s)
                 {
-                    let (sin, cos) = (scanner.heading_deg + b).to_radians().sin_cos();
-                    let hp = to_screen(scanner.x_m + range_m * sin, scanner.y_m + range_m * cos);
+                    let (sin, cos) = (origin.heading_deg + b).to_radians().sin_cos();
+                    let hp = to_screen(origin.x_m + range_m * sin, origin.y_m + range_m * cos);
                     if map_rect.contains(hp) {
                         if self.show_rays {
-                            painter.line_segment([scanner_pt, hp], ray_stroke);
+                            painter.line_segment([ray_start, hp], ray_stroke);
                         }
                         if self.show_hits {
                             painter.circle_filled(hp, 2.0, Color32::from_rgb(105, 227, 206));
@@ -6832,7 +6859,7 @@ self.clear_playground_reflex();
             &painter,
             pose,
             true,
-            |[x, y, _]| Some(to_screen(x, y)),
+            |points| points.iter().map(|&[x, y, _]| to_screen(x, y)).collect(),
             |[x, y, _], [a, b, _], stroke| {
                 painter.line_segment([to_screen(x, y), to_screen(a, b)], stroke);
             },
@@ -7210,13 +7237,13 @@ fn draw_rover(
     painter.add(egui::Shape::convex_polygon(
         vec![base - right * size, tip, base + right * size],
         Color32::from_rgb(105, 255, 206),
-        Stroke::new(1.1, Color32::from_rgb(10, 32, 39)),
+        Stroke::new(1.1_f32, Color32::from_rgb(10, 32, 39)),
     ));
     painter.circle(
         scanner_pt,
         (rover::LASER_RADIUS_M as f32 * px_per_m).clamp(2.0, 3.6),
         Color32::from_rgb(236, 151, 214),
-        Stroke::new(0.8, Color32::from_rgb(45, 28, 45)),
+        Stroke::new(0.8_f32, Color32::from_rgb(45, 28, 45)),
     );
 }
 
@@ -7561,5 +7588,96 @@ fn draw_tof_heatmap_grid(
                 txt_col,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn playground_at_wall(range: f64) -> MouseApp {
+        let mut app = MouseApp::new(DesktopConfig {
+            mode: WorkbenchMode::Playground,
+            ..Default::default()
+        })
+        .unwrap();
+        let mount = SensorRig::Centered.lidar();
+        app.runtime = ExperimentRuntime::new(RuntimeConfig {
+            start_pose: Pose {
+                x_m: -0.90,
+                y_m: 1.60 - mount.forward_offset_m - range,
+                heading_deg: 0.,
+            },
+            physical_mount: mount.clone(),
+            estimated_mount: mount,
+            live_scanning: false,
+            ..RuntimeConfig::for_layout(RoomLayout::TwoBoxes)
+        });
+        app.cockpit_cmd.v_mps = 0.2;
+        app.cockpit_cmd.omega_rps = 1.35;
+        app
+    }
+
+    #[test]
+    fn soft_wall_applies_setback_and_keeps_requested_arc_when_blocked() {
+        let mut app = playground_at_wall(0.355);
+        let v = app.playground_soft_wall(0.20);
+        assert!((app.playground_fwd_clearance_m.unwrap() - 0.300).abs() < 0.004);
+        assert!((v - 0.158).abs() < 0.004);
+        let mut app = playground_at_wall(0.240);
+        assert_eq!(app.playground_soft_wall(0.2), 0.);
+        let overlay = app.build_fpv_overlay();
+        assert_eq!(overlay.v_mps, 0.);
+        assert_eq!(overlay.inspection.motion, (0.2, 1.35));
+        assert!(overlay.inspection.explanation.unwrap().point.is_some());
+        app.cockpit_cmd = CockpitCommand::default();
+        app.playground_soft_wall(0.);
+        let history = app.build_fpv_overlay().inspection.explanation.unwrap();
+        assert!(history.title.contains("Last stop") && history.point.is_none());
+        app.set_playground_rig(SensorRig::Original);
+        assert!(app.build_fpv_overlay().inspection.explanation.is_none());
+    }
+
+    #[test]
+    fn stale_wall_return_defers_to_the_pinless_two_wheel_stop() {
+        let mut app = playground_at_wall(0.18);
+        assert_eq!(app.playground_soft_wall(0.2), 0.);
+        app.runtime.step_ticks(20);
+        let v = app.playground_soft_wall(0.2);
+        assert_eq!(v, 0.2);
+        assert!(app.playground_fwd_clearance_m.is_none());
+        app.runtime.execute(RuntimeCommand::SetManualWheels {
+            left_mps: v + 0.05,
+            right_mps: v - 0.05,
+        });
+        app.runtime.step_ticks(1);
+        assert_eq!(app.runtime.snapshot().last_commanded_wheels, (0., 0.));
+        let stop = app.build_fpv_overlay().inspection.explanation.unwrap();
+        assert!(stop.title.contains("stale") && stop.point.is_none());
+    }
+
+    #[test]
+    fn scan_hits_stay_registered_while_the_chassis_turns_between_sweeps() {
+        let mut app = MouseApp::new(DesktopConfig {
+            mode: WorkbenchMode::Playground,
+            ..Default::default()
+        })
+        .unwrap();
+        let initial = app.runtime.pose();
+        app.runtime.execute(RuntimeCommand::SetManualWheels {
+            left_mps: 0.1,
+            right_mps: -0.1,
+        });
+        app.runtime.step_ticks(3);
+        let view = app.build_fpv_overlay();
+        let mount = app.active_mount();
+        assert_ne!(view.pose.heading_deg, initial.heading_deg);
+        assert_eq!(
+            view.inspection.scan_origin(mount, view.pose),
+            mount.scanner_pose(initial)
+        );
+        app.runtime.step_ticks(2);
+        let view = app.build_fpv_overlay();
+        assert_eq!(view.inspection.scan_pose, Some(view.pose));
     }
 }
