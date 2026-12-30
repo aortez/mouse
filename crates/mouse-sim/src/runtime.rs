@@ -240,6 +240,8 @@ pub enum RuntimeCommand {
     ClearSensorOverrides,
     /// Switch to a preset room layout and reset pose, world truth, and belief map.
     SetLayout(RoomLayout),
+    /// Replace both test pieces and the opening, restarting at the parked pose.
+    SetTestLane(crate::depth::Lane),
     /// Reset the runtime back to its initial world, starting pose, and empty belief map.
     Reset,
 }
@@ -286,6 +288,8 @@ pub struct RuntimeSnapshot {
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
     pub room: DynamicRoom,
+    /// Sample fixed depth cameras at each scan opportunity, even if LiDAR drops.
+    pub simulate_depth: bool,
     pub start_pose: Pose,
     pub physical_mount: Mount,
     pub estimated_mount: Mount,
@@ -311,6 +315,7 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             room: DynamicRoom::default(),
+            simulate_depth: false,
             start_pose: RoomLayout::TwoBoxes.default_start_pose(),
             physical_mount: Mount::mouse(),
             estimated_mount: Mount::mouse(),
@@ -348,6 +353,7 @@ struct RuntimeState {
     sim_time_s: f64,
     step_accum_s: f64,
     scan_tick_accum: u64,
+    depth: Option<Vec<crate::depth::Capture>>,
     trail: Vec<Pose>,
     series: Vec<StepMetrics>,
     live_scanning: bool,
@@ -416,6 +422,7 @@ impl ExperimentRuntime {
                 sim_time_s: 0.0,
                 step_accum_s: 0.0,
                 scan_tick_accum: 0,
+                depth: config.simulate_depth.then(|| Vec::with_capacity(3)),
                 trail: vec![config.start_pose],
                 series: Vec::new(),
                 live_scanning: config.live_scanning,
@@ -529,6 +536,11 @@ impl ExperimentRuntime {
         self.state = checkpoint.state;
         self.nav_net = checkpoint.nav_net;
         self.recorded_commands = checkpoint.recorded_commands;
+    }
+
+    /// At most the last three consecutive depth frames. Part of a checkpoint.
+    pub fn depth_window(&self) -> &[crate::depth::Capture] {
+        self.state.depth.as_deref().unwrap_or_default()
     }
 
     pub fn room(&self) -> &DynamicRoom {
@@ -700,6 +712,11 @@ impl ExperimentRuntime {
             RuntimeCommand::ClearSensorOverrides => {
                 self.state.overrides.clear();
             }
+            RuntimeCommand::SetTestLane(lane) => {
+                self.state.initial_room = DynamicRoom::test_lane(lane);
+                self.state.initial_pose = RoomLayout::TestLane.default_start_pose();
+                self.reset_state();
+            }
             RuntimeCommand::SetLayout(layout) => {
                 self.state.initial_room = DynamicRoom::from_layout(layout);
                 self.state.initial_pose = layout.default_start_pose();
@@ -724,6 +741,9 @@ impl ExperimentRuntime {
         self.state.grid.reset();
         self.state.frontiers.clear();
         self.state.last_samples.clear();
+        if let Some(depth) = &mut self.state.depth {
+            depth.clear();
+        }
         self.state.last_scan_time_s = None;
         self.state.scan_seq = 0;
         self.state.tick_count = 0;
@@ -1058,6 +1078,21 @@ impl ExperimentRuntime {
     }
 
     fn capture_scan_inner(&mut self, immediate: bool) {
+        if let Some(depth) = &mut self.state.depth {
+            let ms = (self.state.sim_time_s * 1000.).round() as u64;
+            if depth.last().is_some_and(|d| d.ms == ms) {
+                depth.pop();
+            }
+            if depth.len() == 3 {
+                depth.remove(0);
+            }
+            depth.push(crate::depth::Capture::new(
+                &self.state.room,
+                self.state.pose,
+                &self.state.physical_mount,
+                ms,
+            ));
+        }
         self.state.scan_seq += 1;
         let seq = self.state.scan_seq;
 

@@ -23,7 +23,7 @@ impl FpvCamera {
     }
 }
 
-fn face(
+pub(super) fn face(
     p: &Painter,
     cam: &FpvCamera,
     depth: &mut DepthBuffer,

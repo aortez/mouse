@@ -266,24 +266,7 @@ impl Scene {
 
     pub fn attitude(self) -> Attitude {
         let wheel_mm = WHEELS.map(|[x, y]| self.lift(x, y));
-        let [fl, fr, rl, rr] = wheel_mm;
-        // Least-squares plane through four supports. Report twist separately
-        // instead of implying all four points touch a rigid plane.
-        let sx = ((fr + rr) - (fl + rl)) / (2. * TRACK_MM);
-        let sy = ((fl + fr) - (rl + rr)) / (2. * WHEELBASE_MM);
-        let right = unit([1., 0., sx]);
-        let up = unit([-sx, -sy, 1.]);
-        let forward = cross(up, right);
-        let axes = [right, forward, up];
-        Attitude {
-            wheel_mm,
-            pivot_mm: (fl + fr + rl + rr) / 4.,
-            twist_mm: (fl + rr - fr - rl).abs() / 4.,
-            pitch_deg: forward[2].asin().to_degrees(),
-            roll_deg: right[2].asin().to_degrees(),
-            up_body: axes.map(|v| v[2]),
-            axes,
-        }
+        Attitude::from_wheels(wheel_mm)
     }
 
     /// Trace the nearest horizontal patch or finite vertical riser. An open
@@ -351,7 +334,7 @@ impl Scene {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
 pub struct Attitude {
     /// FL, FR, RL, RR.
     pub wheel_mm: [f64; 4],
@@ -365,7 +348,34 @@ pub struct Attitude {
 }
 
 impl Attitude {
-    fn rotate(self, p: [f64; 3]) -> [f64; 3] {
+    pub fn from_wheels(wheel_mm: [f64; 4]) -> Self {
+        let [fl, fr, rl, rr] = wheel_mm;
+        // Least-squares plane through four supports. Report twist separately
+        // instead of implying all four points touch a rigid plane.
+        let sx = ((fr + rr) - (fl + rl)) / (2. * TRACK_MM);
+        let sy = ((fl + fr) - (rl + rr)) / (2. * WHEELBASE_MM);
+        let right = unit([1., 0., sx]);
+        let up = unit([-sx, -sy, 1.]);
+        let forward = cross(up, right);
+        let axes = [right, forward, up];
+        Attitude {
+            wheel_mm,
+            pivot_mm: (fl + fr + rl + rr) / 4.,
+            twist_mm: (fl + rr - fr - rl).abs() / 4.,
+            pitch_deg: forward[2].asin().to_degrees(),
+            roll_deg: right[2].asin().to_degrees(),
+            up_body: axes.map(|v| v[2]),
+            axes,
+        }
+    }
+
+    /// Point in metres relative to the level axle frame, including elevation.
+    pub fn level_point(self, p: [f64; 3]) -> [f64; 3] {
+        let [x, y, z] = self.rotate(p);
+        [x, y, z + self.pivot_mm * 0.001]
+    }
+
+    pub fn rotate(self, p: [f64; 3]) -> [f64; 3] {
         std::array::from_fn(|i| (0..3).map(|j| self.axes[j][i] * p[j]).sum())
     }
 }

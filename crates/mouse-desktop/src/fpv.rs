@@ -13,6 +13,7 @@
 //!   coloring, clearance callout, and FPS/mode pill) rendered on top of both the
 //!   simulated 3D world and the live 30 fps rover MJPEG feed.
 
+mod fixtures;
 mod orbit;
 
 use crate::inspection::{Inspection, Orbit};
@@ -21,6 +22,7 @@ use crate::rover;
 use eframe::egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureId, pos2,
 };
+use mouse_sim::depth;
 use mouse_sim::{
     frontier::CandidateView,
     ld19::Sample,
@@ -632,10 +634,10 @@ enum WallKind {
 impl WallKind {
     const fn height_m(self) -> f64 {
         match self {
-            Self::OuterWall => 0.78,
-            Self::Partition => 0.64,
-            Self::FixedBox => 0.36,
-            Self::MovableBox => 0.26,
+            Self::OuterWall => depth::WALL_HEIGHT_M,
+            Self::Partition => depth::PARTITION_HEIGHT_M,
+            Self::FixedBox => depth::BOX_HEIGHT_M,
+            Self::MovableBox => depth::MOVABLE_HEIGHT_M,
         }
     }
 
@@ -762,7 +764,11 @@ fn collect_room_segments(room: &DynamicRoom) -> Vec<WallSeg> {
         &mut segs,
         room.fixed_box_center,
         room.fixed_box_half,
-        WallKind::FixedBox,
+        if room.lane.is_some() {
+            WallKind::Partition
+        } else {
+            WallKind::FixedBox
+        },
     );
     for &(center, half) in &room.extra_boxes {
         let kind = if half[0].max(half[1]) >= 0.30 {
@@ -955,7 +961,7 @@ fn project_tof_cell_world(
 
 struct LidarHits3d<'a> {
     mount: &'a Mount,
-    scanner: Pose,
+    overlay: &'a FpvOverlayState,
     samples: &'a [Sample],
     laser_height_m: f64,
     draw_drop_stems: bool,
@@ -1012,7 +1018,6 @@ fn draw_lidar_hits_3d(
     depth_buf: &DepthBuffer,
 ) {
     let rect = cam.rect;
-    let scanner = hits.scanner;
     for &sample in hits.samples {
         let RayKind::Hit {
             bearing_deg,
@@ -1024,11 +1029,14 @@ fn draw_lidar_hits_3d(
         if range_m <= 0.05 {
             continue;
         }
-        let world_deg = scanner.heading_deg + bearing_deg;
-        let (sr, cr) = world_deg.to_radians().sin_cos();
-        let hx = scanner.x_m + range_m * sr;
-        let hy = scanner.y_m + range_m * cr;
-        if let Some((pt, depth)) = cam.project_world(hx, hy, hits.laser_height_m)
+        let [hx, hy, hz] = hits.overlay.inspection.scan_point(
+            hits.mount,
+            hits.overlay.pose,
+            hits.laser_height_m,
+            bearing_deg,
+            range_m,
+        );
+        if let Some((pt, depth)) = cam.project_world(hx, hy, hz)
             && rect.contains(pt)
             && depth <= depth_buf.at(pt) + 0.09
         {
@@ -1115,22 +1123,30 @@ fn draw_tof_cloud_3d(
     tof: SensorTofView,
     depth_buf: &DepthBuffer,
 ) {
-    let mut pts: Vec<(f64, f64, Pos2, Option<Pos2>, TerrainCellKind)> = Vec::with_capacity(64);
-    for row in 0..8 {
-        for col in 0..8 {
-            let kind = tof.cell_kinds[row][col];
-            let Some((wx, wy, wz)) =
-                project_tof_cell_world(scanner, tof.mount, col, row, tof.raw_mm[row][col])
-            else {
-                continue;
-            };
-            if let Some((pt, depth)) = cam.project_world(wx, wy, wz)
-                && rect.contains(pt)
-                && depth <= depth_buf.at(pt) + 0.14
-            {
-                let floor_pt = cam.project_world(wx, wy, 0.0).map(|(fp, _)| fp);
-                pts.push((depth, wz, pt, floor_pt, kind));
-            }
+    let points = (0..8).flat_map(|row| {
+        (0..8).filter_map(move |col| {
+            let point = project_tof_cell_world(scanner, tof.mount, col, row, tof.raw_mm[row][col])?;
+            Some((point.into(), tof.cell_kinds[row][col]))
+        })
+    });
+    draw_depth_points(p, rect, cam, points, depth_buf);
+}
+
+fn draw_depth_points(
+    p: &Painter,
+    rect: Rect,
+    cam: &FpvCamera,
+    points: impl Iterator<Item = ([f64; 3], TerrainCellKind)>,
+    depth_buf: &DepthBuffer,
+) {
+    let mut pts = Vec::with_capacity(128);
+    for ([wx, wy, wz], kind) in points {
+        if let Some((pt, depth)) = cam.project_world(wx, wy, wz)
+            && rect.contains(pt)
+            && depth <= depth_buf.at(pt) + 0.14
+        {
+            let floor_pt = cam.project_world(wx, wy, 0.).map(|(fp, _)| fp);
+            pts.push((depth, wz, pt, floor_pt, kind));
         }
     }
     // Paint far -> near so nearer low/drop obstacles stay crisp over floor points.
@@ -1364,7 +1380,11 @@ fn draw_fusion_points_3d(
 
 /// Express the virtual camera in rover coordinates at unit focal length.
 /// Cylindrical tilt translates the horizon. Orbit needs the full rotation.
-fn chase_body_camera(cam: &FpvCamera, pose: Pose) -> (FpvCamera, rover::View) {
+fn chase_body_camera(
+    cam: &FpvCamera,
+    pose: Pose,
+    support: Option<mouse_sim::terrain::Attitude>,
+) -> (FpvCamera, rover::View) {
     let yaw_rad = cam.yaw_rad - pose.heading_deg.to_radians();
     let back_m = (cam.pos_x - pose.x_m).hypot(cam.pos_y - pose.y_m);
     let (sin, cos) = yaw_rad.sin_cos();
@@ -1383,6 +1403,7 @@ fn chase_body_camera(cam: &FpvCamera, pose: Pose) -> (FpvCamera, rover::View) {
         back_m: back_m as f32,
         height_m: cam.pos_z as f32,
         perspective_pitch: (!cam.cylindrical).then_some(cam.pitch_rad as f32),
+        support,
     };
     (local, view)
 }
@@ -1421,17 +1442,18 @@ fn draw_vehicle_layer(
         },
         |[x, y, z], [a, b, c], stroke| cam.draw_segment(p, (x, y, z), (a, b, c), stroke),
     );
-    draw_chase_rover_chassis(p, cam, overlay.pose, mount, height);
+    draw_chase_rover_chassis(p, cam, overlay, mount, height);
 }
 
 fn draw_chase_rover_chassis(
     p: &Painter,
     cam: &FpvCamera,
-    pose: Pose,
+    overlay: &FpvOverlayState,
     mount: &Mount,
     laser_height_m: f64,
 ) {
-    let (local, view) = chase_body_camera(cam, pose);
+    let pose = overlay.pose;
+    let (local, view) = chase_body_camera(cam, pose, overlay.inspection.support);
     rover::draw(
         p,
         view,
@@ -1442,18 +1464,22 @@ fn draw_chase_rover_chassis(
         },
         cam.focal_px as f32,
         0.0,
-        |[x, y, z]| local.project_world(x, y, z),
+        |point| {
+            let [x, y, z] = overlay.inspection.level(point);
+            local.project_world(x, y, z)
+        },
     );
 
     // The ring marks the active scan plane, including older recorded mounts.
-    let scanner = mount.scanner_pose(pose);
     let point = |i: i32| {
         let angle = f64::from(i) * std::f64::consts::TAU / 24.0;
-        (
-            scanner.x_m + rover::LASER_RADIUS_M * angle.cos(),
-            scanner.y_m + rover::LASER_RADIUS_M * angle.sin(),
+        let [x, y, z] = overlay.inspection.level([
+            mount.right_offset_m + rover::LASER_RADIUS_M * angle.cos(),
+            mount.forward_offset_m + rover::LASER_RADIUS_M * angle.sin(),
             laser_height_m,
-        )
+        ]);
+        let [x, y] = depth::world_xy(pose, [x, y]);
+        (x, y, z)
     };
     let stroke = Stroke::new(1.3_f32, Color32::from_rgb(122, 248, 232));
     for i in 0..24 {
@@ -1771,7 +1797,7 @@ pub fn render_sensor_fpv_3d(
         &cam,
         LidarHits3d {
             mount: scene.mount,
-            scanner: overlay.inspection.scan_origin(scene.mount, overlay.pose),
+            overlay,
             samples: scene.samples,
             laser_height_m: scene.laser_height_m,
             draw_drop_stems: true,
@@ -1991,6 +2017,7 @@ pub fn render_sim_fpv_3d(
         orbit::draw_room(&p, &cam, &segs, &mut any_depth_buf);
     }
 
+    fixtures::draw(&p, &cam, room, &mut any_depth_buf);
     // 4. Keep the steering guides on the floor and sensor markers above the body.
     draw_vehicle_layer(&p, &cam, overlay, mount, laser_height_m);
 
@@ -2000,7 +2027,7 @@ pub fn render_sim_fpv_3d(
         &cam,
         LidarHits3d {
             mount,
-            scanner: overlay.inspection.scan_origin(mount, overlay.pose),
+            overlay,
             samples,
             laser_height_m,
             draw_drop_stems: false,
@@ -2008,6 +2035,12 @@ pub fn render_sim_fpv_3d(
         &any_depth_buf,
     );
 
+    if let Some(obs) = &overlay.inspection.depth {
+        draw_depth_points(&p, rect, &cam, obs.points.iter().copied(), &any_depth_buf);
+    }
+    if overlay.inspection.layers.clearance && overlay.camera_view != SensorCameraView::FirstPerson {
+        fixtures::contacts(&p, &cam, room, overlay.pose);
+    }
     // 6. Floating frontier viewpoint beacons (`A`, `B`, `C`) clipped behind walls.
     draw_frontier_beacons_3d(
         &p,
@@ -2437,7 +2470,7 @@ mod tests {
         for (pan, tilt, clearance) in [(0., 0., None), (54., -5., None), (-30., -20., Some(0.26))] {
             let cam =
                 FpvCamera::for_view(pose, pan, tilt, SensorCameraView::Chase, clearance, rect);
-            let (local, _) = chase_body_camera(&cam, pose);
+            let (local, _) = chase_body_camera(&cam, pose, None);
             let origin = pos2(rect.center().x, cam.horizon_y());
             for (x, y, z) in [
                 (0., 0., 0.16652),
@@ -2482,7 +2515,7 @@ mod tests {
                 .unwrap();
             assert!((f64::from(marker.x - center.x) - 0.1 * cam.focal_px / depth).abs() < 0.001);
 
-            let (local, _) = chase_body_camera(&cam, pose);
+            let (local, _) = chase_body_camera(&cam, pose, None);
             let (sin, cos) = pose.heading_deg.to_radians().sin_cos();
             for [x, y, z] in [[0., 0., 0.16652], [0.086, 0.1, 0.], [-0.086, -0.1, 0.]] {
                 let (world, _) = cam

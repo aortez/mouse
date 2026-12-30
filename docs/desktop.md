@@ -90,9 +90,9 @@ gap to prevent extrapolating wheel travel across a lost connection.
 - **Live Playground:** Thin UI client over `mouse_sim::runtime::ExperimentRuntime`
   (fixed `20 ms` virtual clock, `Checkpoint` / `Restore`, runtime sensor
   overrides, ground-truth floor/wall scoring, and the controller-independent
-  `Reflex` motion supervisor). Switch live between five room layouts
-  (**Two Boxes**, **Two Rooms**, **L-Corridor**, **Slalom**, and held-out
-  **Crossroads**) and toggle between the **Scripted** polar follower and the
+  `Reflex` motion supervisor). Use **Test lane** for clearance and depth
+  checks or explore **Two Boxes**, **Two Rooms**, **L-Corridor**, **Slalom**
+  and held-out **Crossroads**. Toggle between the **Scripted** polar follower and the
   **Learned (MLP)** `111 -> 32 -> 16 -> 2` neural navigation controller. Drive
   manually with `WASD` or arrow keys, click any lettered frontier viewpoint
   (**`A`, `B`, `C`**) or enable **Auto-Explore** (`Geometry` vs `Nearest`), or
@@ -190,6 +190,68 @@ matches use the mounts reported by Mouse. Editing the desktop calibration can
 move the mapped scan dots away from those hardware positions. Older sessions
 with only a rig identifier use its default optics and omit unrecorded rear sensors.
 
+### Try the test lane
+
+Choose **Live Playground → Test lane → FPV** or launch it directly.
+
+```sh
+cargo run --release --locked -p mouse-desktop -- --mode playground --layout test-lane --view fpv
+```
+
+At the starting pose the laser looks over an 80 mm box and through a 240 mm
+door. After three frames the front depth observer picks up the box and the
+rear observer sees a 95 mm step down. Amber diamonds show corroborated low
+returns. Red crosses mark the estimated brink where the rays would have met
+a level floor. The dots beyond the brink are the actual depth samples.
+
+- Change **Front** or **Rear** to try a rug, threshold, ramp, table leg or
+  overhead shelf. Selecting a new test piece or doorway width restarts the
+  lane and clears its checkpoint. **Clear lane** removes both test pieces.
+- Open **Rover status** with **Clearance** enabled. Hold A or D to see the
+  body rotate between the jambs in the fit diagram. The diagram projects
+  the current lateral offset and yaw into the opening. The gaps are about
+  34 mm per side when centered and facing straight ahead. Try 195 mm and
+  turn 45° to see overlap. Geometric fit alone does not authorize a drive.
+- The four dots mark the tire support centers. FL, FR, RL and RR give their
+  heights in millimetres. Amber indicates a raised surface and red indicates
+  proximity to a drop. The four samples determine a fitted support plane.
+  The planar drive stops at loss of wheel support. It does not model falling,
+  suspension travel, traction, or the ability to climb a step.
+- The D03 rig samples both 8 × 8 depth cameras every 100 ms of scan time.
+  Original samples the front only. Rays return the nearest surface in axial
+  millimetres. A missing return is 4000. These ideal samples omit optical
+  noise and material effects. The desktop uses the rover's three-frame
+  terrain observer with simulated gravity. Depth warnings are observational.
+  The Playground drive supervisor and occupancy grid still use LiDAR.
+
+### Compare a parked depth frame
+
+Open **Depth bench** in Playground or Live Rover. Choose **Front** or **Rear**.
+For an offline capture, expand **Open a parked capture** and load a
+`terrain.ndjson` or `tof.ndjson` path. Use the frame slider to inspect a
+different sample. For files without sensor tags, choose the end before loading.
+
+1. Select **Level floor** with a clear, flat floor in view. In Playground
+   press **Clear lane** first. The highlighted bottom two rows provide the
+   floor residual. **Square wall** uses all valid cells and requires a
+   perpendicular wall filling the view. Enter its distance from the axle midpoint.
+2. Compare the blue D03 projection and green trial projection. Drag the
+   height, forward offset, pitch, yaw and roll values. Forward is measured
+   from the axle midpoint, with negative values aft. **Rotate input 180°**
+   checks a possible upside-down module. Live software may already correct it.
+3. **Range** shows the trial grid in axial millimetres. **Error** shows
+   signed distances to the reference plane. Hover a cell to inspect it.
+   MAE is the mean absolute residual and bias is the signed mean. Missing
+   returns count toward neither. A floor alone cannot resolve every angle
+   and offset. Check a second reference before drawing conclusions.
+
+All edits stay in the comparison window. **Use source mount** copies the
+simulated, live or recorded mount into the trial. For recordings with a mount
+and an unknown calibration tag, select the recorded LiDAR position first. The
+bench uses that axis to convert forward offsets to the axle frame. Files with
+only raw grids still support manual trials. **Reset to D03** restores the
+nominal drawing. The bench never writes a calibration or drive command.
+
 ### Read the overlays
 
 Orbit turns on the geometry layers the first time you select it. Toggle them
@@ -200,13 +262,14 @@ in the Chase or Orbit toolbar or in **Layers** on the map.
 - **ToF** shows configured depth fields in orange. **Camera FOV** shows the
   physical lens in violet. Shading shows where the lower rays meet a flat
   floor. These guides extend 36 cm and 48 cm respectively for legibility.
-  They show nominal geometry, without occlusion checks or simulated returns.
+  The fields show nominal coverage. Playground draws the measured depth
+  samples separately, including returns outside the short guide outlines.
 - **Clearance** draws the projected CAD hull in white, the 210 × 250 mm
   padded box used for curved Reflex checks in yellow, and the corners of
   that box moving along the current forward, reverse or pivot command in
-  green. The path previews the command, even when blocked. The faint 145 mm
-  radius circle on the map belongs to the simulator. Additional braking,
-  coverage and obstacle checks still apply.
+  green. The path previews the command, even when blocked. The simulator
+  resolves wall contact against the rotated hull. Planning and Reflex retain
+  their own margins, including the 145 mm planning radius.
 - **Reflex** marks the simulated return that triggered a stop or slowdown.
   The card gives its range, bearing and scan age. A missing scan or blind
   sector gets an explanation without a pin. After release, the last stop
@@ -215,13 +278,13 @@ in the Chase or Orbit toolbar or in **Layers** on the map.
   cluster of fresh observations. Stale or ambiguous data gets no marker.
   **FRONT BLOCKED** describes the forward corridor alone.
 
-The desktop embeds `crates/mouse-desktop/assets/mouse-d03.mesh`. To regenerate
+The desktop embeds `crates/mouse-sim/assets/mouse-d03.mesh`. To regenerate
 it, use the D03 console guide's `Mouse.glb` and `geometry.json` with the CAD
 Python environment (NumPy 2.5.5, trimesh 5.2.6 and VTK 9.3.1).
 
 ```sh
 python3 scripts/export-mouse-d03.py work/cad/mouse-deck-d03-console \
-  crates/mouse-desktop/assets/mouse-d03.mesh
+  crates/mouse-sim/assets/mouse-d03.mesh
 ```
 
 ## Next-best viewpoints and polar brain input

@@ -21,7 +21,7 @@ Options:
   --mode patrol|playground|live|motion-lab
                                  Initial workbench mode (default: patrol)
   --view map|fpv|split           Initial Playground/Live viewport layout (default: map)
-  --layout two-boxes|two-rooms|l-corridor|slalom|crossroads
+  --layout two-boxes|two-rooms|l-corridor|slalom|crossroads|test-lane
                                  Playground room layout (default: two-boxes)
   --controller scripted|learned  Playground nav controller (default: scripted)
   --connect HOST:PORT|ssh://HOST Connect directly to a live or replay moused stream
@@ -190,7 +190,7 @@ fn main() -> ExitCode {
                     let spec = val()?;
                     config.layout = RoomLayout::parse(spec).ok_or_else(|| {
                         format!(
-                            "unknown --layout {spec} (expected two-boxes, two-rooms, l-corridor, slalom, or crossroads)"
+                            "unknown --layout {spec} (expected two-boxes, two-rooms, l-corridor, slalom, crossroads, or test-lane)"
                         )
                     })?;
                 }
