@@ -260,6 +260,25 @@ static void test_protocol(void)
 	assert(mouse_proto_apply_line(&st, "{\"chg\":false,\"tether\":false}", 2800U, &res));
 	assert(st.has_tether && !st.tether_unknown && !st.tether_connected);
 
+	/* N1 regression: explicit lifted state supersedes front/rear drop on Face while preserving
+	 * raw front_drop/rear_drop flags for the Radar page. */
+	assert(mouse_proto_apply_line(
+		&st,
+		"{\"mood\":\"surprised\",\"pill\":\"LIFTED!\",\"lifted\":true,"
+		"\"f_drop\":true,\"r_drop\":true}",
+		2850U, &res));
+	assert(st.host_lifted && st.front_drop && st.rear_drop);
+	assert(mouse_ui_effective_mood(&st) == MOUSE_MOOD_SURPRISED);
+	assert(strcmp(st.pill, "LIFTED!") == 0);
+	/* Clearing lifted while front_drop remains returns to DROP priority. */
+	assert(mouse_proto_apply_line(
+		&st,
+		"{\"mood\":\"drop\",\"pill\":\"FRONT DROP!\",\"lifted\":false,"
+		"\"f_drop\":true,\"r_drop\":false}",
+		2900U, &res));
+	assert(!st.host_lifted && st.front_drop && !st.rear_drop);
+	assert(mouse_ui_effective_mood(&st) == MOUSE_MOOD_DROP);
+
 	/* Outgoing NDJSON formatters. */
 	char buf[160];
 	const size_t n_boot = mouse_proto_fmt_boot(buf, sizeof(buf), true, 0x6bU);
@@ -1015,6 +1034,54 @@ static void test_render_and_stale_radar(void)
 
 	mouse_ui_render_bootloader();
 	const uint32_t crc_boot = framebuffer_checksum();
+
+	/* N1 end-to-end render assertion: Face renders LIFTED! (identical to clean surprised
+	 * LIFTED!, NOT DROP ALERT) when lifted=true alongside f_drop=true & r_drop=true, while
+	 * Radar still displays the raw front/rear drop markers, and link timeout clears host_lifted. */
+	struct mouse_console_state st_lift_clean;
+	struct mouse_console_state st_lift_drops;
+	struct mouse_console_state st_drop_alert;
+	mouse_ui_init(&st_lift_clean);
+	mouse_ui_init(&st_lift_drops);
+	mouse_ui_init(&st_drop_alert);
+	assert(mouse_proto_apply_line(
+		&st_lift_clean,
+		"{\"mood\":\"surprised\",\"pill\":\"LIFTED!\",\"lifted\":true,"
+		"\"f_mm\":0,\"f_drop\":false,\"r_mm\":0,\"r_drop\":false}",
+		500U, &res));
+	assert(mouse_proto_apply_line(
+		&st_lift_drops,
+		"{\"mood\":\"surprised\",\"pill\":\"LIFTED!\",\"lifted\":true,"
+		"\"f_mm\":0,\"f_drop\":true,\"r_mm\":0,\"r_drop\":true}",
+		500U, &res));
+	assert(mouse_proto_apply_line(
+		&st_drop_alert,
+		"{\"mood\":\"drop\",\"pill\":\"DROP ALERT\",\"lifted\":false,"
+		"\"f_mm\":0,\"f_drop\":true,\"r_mm\":0,\"r_drop\":true}",
+		500U, &res));
+	mouse_ui_tick(&st_lift_clean, 600U, &ev);
+	mouse_ui_tick(&st_lift_drops, 600U, &ev);
+	mouse_ui_tick(&st_drop_alert, 600U, &ev);
+	mouse_ui_render(&st_lift_clean);
+	const uint32_t crc_face_lift_clean = framebuffer_checksum();
+	mouse_ui_render(&st_lift_drops);
+	const uint32_t crc_face_lift_drops = framebuffer_checksum();
+	mouse_ui_render(&st_drop_alert);
+	const uint32_t crc_face_drop_alert = framebuffer_checksum();
+	assert(crc_face_lift_drops == crc_face_lift_clean);
+	assert(crc_face_lift_drops != crc_face_drop_alert);
+
+	st_lift_clean.page = MOUSE_PAGE_RADAR;
+	st_lift_drops.page = MOUSE_PAGE_RADAR;
+	mouse_ui_render(&st_lift_clean);
+	const uint32_t crc_radar_lift_clean = framebuffer_checksum();
+	mouse_ui_render(&st_lift_drops);
+	const uint32_t crc_radar_lift_drops = framebuffer_checksum();
+	assert(crc_radar_lift_drops != crc_radar_lift_clean);
+
+	mouse_ui_tick(&st_lift_drops, 16500U, &ev);
+	assert(!st_lift_drops.host_linked && !st_lift_drops.host_lifted &&
+	       !st_lift_drops.front_drop && !st_lift_drops.rear_drop);
 
 	assert(crc_face != crc_radar_live);
 	assert(crc_radar_live != crc_ctrl);

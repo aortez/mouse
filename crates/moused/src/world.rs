@@ -279,6 +279,8 @@ pub struct Navigation {
     pub(crate) rig: mouse_sim::rig::SensorRig,
     pub(crate) depth_override: Option<(mouse_sim::tof::Mount, String)>,
     pub(crate) rear_depth_override: Option<(mouse_sim::tof::Mount, String)>,
+    front_tof_seen: bool,
+    rear_tof_seen: bool,
     run: Run,
     terrain_alignment: Option<Alignment>,
     terrain_tracker: Option<TerrainTracker>,
@@ -319,6 +321,8 @@ impl Navigation {
             rig: Default::default(),
             depth_override: None,
             rear_depth_override: None,
+            front_tof_seen: false,
+            rear_tof_seen: false,
             run: Run::open(
                 source,
                 Config {
@@ -508,6 +512,15 @@ impl Navigation {
         }
     }
 
+    /// Explicitly record a lift relocation (sets `pose_uncertain` and increments
+    /// `lift_relocations` independently of the human-readable source string).
+    pub fn note_lift_relocation(&mut self, now_ms: u64, reason: &str) {
+        self.pose_uncertain = true;
+        self.pose_uncertain_reason = Some(reason.to_owned());
+        self.pose_uncertain_mono_ms = Some(now_ms);
+        self.lift_relocations = self.lift_relocations.saturating_add(1);
+    }
+
     pub fn pose_uncertain(&self) -> bool {
         self.pose_uncertain
     }
@@ -557,12 +570,21 @@ impl Navigation {
         self.point().last_lidar_fix()
     }
 
+    pub fn front_tof_seen(&self) -> bool {
+        self.front_tof_seen
+    }
+
+    pub fn rear_tof_seen(&self) -> bool {
+        self.rear_tof_seen
+    }
+
     pub fn depth(
         &mut self,
         receipt_ms: u64,
         available_ms: u64,
         frame: Option<mouse_sim::tof::Grid>,
     ) -> Result<(), mouse_brain::Error> {
+        self.front_tof_seen = true;
         self.run.advance_to(available_ms)?;
         if let Some((mount, ref calibration)) = self.depth_override {
             self.run
@@ -584,6 +606,7 @@ impl Navigation {
         available_ms: u64,
         frame: Option<mouse_sim::tof::Grid>,
     ) -> Result<(), mouse_brain::Error> {
+        self.rear_tof_seen = true;
         self.run.advance_to(available_ms)?;
         let (mount, calibration) = self.rear_depth_override.as_ref().map_or_else(
             || {

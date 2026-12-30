@@ -339,6 +339,10 @@ impl Pending {
             return;
         }
         if let Ok(mut g) = hub.try_lock() {
+            match role {
+                DepthRole::Front => g.front_tof_configured = true,
+                DepthRole::Rear => g.rear_tof_configured = true,
+            }
             let available_ms = g.mono_ms();
             let mut updated = false;
             for (receipt_ms, frame) in self.0.drain(..) {
@@ -354,6 +358,7 @@ impl Pending {
             }
             if updated {
                 g.sync_world_to_motion();
+                g.check_dual_tof_lift(available_ms);
             }
         }
     }
