@@ -48,6 +48,10 @@ void mouse_ui_report_tx_result(struct mouse_console_state *state, enum mouse_tou
 void mouse_ui_apply_imu(struct mouse_console_state *state, int16_t ax_mg, int16_t ay_mg,
 			int16_t az_mg, int16_t gx_ddps, int16_t gy_ddps, int16_t gz_ddps,
 			uint32_t now_ms, struct mouse_ui_events *ev);
+void mouse_ui_apply_imu_snapshot(struct mouse_console_state *state,
+				 const struct mouse_imu_snapshot *snap,
+				 const struct mouse_imu_events *imu_ev, uint32_t now_ms,
+				 struct mouse_ui_events *ev);
 
 void mouse_ui_tick(struct mouse_console_state *state, uint32_t now_ms, struct mouse_ui_events *ev);
 void mouse_ui_render(const struct mouse_console_state *state);

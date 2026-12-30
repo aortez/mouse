@@ -11,6 +11,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "imu_filter.h"
+
 #define MOUSE_CONSOLE_PILL_MAX    20U
 #define MOUSE_CONSOLE_THOUGHT_MAX 128U
 #define MOUSE_CONSOLE_TOAST_MAX   24U
@@ -37,7 +39,8 @@ enum mouse_page {
 	MOUSE_PAGE_RADAR = 1,
 	MOUSE_PAGE_CONTROLS = 2,
 	MOUSE_PAGE_THOUGHT = 3,
-	MOUSE_PAGE_COUNT = 4
+	MOUSE_PAGE_IMU = 4,
+	MOUSE_PAGE_COUNT = 5
 };
 
 enum mouse_touch_action {
@@ -99,7 +102,8 @@ struct mouse_console_state {
 	uint8_t backlight_pct;
 	uint16_t audio_cpu_pct10; /* Tenths of Core-0 % used by PWM-DAC audio ISR */
 
-	/* Local QMI8658 IMU sample & health. */
+	/* Local QMI8658 IMU sample, 250 Hz DSP snapshot & health. */
+	struct mouse_imu_snapshot imu;
 	int16_t imu_ax_mg;
 	int16_t imu_ay_mg;
 	int16_t imu_az_mg;
@@ -107,8 +111,11 @@ struct mouse_console_state {
 	int16_t imu_gy_ddps;
 	int16_t imu_gz_ddps;
 	bool imu_valid;
+	uint32_t imu_session_id;
 	uint32_t last_imu_ok_ms;
 	int16_t imu_base_ax_mg;
+	int32_t imu_base_pitch_q8;
+	bool imu_base_pitch_valid;
 	int16_t tilt_eye_x;
 	int16_t tilt_eye_y;
 

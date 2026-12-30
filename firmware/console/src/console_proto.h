@@ -22,6 +22,7 @@ struct mouse_proto_result {
 	bool parsed_ok;
 	bool state_updated;
 	bool req_ping;
+	bool req_diag;
 	bool req_bootloader;
 	bool has_beep;
 	uint32_t beep_hz;
@@ -67,5 +68,8 @@ size_t mouse_proto_fmt_action(char *buf, size_t cap, enum mouse_touch_action act
 size_t mouse_proto_fmt_page(char *buf, size_t cap, enum mouse_page page, uint32_t now_ms);
 size_t mouse_proto_fmt_imu(char *buf, size_t cap, const struct mouse_console_state *state,
 			   uint32_t now_ms);
+size_t mouse_proto_fmt_bump(char *buf, size_t cap, enum mouse_bump_dir dir, uint16_t peak_mg,
+			    uint32_t now_ms);
+size_t mouse_proto_fmt_lift(char *buf, size_t cap, uint32_t now_ms);
 
 #endif /* MOUSE_CONSOLE_PROTO_H_ */

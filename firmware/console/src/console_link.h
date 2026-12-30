@@ -12,9 +12,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MOUSE_LINK_RX_LINE_MAX 512U
-#define MOUSE_LINK_TX_FRAME_MAX 160U
+#define MOUSE_LINK_RX_LINE_MAX  512U
+#define MOUSE_LINK_TX_FRAME_MAX 192U
 #define MOUSE_LINK_TX_HI_SLOTS  4U
+#define MOUSE_LINK_TX_MED_SLOTS 4U
 #define MOUSE_LINK_TX_LO_SLOTS  2U
 
 struct mouse_rx_framer {
@@ -39,8 +40,9 @@ bool mouse_rx_framer_feed(struct mouse_rx_framer *rx, uint8_t byte, char *out_li
 			  size_t *out_len);
 
 enum mouse_tx_prio {
-	MOUSE_TX_PRIO_LOW = 0,  /* IMU telemetry, pong */
-	MOUSE_TX_PRIO_HIGH = 1, /* STOP / UNPLUGGED / CRUISE / POWER_OFF / PET / page / boot */
+	MOUSE_TX_PRIO_LOW = 0,  /* Periodic IMU telemetry, pong */
+	MOUSE_TX_PRIO_MED = 1,  /* Asynchronous sensor events (bump, lift) — cannot starve HIGH */
+	MOUSE_TX_PRIO_HIGH = 2, /* STOP / UNPLUGGED / CRUISE / POWER_OFF / PET / page / boot */
 };
 
 struct mouse_tx_slot {
@@ -52,6 +54,9 @@ struct mouse_tx_queue {
 	struct mouse_tx_slot hi[MOUSE_LINK_TX_HI_SLOTS];
 	uint8_t hi_head;
 	uint8_t hi_count;
+	struct mouse_tx_slot med[MOUSE_LINK_TX_MED_SLOTS];
+	uint8_t med_head;
+	uint8_t med_count;
 	struct mouse_tx_slot lo[MOUSE_LINK_TX_LO_SLOTS];
 	uint8_t lo_head;
 	uint8_t lo_count;

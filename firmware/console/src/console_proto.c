@@ -38,6 +38,7 @@ static const char *const page_names[MOUSE_PAGE_COUNT] = {
 	[MOUSE_PAGE_RADAR] = "radar",
 	[MOUSE_PAGE_CONTROLS] = "controls",
 	[MOUSE_PAGE_THOUGHT] = "thought",
+	[MOUSE_PAGE_IMU] = "imu",
 };
 
 const char *mouse_mood_name(enum mouse_mood mood)
@@ -803,6 +804,8 @@ bool mouse_proto_apply_bytes(struct mouse_console_state *state, const char *data
 				}
 				if (strcmp(cmd, "ping") == 0) {
 					res.req_ping = true;
+				} else if (strcmp(cmd, "diag") == 0) {
+					res.req_diag = true;
 				} else if (strcmp(cmd, "bootloader") == 0) {
 					res.req_bootloader = true;
 				}
@@ -914,10 +917,28 @@ size_t mouse_proto_fmt_imu(char *buf, size_t cap, const struct mouse_console_sta
 {
 	const int n = snprintf(
 		buf, cap,
-		"{\"ev\":\"imu\",\"ax\":%d,\"ay\":%d,\"az\":%d,"
-		"\"gx\":%d,\"gy\":%d,\"gz\":%d,\"ms\":%lu}\n",
-		(int)state->imu_ax_mg, (int)state->imu_ay_mg, (int)state->imu_az_mg,
-		(int)state->imu_gx_ddps, (int)state->imu_gy_ddps, (int)state->imu_gz_ddps,
-		(unsigned long)now_ms);
+		"{\"ev\":\"imu\",\"p\":%d,\"r\":%d,\"yr\":%d,\"vib\":%u,\"surf\":\"%s\","
+		"\"cal\":%s,\"ax\":%d,\"ay\":%d,\"az\":%d,\"gx\":%d,\"gy\":%d,\"gz\":%d,"
+		"\"ms\":%lu}\n",
+		(int)state->imu.pitch_ddeg, (int)state->imu.roll_ddeg, (int)state->imu.yaw_ddps,
+		(unsigned int)state->imu.vib_rms_mg, mouse_surface_name(state->imu.surface),
+		state->imu.gyro_cal_locked ? "true" : "false", (int)state->imu_ax_mg,
+		(int)state->imu_ay_mg, (int)state->imu_az_mg, (int)state->imu_gx_ddps,
+		(int)state->imu_gy_ddps, (int)state->imu_gz_ddps, (unsigned long)now_ms);
+	return clamp_written(n, cap);
+}
+
+size_t mouse_proto_fmt_bump(char *buf, size_t cap, enum mouse_bump_dir dir, uint16_t peak_mg,
+			    uint32_t now_ms)
+{
+	const int n = snprintf(buf, cap, "{\"ev\":\"bump\",\"dir\":\"%s\",\"mg\":%u,\"ms\":%lu}\n",
+			       mouse_bump_dir_name(dir), (unsigned int)peak_mg,
+			       (unsigned long)now_ms);
+	return clamp_written(n, cap);
+}
+
+size_t mouse_proto_fmt_lift(char *buf, size_t cap, uint32_t now_ms)
+{
+	const int n = snprintf(buf, cap, "{\"ev\":\"lift\",\"ms\":%lu}\n", (unsigned long)now_ms);
 	return clamp_written(n, cap);
 }

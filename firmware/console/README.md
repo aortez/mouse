@@ -9,11 +9,13 @@ This directory is intentionally isolated from Mouse's Rust Cargo workspace.
 
 ## Features
 
-- **4 swipeable pages** (plus side `PWR` key fallback and 30 s idle return to Face):
-  1. **Face & Sentiment**: Expressive animated Mouse character with rounded-bezel mood glow, gaze tracking, IMU roll/pitch parallax, tap-to-pet squeak & blush, and pickup/bump surprise.
+- **5 swipeable pages** (plus side `PWR` key fallback and 30 s idle return to Face):
+  1. **Face & Sentiment**: Expressive animated Mouse character with rounded-bezel mood glow, gaze tracking, gyro-stabilized IMU roll/pitch parallax, tap-to-pet squeak & blush, and lift/bump surprise.
   2. **Live Condition & Mini-Radar**: 8-octant LiDAR clearance arcs, front (amber) & rear (cyan) 4-band ToF obstacle/drop indicators, battery voltage/SoC, Pi temperature, and tether status.
   3. **Touch Controls**: Thumb-friendly `STOP`, `UNPLUGGED`, `CRUISE`, and a hold-2s `HOLD: PWR OFF` button with live progress fill and honest TX status feedback.
   4. **Last Thought**: Mood badge + auto-wrapping card for Playtime's latest thought/caption (tap card to hear Mouse babble the thought!).
+  5. **IMU Lab**: Avionics-style tilting artificial horizon (`P:` / `R:` + yaw-rate bar + gyro `CAL` lock indicator), 48-sample scrolling 250 Hz vibration seismograph, surface classifier (`STILL` / `SMOOTH` / `ROUGH`), and directional bump / lift banner.
+- **250 Hz QMI8658 fixed-point DSP thread (`imu_filter.c` + `i2c1_recover.c`)**: QMI8658 configured at 448 Hz 6-DoF ODR (fresh every 4 ms poll), validated stationary auto-zeroing gyro bias, 3D normalized gravity-vector complementary filter (~99.2%/0.8% gyro/accel, gimbal-lock-free), ~2.5 Hz high-pass vibration RMS, directional impact detection (`front`/`rear`/`left`/`right`/`vert` up to 8 g), sustained low-g lift detection, and automatic RP2040 `I2C1` hardware bus recovery (SCL clock-out, conditional CST816T reset, `I2C1` silicon reset) registered with Zephyr's `i2c_dw` driver.
 - **Dual-mode piezo audio engine (`GP2`)**:
   - **200 Hz modulated voice synth** (`voice_synth.c`): pitch glides, vibrato, duty-cycle envelopes, built-in Mouse voices (`squeak`, `happy`, `curious`, `thinking`, `whoa`, `alert`, `uh_oh`, `sleepy`, `charging`, `boot`, `error`, `tick`), procedural text-to-babble (`speak`), and raw `chirp` parameters.
   - **62.5 kHz ultrasonic PWM-DAC** (`chiptune.c` + `mod_player.c`): 1-channel loud C64 arpeggio (`arp`), 4-channel NES polyphonic (`poly`), and a standard 4-channel Amiga ProTracker `M.K.` `.MOD` player (`mod`, ~8.7% Core-0 CPU) with piezo high-pass pre-emphasis and soft-clipping. Swap in any 4-channel `.mod` file with `./scripts/embed-mod.py song.mod src/mod_demo_data.h`.
@@ -54,6 +56,7 @@ All fields are optional per line (send full telemetry frames or small deltas):
 
 Commands & audio keys:
 - `{"cmd":"ping"}` → replies with `{"ev":"pong",...,"audio_cpu_pct10":...}`
+- `{"cmd":"diag"}` → replies with `{"ev":"diag",...}` (`I2C1` read/error/recovery counters, hardware bus status, SDA/SCL levels, touch event count)
 - `{"cmd":"bootloader"}` → displays `USB UF2 BOOTLOADER` and reboots to `RPI-RP2`
 - `{"voice":"squeak"|"happy"|"curious"|"thinking"|"whoa"|"alert"|"uh_oh"|"sleepy"|"charging"|"boot"|"error"|"tick"}`
 - `{"speak":"Found a cozy box!"}` → deterministic Mouse/R2-D2 babble (inflected by `?`/`!`/`.`)
@@ -68,5 +71,7 @@ Moods: `ready`, `happy`, `thinking`, `exploring`, `alert`, `drop`, `charging`, `
 - `{"ev":"boot","fw":"mouse-console-0.1","w":240,"h":280,"imu":true,"imu_addr":107}`
 - `{"ev":"pong","ms":...,"mood":"...","page":"...","bl":75,"imu":true,"audio_cpu_pct10":...}`
 - `{"ev":"action","act":"stop"|"unplugged"|"cruise"|"power_off"|"pet","x":...,"y":...,"ms":...}`
-- `{"ev":"page","page":"face"|"radar"|"controls"|"thought","ms":...}`
-- `{"ev":"imu","ax":...,"ay":...,"az":...,"gx":...,"gy":...,"gz":...,"ms":...}` (~5 Hz while DTR is open)
+- `{"ev":"page","page":"face"|"radar"|"controls"|"thought"|"imu","ms":...}`
+- `{"ev":"imu","p":...,"r":...,"yr":...,"vib":...,"surf":"still"|"smooth"|"rough"|"bump"|"lifted","cal":true,"ax":...,"ay":...,"az":...,"gx":...,"gy":...,"gz":...,"ms":...}` (~5 Hz fresh samples while DTR is open)
+- `{"ev":"bump","dir":"front"|"rear"|"left"|"right"|"vert","mg":...,"ms":...}` (medium-priority impact event — cannot starve control actions)
+- `{"ev":"lift","ms":...}` (medium-priority pickup/freefall event — cannot starve control actions)
