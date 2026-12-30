@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 
 use crate::chat_dock::{self, ChatDock, ChatDockConfig, ChatMapPin};
 use crate::control::{BindError, ControlServer};
+use crate::depth_view;
 use crate::fpv::{
     self, FpvCameraGeometry, FpvOverlayState, LiveFpvSource, SensorCameraView, SensorFusionPoint,
     SensorLandmark, SensorTofView, SensorWorldScene,
@@ -224,6 +225,8 @@ pub struct MouseApp {
     layers: Layers,
     orbit: Orbit,
     orbit_started: bool,
+    depth_cache: depth_view::Cache,
+    bench: crate::depth_bench::Bench,
     last_stop: Option<(WorkbenchMode, Instant, Explanation)>,
     soft_limit: Option<(Pose, mouse_sim::polar::PolarBin, f64)>,
     zen_cockpit: bool,
@@ -233,7 +236,7 @@ pub struct MouseApp {
     patrol: TimelinePlayer,
     recorded: Option<TimelinePlayer>,
     runtime: ExperimentRuntime,
-    saved_checkpoint: Option<RuntimeCheckpoint>,
+    saved_checkpoint: Option<(RuntimeCheckpoint, depth_view::Cache)>,
     dragging_box: bool,
     live: LiveRoverState,
     poweroff_confirm_until: Option<Instant>,
@@ -376,6 +379,7 @@ impl MouseApp {
                 (config.physical_mount, config.mount.clone())
             };
         let runtime = ExperimentRuntime::new(RuntimeConfig {
+            simulate_depth: true,
             physical_mount,
             estimated_mount,
             extent_m: sim_extent,
@@ -433,6 +437,8 @@ impl MouseApp {
             layers: Layers::default(),
             orbit: Orbit::default(),
             orbit_started: false,
+            depth_cache: Default::default(),
+            bench: Default::default(),
             last_stop: None,
             soft_limit: None,
             zen_cockpit: false,
@@ -504,6 +510,9 @@ impl MouseApp {
             sim_gimbal_tilt_deg: 0.0,
         };
         app.refresh_candidates();
+        if app.mode == WorkbenchMode::Playground && app.runtime.room().lane.is_some() {
+            app.inspect_lane();
+        }
         Ok(app)
     }
 
@@ -654,9 +663,23 @@ impl MouseApp {
         }
     }
 
+    fn inspect_lane(&mut self) {
+        self.set_sensor_camera_view(SensorCameraView::Orbit);
+        self.layers.depth = true;
+        self.layers.clearance = true;
+        self.layers.camera = false;
+        self.show_truth = true;
+        self.orbit = Orbit::lane();
+    }
+
     fn reset_virtual_camera(&mut self) {
         if self.sensor_camera_view == SensorCameraView::Orbit {
-            self.orbit = Orbit::default();
+            self.orbit =
+                if self.mode == WorkbenchMode::Playground && self.runtime.room().lane.is_some() {
+                    Orbit::lane()
+                } else {
+                    Orbit::default()
+                };
         } else {
             self.sim_gimbal_pan_deg = 0.;
             self.sim_gimbal_tilt_deg = 0.;
@@ -966,7 +989,9 @@ impl MouseApp {
                 == Some(InspectorColumn::Primary)
                 || self.inspector_layout.secondary_column_open);
         self.live.set_terrain_poll_enabled(
-            terrain_card_open || (live_sensor_fpv && self.live.is_connected()),
+            terrain_card_open
+                || ((live_sensor_fpv || (self.mode == WorkbenchMode::Live && self.bench.open))
+                    && self.live.is_connected()),
         );
         self.live
             .set_terrain_fast_poll(live_sensor_fpv && self.live.is_connected());
@@ -1596,6 +1621,13 @@ impl MouseApp {
         let snap = self.runtime.snapshot();
         let grid = self.runtime.grid();
         self.runtime = ExperimentRuntime::new(RuntimeConfig {
+            simulate_depth: true,
+            room: self
+                .runtime
+                .room()
+                .lane
+                .map(mouse_sim::patrol::DynamicRoom::test_lane)
+                .unwrap_or_else(|| mouse_sim::patrol::DynamicRoom::from_layout(snap.layout)),
             physical_mount: rig.lidar(),
             estimated_mount: rig.lidar(),
             extent_m: grid.cols() as f64 * grid.cell_m() * 0.5,
@@ -1867,6 +1899,13 @@ impl MouseApp {
                 }
             });
 
+        if matches!(self.mode, WorkbenchMode::Live | WorkbenchMode::Playground) {
+            self.bench.show(
+                &ctx,
+                &self.runtime,
+                (self.mode == WorkbenchMode::Live).then_some(&self.live),
+            );
+        }
         self.handle_api_screenshot(&ctx);
         self.handle_headless_screenshot(&ctx);
     }
@@ -2020,15 +2059,17 @@ impl MouseApp {
                 }
             } else {
                 let s = self.playground_reflex_scale;
-                if s <= 0.01 {
+                if s <= 0.01 || (self.runtime.is_active() && self.runtime.snapshot().last_veto.is_some()) {
                     ("SIM · REFLEX STOP".to_owned(), Color32::from_rgb(235, 96, 96))
                 } else if s < 0.98 {
                     (
                         format!("SIM · SOFT WALL {:.0}%", s * 100.0),
                         Color32::from_rgb(255, 187, 105),
                     )
+                } else if let Some((warning,color))=self.depth_cache.current(&self.runtime).and_then(|obs|obs.warning()) {
+                    (format!("ToF · {warning}"),color)
                 } else {
-                    ("SIM · CLEAR".to_owned(), Color32::from_rgb(105, 227, 206))
+                    ("SIM · LiDAR".to_owned(), Color32::from_rgb(105,227,206))
                 }
             };
             ui.label(
@@ -2204,6 +2245,10 @@ impl MouseApp {
                     .record("mode_change", json!({"mode": "MotionLab"}));
             }
 
+            if matches!(self.mode,WorkbenchMode::Live|WorkbenchMode::Playground) {
+                ui.separator();
+                ui.toggle_value(&mut self.bench.open,"Depth bench").on_hover_text("Compare depth frames with the D03 drawing. Trial adjustments are local to this preview.");
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.mode != WorkbenchMode::MotionLab {
                     if ui.button("Fit view").clicked() {
@@ -2246,6 +2291,7 @@ impl MouseApp {
         });
 
         if previous_mode != self.mode {
+            self.bench = Default::default();
             self.cockpit_cmd = CockpitCommand::default();
             self.cockpit_input = CockpitInput::default();
             self.clear_playground_reflex();
@@ -2312,16 +2358,17 @@ impl MouseApp {
                     );
                 }
                 if ui.button("Checkpoint").clicked() {
-                    self.saved_checkpoint = Some(self.runtime.checkpoint());
+                    self.saved_checkpoint = Some((self.runtime.checkpoint(), self.depth_cache.clone()));
                     self.logger.record(
                         "runtime_checkpoint",
                         json!({"tick": snap.tick_count, "scan_seq": snap.scan_seq}),
                     );
                 }
-                if let Some(ckpt) = self.saved_checkpoint.clone()
+                if let Some((ckpt, cache)) = self.saved_checkpoint.clone()
                     && ui.button("Restore").clicked()
                 {
                     self.runtime.restore(ckpt);
+                    self.depth_cache = cache;
                     self.clear_playground_reflex();
                     self.candidates_key = None;
                     self.refresh_candidates();
@@ -2352,12 +2399,15 @@ impl MouseApp {
                         .size(12.0)
                         .color(Color32::from_rgb(162, 182, 199)),
                 );
-                for layout in RoomLayout::ALL {
+                for layout in RoomLayout::ALL.into_iter().chain([RoomLayout::TestLane]) {
                     if ui
                         .selectable_label(snap.layout == layout, layout.label())
                         .clicked()
                     {
                         self.runtime.execute(RuntimeCommand::SetLayout(layout));
+                        if layout == RoomLayout::TestLane {
+                            self.inspect_lane();
+                        }
                         self.clear_playground_reflex();
                         self.saved_checkpoint = None;
                         self.candidates_key = None;
@@ -2397,6 +2447,16 @@ impl MouseApp {
                     }
                 }
             });
+            if let Some(lane) = self.runtime.room().lane
+                && let Some(new) = depth_view::lane_controls(ui, lane, self.runtime.pose())
+            {
+                self.runtime.execute(RuntimeCommand::SetTestLane(new));
+                self.saved_checkpoint = None;
+                self.clear_playground_reflex();
+                self.candidates_key = None;
+                self.texture_key = None;
+                self.refresh_candidates();
+            }
             return;
         }
 
@@ -3172,7 +3232,10 @@ impl MouseApp {
                 let m = self.runtime.series().last().copied().unwrap_or_default();
                 let g = self.runtime.grid();
                 let snap = self.runtime.snapshot();
-                let box_state = if snap.movable_box_present {
+                let box_state = if snap.layout == RoomLayout::TestLane && !snap.movable_box_present
+                {
+                    "CAD contact"
+                } else if snap.movable_box_present {
                     "Box present"
                 } else {
                     "Box removed"
@@ -3546,6 +3609,17 @@ impl MouseApp {
                 .font(FontId::monospace(11.0))
                 .color(Color32::from_rgb(142, 162, 180)),
             );
+            if self.layers.depth
+                && let Some(obs) = self.depth_cache.current(&self.runtime)
+            {
+                obs.summary(ui);
+            }
+            if self.layers.clearance {
+                depth_view::wheel_status(ui, self.runtime.room(), rsnap.pose);
+                if let Some(lane) = self.runtime.room().lane {
+                    depth_view::fit_gauge(ui, rsnap.pose, lane);
+                }
+            }
             if let Some(outcome) = rsnap.last_goal_outcome
                 && outcome != GoalOutcome::InProgress
             {
@@ -5242,6 +5316,14 @@ impl MouseApp {
                 };
                 optics.laser = physical.clone();
                 overlay.camera_geom = optics.camera;
+                if self.layers.depth {
+                    inspection.depth = self.depth_cache.current(&self.runtime);
+                }
+                if self.runtime.room().lane.is_some() {
+                    inspection.support = Some(self.runtime.room().supports(overlay.pose));
+                    inspection.scan_support =
+                        Some(self.runtime.room().supports(self.runtime.last_scan_pose()));
+                }
                 inspection.scan_pose = Some(self.runtime.last_scan_pose());
                 inspection.scan_age_s = snap.scan_age_s;
                 if let Some(stop) = snap.reflex_stop.filter(|_| self.runtime.is_active()) {
@@ -6311,6 +6393,9 @@ impl MouseApp {
                 }
             };
 
+        if self.show_truth && self.mode == WorkbenchMode::Playground {
+            depth_view::map_fixtures(&painter, self.runtime.room(), &to_screen);
+        }
         if self.show_truth && !world_segments.is_empty() {
             let truth_stroke =
                 Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(255, 187, 105, 170));
@@ -6372,8 +6457,12 @@ impl MouseApp {
         }
 
         if self.show_rays || self.show_hits {
-            let origin = inspection.scan_origin(&active_mount, pose);
-            let ray_start = to_screen(origin.x_m, origin.y_m);
+            let height = inspection.optics.as_ref().map_or(0., |o| o.height_m);
+            let project_scan = |bearing, range| {
+                let [x, y, _] = inspection.scan_point(&active_mount, pose, height, bearing, range);
+                to_screen(x, y)
+            };
+            let ray_start = project_scan(0., 0.);
             let ray_stroke =
                 Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(105, 227, 206, 28));
             for &s in samples {
@@ -6382,8 +6471,7 @@ impl MouseApp {
                     range_m,
                 } = active_mount.classify(s)
                 {
-                    let (sin, cos) = (origin.heading_deg + b).to_radians().sin_cos();
-                    let hp = to_screen(origin.x_m + range_m * sin, origin.y_m + range_m * cos);
+                    let hp = project_scan(b, range_m);
                     if map_rect.contains(hp) {
                         if self.show_rays {
                             painter.line_segment([ray_start, hp], ray_stroke);
@@ -6954,6 +7042,9 @@ impl MouseApp {
                 painter.line_segment([to_screen(x, y), to_screen(a, b)], stroke);
             },
         );
+        if let Some(obs) = &inspection.depth {
+            depth_view::map_points(&painter, obs, &to_screen);
+        }
         draw_rover(
             &painter,
             to_screen(pose.x_m, pose.y_m),
@@ -6962,6 +7053,17 @@ impl MouseApp {
             px_per_m,
         );
 
+        if self.mode == WorkbenchMode::Playground && self.layers.clearance {
+            for wheel in mouse_sim::chassis::wheels(self.runtime.room(), pose) {
+                let pt = to_screen(wheel.xy[0], wheel.xy[1]);
+                painter.circle(
+                    pt,
+                    (px_per_m * 0.009).clamp(1.7, 5.),
+                    depth_view::wheel_color(&wheel),
+                    Stroke::new(0.8_f32, Color32::BLACK),
+                );
+            }
+        }
         if let Some(report) = &inspection.explanation {
             report.paint(
                 &painter,
@@ -7208,7 +7310,11 @@ impl MouseApp {
             || !self.live.is_connected()
             || self.live.scans_received >= 5
             || self.rendered_frames >= 90;
-        if self.rendered_frames >= 3 && live_ready && !self.screenshot_requested {
+        let depth_ready = self.mode != WorkbenchMode::Playground
+            || !self.layers.depth
+            || self.runtime.depth_window().len() >= 3
+            || self.rendered_frames >= 90;
+        if self.rendered_frames >= 3 && live_ready && depth_ready && !self.screenshot_requested {
             self.screenshot_requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
                 HeadlessScreenshotTag,
@@ -7763,17 +7869,19 @@ impl MouseApp {
                     }
                     "checkpoint" => {
                         let snap = self.runtime.snapshot();
-                        self.saved_checkpoint = Some(self.runtime.checkpoint());
+                        self.saved_checkpoint =
+                            Some((self.runtime.checkpoint(), self.depth_cache.clone()));
                         self.logger.record(
                             "runtime_checkpoint",
                             json!({"tick": snap.tick_count, "scan_seq": snap.scan_seq}),
                         );
                     }
                     "restore" => {
-                        let ckpt = self.saved_checkpoint.clone().ok_or_else(|| {
+                        let (ckpt, cache) = self.saved_checkpoint.clone().ok_or_else(|| {
                             "no saved playground checkpoint to restore".to_owned()
                         })?;
                         self.runtime.restore(ckpt);
+                        self.depth_cache = cache;
                         self.clear_playground_reflex();
                         self.candidates_key = None;
                         self.refresh_candidates();
@@ -7792,6 +7900,9 @@ impl MouseApp {
                         let layout = RoomLayout::parse(slug)
                             .ok_or_else(|| format!("unknown layout '{slug}'"))?;
                         self.runtime.execute(RuntimeCommand::SetLayout(layout));
+                        if layout == RoomLayout::TestLane {
+                            self.inspect_lane();
+                        }
                         self.clear_playground_reflex();
                         self.saved_checkpoint = None;
                         self.candidates_key = None;
@@ -8394,12 +8505,6 @@ fn draw_rover(
     heading_deg: f64,
     px_per_m: f32,
 ) {
-    // The faint simulator clearance circle is independent of the D03 tread.
-    painter.circle_stroke(
-        chassis_pt,
-        ROVER_RADIUS_M * px_per_m,
-        Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(162, 182, 199, 45)),
-    );
     let heading = heading_deg.to_radians() as f32;
     rover::draw(
         painter,
@@ -8842,6 +8947,24 @@ mod tests {
     }
 
     #[test]
+    fn tilted_scan_uses_the_support_plane_at_capture() {
+        let support = mouse_sim::terrain::Attitude::from_wheels([22., 22., 0., 0.]);
+        let inspection = Inspection {
+            scan_pose: Some(Pose::default()),
+            scan_support: Some(support),
+            ..Default::default()
+        };
+        let mount = SensorRig::Centered.lidar();
+        let origin = inspection.scan_point(&mount, Pose::default(), 0.165, 0., 0.);
+        let hit = inspection.scan_point(&mount, Pose::default(), 0.165, 0., 0.4);
+        assert!(origin[1] < -0.03 && origin[2] > 0.17);
+        let dy = hit[1] - origin[1];
+        let dz = hit[2] - origin[2];
+        assert!((dz / dy - 22. / 97.).abs() < 1e-9);
+        assert!((dy.hypot(dz) - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
     fn scan_hits_stay_registered_while_the_chassis_turns_between_sweeps() {
         let mut app = MouseApp::new(DesktopConfig {
             mode: WorkbenchMode::Playground,
@@ -8857,10 +8980,9 @@ mod tests {
         let view = app.build_fpv_overlay();
         let mount = app.active_mount();
         assert_ne!(view.pose.heading_deg, initial.heading_deg);
-        assert_eq!(
-            view.inspection.scan_origin(mount, view.pose),
-            mount.scanner_pose(initial)
-        );
+        let origin = mount.scanner_pose(initial);
+        let [x, y, _] = view.inspection.scan_point(mount, view.pose, 0.165, 0., 0.);
+        assert!((x - origin.x_m).hypot(y - origin.y_m) < 1e-9);
         app.runtime.step_ticks(2);
         let view = app.build_fpv_overlay();
         assert_eq!(view.inspection.scan_pose, Some(view.pose));

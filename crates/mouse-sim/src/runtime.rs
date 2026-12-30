@@ -240,6 +240,8 @@ pub enum RuntimeCommand {
     ClearSensorOverrides,
     /// Switch to a preset room layout and reset pose, world truth, and belief map.
     SetLayout(RoomLayout),
+    /// Replace both test pieces and the opening, restarting at the parked pose.
+    SetTestLane(crate::depth::Lane),
     /// Reset the runtime back to its initial world, starting pose, and empty belief map.
     Reset,
 }
@@ -286,6 +288,8 @@ pub struct RuntimeSnapshot {
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
     pub room: DynamicRoom,
+    /// Sample fixed depth cameras at each scan opportunity, even if LiDAR drops.
+    pub simulate_depth: bool,
     pub start_pose: Pose,
     pub physical_mount: Mount,
     pub estimated_mount: Mount,
@@ -311,6 +315,7 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             room: DynamicRoom::default(),
+            simulate_depth: false,
             start_pose: RoomLayout::TwoBoxes.default_start_pose(),
             physical_mount: Mount::mouse(),
             estimated_mount: Mount::mouse(),
@@ -348,6 +353,7 @@ struct RuntimeState {
     sim_time_s: f64,
     step_accum_s: f64,
     scan_tick_accum: u64,
+    depth: Option<Vec<crate::depth::Capture>>,
     trail: Vec<Pose>,
     series: Vec<StepMetrics>,
     live_scanning: bool,
@@ -375,6 +381,7 @@ struct RuntimeState {
     reflex_veto_ticks: u64,
     last_commanded_wheels: (f64, f64),
     actual_wheels: (f64, f64),
+    yaw_dps: f64,
     reflex_stop: Option<ReflexStop>,
     last_scan_pose: Pose,
     overrides: Vec<SensorOverride>,
@@ -416,6 +423,7 @@ impl ExperimentRuntime {
                 sim_time_s: 0.0,
                 step_accum_s: 0.0,
                 scan_tick_accum: 0,
+                depth: config.simulate_depth.then(|| Vec::with_capacity(3)),
                 trail: vec![config.start_pose],
                 series: Vec::new(),
                 live_scanning: config.live_scanning,
@@ -443,6 +451,7 @@ impl ExperimentRuntime {
                 reflex_veto_ticks: 0,
                 last_commanded_wheels: (0.0, 0.0),
                 actual_wheels: (0.0, 0.0),
+                yaw_dps: 0.,
                 reflex_stop: None,
                 last_scan_pose: config.start_pose,
                 overrides: Vec::new(),
@@ -529,6 +538,11 @@ impl ExperimentRuntime {
         self.state = checkpoint.state;
         self.nav_net = checkpoint.nav_net;
         self.recorded_commands = checkpoint.recorded_commands;
+    }
+
+    /// At most the last three consecutive depth frames. Part of a checkpoint.
+    pub fn depth_window(&self) -> &[crate::depth::Capture] {
+        self.state.depth.as_deref().unwrap_or_default()
     }
 
     pub fn room(&self) -> &DynamicRoom {
@@ -700,6 +714,11 @@ impl ExperimentRuntime {
             RuntimeCommand::ClearSensorOverrides => {
                 self.state.overrides.clear();
             }
+            RuntimeCommand::SetTestLane(lane) => {
+                self.state.initial_room = DynamicRoom::test_lane(lane);
+                self.state.initial_pose = RoomLayout::TestLane.default_start_pose();
+                self.reset_state();
+            }
             RuntimeCommand::SetLayout(layout) => {
                 self.state.initial_room = DynamicRoom::from_layout(layout);
                 self.state.initial_pose = layout.default_start_pose();
@@ -724,6 +743,9 @@ impl ExperimentRuntime {
         self.state.grid.reset();
         self.state.frontiers.clear();
         self.state.last_samples.clear();
+        if let Some(depth) = &mut self.state.depth {
+            depth.clear();
+        }
         self.state.last_scan_time_s = None;
         self.state.scan_seq = 0;
         self.state.tick_count = 0;
@@ -757,6 +779,7 @@ impl ExperimentRuntime {
         self.state.reflex_veto_ticks = 0;
         self.state.last_commanded_wheels = (0.0, 0.0);
         self.state.actual_wheels = (0.0, 0.0);
+        self.state.yaw_dps = 0.;
         self.state.reflex_stop = None;
         self.state.overrides = overrides;
         self.state.rng = SimRng::new(self.state.perturbation.seed);
@@ -970,18 +993,23 @@ impl ExperimentRuntime {
             actual_r += self.state.rng.next_normal() * pert.wheel_slip_std_mps;
         }
 
+        self.state.yaw_dps = 0.;
         let moving = actual_l.abs() > 1e-4 || actual_r.abs() > 1e-4;
         if moving {
             let prev = self.state.pose;
-            let (next_pose, contact) =
-                self.state
-                    .room
-                    .step_drive_checked(prev, actual_l, actual_r, FIXED_STEP_S);
+            let (next_pose, contact) = self.state.room.step_drive_with_mount(
+                prev,
+                actual_l,
+                actual_r,
+                FIXED_STEP_S,
+                Some(&self.state.physical_mount),
+            );
             let step_dist = (next_pose.x_m - prev.x_m).hypot(next_pose.y_m - prev.y_m);
             self.state.actual_travel_m += step_dist;
             self.state.travel_since_scan_m += step_dist;
-            self.state.actual_turn_deg +=
-                bearing_deg(next_pose.heading_deg, prev.heading_deg).abs();
+            let turn_deg = bearing_deg(next_pose.heading_deg, prev.heading_deg);
+            self.state.actual_turn_deg += turn_deg.abs();
+            self.state.yaw_dps = turn_deg / FIXED_STEP_S;
             if contact {
                 self.state.wall_contacts += 1;
             }
@@ -1058,6 +1086,24 @@ impl ExperimentRuntime {
     }
 
     fn capture_scan_inner(&mut self, immediate: bool) {
+        if let Some(depth) = &mut self.state.depth {
+            let ms = (self.state.sim_time_s * 1000.).round() as u64;
+            if depth.last().is_some_and(|d| d.ms == ms) {
+                depth.pop();
+            }
+            if depth.len() == 3 {
+                depth.remove(0);
+            }
+            let mut capture = crate::depth::Capture::new(
+                &self.state.room,
+                self.state.pose,
+                &self.state.physical_mount,
+                ms,
+            );
+            capture.wheel_mps = self.state.actual_wheels;
+            capture.yaw_dps = self.state.yaw_dps;
+            depth.push(capture);
+        }
         self.state.scan_seq += 1;
         let seq = self.state.scan_seq;
 
@@ -1203,13 +1249,13 @@ pub struct RoomScore {
     pub free_coverage_ratio: f64,
     /// Area (`m²`) of true interior floor cells correctly mapped `Free`.
     pub true_free_m2: f64,
-    /// Total `cell_m`-spaced ground-truth wall and box perimeter patches.
+    /// Total `cell_m`-spaced ground-truth wall and obstacle perimeter patches.
     pub true_wall_total: usize,
-    /// Ground-truth wall/box perimeter patches matched by an `Occupied` cell within `<= 0.76 * cell_m`.
+    /// Ground-truth wall/obstacle perimeter patches matched by an `Occupied` cell within `<= 0.76 * cell_m`.
     pub true_wall_correct: usize,
-    /// Fraction (`0.0..=1.0`) of true wall/box perimeter patches mapped `Occupied`.
+    /// Fraction (`0.0..=1.0`) of true wall/obstacle perimeter patches mapped `Occupied`.
     pub wall_recall_ratio: f64,
-    /// Cells strictly outside the room or inside solid boxes mistakenly marked `Free`.
+    /// Cells strictly outside the room or inside impassable features mistakenly marked `Free`.
     pub false_free_obstacles: usize,
     /// Unambiguous interior floor cells mistakenly marked `Occupied`.
     pub false_occupied_floor: usize,
@@ -1217,9 +1263,10 @@ pub struct RoomScore {
 
 /// Independently score an `OccupancyGrid` belief map against `DynamicRoom` ground truth.
 pub fn score_against_room(room: &DynamicRoom, grid: &OccupancyGrid) -> RoomScore {
-    let segs: Vec<Segment> = room
-        .segments()
-        .into_iter()
+    let boundaries = room.scoring_segments();
+    let segs: Vec<Segment> = boundaries
+        .iter()
+        .copied()
         .map(|[x1, y1, x2, y2]| Segment::new(Vector::new(x1, y1), Vector::new(x2, y2)))
         .collect();
     let cell_m = grid.cell_m();
@@ -1275,7 +1322,7 @@ pub fn score_against_room(room: &DynamicRoom, grid: &OccupancyGrid) -> RoomScore
 
     let match_tol_m = 0.76 * cell_m;
     let probe_eps = (0.45 * cell_m) as f32;
-    for [x1, y1, x2, y2] in room.segments() {
+    for [x1, y1, x2, y2] in boundaries {
         let dx = f64::from(x2 - x1);
         let dy = f64::from(y2 - y1);
         let len = dx.hypot(dy);
@@ -1325,6 +1372,40 @@ pub fn score_against_room(room: &DynamicRoom, grid: &OccupancyGrid) -> RoomScore
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lane_scores_blocked_areas_independently_of_what_the_laser_can_see() {
+        use crate::{
+            depth::{Fixture, Lane},
+            rig::SensorRig,
+        };
+        let score = |front| {
+            let mut rt = ExperimentRuntime::new(RuntimeConfig {
+                room: DynamicRoom::test_lane(Lane {
+                    front,
+                    rear: Fixture::Clear,
+                    ..Default::default()
+                }),
+                physical_mount: SensorRig::Centered.lidar(),
+                estimated_mount: SensorRig::Centered.lidar(),
+                ..RuntimeConfig::for_layout(RoomLayout::TestLane)
+            });
+            rt.step_ticks(10);
+            rt.score()
+        };
+        let clear = score(Fixture::Clear);
+        for f in [Fixture::Rug, Fixture::Ramp, Fixture::Threshold] {
+            assert_eq!(score(f), clear);
+        }
+        let leg = score(Fixture::TableLeg);
+        assert_eq!(leg.false_occupied_floor, 0);
+        assert!(leg.true_wall_total > clear.true_wall_total);
+        for f in [Fixture::LowBox, Fixture::Overhang, Fixture::StepDown] {
+            let s = score(f);
+            assert!(s.true_free_total < clear.true_free_total);
+            assert!(s.false_free_obstacles > 0, "{f:?} {s:?}");
+        }
+    }
 
     #[test]
     fn checkpoint_and_restore_reproduce_bit_identical_closed_loop_state() {

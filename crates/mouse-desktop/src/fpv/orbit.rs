@@ -5,6 +5,7 @@ use super::{
     DepthBuffer, FpvCamera, NEAR_PLANE_M, SENSOR_WALL_HEIGHT_M, WallKind, WallSeg, shade_wall_color,
 };
 use eframe::egui::{Color32, Painter, Pos2, Shape, Stroke};
+use mouse_sim::depth::Surface;
 use mouse_sim::occupancy::{CellState, OccupancyGrid};
 
 type Point = (f64, f64, f64);
@@ -23,7 +24,7 @@ impl FpvCamera {
     }
 }
 
-fn face(
+pub(super) fn face(
     p: &Painter,
     cam: &FpvCamera,
     depth: &mut DepthBuffer,
@@ -110,9 +111,28 @@ impl Block {
     }
 }
 
-fn draw(p: &Painter, cam: &FpvCamera, mut blocks: Vec<Block>, depth: &mut DepthBuffer) {
+fn draw(
+    p: &Painter,
+    cam: &FpvCamera,
+    mut blocks: Vec<Block>,
+    depth: &mut DepthBuffer,
+    fixtures: impl Iterator<Item = Surface>,
+) {
+    // Paint the finite-height targets and opaque walls back to front
+    // together. A partition in front of a target must cover its color too.
+    let mut targets: Vec<_> = fixtures
+        .map(|f| {
+            let d = (cam.pos_x - cam.pos_x.clamp(f.min[0], f.max[0]))
+                .hypot(cam.pos_y - cam.pos_y.clamp(f.min[1], f.max[1]));
+            (d, f)
+        })
+        .collect();
+    targets.sort_by(|a, b| a.0.total_cmp(&b.0));
     blocks.sort_by(|a, b| b.distance(cam).total_cmp(&a.distance(cam)));
     for block in blocks {
+        while let Some((_, f)) = targets.pop_if(|(d, _)| *d >= block.distance(cam)) {
+            super::fixtures::draw_orbit(p, cam, f, depth);
+        }
         let Block {
             x0,
             y0,
@@ -152,6 +172,9 @@ fn draw(p: &Painter, cam: &FpvCamera, mut blocks: Vec<Block>, depth: &mut DepthB
             cam.draw_segment(p, a, b, Stroke::new(1.35_f32, edge));
         }
     }
+    for (_, f) in targets.into_iter().rev() {
+        super::fixtures::draw_orbit(p, cam, f, depth);
+    }
 }
 
 pub(super) fn draw_room(
@@ -159,6 +182,7 @@ pub(super) fn draw_room(
     cam: &FpvCamera,
     segments: &[WallSeg],
     depth: &mut DepthBuffer,
+    fixtures: impl Iterator<Item = Surface>,
 ) {
     // collect_room_segments emits the four sides of each rectangle in order.
     let blocks = segments
@@ -180,7 +204,7 @@ pub(super) fn draw_room(
             }
         })
         .collect();
-    draw(p, cam, blocks, depth);
+    draw(p, cam, blocks, depth, fixtures);
 }
 
 pub(super) fn draw_grid(
@@ -231,5 +255,58 @@ pub(super) fn draw_grid(
             });
         }
     }
-    draw(p, cam, blocks, depth);
+    draw(p, cam, blocks, depth, std::iter::empty());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inspection::Orbit;
+    use eframe::egui::{Context, Rect, pos2};
+    use mouse_sim::{depth::Fixture, occupancy::Pose};
+
+    #[test]
+    fn a_nearer_partition_is_painted_after_the_target() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_max(pos2(0., 0.), pos2(720., 480.));
+        let cam = FpvCamera::for_orbit(
+            Pose::default(),
+            Orbit {
+                azimuth_deg: 180.,
+                elevation_deg: 15.,
+                distance_m: 1.3,
+            },
+            rect,
+        );
+        let wall = Color32::from_rgb(50, 100, 140);
+        let out = ctx.run_ui(Default::default(), |ui| {
+            let block = Block {
+                x0: -0.5,
+                y0: 0.78,
+                x1: 0.5,
+                y1: 0.89,
+                height: 0.64,
+                color: wall,
+                edge: wall,
+                inside: false,
+            };
+            draw(
+                ui.painter(),
+                &cam,
+                vec![block],
+                &mut DepthBuffer::new(&cam),
+                Fixture::LowBox.surface(false).into_iter(),
+            );
+        });
+        let colors: Vec<_> = out
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                Shape::Path(p) => Some(p.fill),
+                _ => None,
+            })
+            .collect();
+        assert!(colors.len() >= 2);
+        assert_eq!(colors.last(), Some(&shade(wall, 0.92)));
+    }
 }

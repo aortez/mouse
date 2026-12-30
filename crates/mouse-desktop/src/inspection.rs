@@ -51,7 +51,7 @@ impl Layers {
             ui.spacing_mut().item_spacing.x = 7.;
             for (enabled, label, color, hint) in [
                 (&mut self.lidar, "LiDAR", LASER, "Scan plane and minimum range. Red marks masked bearings."),
-                (&mut self.depth, "ToF", DEPTH, "Front and rear depth fields, clipped at the floor. Only configured sensors are shown."),
+                (&mut self.depth, "ToF", DEPTH, "Depth fields and measured returns. Amber diamonds mark confirmed low objects and red crosses mark drop edges."),
                 (&mut self.camera, "Camera FOV", LENS, "Nominal view of the physical lens. Coverage guides do not imply a return or clear space."),
                 (&mut self.clearance, "Clearance", MARGIN, "White CAD outline, yellow 210 × 250 mm Reflex box and green swept path for the current command."),
                 (&mut self.reflex, "Reflex", BLIND, "Highlight stop evidence. A possible match comes from a separate live observation."),
@@ -80,6 +80,13 @@ impl Default for Orbit {
 }
 
 impl Orbit {
+    pub fn lane() -> Self {
+        Self {
+            azimuth_deg: 66.,
+            elevation_deg: 38.,
+            distance_m: 1.12,
+        }
+    }
     pub fn adjust(&mut self, pan: f32, rise: f32, scroll: f32) {
         self.azimuth_deg = (self.azimuth_deg + pan + 180.).rem_euclid(360.) - 180.;
         self.distance_m = (self.distance_m * (-f64::from(scroll) * 0.0025).exp()).clamp(0.29, 1.8);
@@ -113,21 +120,8 @@ impl Optics {
     /// axis (+3 mm). The front carrier was raised 12 mm, rear USB faces down.
     pub fn d03() -> Self {
         let mut optics = Self::for_rig(SensorRig::Centered);
-        let front = tof::Mount {
-            forward_mm: 100.6 - 3.,
-            height_mm: 118.9,
-            pitch_down_deg: 3.5,
-            yaw_right_deg: 0.,
-            roll_right_down_deg: 0.,
-        };
-        optics.front = Some(front);
-        optics.rear = Some(tof::Mount {
-            forward_mm: -95.88 - 3.,
-            height_mm: 126.36,
-            pitch_down_deg: 15.,
-            yaw_right_deg: 180.,
-            ..front
-        });
+        optics.front = Some(mouse_sim::depth::FRONT);
+        optics.rear = Some(mouse_sim::depth::REAR);
         optics.camera = FpvCameraGeometry {
             height_m: 0.12684,
             forward_offset_m: 0.09233,
@@ -150,6 +144,9 @@ pub struct Inspection {
     pub(crate) motion: (f64, f64),
     /// Pose at capture can lag the current chassis during a turn or a delayed scan.
     pub(crate) scan_pose: Option<Pose>,
+    pub(crate) scan_support: Option<mouse_sim::terrain::Attitude>,
+    pub(crate) depth: Option<std::sync::Arc<crate::depth_view::Observation>>,
+    pub(crate) support: Option<mouse_sim::terrain::Attitude>,
     pub(crate) scan_age_s: f64,
     pub(crate) explanation: Option<Explanation>,
 }
@@ -160,8 +157,30 @@ fn world(pose: Pose, [x, y, z]: Point) -> Point {
 }
 
 impl Inspection {
-    pub(crate) fn scan_origin(&self, mount: &Mount, current: Pose) -> Pose {
-        mount.scanner_pose(self.scan_pose.unwrap_or(current))
+    pub(crate) fn level(&self, p: Point) -> Point {
+        self.support.map_or(p, |a| a.level_point(p))
+    }
+
+    /// Reproject using the pose and support plane at capture, including
+    /// the physical displacement of the scanner when the chassis pitches.
+    pub(crate) fn scan_point(
+        &self,
+        mount: &Mount,
+        current: Pose,
+        height_m: f64,
+        bearing_deg: f64,
+        range_m: f64,
+    ) -> Point {
+        let (s, c) = bearing_deg.to_radians().sin_cos();
+        let local = [
+            mount.right_offset_m + range_m * s,
+            mount.forward_offset_m + range_m * c,
+            height_m,
+        ];
+        world(
+            self.scan_pose.unwrap_or(current),
+            self.scan_support.map_or(local, |a| a.level_point(local)),
+        )
     }
 
     pub(crate) fn paint(
@@ -173,11 +192,13 @@ impl Inspection {
         mut line: impl FnMut(Point, Point, Stroke),
     ) {
         let Some(optics) = &self.optics else { return };
-        let local = &mut |a, b, stroke| line(world(pose, a), world(pose, b), stroke);
+        let at = |point| world(pose, point);
+        let level_line = &mut |a, b, stroke| line(at(a), at(b), stroke);
+        let local = &mut |a, b, stroke| level_line(self.level(a), self.level(b), stroke);
         let background = painter.add(Shape::Noop);
         let mut mesh = Mesh::default();
         let fill = &mut |polygon: &[Point], color| {
-            let points: Vec<_> = polygon.iter().map(|&q| world(pose, q)).collect();
+            let points: Vec<_> = polygon.iter().map(|&q| at(q)).collect();
             let screen = project(&points);
             if screen.len() < 3 {
                 return;
@@ -214,7 +235,8 @@ impl Inspection {
                         pt(deg, 0.40),
                         pt(deg + 3., 0.40),
                         pt(deg + 3., mount.min_range_m),
-                    ],
+                    ]
+                    .map(|p| self.level(p)),
                     color.gamma_multiply(if masked { 0.16 } else { 0.065 }),
                 );
                 local(
@@ -238,6 +260,9 @@ impl Inspection {
                 }
             }
         }
+        // Clip the lens rays to the level floor after moving the lens
+        // and rotating its directions with the chassis.
+        let direction = |ray| self.support.map_or(ray, |a| a.rotate(ray));
         if self.layers.depth {
             for depth in [optics.front, optics.rear].into_iter().flatten() {
                 let origin = [
@@ -246,12 +271,12 @@ impl Inspection {
                     depth.height_mm * 0.001,
                 ];
                 frustum(
-                    origin,
-                    |x, y| depth.ray_at(3.5 + x * 4., 3.5 + y * 4.),
+                    self.level(origin),
+                    |x, y| direction(depth.ray_at(3.5 + x * 4., 3.5 + y * 4.)),
                     0.36,
                     DEPTH,
                     overhead,
-                    local,
+                    level_line,
                     fill,
                 );
             }
@@ -265,20 +290,20 @@ impl Inspection {
                 |v| v * 0.5,
             );
             frustum(
-                origin,
+                self.level(origin),
                 |x, y| {
-                    tof::ray_direction(
+                    direction(tof::ray_direction(
                         x * half_h,
                         y * half_v,
                         cam.yaw_deg,
                         -cam.base_pitch_deg,
                         cam.roll_deg,
-                    )
+                    ))
                 },
                 0.48,
                 LENS,
                 overhead,
-                local,
+                level_line,
                 fill,
             );
         }
@@ -362,7 +387,7 @@ fn frustum(
 }
 
 fn envelope((v, w): (f64, f64), age: f64, line: &mut Line<'_>) {
-    let hull = crate::rover::footprint();
+    let hull = mouse_sim::chassis::footprint();
     for pair in hull.windows(2) {
         let [x, y] = pair[0];
         let [u, t] = pair[1];
@@ -467,6 +492,39 @@ mod tests {
             assert_eq!(ground.len(), count);
             assert!(ground.iter().all(|p| p[2] == 0.));
         }
+    }
+
+    #[test]
+    fn tilted_lens_guides_land_on_the_level_floor() {
+        let ctx = eframe::egui::Context::default();
+        let view = Inspection {
+            optics: Some(Optics::d03()),
+            layers: Layers {
+                depth: true,
+                camera: true,
+                ..Default::default()
+            },
+            support: Some(mouse_sim::terrain::Attitude::from_wheels([
+                22., 22., 0., 0.,
+            ])),
+            ..Default::default()
+        };
+        let mut floor_hits = 0;
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            view.paint(
+                ui.painter(),
+                Pose::default(),
+                true,
+                |_| Vec::new(),
+                |a, b, _| {
+                    assert!(a[2] >= -1e-9 && b[2] >= -1e-9);
+                    if b[2].abs() < 1e-9 {
+                        floor_hits += 1;
+                    }
+                },
+            );
+        });
+        assert!(floor_hits >= 4);
     }
 
     #[test]

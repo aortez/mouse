@@ -1,6 +1,8 @@
 //! Reproducible, hardware-independent experiments for Mouse.
 
+pub mod chassis;
 pub mod comparison;
+pub mod depth;
 pub mod drivetrain;
 pub mod effectiveness;
 pub mod frontier;

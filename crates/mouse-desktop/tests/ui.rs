@@ -2139,3 +2139,58 @@ fn inspection_layers_and_playground_rigs_leave_patrol_calibration_alone() {
     assert_eq!(h.state().active_mount(), &d03);
     assert!(!h.state().runtime().last_samples().is_empty());
 }
+
+#[test]
+fn test_lane_and_depth_bench_keep_physical_inputs_separate() {
+    use mouse_sim::depth::Fixture;
+    let app = MouseApp::new(DesktopConfig {
+        mode: WorkbenchMode::Playground,
+        viewport_mode: ViewportMode::Fpv,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut h = Harness::builder()
+        .with_size([1460., 1000.])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+    h.step();
+    h.get_by_label("Test lane").click();
+    h.run_steps(3);
+    let lane = h.state().runtime().room().lane.unwrap();
+    assert_eq!(
+        (lane.front, lane.rear),
+        (Fixture::LowBox, Fixture::StepDown)
+    );
+    assert_eq!(
+        h.state().sensor_camera_view(),
+        mouse_desktop::fpv::SensorCameraView::Orbit
+    );
+    h.get_by_label("Clear lane").click();
+    h.run_steps(3);
+    let room = h.state().runtime().room();
+    assert_eq!(room.fixtures().count(), 0);
+    let frame = *h.state().runtime().depth_window().last().unwrap();
+    h.get_by_label("Depth bench").click();
+    h.run_steps(3);
+    h.get_by_label("Rotate input 180°").click();
+    h.run_steps(2);
+    assert_eq!(
+        h.state().runtime().depth_window().last().unwrap().front,
+        frame.front
+    );
+    h.get_by_label("Square wall").click();
+    h.run_steps(2);
+    h.get_by_label("Use source mount").click();
+    h.run_steps(2);
+    h.get_by_label("Original").click();
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .runtime()
+            .depth_window()
+            .last()
+            .unwrap()
+            .rear
+            .is_none()
+    );
+    assert_eq!(h.state().runtime().room().fixtures().count(), 0);
+}

@@ -3763,6 +3763,23 @@ impl LiveRoverState {
         self.motion_diag.lift_latched || self.motion_diag.lift_hold_active
     }
 
+    /// The rear endpoint also streams during motion. Check measured
+    /// wheel speeds and gyro independently of who controls the rover.
+    pub(crate) fn parked_for_depth(&self) -> bool {
+        matches!(self.status, LiveStatus::Streaming(_))
+            && !self.is_actively_moving()
+            && !self.is_auto_stepping()
+            && !self.is_lift_locked()
+            && self
+                .last_tel_received_at
+                .is_some_and(|t| t.elapsed() <= GLIDE_MAX_TELEMETRY_STALE)
+            && self.telemetry.as_ref().is_some_and(|t| {
+                t.l_mps == 0.
+                    && t.r_mps == 0.
+                    && (t.gz_raw as f64 / mouse_sim::tracking::GYRO_Z_LSB_PER_CW_DPS).abs() <= 3.
+            })
+    }
+
     pub fn prune_expired_tactile_obstacles(&mut self) {
         let now = Instant::now();
         self.tactile_obstacles.retain(|o| !o.is_expired(now));
@@ -7221,6 +7238,42 @@ mod tests {
         assert_eq!(f.seq, 42);
         assert_eq!((f.width, f.height), (16, 12));
         assert_eq!(f.rgba.len(), 16 * 12 * 4);
+    }
+
+    #[test]
+    fn depth_bench_requires_known_age_and_fresh_measured_rest_on_both_ends() {
+        let mut rover = LiveRoverState::new(3.5, DEFAULT_CELL_M, None);
+        rover.status = LiveStatus::Streaming("test".into());
+        rover.telemetry = Some(LiveTelemetry::default());
+        let grid = [[250u16; 8]; 8];
+        rover.terrain = Some(parse_terrain_response(&serde_json::json!({
+            "stamp":{"valid":true}, "summary":{"state":"observed","age_ms":12},
+            "depth":{"mount":mouse_sim::depth::FRONT,"raw_mm":grid}
+        })));
+        rover.rear_terrain = Some(parse_rear_terrain_response(&serde_json::json!({
+            "available":true,"stamp":{"valid":true},"depth":{"mount":mouse_sim::depth::REAR,"raw_mm":grid}
+        })));
+        let present = |r: &LiveRoverState| {
+            [false, true].map(|rear| crate::depth_bench::live(r, rear).is_some())
+        };
+        assert_eq!(present(&rover), [false, false]);
+        rover.last_tel_received_at = Some(Instant::now());
+        assert_eq!(present(&rover), [true, false]);
+        rover.rear_terrain.as_mut().unwrap().age_ms = Some(10);
+        assert_eq!(present(&rover), [true, true]);
+        rover.telemetry.as_mut().unwrap().l_mps = 0.01;
+        assert_eq!(present(&rover), [false, false]);
+        rover.telemetry.as_mut().unwrap().l_mps = 0.;
+        rover.telemetry.as_mut().unwrap().gz_raw = 180;
+        assert_eq!(present(&rover), [false, false]);
+        rover.telemetry.as_mut().unwrap().gz_raw = 0;
+        rover.motion_diag.lift_hold_active = true;
+        assert_eq!(present(&rover), [false, false]);
+        rover.motion_diag.lift_hold_active = false;
+        rover.terrain.as_mut().unwrap().state = "unavailable".into();
+        assert_eq!(present(&rover), [false, true]);
+        rover.last_tel_received_at = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(present(&rover), [false, false]);
     }
 
     #[test]

@@ -1,12 +1,15 @@
 //! Dynamic 2D room with differential-drive physics, movable obstacles, and
 //! a time-varying 10 Hz exploration patrol.
 
-use rapier2d::prelude::{PointQuery, Ray, RayCast, Segment, Vector};
+use rapier2d::prelude::{Ray, RayCast, Segment, Vector};
 
+use crate::depth::{Fixture, Lane, Scene, Surface};
 use crate::ld19::Sample;
 use crate::occupancy::{Mount, Pose};
+use crate::rig::SensorRig;
 
 pub const SCAN_DT_S: f64 = 0.10;
+/// Legacy planning and Reflex margin. Physical contact uses the CAD hull.
 pub const ROVER_RADIUS_M: f32 = 0.145;
 pub const TRACK_WIDTH_M: f64 = 0.175;
 
@@ -26,9 +29,12 @@ pub enum RoomLayout {
     Slalom,
     /// Held-out four-quadrant island layout with offset side baffles for generalization tests.
     Crossroads,
+    /// Editable parked sensor targets and a full-width partition with a central gap.
+    TestLane,
 }
 
 impl RoomLayout {
+    /// Exploration and training layouts exclude the configurable test fixture.
     pub const ALL: [Self; 5] = [
         Self::TwoBoxes,
         Self::TwoRooms,
@@ -51,6 +57,7 @@ impl RoomLayout {
             Self::LCorridor => "l-corridor",
             Self::Slalom => "slalom",
             Self::Crossroads => "crossroads",
+            Self::TestLane => "test-lane",
         }
     }
 
@@ -61,6 +68,7 @@ impl RoomLayout {
             Self::LCorridor => "L-Corridor",
             Self::Slalom => "Slalom",
             Self::Crossroads => "Crossroads",
+            Self::TestLane => "Test lane",
         }
     }
 
@@ -71,6 +79,7 @@ impl RoomLayout {
             "l-corridor" => Some(Self::LCorridor),
             "slalom" => Some(Self::Slalom),
             "crossroads" => Some(Self::Crossroads),
+            "test-lane" => Some(Self::TestLane),
             _ => None,
         }
     }
@@ -97,6 +106,7 @@ impl RoomLayout {
                 y_m: -1.10,
                 heading_deg: 0.0,
             },
+            Self::TestLane => Pose::default(),
             Self::Crossroads => Pose {
                 x_m: -0.95,
                 y_m: -1.05,
@@ -109,6 +119,7 @@ impl RoomLayout {
 #[derive(Clone, Debug)]
 pub struct DynamicRoom {
     pub layout: RoomLayout,
+    pub lane: Option<Lane>,
     pub outer_min: [f32; 2],
     pub outer_max: [f32; 2],
     pub fixed_box_center: [f32; 2],
@@ -138,8 +149,10 @@ fn push_rect(out: &mut Vec<[f32; 4]>, cx: f32, cy: f32, hx: f32, hy: f32) {
 impl DynamicRoom {
     pub fn from_layout(layout: RoomLayout) -> Self {
         match layout {
+            RoomLayout::TestLane => Self::test_lane(Lane::default()),
             RoomLayout::TwoBoxes => Self {
                 layout,
+                lane: None,
                 outer_min: [-1.60, -1.20],
                 outer_max: [1.60, 1.60],
                 fixed_box_center: [0.35, 0.70],
@@ -151,6 +164,7 @@ impl DynamicRoom {
             },
             RoomLayout::TwoRooms => Self {
                 layout,
+                lane: None,
                 outer_min: [-1.70, -1.60],
                 outer_max: [1.70, 1.60],
                 // Inner obstacle inside the north-east half of the upper room.
@@ -169,6 +183,7 @@ impl DynamicRoom {
             },
             RoomLayout::LCorridor => Self {
                 layout,
+                lane: None,
                 outer_min: [-1.60, -1.60],
                 outer_max: [1.60, 1.60],
                 // East-wing baffle forcing a path west around it to see the north-east corner.
@@ -184,6 +199,7 @@ impl DynamicRoom {
             },
             RoomLayout::Slalom => Self {
                 layout,
+                lane: None,
                 outer_min: [-1.65, -1.55],
                 outer_max: [1.65, 1.55],
                 fixed_box_center: [0.55, -0.35],
@@ -195,6 +211,7 @@ impl DynamicRoom {
             },
             RoomLayout::Crossroads => Self {
                 layout,
+                lane: None,
                 outer_min: [-1.65, -1.65],
                 outer_max: [1.65, 1.65],
                 // Central island creating four connected avenues around the room.
@@ -212,18 +229,52 @@ impl DynamicRoom {
         }
     }
 
-    /// All currently active solid interior rectangles `(center, half)` in metres.
-    pub fn active_boxes(&self) -> Vec<([f32; 2], [f32; 2])> {
-        let mut boxes = Vec::with_capacity(self.extra_boxes.len() + 2);
-        boxes.push((self.fixed_box_center, self.fixed_box_half));
-        boxes.extend_from_slice(&self.extra_boxes);
-        if self.movable_box_present {
-            boxes.push((self.movable_box_center, self.movable_box_half));
+    pub fn test_lane(mut lane: Lane) -> Self {
+        lane.opening_mm = lane.opening_mm.clamp(120, 800);
+        let inner = f32::from(lane.opening_mm) * 0.0005;
+        let outer = 1.1;
+        let x = (outer + inner) * 0.5;
+        let half = [(outer - inner) * 0.5, 0.055];
+        Self {
+            layout: RoomLayout::TestLane,
+            lane: Some(lane),
+            outer_min: [-outer, -1.3],
+            outer_max: [outer, 1.65],
+            fixed_box_center: [-x, 0.84],
+            fixed_box_half: half,
+            extra_boxes: vec![([x, 0.84], half)],
+            movable_box_center: [-0.72, 0.15],
+            movable_box_half: [0.12, 0.1],
+            movable_box_present: false,
         }
-        boxes
     }
 
-    /// True if `(x_m, y_m)` lies outside the outer enclosure or inside any active solid box.
+    pub(crate) fn boxes(&self) -> impl Iterator<Item = ([f32; 2], [f32; 2])> + '_ {
+        std::iter::once((self.fixed_box_center, self.fixed_box_half))
+            .chain(self.extra_boxes.iter().copied())
+            .chain(
+                self.movable_box_present
+                    .then_some((self.movable_box_center, self.movable_box_half)),
+            )
+    }
+
+    /// Active room rectangles. The lane has additional finite-height surfaces.
+    pub fn active_boxes(&self) -> Vec<([f32; 2], [f32; 2])> {
+        self.boxes().collect()
+    }
+
+    /// Ground truth includes openings in the floor and objects the laser
+    /// can pass above or below. Keep these separate from the laser scene.
+    fn blocking_fixtures(&self) -> impl Iterator<Item = Surface> {
+        self.fixtures().filter(|f| {
+            matches!(
+                f.kind,
+                Fixture::LowBox | Fixture::TableLeg | Fixture::Overhang | Fixture::StepDown
+            )
+        })
+    }
+
+    /// True outside the enclosure or inside an impassable feature.
     pub fn point_is_solid(&self, x_m: f32, y_m: f32) -> bool {
         if x_m < self.outer_min[0]
             || x_m > self.outer_max[0]
@@ -232,9 +283,11 @@ impl DynamicRoom {
         {
             return true;
         }
-        self.active_boxes()
-            .into_iter()
+        self.boxes()
             .any(|(c, h)| (x_m - c[0]).abs() <= h[0] && (y_m - c[1]).abs() <= h[1])
+            || self
+                .blocking_fixtures()
+                .any(|f| f.contains([x_m.into(), y_m.into()]))
     }
 
     /// Active wall and obstacle line segments `[x1, y1, x2, y2]` in metres.
@@ -246,8 +299,24 @@ impl DynamicRoom {
         out.push([max_x, min_y, max_x, max_y]);
         out.push([max_x, max_y, min_x, max_y]);
         out.push([min_x, max_y, min_x, min_y]);
-        for (center, half) in self.active_boxes() {
+        for (center, half) in self.boxes() {
             push_rect(&mut out, center[0], center[1], half[0], half[1]);
+        }
+        out
+    }
+
+    pub(crate) fn scoring_segments(&self) -> Vec<[f32; 4]> {
+        let mut out = self.segments();
+        for f in self.blocking_fixtures() {
+            let [x0, y0] = f.min;
+            let [x1, y1] = f.max;
+            push_rect(
+                &mut out,
+                ((x0 + x1) * 0.5) as f32,
+                ((y0 + y1) * 0.5) as f32,
+                ((x1 - x0) * 0.5) as f32,
+                ((y1 - y0) * 0.5) as f32,
+            );
         }
         out
     }
@@ -288,6 +357,40 @@ impl DynamicRoom {
     ) -> Vec<Sample> {
         let scanner = physical_mount.scanner_pose(chassis_pose);
         let origin = Vector::new(scanner.x_m as f32, scanner.y_m as f32);
+        if self.lane.is_some() {
+            let scene = Scene::new(self, chassis_pose);
+            let rig = if *physical_mount == SensorRig::Centered.lidar() {
+                SensorRig::Centered
+            } else {
+                SensorRig::Original
+            };
+            let laser = [
+                physical_mount.right_offset_m,
+                physical_mount.forward_offset_m,
+                rig.laser_height_mm() * 0.001,
+            ];
+            return angles_deg
+                .into_iter()
+                .map(|angle_deg| {
+                    let (s, c) = (angle_deg - physical_mount.forward_deg)
+                        .to_radians()
+                        .sin_cos();
+                    let range = scene.cast(laser, [s, c, 0.]);
+                    let range_mm = if physical_mount.is_masked(angle_deg) {
+                        MASKED_SELF_HIT_MM
+                    } else if range > physical_mount.max_range_m {
+                        0
+                    } else {
+                        (range * 1000.).round() as u16
+                    };
+                    Sample {
+                        angle_deg,
+                        range_mm,
+                        confidence: if range_mm == 0 { 0 } else { 220 },
+                    }
+                })
+                .collect();
+        }
         let walls: Vec<Segment> = self
             .segments()
             .into_iter()
@@ -324,65 +427,36 @@ impl DynamicRoom {
             .collect()
     }
 
-    /// Advance differential-drive chassis kinematics over `dt_s` with Rapier 2D
-    /// circle-vs-segment collision sliding against room walls and boxes.
+    /// Differential drive with sliding contact against the oriented CAD hull.
     pub fn step_drive(&self, pose: Pose, left_mps: f64, right_mps: f64, dt_s: f64) -> Pose {
         self.step_drive_checked(pose, left_mps, right_mps, dt_s).0
     }
 
-    /// Advance differential-drive chassis kinematics over `dt_s`, returning `(new_pose, had_contact)`
-    /// where `had_contact` is true if the rover's circular bumper touched any wall or box segment.
     pub fn step_drive_checked(
         &self,
-        mut pose: Pose,
+        pose: Pose,
         left_mps: f64,
         right_mps: f64,
         dt_s: f64,
     ) -> (Pose, bool) {
-        let steps = ((dt_s / 0.02).ceil() as usize).max(1);
-        let h = dt_s / steps as f64;
-        let linear = 0.5 * (left_mps + right_mps);
-        // Left wheel faster than right turns clockwise (+heading_deg).
-        let omega_deg_s = ((left_mps - right_mps) / TRACK_WIDTH_M).to_degrees();
-        let colliders: Vec<Segment> = self
-            .segments()
-            .into_iter()
-            .map(|[x1, y1, x2, y2]| Segment::new(Vector::new(x1, y1), Vector::new(x2, y2)))
-            .collect();
-        let mut had_contact = false;
+        self.step_drive_with_mount(pose, left_mps, right_mps, dt_s, None)
+    }
 
-        for _ in 0..steps {
-            let mid_heading = pose.heading_deg + 0.5 * omega_deg_s * h;
-            let (sin, cos) = mid_heading.to_radians().sin_cos();
-            let mut pos = Vector::new(
-                (pose.x_m + linear * sin * h) as f32,
-                (pose.y_m + linear * cos * h) as f32,
-            );
-            for _pass in 0..3 {
-                for seg in &colliders {
-                    let proj = seg.project_local_point(pos, true);
-                    let delta = pos - proj.point;
-                    let dist = delta.length();
-                    if dist < ROVER_RADIUS_M {
-                        if dist < ROVER_RADIUS_M - 1e-4 {
-                            had_contact = true;
-                        }
-                        let normal = if dist > 1e-5 {
-                            delta / dist
-                        } else {
-                            let dir = seg.b - seg.a;
-                            Vector::new(-dir.y, dir.x).normalize_or_zero()
-                        };
-                        pos += normal * (ROVER_RADIUS_M - dist);
-                    }
-                }
-            }
-            pose.x_m = f64::from(pos.x);
-            pose.y_m = f64::from(pos.y);
-            pose.heading_deg =
-                (pose.heading_deg + omega_deg_s * h + 180.0).rem_euclid(360.0) - 180.0;
-        }
-        (pose, had_contact)
+    pub(crate) fn step_drive_with_mount(
+        &self,
+        pose: Pose,
+        left_mps: f64,
+        right_mps: f64,
+        dt_s: f64,
+        laser: Option<&Mount>,
+    ) -> (Pose, bool) {
+        let linear = 0.5 * (left_mps + right_mps);
+        let omega = (left_mps - right_mps) / TRACK_WIDTH_M;
+        // Original moves the scanner forward and into the shelf's height band.
+        let extra_lid = laser
+            .filter(|m| self.lane.is_some() && **m == SensorRig::Original.lidar())
+            .map(|m| [m.right_offset_m, m.forward_offset_m]);
+        crate::chassis::advance(self, pose, linear, omega, dt_s, extra_lid)
     }
 }
 
@@ -496,7 +570,7 @@ mod tests {
             pose = room.step_drive(pose, 0.5, 0.5, 0.1);
         }
         assert!(
-            pose.y_m <= f64::from(room.outer_max[1] - ROVER_RADIUS_M) + 1e-3,
+            (pose.y_m + 0.10127 - f64::from(room.outer_max[1])).abs() < 1e-4,
             "rover crossed north wall: y = {}",
             pose.y_m
         );
