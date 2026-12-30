@@ -430,6 +430,8 @@ pub struct TeleopReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_clearance_m: Option<f64>,
     pub reflex_veto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reflex_blocker: Option<String>,
     pub mode: String,
     #[serde(default)]
     pub waking: bool,
@@ -1323,6 +1325,7 @@ mod tests {
             reflex_scale: 0.57,
             forward_clearance_m: Some(0.41),
             reflex_veto: false,
+            reflex_blocker: None,
             mode: "drive".to_owned(),
             waking: false,
             error: None,

@@ -1976,21 +1976,26 @@ fn reflex_callout_badge(overlay: &FpvOverlayState) -> Option<(String, Color32)> 
     }
     if overlay.reflex_veto || overlay.reflex_scale <= 0.01 {
         let label = match (overlay.reflex_blocker_label, overlay.forward_clearance_m) {
-            (Some(tag), Some(clr)) if clr <= 0.40 => format!("REFLEX STOP · {clr:.2}m ({tag})"),
+            (Some(tag), Some(clr)) if clr <= 0.40 && tag == "low/ToF" => {
+                format!("REFLEX STOP · {clr:.2}m ({tag})")
+            }
             (Some(tag), _) => format!("REFLEX STOP · {tag}"),
-            (None, Some(clr)) if clr > 0.35 => "REFLEX STOP · arc/rear".to_owned(),
+            (None, Some(clr)) if clr > 0.35 => "REFLEX STOP".to_owned(),
             (None, Some(clr)) => format!("REFLEX STOP · {clr:.2}m"),
             (None, None) => "REFLEX STOP · blind".to_owned(),
         };
         Some((label, Color32::from_rgb(245, 102, 102)))
     } else if overlay.reflex_scale < 0.98 {
         let label = match (overlay.reflex_blocker_label, overlay.forward_clearance_m) {
-            (Some(tag), Some(clr)) => format!(
+            (Some(tag), Some(clr)) if tag == "low/ToF" => format!(
                 "SOFT WALL {:.0}% · {clr:.2}m ({tag})",
                 overlay.reflex_scale * 100.0
             ),
-            (_, Some(clr)) => format!("SOFT WALL {:.0}% · {clr:.2}m", overlay.reflex_scale * 100.0),
-            (_, None) => format!("SOFT WALL {:.0}%", overlay.reflex_scale * 100.0),
+            (Some(tag), _) => format!("SOFT WALL {:.0}% ({tag})", overlay.reflex_scale * 100.0),
+            (None, Some(clr)) => {
+                format!("SOFT WALL {:.0}% · {clr:.2}m", overlay.reflex_scale * 100.0)
+            }
+            (None, None) => format!("SOFT WALL {:.0}%", overlay.reflex_scale * 100.0),
         };
         Some((label, Color32::from_rgb(255, 192, 96)))
     } else {
@@ -2670,14 +2675,24 @@ mod tests {
             "REFLEX STOP · 0.14m (low/ToF)"
         );
 
-        let distant_arc = FpvOverlayState {
+        let distant_unknown = FpvOverlayState {
             forward_clearance_m: Some(0.61),
             reflex_blocker_label: None,
             ..base.clone()
         };
         assert_eq!(
-            reflex_callout_badge(&distant_arc).unwrap().0,
-            "REFLEX STOP · arc/rear"
+            reflex_callout_badge(&distant_unknown).unwrap().0,
+            "REFLEX STOP"
+        );
+
+        let rear_stop = FpvOverlayState {
+            forward_clearance_m: Some(0.34),
+            reflex_blocker_label: Some("rear"),
+            ..base.clone()
+        };
+        assert_eq!(
+            reflex_callout_badge(&rear_stop).unwrap().0,
+            "REFLEX STOP · rear"
         );
 
         let close_lidar = FpvOverlayState {

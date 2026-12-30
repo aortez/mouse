@@ -1841,6 +1841,7 @@ pub struct MotionSupervisor {
     last_telemetry_meta: TelemetryMeta,
     last_yaw_rate_rps: f64,
     last_reflex_scale: f64,
+    last_reflex_blocker: Option<&'static str>,
     pub(crate) camera_mount: CameraMount,
     gimbal: GimbalState,
     last_stop_reason: Option<StopReason>,
@@ -1880,6 +1881,7 @@ impl MotionSupervisor {
             last_telemetry_meta: TelemetryMeta::default(),
             last_yaw_rate_rps: 0.0,
             last_reflex_scale: 1.0,
+            last_reflex_blocker: None,
             camera_mount: CameraMount::PanTilt,
             gimbal: GimbalState::default(),
             last_stop_reason: None,
@@ -1934,6 +1936,12 @@ impl MotionSupervisor {
         (v, w, self.last_reflex_scale)
     }
 
+    /// Exact limiting Reflex gate from the most recent active check (`"lidar"`, `"low_tof"`,
+    /// `"arc"`, `"rear"`, `"rear_drop"`, `"blind"`), or `None` when unrestricted.
+    pub fn reflex_blocker(&self) -> Option<&'static str> {
+        self.last_reflex_blocker
+    }
+
     /// Nearest forward virtual/below-LiDAR obstacle inside the front chassis corridor (metres).
     pub fn virtual_forward_clearance_m(&self) -> Option<f64> {
         virtual_front_clearance_m(&self.virtual_obstacles)
@@ -1947,6 +1955,25 @@ impl MotionSupervisor {
             .as_ref()
             .and_then(|s| s.clearance.forward_clearance_m);
         fused_front_clearance_m(lidar_fwd, &self.virtual_obstacles)
+    }
+
+    /// Clear stale idle Reflex latches once live clearances show the path is unobstructed again
+    /// (e.g. after removing a blocking landmark or obstacle while parked).
+    pub fn refresh_idle_reflex_feedback(&mut self) {
+        if !matches!(self.mode, Mode::Idle) {
+            return;
+        }
+        let lidar_veto = self
+            .last_lidar
+            .as_ref()
+            .is_some_and(|s| s.clearance.reflex_veto || !s.clearance.forward_coverage_ok);
+        let eff_clear = self
+            .effective_forward_clearance_m()
+            .is_some_and(|c| c >= SOFT_WALL_START_M);
+        if !lidar_veto && eff_clear {
+            self.last_reflex_scale = 1.0;
+            self.last_reflex_blocker = None;
+        }
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -2006,6 +2033,7 @@ impl MotionSupervisor {
     /// pinned via `POST /landmarks` with `low_obstacle: true`).
     pub fn set_virtual_obstacles(&mut self, pts: Vec<(f32, f32)>) {
         self.virtual_obstacles = pts;
+        self.refresh_idle_reflex_feedback();
     }
 
     /// Update confirmed live rear drop-brink points `(right_m, forward_m)` from the rear ToF
@@ -3666,10 +3694,12 @@ impl MotionSupervisor {
 
         if self.requires_grounded_lidar && (v_clamped.abs() > 1e-4 || omega_clamped.abs() > 1e-4) {
             self.last_reflex_scale = 0.0;
+            self.last_reflex_blocker = Some("blind");
             self.last_stop_reason = Some(StopReason::StaleLidar);
             return Err((503, "no grounded LiDAR scan received since lift".to_owned()));
         }
 
+        let mut reflex_blocker: Option<&'static str> = None;
         if v_clamped > 0.0 {
             let Some(scan) = &self.last_lidar else {
                 self.last_stop_reason = Some(StopReason::StaleLidar);
@@ -3684,35 +3714,44 @@ impl MotionSupervisor {
             if soft_wall {
                 if !scan.clearance.forward_coverage_ok {
                     self.last_reflex_scale = 0.0;
+                    self.last_reflex_blocker = Some("blind");
                     self.last_stop_reason = Some(StopReason::ObstacleVeto);
                     return Err((409, "forward LiDAR coverage incomplete".to_owned()));
                 }
-                reflex_scale = soft_wall_scale_for(
+                let (scale, sw_blocker) = soft_wall_scale_and_blocker_for(
                     scan,
                     &self.virtual_obstacles,
                     age_s,
                     v_clamped,
                     omega_clamped,
                 );
+                reflex_scale = scale;
+                reflex_blocker = sw_blocker;
                 let mut v_scaled = v_clamped * reflex_scale;
-                if v_scaled < 0.050
-                    || check_arc_clearance_with_floor(
-                        scan,
-                        &self.virtual_obstacles,
-                        age_s,
-                        v_scaled,
-                        omega_clamped,
-                        SOFT_WALL_HARD_STOP_M,
-                        false,
-                    )
-                    .is_err()
-                {
+                let arc_res = check_arc_clearance_with_floor(
+                    scan,
+                    &self.virtual_obstacles,
+                    age_s,
+                    v_scaled,
+                    omega_clamped,
+                    SOFT_WALL_HARD_STOP_M,
+                    false,
+                );
+                if v_scaled < 0.050 || arc_res.is_err() {
+                    if let Err((_, ref msg)) = arc_res {
+                        reflex_blocker = Some(classify_forward_veto_blocker(
+                            msg,
+                            scan.clearance.forward_clearance_m,
+                            &self.virtual_obstacles,
+                        ));
+                    }
                     v_scaled = 0.0;
                     reflex_scale = 0.0;
                 }
                 v_clamped = v_scaled;
                 if v_clamped <= 1e-4 && omega_clamped.abs() <= 1e-4 {
                     self.last_reflex_scale = 0.0;
+                    self.last_reflex_blocker = reflex_blocker.or(Some("lidar"));
                     return Ok(self.stop(now_ms, StopReason::ObstacleVeto));
                 }
             } else if let Err((reason, msg)) = self.check_arc_clearance(
@@ -3723,6 +3762,11 @@ impl MotionSupervisor {
                 STOP_CLEARANCE_M + BRAKING_MARGIN_M,
             ) {
                 self.last_reflex_scale = 0.0;
+                self.last_reflex_blocker = Some(classify_forward_veto_blocker(
+                    &msg,
+                    scan.clearance.forward_clearance_m,
+                    &self.virtual_obstacles,
+                ));
                 self.last_stop_reason = Some(reason);
                 return Err((409, msg));
             }
@@ -3737,6 +3781,13 @@ impl MotionSupervisor {
             )
         {
             self.last_reflex_scale = 0.0;
+            self.last_reflex_blocker = Some(if reason == StopReason::StaleLidar {
+                "blind"
+            } else if msg.contains("drop") {
+                "rear_drop"
+            } else {
+                "rear"
+            });
             self.last_stop_reason = Some(reason);
             let code = if reason == StopReason::StaleLidar {
                 503
@@ -3755,11 +3806,17 @@ impl MotionSupervisor {
                 check_virtual_pivot_clearance(&self.virtual_obstacles, sweep_deg)
             {
                 self.last_reflex_scale = 0.0;
+                self.last_reflex_blocker = Some("low_tof");
                 self.last_stop_reason = Some(reason);
                 return Err((409, msg));
             }
         }
         self.last_reflex_scale = reflex_scale;
+        self.last_reflex_blocker = if reflex_scale < 0.999 {
+            reflex_blocker
+        } else {
+            None
+        };
 
         let expires = now_ms.saturating_add(lease_ms);
         match &mut self.mode {
@@ -5536,13 +5593,33 @@ fn fused_front_clearance_m(
     }
 }
 
-fn soft_wall_scale_for(
+fn classify_forward_veto_blocker(
+    msg: &str,
+    lidar_clearance_m: Option<f64>,
+    virtual_obstacles: &[(f32, f32)],
+) -> &'static str {
+    if msg.contains("coverage") || msg.contains("blind") {
+        "blind"
+    } else if msg.contains("virtual") {
+        "low_tof"
+    } else if msg.contains("arc") || msg.contains("margin") {
+        "arc"
+    } else if let Some(virt) = virtual_front_clearance_m(virtual_obstacles)
+        && lidar_clearance_m.is_none_or(|lidar| virt + 1e-3 < lidar)
+    {
+        "low_tof"
+    } else {
+        "lidar"
+    }
+}
+
+fn soft_wall_scale_and_blocker_for(
     scan: &LastLidarScan,
     virtual_obstacles: &[(f32, f32)],
     age_s: f64,
     speed_mps: f64,
     omega_rps: f64,
-) -> f64 {
+) -> (f64, Option<&'static str>) {
     let traveled = speed_mps.max(0.0) * age_s;
     let turning = omega_rps.abs() >= CURVED_ARC_OMEGA_THRESHOLD_RPS;
     let hard_floor = if !turning {
@@ -5555,11 +5632,11 @@ fn soft_wall_scale_for(
     } else {
         SOFT_WALL_CURVED_FRONT_START_M
     };
+    let lidar_fwd = scan.clearance.forward_clearance_m;
+    let virt_fwd = virtual_front_clearance_m(virtual_obstacles);
     let front_scale = if !scan.clearance.forward_coverage_ok {
         0.0
-    } else if let Some(clr) =
-        fused_front_clearance_m(scan.clearance.forward_clearance_m, virtual_obstacles)
-    {
+    } else if let Some(clr) = fused_front_clearance_m(lidar_fwd, virtual_obstacles) {
         let eff = clr - traveled;
         if eff <= hard_floor {
             0.0
@@ -5595,7 +5672,23 @@ fn soft_wall_scale_for(
     } else {
         1.0
     };
-    front_scale.min(arc_scale)
+    let scale = front_scale.min(arc_scale);
+    let blocker = if !scan.clearance.forward_coverage_ok {
+        Some("blind")
+    } else if scale >= 0.999 {
+        None
+    } else if front_scale <= arc_scale {
+        if let Some(virt) = virt_fwd
+            && lidar_fwd.is_none_or(|lidar| virt + 1e-3 < lidar)
+        {
+            Some("low_tof")
+        } else {
+            Some("lidar")
+        }
+    } else {
+        Some("arc")
+    };
+    (scale, blocker)
 }
 
 fn check_arc_clearance_for(
@@ -9856,5 +9949,53 @@ mod tests {
         let eff = sup.effective_forward_clearance_m().unwrap();
         assert!((virt - 0.145).abs() < 0.01, "got {virt}");
         assert!((eff - virt).abs() < 1e-6, "effective={eff} virtual={virt}");
+
+        // N2: Forward veto by virtual obstacle sets blocker="low_tof"; removing obstacle while idle
+        // clears stale zero scale & blocker cleanly.
+        sup.observe_telemetry(TelemetryInput {
+            mono_ms: 100,
+            v_volts: 12.0,
+            l_mps: 0.0,
+            r_mps: 0.0,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            gz_raw: 0,
+            raw_line: None,
+        });
+        let _ = sup.set_drive_with_soft_wall(
+            100,
+            DriveRequest {
+                v_mps: 0.12,
+                omega_rps: 0.0,
+                lease_ms: 300,
+                allow_reverse: false,
+            },
+            true,
+        );
+        assert_eq!(sup.drive_feedback().2, 0.0);
+        assert_eq!(sup.reflex_blocker(), Some("low_tof"));
+
+        // Removing the virtual obstacle while idle refreshes feedback back to clear.
+        sup.set_virtual_obstacles(Vec::new());
+        assert_eq!(sup.drive_feedback().2, 1.0);
+        assert_eq!(sup.reflex_blocker(), None);
+
+        // N2: Reverse command blocked by a rear obstacle MUST report blocker="rear" even when a
+        // forward virtual obstacle sits at ~0.34 m.
+        sup.set_virtual_obstacles(vec![(0.0, 0.395), (0.0, -0.15)]);
+        let rev_res = sup.set_drive_with_soft_wall(
+            110,
+            DriveRequest {
+                v_mps: -0.08,
+                omega_rps: 0.0,
+                lease_ms: 300,
+                allow_reverse: true,
+            },
+            true,
+        );
+        assert!(rev_res.is_err());
+        assert_eq!(sup.reflex_blocker(), Some("rear"));
     }
 }

@@ -389,29 +389,44 @@ impl Navigation {
         }
     }
 
-    /// Prune remembered parked ToF tracks that sit squarely inside an actively observed
-    /// clear horizontal floor patch on the front ToF, so transient rug-seam ghosts vanish
-    /// as soon as live ToF confirms flat clear floor there.
-    fn prune_tracked_low_obstacles_in_clear_front_floor(&mut self, now_ms: u64) {
-        if self.tracked_low_obstacles.is_empty() {
+    /// Prune remembered parked ToF tracks ONLY when confirmed horizontal floor cells
+    /// (`|z| <= 25 mm`) actually cover that specific track's footprint center, and never
+    /// prune freshly observed hits (`age < MAX_AGE_MS`), protecting 25–34 mm obstacles
+    /// and central `NoDepth` holes.
+    fn prune_tracked_low_obstacles_in_clear_front_floor(
+        &mut self,
+        now_ms: u64,
+        live: &LiveFrontHazard,
+    ) {
+        if self.tracked_low_obstacles.is_empty() || live.floor_cell_body_xy_m.is_empty() {
             return;
         }
         let pose = self.pose();
         let (sin_h, cos_h) = pose.heading_deg.to_radians().sin_cos();
-        let window_y_m = self
-            .depth_override
-            .as_ref()
-            .map_or_else(|| self.rig.depth().forward_mm, |(m, _)| m.forward_mm)
-            / 1000.0;
         let pruned = &mut self.pruned_track_ids;
         self.tracked_low_obstacles.retain(|tr| {
+            // Never prune freshly observed parked hits (protects 25–34 mm obstacles below
+            // the 35 mm live low-obstacle threshold).
+            if now_ms.saturating_sub(tr.last_seen_ms) < mouse_brain::terrain::MAX_AGE_MS {
+                return true;
+            }
             let wx = tr.x_m - pose.x_m;
             let wy = tr.y_m - pose.y_m;
             let bx = wx * cos_h - wy * sin_h;
             let by = wx * sin_h + wy * cos_h;
-            let reach_from_window = by - window_y_m;
-            let inside_clear_floor = (0.15..=0.45).contains(&reach_from_window) && bx.abs() <= 0.13;
-            if inside_clear_floor {
+            let footprint_r = tr.radius_m.clamp(0.06, 0.10);
+            let mut center_hit = false;
+            let mut footprint_hits = 0usize;
+            for &[fx, fy] in &live.floor_cell_body_xy_m {
+                let d = (f64::from(fx) - bx).hypot(f64::from(fy) - by);
+                if d <= 0.055 {
+                    center_hit = true;
+                }
+                if d <= footprint_r {
+                    footprint_hits += 1;
+                }
+            }
+            if center_hit && footprint_hits >= 2 {
                 pruned.insert(tr.id, now_ms);
                 false
             } else {
@@ -465,12 +480,18 @@ impl Navigation {
             .collect()
     }
 
-    /// Active non-stale tracked low obstacles (`observed` or `remembered`, excluding aged
-    /// `recheck` and `retired` tracks) eligible to act as Reflex and planning barriers.
+    /// Active non-stale tracked low obstacles eligible to act as Reflex and planning barriers.
+    /// Excludes tracks whose actual age has reached `REVISIT_MS` (10 s) or `retired` tracks,
+    /// while preserving recent ambiguous `recheck` tracks (`age < REVISIT_MS`, e.g. `Isolated`).
     pub fn active_tracked_low_obstacles_at(&self, now_ms: u64) -> Vec<TrackedLowObstacle> {
-        self.tracked_low_obstacles_at(now_ms)
+        let ref_ms = now_ms.max(self.point().decision_ms());
+        self.tracked_low_obstacles_at(ref_ms)
             .into_iter()
-            .filter(|tr| tr.state != "recheck" && tr.state != "retired")
+            .filter(|tr| {
+                tr.state != "retired"
+                    && ref_ms.saturating_sub(tr.last_seen_ms)
+                        < mouse_sim::spatial_memory::REVISIT_MS
+            })
             .collect()
     }
 
@@ -643,7 +664,7 @@ impl Navigation {
             && live.low_points.is_empty()
             && live.drop_points.is_empty()
         {
-            self.prune_tracked_low_obstacles_in_clear_front_floor(available_ms);
+            self.prune_tracked_low_obstacles_in_clear_front_floor(available_ms, &live);
         }
         Ok(())
     }
@@ -1393,6 +1414,7 @@ impl Navigation {
         json!({
             "ok": true,
             "revision": self.map_revision(),
+            "map_epoch": self.map_epoch(),
             "pose": PoseDto::from(self.pose()),
             "stationary": self.point().stationary(),
             "known_free_m2": ((counts.free as f64 * cell_area) * 1000.0).round() / 1000.0,
@@ -2185,16 +2207,47 @@ mod tests {
             "expected remembered track on left side after +90 deg pivot, got: {remembered:?}"
         );
 
-        // Turn back to face the original spot and observe clean flat floor on front ToF:
-        // live clear floor immediately prunes the contradicted remembered track!
+        // Turn back to face the original spot.
+        // B1 regression: central 4 columns returning NoDepth (0) with 12+ outer floor cells
+        // MUST NOT prune the remembered center obstacle!
         world.set_pose_for_test(Pose {
             x_m: 0.0,
             y_m: 0.0,
             heading_deg: 0.0,
         });
-        let flat_grid = synth_floor_grid(mount);
+        let mut nodepth_center = synth_floor_grid(mount);
+        for row in &mut nodepth_center {
+            for cell in row.iter_mut().take(6).skip(2) {
+                *cell = 0;
+            }
+        }
         for k in 0..3u64 {
             let t = later_ms + 50 + k * 67;
+            world.depth(t, t, Some(nodepth_center)).unwrap();
+        }
+        assert_eq!(
+            world.tracked_low_obstacles().len(),
+            1,
+            "NoDepth hole over central columns must NOT prune remembered center track"
+        );
+        assert!(!world.low_obstacle_body_points_at(later_ms + 250).is_empty());
+
+        // B2 regression: a recent track (< REVISIT_MS) whose state is `recheck` (e.g. Isolated)
+        // MUST keep Reflex protection until actual age >= REVISIT_MS or positive clear floor!
+        world.tracked_low_obstacles[0].state = "recheck".into();
+        let recent_recheck_ms = world.tracked_low_obstacles[0].last_seen_ms + 600;
+        assert!(
+            !world
+                .low_obstacle_body_points_at(recent_recheck_ms)
+                .is_empty(),
+            "recent 600 ms ambiguous recheck track must retain Reflex protection"
+        );
+
+        // Now observe genuine clean flat floor directly through the obstacle footprint:
+        // confirmed horizontal floor cells covering the center immediately prune the track!
+        let flat_grid = synth_floor_grid(mount);
+        for k in 0..3u64 {
+            let t = later_ms + 400 + k * 67;
             world.depth(t, t, Some(flat_grid)).unwrap();
         }
         assert!(
@@ -2202,8 +2255,59 @@ mod tests {
             "confirmed clear flat floor on front ToF must immediately prune contradicted track"
         );
 
+        // B1 regression: a freshly observed ~28 mm low obstacle (below live 35 mm low threshold,
+        // above parked tracker threshold) MUST NOT be pruned by surrounding floor cells!
+        world.reset_map_at(later_ms + 700, true);
+        let mut low_28mm = synth_floor_grid(mount);
+        for (row_idx, row) in low_28mm.iter_mut().enumerate().take(7).skip(5) {
+            for (col_idx, cell) in row.iter_mut().enumerate().take(5).skip(3) {
+                let ray = mount.ray(col_idx, row_idx);
+                let d = (mount.height_mm - 28.0) / -ray[2];
+                *cell = d.round() as u16;
+            }
+        }
+        let base_t = later_ms + 800;
+        for i in 0..12u64 {
+            let t = base_t + i * 50;
+            let jitter = if i % 2 == 0 { 1.0 } else { -1.0 };
+            world
+                .telemetry(
+                    t,
+                    Imu {
+                        device_ms: Some(t as u32),
+                        gyro_z_raw: 0,
+                        gyro_xy_raw: None,
+                        accel_raw: Some([jitter, 0.0, 1000.0]),
+                    },
+                    Wheels {
+                        l_mps: 0.0,
+                        r_mps: 0.0,
+                        odl_cm: 0.0,
+                        odr_cm: 0.0,
+                        el_ticks: Some(10),
+                        er_ticks: Some(10),
+                        device_seq: Some(100 + i),
+                    },
+                )
+                .unwrap();
+            if i == 4 {
+                world.lidar(3, t, &rev, false).unwrap();
+            }
+            if i < 9 {
+                world.depth(t, t, Some(low_28mm)).unwrap();
+            }
+        }
+        assert!(
+            !world.tracked_low_obstacles().is_empty(),
+            "fresh 28 mm obstacle below live 35 mm cutoff must NOT be pruned by outer floor cells"
+        );
+        assert!(
+            !world.low_obstacle_body_points_at(base_t + 700).is_empty(),
+            "fresh 28 mm obstacle must retain Reflex virtual points"
+        );
+
         // Map reset clears tracked low obstacles cleanly.
-        world.reset_map_at(later_ms + 500, true);
+        world.reset_map_at(base_t + 900, true);
         assert!(world.tracked_low_obstacles().is_empty());
     }
 
@@ -2218,11 +2322,32 @@ mod tests {
         ));
         let _ = fs::create_dir_all(&dir);
         let lm_path = dir.join("landmarks.json");
-        fs::write(
-            &lm_path,
-            r#"[{"id":7,"name":"stale_box","kind":"box","x_m":0.15,"y_m":0.25,"radius_m":0.12,"low_obstacle":true,"created_unix_s":1}]"#,
-        )
-        .unwrap();
+
+        // Persist a genuine Landmark fixture through the real serializer (valid updated_unix_s).
+        {
+            let mut prev_boot = Navigation::new(Some(lm_path.clone()));
+            prev_boot
+                .upsert_landmark(
+                    LandmarkUpsert {
+                        name: "stale_box".into(),
+                        kind: "box".into(),
+                        x_m: Some(0.15),
+                        y_m: Some(0.25),
+                        dx_m: None,
+                        dy_m: None,
+                        range_m: None,
+                        bearing_deg: None,
+                        radius_m: 0.12,
+                        low_obstacle: true,
+                        note: String::new(),
+                    },
+                    1_700_000_000,
+                )
+                .unwrap();
+        }
+        let persisted: Vec<Landmark> =
+            serde_json::from_str(&fs::read_to_string(&lm_path).unwrap()).unwrap();
+        assert_eq!(persisted.len(), 1);
 
         let mut world = Navigation::new(Some(lm_path.clone()));
         assert!(
