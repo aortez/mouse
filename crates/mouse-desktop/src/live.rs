@@ -278,6 +278,44 @@ pub struct LiveTrackedLowObstacle {
     pub hits: u32,
 }
 
+/// Short-lived world-frame obstacle stamped from a physical console IMU bump (`world.tactile_obstacles`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveTactileObstacle {
+    pub id: u64,
+    pub x_m: f64,
+    pub y_m: f64,
+    pub radius_m: f64,
+    pub dir: String,
+    pub peak_mg: u16,
+    pub hits: u32,
+}
+
+/// Rolling console IMU surface/vibration summary parsed from `/status` (`console.surface` or `motion.surface`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveConsoleSurface {
+    pub surface: String,
+    pub vib_rms_mg: u16,
+    pub vib_ema_mg: f64,
+    pub rough_streak_ms: u64,
+    pub rough_transitions: u64,
+    pub rough_active: bool,
+    pub age_ms: u64,
+    pub received_at: Instant,
+}
+
+impl LiveConsoleSurface {
+    /// Combined source age plus local receipt elapsed time in milliseconds.
+    pub fn effective_age_ms(&self) -> u64 {
+        let elapsed_ms = self.received_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.age_ms.saturating_add(elapsed_ms)
+    }
+
+    /// True while surface telemetry is within 3.5 s (covering the 1.5 s parked `/status` poll cadence).
+    pub fn is_fresh(&self) -> bool {
+        self.effective_age_ms() <= 3_500
+    }
+}
+
 /// One subsystem doctor check parsed from `GET /devices`.
 #[derive(Clone, Debug)]
 pub struct LiveSubsystemCheck {
@@ -394,13 +432,20 @@ pub struct LiveHostHealth {
     pub errors: Vec<String>,
 }
 
-/// Live motion fault, stall latch, and effectiveness event diagnostics.
+/// Live motion fault, stall latch, lift/relocation state, console surface, and effectiveness diagnostics.
 #[derive(Clone, Debug, Default)]
 pub struct LiveMotionDiagnostics {
     pub effectiveness_policy: Option<String>,
     pub last_stop_reason: Option<String>,
     pub motion_fault: Option<EffectivenessEvent>,
     pub motor_stall: Option<LiveMotorStall>,
+    pub lift_latched: bool,
+    pub lift_hold_active: bool,
+    pub lift_event_id: Option<u64>,
+    pub pose_uncertain: bool,
+    pub pose_uncertain_reason: Option<String>,
+    pub console_connected: bool,
+    pub console_surface: Option<LiveConsoleSurface>,
     pub recent_effectiveness: VecDeque<EffectivenessEvent>,
 }
 
@@ -468,7 +513,12 @@ enum WorkerMsg {
     ConsoleStop {
         reason: String,
         send_stop_http: bool,
+        lift_latched: Option<bool>,
+        lift_hold_active: Option<bool>,
+        lift_event_id: Option<u64>,
+        pose_uncertain: Option<bool>,
     },
+    RefreshDiagnostics,
     Acoustic {
         mono_ms: u64,
         sensor: String,
@@ -512,6 +562,10 @@ enum Stage2Cmd {
         motion_gen: u64,
     },
     Stop,
+    AcknowledgeLift {
+        lift_event_id: u64,
+    },
+    ResetServerMap,
     Gimbal {
         pan_deg: f64,
         tilt_deg: f64,
@@ -826,6 +880,76 @@ impl Stage2Client {
                     }
                     Stage2Cmd::Stop => {
                         let _ = stage2_http_request(&addr_bg, "POST", "/stop", Some("{}"));
+                        let _ = rep_tx.send(Stage2Reply::RefreshDiagnostics);
+                    }
+                    Stage2Cmd::AcknowledgeLift { lift_event_id } => {
+                        let body = serde_json::json!({
+                            "acknowledge_lift": true,
+                            "lift_event_id": lift_event_id,
+                        })
+                        .to_string();
+                        match stage2_http_request(&addr_bg, "POST", "/stop", Some(&body)) {
+                            Ok((200, resp)) => {
+                                let acked = serde_json::from_str::<serde_json::Value>(&resp)
+                                    .ok()
+                                    .and_then(|v| v["lift_acknowledged"].as_bool())
+                                    .unwrap_or(false);
+                                let msg = if acked {
+                                    format!(
+                                        "Lift cutout (#{lift_event_id}) acknowledged — motion unlocked"
+                                    )
+                                } else {
+                                    format!(
+                                        "Lift cutout (#{lift_event_id}) not cleared — set Mouse flat and stationary on floor, then retry"
+                                    )
+                                };
+                                let _ = rep_tx.send(Stage2Reply::Notice(msg));
+                            }
+                            Ok((code, resp)) => {
+                                let err = serde_json::from_str::<serde_json::Value>(&resp)
+                                    .ok()
+                                    .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
+                                    .unwrap_or_else(|| format!("HTTP {code}"));
+                                let _ = rep_tx.send(Stage2Reply::Notice(format!(
+                                    "Acknowledge lift error: {err}"
+                                )));
+                            }
+                            Err(err) => {
+                                let _ = rep_tx.send(Stage2Reply::Notice(format!(
+                                    "Acknowledge lift error: {err}"
+                                )));
+                            }
+                        }
+                        let _ = rep_tx.send(Stage2Reply::RefreshDiagnostics);
+                    }
+                    Stage2Cmd::ResetServerMap => {
+                        match stage2_http_request(
+                            &addr_bg,
+                            "POST",
+                            "/map/reset?keep_landmarks=1",
+                            Some("{}"),
+                        ) {
+                            Ok((200, _)) => {
+                                let _ = rep_tx.send(Stage2Reply::Notice(
+                                    "Server map reset (landmarks preserved) — pose_uncertain cleared"
+                                        .to_owned(),
+                                ));
+                            }
+                            Ok((code, resp)) => {
+                                let err = serde_json::from_str::<serde_json::Value>(&resp)
+                                    .ok()
+                                    .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
+                                    .unwrap_or_else(|| format!("HTTP {code}"));
+                                let _ = rep_tx.send(Stage2Reply::Notice(format!(
+                                    "Server map reset error: {err}"
+                                )));
+                            }
+                            Err(err) => {
+                                let _ = rep_tx.send(Stage2Reply::Notice(format!(
+                                    "Server map reset error: {err}"
+                                )));
+                            }
+                        }
                         let _ = rep_tx.send(Stage2Reply::RefreshDiagnostics);
                     }
                     Stage2Cmd::Gimbal {
@@ -1794,7 +1918,13 @@ struct StatusDiag {
     motion_fault: Option<EffectivenessEvent>,
     motor_stall: Option<LiveMotorStall>,
     lift_latched: bool,
+    lift_hold_active: bool,
     lift_event_id: Option<u64>,
+    pose_uncertain: bool,
+    pose_uncertain_reason: Option<String>,
+    console_connected: bool,
+    console_surface: Option<LiveConsoleSurface>,
+    tactile_obstacles: Vec<LiveTactileObstacle>,
     recent_effectiveness: Vec<EffectivenessEvent>,
     frame: Option<(u64, u64)>,
     mono_ms: Option<u64>,
@@ -2223,13 +2353,41 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         .get("motor_stall")
         .filter(|x| !x.is_null())
         .and_then(parse_motor_stall);
+    let console_v = &v["console"];
     let lift_latched = motion_v
         .get("lift_latched")
+        .or_else(|| console_v.get("lift_latched"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let lift_hold_active = console_v
+        .get("lift_hold_active")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let lift_event_id = motion_v
         .get("lift_event_id")
+        .or_else(|| console_v.get("lift_event_id"))
         .and_then(serde_json::Value::as_u64);
+    let console_connected = console_v
+        .get("connected")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let console_surface = console_v
+        .get("surface")
+        .filter(|x| x.is_object())
+        .or_else(|| motion_v.get("surface").filter(|x| x.is_object()))
+        .and_then(parse_console_surface);
+    let pose_uncertain = v
+        .pointer("/world/pose_uncertain")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let pose_uncertain_reason = v
+        .pointer("/world/pose_uncertain_reason")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned);
+    let tactile_obstacles = v
+        .get("world")
+        .map(parse_tactile_obstacles)
+        .unwrap_or_default();
     let mut recent_effectiveness = Vec::new();
     for key in ["active_effectiveness_events", "recent_effectiveness_events"] {
         if let Some(arr) = motion_v.get(key).and_then(serde_json::Value::as_array) {
@@ -2297,7 +2455,13 @@ fn parse_status_diag(v: &serde_json::Value) -> DiagMsg {
         motion_fault,
         motor_stall,
         lift_latched,
+        lift_hold_active,
         lift_event_id,
+        pose_uncertain,
+        pose_uncertain_reason,
+        console_connected,
+        console_surface,
+        tactile_obstacles,
         recent_effectiveness,
         frame,
         mono_ms,
@@ -2480,6 +2644,98 @@ fn parse_fusion_state(v: &serde_json::Value, obs_pi_pose: Option<Pose>) -> LiveF
         rear_drop_points_body_m,
         received_at: Instant::now(),
     }
+}
+
+fn parse_console_surface(v: &serde_json::Value) -> Option<LiveConsoleSurface> {
+    let obj = v.as_object()?;
+    let surface = obj.get("surface")?.as_str()?.trim();
+    if surface.is_empty() {
+        return None;
+    }
+    let vib_rms_mg = obj
+        .get("vib_rms_mg")
+        .and_then(serde_json::Value::as_u64)?
+        .min(u64::from(u16::MAX)) as u16;
+    let vib_ema_mg = obj
+        .get("vib_ema_mg")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|x| x.is_finite() && *x >= 0.0)
+        .unwrap_or_else(|| f64::from(vib_rms_mg));
+    Some(LiveConsoleSurface {
+        surface: surface.to_owned(),
+        vib_rms_mg,
+        vib_ema_mg,
+        rough_streak_ms: obj
+            .get("rough_streak_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        rough_transitions: obj
+            .get("rough_transitions")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        rough_active: obj
+            .get("rough_active")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        age_ms: obj
+            .get("age_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        received_at: Instant::now(),
+    })
+}
+
+fn parse_tactile_obstacles(v: &serde_json::Value) -> Vec<LiveTactileObstacle> {
+    v.get("tactile_obstacles")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(64)
+                .filter_map(|item| {
+                    let id = item.get("id")?.as_u64()?;
+                    let x_m = item.get("x_m")?.as_f64()?;
+                    let y_m = item.get("y_m")?.as_f64()?;
+                    let radius_m = item
+                        .get("radius_m")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.08);
+                    if !x_m.is_finite()
+                        || !y_m.is_finite()
+                        || !radius_m.is_finite()
+                        || x_m.abs() > 100.0
+                        || y_m.abs() > 100.0
+                    {
+                        return None;
+                    }
+                    let dir = item
+                        .get("dir")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("bump")
+                        .to_owned();
+                    let peak_mg = item
+                        .get("peak_mg")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0)
+                        .min(u64::from(u16::MAX)) as u16;
+                    Some(LiveTactileObstacle {
+                        id,
+                        x_m,
+                        y_m,
+                        radius_m: radius_m.clamp(0.03, 1.0),
+                        dir,
+                        peak_mg,
+                        hits: item
+                            .get("hits")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(1)
+                            .min(u64::from(u32::MAX)) as u32,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_tracked_low_obstacles(v: &serde_json::Value) -> Vec<LiveTrackedLowObstacle> {
@@ -3092,6 +3348,7 @@ pub struct LiveRoverState {
     pub landmarks: Vec<LiveLandmark>,
     pub fusion: Option<LiveFusionState>,
     pub tracked_low_obstacles: Vec<LiveTrackedLowObstacle>,
+    pub tactile_obstacles: Vec<LiveTactileObstacle>,
     pub auto_step_budget: usize,
     /// True once connected `moused` responds to `GET /motion` with `motion_enabled: true`.
     pub stage2_motion_enabled: bool,
@@ -3196,6 +3453,7 @@ impl LiveRoverState {
             landmarks: Vec::new(),
             fusion: None,
             tracked_low_obstacles: Vec::new(),
+            tactile_obstacles: Vec::new(),
             auto_step_budget: 5,
             stage2_motion_enabled: false,
             gimbal_pan_deg: 0.0,
@@ -3754,6 +4012,35 @@ impl LiveRoverState {
         self.emergency_stop();
     }
 
+    /// Explicitly acknowledge a latched console lift cutout (`POST /stop` with
+    /// `{"acknowledge_lift":true,"lift_event_id":<id>}`). Deliberately separate from
+    /// automatic `emergency_stop()` so automated stops can never clear a latched lift.
+    pub fn acknowledge_lift(&mut self) {
+        let Some(lift_event_id) = self.motion_diag.lift_event_id else {
+            return;
+        };
+        if let Some(client) = &self.stage2_client {
+            let _ = client.tx.send(Stage2Cmd::AcknowledgeLift { lift_event_id });
+        }
+    }
+
+    /// Reset the Pi-side occupancy map while keeping saved landmarks (`POST /map/reset?keep_landmarks=1`),
+    /// clearing `pose_uncertain` and transient tactile/tracked hazards after a lift/relocation.
+    pub fn reset_server_map(&mut self) {
+        let was_moving = self.is_actively_moving();
+        self.disarm_console_motion(
+            "Resetting server map (keeping landmarks)...".to_owned(),
+            was_moving,
+        );
+        self.clear_map();
+        self.tracked_low_obstacles.clear();
+        self.tactile_obstacles.clear();
+        self.fusion = None;
+        if let Some(client) = &self.stage2_client {
+            let _ = client.tx.send(Stage2Cmd::ResetServerMap);
+        }
+    }
+
     fn cancel_auto_steps(&mut self) {
         self.auto_steps_remaining = 0;
         self.auto_step_cooldown_until = None;
@@ -4066,6 +4353,7 @@ impl LiveRoverState {
             self.click_waypoint_world = None;
             self.landmarks.clear();
             self.tracked_low_obstacles.clear();
+            self.tactile_obstacles.clear();
             self.fusion = None;
             self.last_pi_pose_mono_ms = None;
             self.clear_map();
@@ -4317,6 +4605,7 @@ impl LiveRoverState {
         self.landmarks.clear();
         self.fusion = None;
         self.tracked_low_obstacles.clear();
+        self.tactile_obstacles.clear();
         self.last_landmarks_poll = None;
         self.stationary_scans_fused = 0;
         self.last_stationary_fuse_at = None;
@@ -4368,6 +4657,7 @@ impl LiveRoverState {
         self.landmarks.clear();
         self.fusion = None;
         self.tracked_low_obstacles.clear();
+        self.tactile_obstacles.clear();
         self.last_landmarks_poll = None;
         self.camera_fps = 0.0;
         self.acoustic = LiveAcousticState::default();
@@ -4460,6 +4750,11 @@ impl LiveRoverState {
     /// Project a persistent Pi-side tracked low obstacle into desktop map coordinates.
     pub fn tracked_low_desktop_xy(&self, tr: &LiveTrackedLowObstacle) -> (f64, f64) {
         self.pi_world_to_desktop_xy(tr.x_m, tr.y_m)
+    }
+
+    /// Project a short-lived Pi-side tactile bump obstacle into desktop map coordinates.
+    pub fn tactile_obstacle_desktop_xy(&self, obs: &LiveTactileObstacle) -> (f64, f64) {
+        self.pi_world_to_desktop_xy(obs.x_m, obs.y_m)
     }
 
     /// Transform a chassis body-frame offset `(right_m, forward_m)` into desktop world coordinates
@@ -4658,8 +4953,12 @@ impl LiveRoverState {
                 .store(self.terrain_poll_enabled, Ordering::Relaxed);
             diag.fast_terrain
                 .store(self.terrain_fast_poll, Ordering::Relaxed);
-            diag.fast_status
-                .store(self.is_actively_moving(), Ordering::Relaxed);
+            diag.fast_status.store(
+                self.is_actively_moving()
+                    || self.motion_diag.lift_latched
+                    || self.motion_diag.lift_hold_active,
+                Ordering::Relaxed,
+            );
             while let Ok(msg) = diag.rx.try_recv() {
                 diag_msgs.push(msg);
             }
@@ -4690,7 +4989,13 @@ impl LiveRoverState {
                             motion_fault,
                             motor_stall,
                             lift_latched,
+                            lift_hold_active,
                             lift_event_id,
+                            pose_uncertain,
+                            pose_uncertain_reason,
+                            console_connected,
+                            console_surface,
+                            tactile_obstacles,
                             recent_effectiveness,
                             frame,
                             mono_ms,
@@ -4710,6 +5015,7 @@ impl LiveRoverState {
                             // Replace unconditionally (including `None`) so missing or
                             // unavailable snapshots never leave stale hazards on screen.
                             self.fusion = fusion;
+                            self.tactile_obstacles = tactile_obstacles;
                         }
                         self.camera_geom_override = camera_geom;
                         self.depth_mount_override = depth_mount;
@@ -4766,6 +5072,13 @@ impl LiveRoverState {
                         self.motion_diag.last_stop_reason = last_stop_reason;
                         self.motion_diag.motion_fault = motion_fault;
                         self.motion_diag.motor_stall = motor_stall;
+                        self.motion_diag.lift_latched = lift_latched;
+                        self.motion_diag.lift_hold_active = lift_hold_active;
+                        self.motion_diag.lift_event_id = lift_event_id;
+                        self.motion_diag.pose_uncertain = pose_uncertain;
+                        self.motion_diag.pose_uncertain_reason = pose_uncertain_reason;
+                        self.motion_diag.console_connected = console_connected;
+                        self.motion_diag.console_surface = console_surface;
                         for ev in recent_effectiveness {
                             self.motion_diag.push_effectiveness(ev);
                         }
@@ -4974,8 +5287,31 @@ impl LiveRoverState {
                 WorkerMsg::ConsoleStop {
                     reason,
                     send_stop_http,
+                    lift_latched,
+                    lift_hold_active,
+                    lift_event_id,
+                    pose_uncertain,
                 } => {
+                    if let Some(latched) = lift_latched {
+                        self.motion_diag.lift_latched = latched;
+                    }
+                    if let Some(hold) = lift_hold_active {
+                        self.motion_diag.lift_hold_active = hold;
+                    }
+                    if lift_event_id.is_some() {
+                        self.motion_diag.lift_event_id = lift_event_id;
+                    }
+                    if let Some(uncertain) = pose_uncertain {
+                        self.motion_diag.pose_uncertain = uncertain;
+                        if uncertain && self.motion_diag.pose_uncertain_reason.is_none() {
+                            self.motion_diag.pose_uncertain_reason =
+                                Some("console_lift".to_owned());
+                        }
+                    }
                     self.disarm_console_motion(reason, send_stop_http);
+                    self.request_diagnostics_refresh();
+                }
+                WorkerMsg::RefreshDiagnostics => {
                     self.request_diagnostics_refresh();
                 }
                 WorkerMsg::Acoustic {
@@ -5661,6 +5997,10 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
                 let _ = tx.send(WorkerMsg::ConsoleStop {
                     reason,
                     send_stop_http: true,
+                    lift_latched: None,
+                    lift_hold_active: None,
+                    lift_event_id: None,
+                    pose_uncertain: None,
                 });
             } else if event.kind == "lift"
                 && event
@@ -5669,11 +6009,26 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
                     .and_then(|v| v.as_bool())
                     == Some(true)
             {
+                let lift_latched = event
+                    .detail
+                    .get("lift_latched")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let lift_event_id = event.detail.get("lift_event_id").and_then(|v| v.as_u64());
+                let pose_uncertain = event
+                    .detail
+                    .get("pose_uncertain")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 // Disarm client-side motion drivers without sending POST /stop so a latched
                 // lift cutout in moused stays latched until explicit human acknowledgement.
                 let _ = tx.send(WorkerMsg::ConsoleStop {
                     reason: "Halted by console LIFT cutout — controls disarmed".to_owned(),
                     send_stop_http: false,
+                    lift_latched: Some(lift_latched),
+                    lift_hold_active: Some(true),
+                    lift_event_id,
+                    pose_uncertain: Some(pose_uncertain),
                 });
             } else if event.kind == "bump"
                 && event
@@ -5688,7 +6043,19 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
                 let _ = tx.send(WorkerMsg::ConsoleStop {
                     reason: "Halted by tactile BUMP reflex — controls disarmed".to_owned(),
                     send_stop_http: false,
+                    lift_latched: None,
+                    lift_hold_active: None,
+                    lift_event_id: None,
+                    pose_uncertain: None,
                 });
+            } else if event.kind == "bump"
+                && event
+                    .detail
+                    .get("obstacle_marked")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+            {
+                let _ = tx.send(WorkerMsg::RefreshDiagnostics);
             }
         }
         StreamEvent::Acoustic {
@@ -8278,6 +8645,207 @@ mod tests {
         } else {
             panic!("expected DiagMsg::Status");
         }
+
+        done.store(true, Ordering::SeqCst);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn parse_status_diag_console_surface_lift_pose_uncertain_and_tactile_obstacles() {
+        let status_val = serde_json::json!({
+            "started_unix_s": 1000,
+            "motion": {
+                "lift_latched": true,
+                "lift_event_id": 11,
+                "surface": {
+                    "surface": "rough",
+                    "vib_rms_mg": 148,
+                    "vib_ema_mg": 122.4,
+                    "rough_streak_ms": 620,
+                    "rough_transitions": 3,
+                    "rough_active": true,
+                    "age_ms": 180
+                }
+            },
+            "console": {
+                "enabled": true,
+                "connected": true,
+                "lift_latched": true,
+                "lift_event_id": 11,
+                "lift_hold_active": true,
+                "surface": {
+                    "surface": "rough",
+                    "vib_rms_mg": 148,
+                    "vib_ema_mg": 122.4,
+                    "rough_streak_ms": 620,
+                    "rough_transitions": 3,
+                    "rough_active": true,
+                    "age_ms": 180
+                }
+            },
+            "world": {
+                "map_epoch": 2,
+                "mono_ms": 5000,
+                "pose": { "x_m": 0.5, "y_m": 1.0, "heading_deg": 90.0 },
+                "pose_uncertain": true,
+                "pose_uncertain_reason": "console_lift",
+                "tactile_obstacles": [
+                    {
+                        "id": 4,
+                        "x_m": 0.85,
+                        "y_m": 1.0,
+                        "radius_m": 0.08,
+                        "dir": "front",
+                        "peak_mg": 540,
+                        "hits": 2
+                    },
+                    {
+                        "id": 5,
+                        "x_m": 999.0,
+                        "y_m": 0.0,
+                        "radius_m": 0.08,
+                        "dir": "left",
+                        "peak_mg": 500,
+                        "hits": 1
+                    }
+                ]
+            },
+            "host": {}
+        });
+
+        let DiagMsg::Status(st) = parse_status_diag(&status_val) else {
+            panic!("expected DiagMsg::Status");
+        };
+        assert!(st.lift_latched);
+        assert!(st.lift_hold_active);
+        assert_eq!(st.lift_event_id, Some(11));
+        assert!(st.pose_uncertain);
+        assert_eq!(st.pose_uncertain_reason.as_deref(), Some("console_lift"));
+        assert!(st.console_connected);
+        let surf = st.console_surface.expect("parsed console surface");
+        assert_eq!(surf.surface, "rough");
+        assert_eq!(surf.vib_rms_mg, 148);
+        assert!((surf.vib_ema_mg - 122.4).abs() < 1e-6);
+        assert_eq!(surf.rough_transitions, 3);
+        assert!(surf.rough_active);
+        assert!(surf.is_fresh());
+        // Out-of-bounds obstacle id=5 must be rejected by validator.
+        assert_eq!(st.tactile_obstacles.len(), 1);
+        let obs = &st.tactile_obstacles[0];
+        assert_eq!(obs.id, 4);
+        assert_eq!(obs.dir, "front");
+        assert_eq!(obs.peak_mg, 540);
+        assert_eq!(obs.hits, 2);
+
+        // Coordinate projection through rover-local frame when Pi is at (0.5, 1.0, h=90°)
+        // and Desktop is at origin (0, 0, h=0°): Pi point 0.35 m ahead of Pi (+x in Pi world)
+        // maps to 0.35 m ahead of Desktop (+y in Desktop world).
+        let mut live = LiveRoverState::new(6.0, DEFAULT_CELL_M, None);
+        live.pi_pose = Some(Pose {
+            x_m: 0.5,
+            y_m: 1.0,
+            heading_deg: 90.0,
+        });
+        let (dx, dy) = live.tactile_obstacle_desktop_xy(obs);
+        assert!(dx.abs() < 1e-6, "expected dx ~ 0, got {dx}");
+        assert!((dy - 0.35).abs() < 1e-6, "expected dy ~ 0.35, got {dy}");
+    }
+
+    #[test]
+    fn acknowledge_lift_and_reset_server_map_send_exact_endpoints() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _ = listener.set_nonblocking(true);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let reqs_bg = Arc::clone(&requests);
+        let server = thread::spawn(move || {
+            while !done_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line0 = raw.lines().next().unwrap_or("").to_owned();
+                let body = raw
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.to_owned())
+                    .unwrap_or_default();
+                if let Ok(mut g) = reqs_bg.lock() {
+                    g.push((line0.clone(), body));
+                }
+                let resp = if line0.starts_with("POST /stop") {
+                    r#"{"ok":true,"lift_acknowledged":true}"#
+                } else if line0.starts_with("POST /map/reset") {
+                    r#"{"ok":true,"pose_uncertain":false}"#
+                } else {
+                    r#"{"ok":true,"motion_enabled":true}"#
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+
+        let mount = Mount::mouse();
+        let mut live = LiveRoverState::new(6.0, DEFAULT_CELL_M, None);
+        live.stage2_client = Some(Stage2Client::spawn(addr.to_string()));
+        live.stage2_motion_enabled = true;
+        live.motion_diag.lift_latched = true;
+        live.motion_diag.lift_event_id = Some(9);
+        live.motion_diag.pose_uncertain = true;
+        live.tactile_obstacles.push(LiveTactileObstacle {
+            id: 1,
+            x_m: 0.2,
+            y_m: 0.3,
+            radius_m: 0.08,
+            dir: "front".to_owned(),
+            peak_mg: 510,
+            hits: 1,
+        });
+
+        // Explicit acknowledge_lift sends {"acknowledge_lift":true,"lift_event_id":9}.
+        live.acknowledge_lift();
+        // Reset server map clears local tactile obstacles and posts /map/reset?keep_landmarks=1.
+        live.reset_server_map();
+        assert!(live.tactile_obstacles.is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_ack = false;
+        let mut got_reset = false;
+        while Instant::now() < deadline && !(got_ack && got_reset) {
+            live.poll(&mount);
+            if let Ok(g) = requests.lock() {
+                for (line0, body) in g.iter() {
+                    if line0.starts_with("POST /stop ")
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
+                        && v["acknowledge_lift"] == true
+                        && v["lift_event_id"] == 9
+                    {
+                        got_ack = true;
+                    }
+                    if line0.starts_with("POST /map/reset?keep_landmarks=1 ") {
+                        got_reset = true;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(got_ack, "expected explicit lift acknowledgement POST /stop");
+        assert!(got_reset, "expected POST /map/reset?keep_landmarks=1");
+        assert!(
+            live.saved_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Server map reset") || n.contains("acknowledged")),
+            "expected operator confirmation notice, got {:?}",
+            live.saved_notice
+        );
 
         done.store(true, Ordering::SeqCst);
         let _ = server.join();

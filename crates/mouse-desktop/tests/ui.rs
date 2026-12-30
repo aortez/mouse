@@ -1871,3 +1871,58 @@ fn docked_chat_with_multiple_images_preserves_ultrawide_split_viewport() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn live_console_lift_pose_uncertain_surface_and_tactile_ui_renders() {
+    use mouse_desktop::live::{LiveConsoleSurface, LiveTactileObstacle};
+    use std::time::Instant;
+
+    let app = MouseApp::new(DesktopConfig {
+        mode: WorkbenchMode::Live,
+        viewport_mode: ViewportMode::Split,
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+
+    let mut harness = Harness::builder()
+        .with_size([1440.0, 960.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+
+    {
+        let live = harness.state_mut().live_state_mut();
+        live.stage2_motion_enabled = true;
+        live.motion_diag.lift_latched = true;
+        live.motion_diag.lift_hold_active = true;
+        live.motion_diag.lift_event_id = Some(42);
+        live.motion_diag.pose_uncertain = true;
+        live.motion_diag.pose_uncertain_reason = Some("console_lift".to_owned());
+        live.motion_diag.console_connected = true;
+        live.motion_diag.console_surface = Some(LiveConsoleSurface {
+            surface: "rough".to_owned(),
+            vib_rms_mg: 145,
+            vib_ema_mg: 120.0,
+            rough_streak_ms: 500,
+            rough_transitions: 2,
+            rough_active: true,
+            age_ms: 100,
+            received_at: Instant::now(),
+        });
+        live.tactile_obstacles.push(LiveTactileObstacle {
+            id: 1,
+            x_m: 0.0,
+            y_m: 0.45,
+            radius_m: 0.08,
+            dir: "front".to_owned(),
+            peak_mg: 560,
+            hits: 2,
+        });
+    }
+    harness.run_steps(3);
+
+    harness.get_by_label("Acknowledge Lift (#42)");
+    harness.get_by_label("LATCHED LIFT CUTOUT (#42)");
+    harness.get_by_label("POSE UNCERTAIN (console_lift)");
+    harness
+        .get_by_label("Surface: rough · 145 mg (EMA 120 mg) · 2 rough edges · ROUGH (0.8× cruise)");
+    harness.get_by_label("Tactile bumps: 1 active on map");
+}
