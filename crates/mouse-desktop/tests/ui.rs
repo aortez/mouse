@@ -1095,6 +1095,7 @@ fn live_rover_renders_acoustic_front_terrain_fault_banner_and_motion_lab_effecti
             crc_errors: 0,
             raw_hex,
             perception: None,
+            airborne: false,
         })
         .unwrap();
         let _ = writeln!(s, "{hello}");

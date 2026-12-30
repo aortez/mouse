@@ -975,7 +975,7 @@ fn curved_arc_margin_horizon(
     min_corroborating: usize,
     allow_escape_penetration: bool,
 ) -> Option<(f64, f32, f32)> {
-    if v_mps.abs() <= 0.01 || near_points.is_empty() {
+    if v_mps.abs() <= 1e-4 || near_points.is_empty() {
         return None;
     }
     let dir = if v_mps >= 0.0 { 1.0 } else { -1.0 };
@@ -1110,6 +1110,33 @@ fn alignment_pivot_sweep_deg(err_deg: f64, align_exit_deg: f64) -> f64 {
         .max(15.0)
         .min(err_deg.abs());
     sign * mag
+}
+
+fn drive_pivot_sweep_deg(omega_rps: f64) -> f64 {
+    if omega_rps.abs() <= 1e-4 {
+        return 0.0;
+    }
+    let sign = omega_rps.signum();
+    let mag = (omega_rps.abs().to_degrees() * 0.45).clamp(15.0, 60.0);
+    sign * mag
+}
+
+/// Swept-body rotational clearance check against recorded virtual/tactile obstacles.
+fn check_virtual_pivot_clearance(
+    virtual_obstacles: &[(f32, f32)],
+    sweep_deg: f64,
+) -> Result<(), (StopReason, String)> {
+    if let Some((margin, ox, oy)) = pivot_sweep_margin_detail(virtual_obstacles, sweep_deg, 1, true)
+        && margin < CURVED_ARC_MIN_MARGIN_M
+    {
+        return Err((
+            StopReason::ObstacleVeto,
+            format!(
+                "pivot rotational clearance veto (virtual margin={margin:.3} m < {CURVED_ARC_MIN_MARGIN_M:.3} m at R={ox:+.3},F={oy:+.3} sweep={sweep_deg:+.1}deg)"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn check_pivot_clearance_for(
@@ -1792,6 +1819,11 @@ pub struct MotionSupervisor {
     cmd_left_mps: f64,
     cmd_right_mps: f64,
     last_lidar: Option<LastLidarScan>,
+    /// Set on lift cutout so no movement (including pivots) can resume until a fresh grounded scan arrives.
+    requires_grounded_lidar: bool,
+    /// Fresh console IMU surface context `(surface, vib_rms_mg, rough_active)` attached to
+    /// emitted effectiveness events before they are stored in status/history/traces.
+    surface_context: Option<(String, u16, bool)>,
     /// Synthetic body-frame keep-out points projected from visual-only `low_obstacle` landmarks.
     virtual_obstacles: Vec<(f32, f32)>,
     /// Confirmed live rear drop-brink body-frame points `(right_m, forward_m)` from rear ToF.
@@ -1835,6 +1867,8 @@ impl MotionSupervisor {
             cmd_left_mps: 0.0,
             cmd_right_mps: 0.0,
             last_lidar: None,
+            requires_grounded_lidar: false,
+            surface_context: None,
             virtual_obstacles: Vec::new(),
             rear_drop_points: Vec::new(),
             last_world_pose: None,
@@ -1876,6 +1910,19 @@ impl MotionSupervisor {
 
     pub fn set_lidar_fix(&mut self, fix: Option<Fix>) {
         self.last_lidar_fix = fix;
+    }
+
+    /// Invalidate cached LiDAR clearance scans (e.g. upon lift cutout) so stale or airborne
+    /// scans cannot authorize movement or post-step alignment until a fresh grounded scan arrives.
+    pub fn invalidate_lidar(&mut self) {
+        self.last_lidar = None;
+        self.requires_grounded_lidar = true;
+    }
+
+    /// Attach or clear the current fresh console IMU surface/vibration snapshot so newly emitted
+    /// effectiveness events carry consistent surface context across stream, status, and traces.
+    pub fn set_surface_context(&mut self, ctx: Option<(String, u16, bool)>) {
+        self.surface_context = ctx;
     }
 
     /// Current applied drive velocity `(v_mps, omega_rps)` and soft-wall `reflex_scale` (`0..=1`).
@@ -2317,6 +2364,7 @@ impl MotionSupervisor {
             }));
         }
         self.last_lidar = Some(scan_snapshot);
+        self.requires_grounded_lidar = false;
 
         let mut out = SupervisorOutputs::default();
         if let Some(detail) = veto_step_detail {
@@ -2630,7 +2678,16 @@ impl MotionSupervisor {
                 pwm: telemetry_meta.pwm,
                 fix: self.last_lidar_fix,
             });
-            if let Some(ev) = eff_update.emitted_event {
+            if let Some(mut ev) = eff_update.emitted_event {
+                if let Some((ref surface, vib_rms_mg, rough_active)) = self.surface_context {
+                    ev.annotate_surface(surface, vib_rms_mg, rough_active);
+                    self.effectiveness.annotate_event_surface(
+                        ev.id,
+                        surface,
+                        vib_rms_mg,
+                        rough_active,
+                    );
+                }
                 if let Mode::Step(st) = &mut self.mode {
                     st.trace_events.push(json!({
                         "us": now_ms * 1000,
@@ -2745,12 +2802,15 @@ impl MotionSupervisor {
         };
         let init_bearing_deg = signed_init_bearing_deg.abs();
         let is_curved = matches!(mv, StepMove::Waypoint { .. } | StepMove::Path { .. });
+        let is_pivot = matches!(mv, StepMove::Pivot { .. });
         let mut waypoint_aligning = init_bearing_deg > WAYPOINT_PIVOT_ENTER_DEG;
         let mut align_exit_deg = WAYPOINT_PIVOT_EXIT_DEG;
         let mut init_nudge_omega = 0.0;
         let mut init_speed_cap: Option<f64> = None;
-        let needs_lidar =
-            mv.requires_forward_clearance() || mv.requires_rear_clearance() || is_curved;
+        let needs_lidar = self.requires_grounded_lidar
+            || mv.requires_forward_clearance()
+            || mv.requires_rear_clearance()
+            || is_curved;
         let pre_scan_hex = match &self.last_lidar {
             Some(scan) => {
                 if needs_lidar {
@@ -2774,7 +2834,7 @@ impl MotionSupervisor {
                             self.last_stop_reason = Some(reason);
                             return Err((409, msg));
                         }
-                    } else if !scan.clearance.forward_coverage_ok {
+                    } else if !is_pivot && !scan.clearance.forward_coverage_ok {
                         self.last_stop_reason = Some(StopReason::ObstacleVeto);
                         return Err((409, "forward LiDAR coverage incomplete".to_owned()));
                     }
@@ -2829,13 +2889,36 @@ impl MotionSupervisor {
                         }
                     }
                 }
+                if let StepMove::Pivot { angle_deg } = mv
+                    && let Err((reason, msg)) =
+                        check_virtual_pivot_clearance(&self.virtual_obstacles, angle_deg)
+                {
+                    self.last_stop_reason = Some(reason);
+                    return Err((409, msg));
+                }
                 Some(hex_encode(&scan.raw))
             }
             None if needs_lidar => {
                 self.last_stop_reason = Some(StopReason::StaleLidar);
-                return Err((503, "LiDAR scan not yet received".to_owned()));
+                return Err((
+                    503,
+                    if self.requires_grounded_lidar {
+                        "no grounded LiDAR scan received since lift".to_owned()
+                    } else {
+                        "LiDAR scan not yet received".to_owned()
+                    },
+                ));
             }
-            None => None,
+            None => {
+                if let StepMove::Pivot { angle_deg } = mv
+                    && let Err((reason, msg)) =
+                        check_virtual_pivot_clearance(&self.virtual_obstacles, angle_deg)
+                {
+                    self.last_stop_reason = Some(reason);
+                    return Err((409, msg));
+                }
+                None
+            }
         };
 
         let step_id = self.next_step_id;
@@ -3566,6 +3649,12 @@ impl MotionSupervisor {
         let lease_ms = req.lease_ms.clamp(MIN_DRIVE_LEASE_MS, MAX_DRIVE_LEASE_MS);
         let mut reflex_scale = 1.0;
 
+        if self.requires_grounded_lidar && (v_clamped.abs() > 1e-4 || omega_clamped.abs() > 1e-4) {
+            self.last_reflex_scale = 0.0;
+            self.last_stop_reason = Some(StopReason::StaleLidar);
+            return Err((503, "no grounded LiDAR scan received since lift".to_owned()));
+        }
+
         if v_clamped > 0.0 {
             let Some(scan) = &self.last_lidar else {
                 self.last_stop_reason = Some(StopReason::StaleLidar);
@@ -3640,6 +3729,20 @@ impl MotionSupervisor {
                 409
             };
             return Err((code, msg));
+        }
+
+        // B6: Apply swept-body rotational clearance against virtual/tactile obstacles on pure
+        // in-place pivots — including explicit zero-v turns, Cruise recovery pivots, and
+        // soft-wall commands where forward translation was clamped to zero while omega stayed nonzero.
+        if v_clamped.abs() <= 1e-4 && omega_clamped.abs() > 1e-4 {
+            let sweep_deg = drive_pivot_sweep_deg(omega_clamped);
+            if let Err((reason, msg)) =
+                check_virtual_pivot_clearance(&self.virtual_obstacles, sweep_deg)
+            {
+                self.last_reflex_scale = 0.0;
+                self.last_stop_reason = Some(reason);
+                return Err((409, msg));
+            }
         }
         self.last_reflex_scale = reflex_scale;
 
@@ -4537,6 +4640,14 @@ impl MotionSupervisor {
                         right,
                         true,
                     )
+                } else if cur_w.abs() > 1e-4 || (left - right).abs() > 1e-4 {
+                    let eff_w = if cur_w.abs() > 1e-4 {
+                        cur_w
+                    } else {
+                        (left - right) / mouse_sim::patrol::TRACK_WIDTH_M
+                    };
+                    let sweep_deg = drive_pivot_sweep_deg(eff_w);
+                    check_virtual_pivot_clearance(&self.virtual_obstacles, sweep_deg)
                 } else {
                     Ok(())
                 };
@@ -4598,6 +4709,16 @@ impl MotionSupervisor {
                         sweep_deg,
                     ) {
                         post_veto = PostCmdVeto::BeginSettle(reason, msg);
+                    }
+                } else if let StepMove::Pivot { angle_deg } = st.mv {
+                    let rem = angle_deg - st.integrated_yaw_deg;
+                    if rem.abs() > 1.0 {
+                        let sweep_deg = rem.signum() * rem.abs().max(15.0);
+                        if let Err((reason, msg)) =
+                            check_virtual_pivot_clearance(&self.virtual_obstacles, sweep_deg)
+                        {
+                            post_veto = PostCmdVeto::BeginSettle(reason, msg);
+                        }
                     }
                 } else if needs_final_check {
                     let check_v = st.cur_linear_mps.max(0.0);

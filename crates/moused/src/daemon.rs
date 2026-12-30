@@ -525,6 +525,9 @@ struct ActiveRoam {
     max_omega_rps: f64,
     escaping: bool,
     target_xy: Option<[f64; 2]>,
+    /// Directional straight retreat `(dir: +1 fwd / -1 rev, until_mono_ms)` queued after a
+    /// front/rear tactile bump so Cruise opens swept-corner clearance before pivoting.
+    tactile_retreat: Option<(i8, u64)>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1204,6 +1207,10 @@ impl HubState {
             obj.insert("roam".into(), json!(self.roam_status(now_ms)));
             if let Some(ref c) = self.console {
                 obj.insert("lift_latched".into(), json!(c.lift_latched));
+                obj.insert(
+                    "lift_event_id".into(),
+                    json!((c.lift_event_id > 0).then_some(c.lift_event_id)),
+                );
                 if let Some(surf) = c.surface_snapshot(now_ms) {
                     obj.insert("surface".into(), json!(surf));
                 }
@@ -1298,28 +1305,68 @@ impl HubState {
         self.power.motion_block_reason_at(now_ms)
     }
 
-    /// Clear any latched console lift cutout once wheels are idle and stationary on an explicit operator STOP.
-    pub(super) fn clear_lift_interlock_if_idle(&mut self) {
+    /// Explicitly acknowledge and clear a console lift interlock ONLY when wheels are idle and
+    /// corroborated by fresh (<= `MAX_TELEMETRY_AGE_MS`), post-lift stationary ESP32 telemetry.
+    /// When `expected_event_id` is `Some(id)`, it must match the active `lift_event_id`.
+    pub(super) fn acknowledge_lift_if_stationary(
+        &mut self,
+        expected_event_id: Option<u64>,
+    ) -> bool {
         let now_ms = self.mono_ms();
-        let wheels_stationary = !self.motion.is_enabled()
-            || self.last_telemetry.as_ref().is_none_or(|ev| match ev {
+        let Some((lift_event_id, cutoff_ms, active_interlock)) = self.console.as_ref().map(|c| {
+            (
+                c.lift_event_id,
+                c.lift_detected_mono_ms.unwrap_or(0),
+                c.lift_latched || c.lift_hold_until_mono_ms.is_some(),
+            )
+        }) else {
+            return false;
+        };
+        if !active_interlock {
+            return false;
+        }
+        if let Some(req_id) = expected_event_id
+            && (req_id == 0 || req_id != lift_event_id)
+        {
+            return false;
+        }
+        if !self.motion.is_idle() {
+            return false;
+        }
+        // B2: When motion is enabled, missing, stale (>200 ms), moving, or pre-lift telemetry
+        // MUST NOT clear the lift latch.
+        let stationary_post_lift = if self.motion.is_enabled() {
+            self.last_telemetry.as_ref().is_some_and(|ev| match ev {
                 StreamEvent::Telemetry {
                     mono_ms,
                     l_mps,
                     r_mps,
                     ..
                 } => {
-                    now_ms.saturating_sub(*mono_ms) > 1_000
-                        || (l_mps.abs() <= 0.01 && r_mps.abs() <= 0.01)
+                    now_ms.saturating_sub(*mono_ms) <= crate::motion::MAX_TELEMETRY_AGE_MS
+                        && *mono_ms >= cutoff_ms
+                        && l_mps.abs() <= 0.01
+                        && r_mps.abs() <= 0.01
                 }
-                _ => true,
-            });
-        if self.motion.is_idle()
-            && wheels_stationary
-            && let Some(ref mut c) = self.console
-        {
+                _ => false,
+            })
+        } else {
+            true
+        };
+        if stationary_post_lift && let Some(ref mut c) = self.console {
             c.clear_lift_interlock();
+            return true;
         }
+        false
+    }
+
+    pub(super) fn sync_console_surface_to_motion(&mut self, now_ms: u64) {
+        let ctx = self
+            .console
+            .as_ref()
+            .and_then(|c| c.surface_snapshot(now_ms))
+            .map(|s| (s.surface, s.vib_rms_mg, s.rough_active));
+        self.motion.set_surface_context(ctx);
     }
 
     /// Shared operator shutdown entry used by both `POST /shutdown` and Console `power_off`.
@@ -1457,6 +1504,7 @@ impl HubState {
                     target_xy: out.target_xy.map(|(x, y)| {
                         [(x * 1000.0).round() / 1000.0, (y * 1000.0).round() / 1000.0]
                     }),
+                    tactile_retreat: None,
                 });
                 self.apply_motion_outputs(now_ms, sup_out);
                 self.mark_oled_dirty();
@@ -1585,6 +1633,18 @@ impl HubState {
             return;
         }
 
+        let tactile_retreat = self
+            .active_roam
+            .as_mut()
+            .and_then(|r| match r.tactile_retreat {
+                Some((dir, until)) if now_ms < until => Some(dir),
+                Some(_) => {
+                    r.tactile_retreat = None;
+                    None
+                }
+                None => None,
+            });
+
         let rough_surface = self
             .console
             .as_ref()
@@ -1597,13 +1657,30 @@ impl HubState {
             speed_cap
         };
         let raw_v = 0.5 * (out.left_mps + out.right_mps);
-        let (v_mps, allow_reverse) = if out.escaping && raw_v < -1e-4 {
+        let (mut v_mps, mut allow_reverse) = if out.escaping && raw_v < -1e-4 {
             (raw_v.clamp(-0.09, 0.0), true)
         } else {
             (raw_v.clamp(0.0, eff_speed_cap), false)
         };
-        let omega_rps = ((out.left_mps - out.right_mps) / mouse_sim::patrol::TRACK_WIDTH_M)
+        let mut omega_rps = ((out.left_mps - out.right_mps) / mouse_sim::patrol::TRACK_WIDTH_M)
             .clamp(-omega_cap, omega_cap);
+
+        // B6: After a front/rear tactile bump, retreat straight away from the contact first so
+        // the rover opens swept-corner clearance before executing an in-place escape pivot.
+        if let Some(retreat_dir) = tactile_retreat
+            && (v_mps.abs() <= 1e-4
+                || (retreat_dir > 0 && v_mps < 0.0)
+                || (retreat_dir < 0 && v_mps > 0.0))
+        {
+            if retreat_dir > 0 {
+                v_mps = 0.09_f64.min(eff_speed_cap);
+                allow_reverse = false;
+            } else {
+                v_mps = -0.09;
+                allow_reverse = true;
+            }
+            omega_rps = 0.0;
+        }
         if v_mps.abs() < 1e-4 && omega_rps.abs() < 1e-4 {
             return;
         }
@@ -1707,14 +1784,7 @@ impl HubState {
         for line in out.uart_lines {
             self.queue_uart_line(line);
         }
-        let surface_ctx = self
-            .console
-            .as_ref()
-            .and_then(|c| c.surface_snapshot(mono_ms));
-        for mut ev in out.effectiveness_events {
-            if let Some(ref s) = surface_ctx {
-                ev.annotate_surface(&s.surface, s.vib_rms_mg, s.rough_active);
-            }
+        for ev in out.effectiveness_events {
             let lvl = match ev.action {
                 crate::effectiveness::EffectivenessAction::ProtectiveStop => LogLevel::Error,
                 crate::effectiveness::EffectivenessAction::Observe => LogLevel::Warn,
@@ -1910,6 +1980,7 @@ impl HubState {
     fn tick_motion(&mut self) {
         self.refresh_tether_gpio(false);
         let now_ms = self.mono_ms();
+        self.sync_console_surface_to_motion(now_ms);
         self.tick_roam(now_ms);
         let out = self.motion.tick(now_ms);
         self.apply_motion_outputs(now_ms, out);
@@ -2753,8 +2824,9 @@ impl HubState {
     }
 
     fn observe_scan_raw(&mut self, seq: u64, mono_ms: u64, crc_errors: u64, raw: &[u8]) {
-        // Pause 2D SLAM map integration while airborne after a lift so tilted mid-air scans
-        // cannot smear floor/ceiling returns onto the occupancy map.
+        // B4: While airborne after a lift, suppress BOTH 2D SLAM map integration AND
+        // MotionSupervisor clearance updates so tilted mid-air scans can never smear the map,
+        // satisfy post-step alignment, or authorize motion before a fresh grounded scan arrives.
         let airborne = self
             .console
             .as_ref()
@@ -2781,9 +2853,10 @@ impl HubState {
             }
         };
         self.sync_world_to_motion();
-        // Reflex still evaluates the original bytes on every delivery.
-        let out = self.motion.observe_lidar_on(mono_ms, raw, self.world.rig);
-        self.apply_motion_outputs(mono_ms, out);
+        if !airborne {
+            let out = self.motion.observe_lidar_on(mono_ms, raw, self.world.rig);
+            self.apply_motion_outputs(mono_ms, out);
+        }
         self.scans_total += 1;
         self.crc_errors_total = crc_errors;
         self.last_scan_mono_ms = Some(mono_ms);
@@ -2800,6 +2873,7 @@ impl HubState {
             crc_errors,
             raw_hex: hex_encode(raw),
             perception,
+            airborne,
         };
         self.broadcast_event(&ev);
     }
@@ -2913,6 +2987,7 @@ impl HubState {
                         log::warn("perception", &format!("telemetry rejected: {e}"));
                     }
                     self.sync_world_to_motion();
+                    self.sync_console_surface_to_motion(*mono_ms);
                     let out = self.motion.observe_telemetry(TelemetryInput {
                         mono_ms: *mono_ms,
                         v_volts: *v_volts,
@@ -5779,7 +5854,8 @@ fn handle_teleop_packet(
                 g.finish_roam(now_ms, "operator_stop", None);
                 let out = g.motion.operator_stop_at_us(now_ms, req_us);
                 g.apply_motion_outputs(now_ms, out);
-                g.clear_lift_interlock_if_idle();
+                // B3: UDP TeleopOp::Stop is an unconditional wheel-zeroing command (exempt from
+                // sequence rejection) and must NEVER clear a human-acknowledged lift latch.
                 make_snapshot_reply(&g, true, 200, false, None)
             }
             Err(_) => TeleopReply {
@@ -7070,6 +7146,14 @@ fn handle_http_conn(
                 );
             }
             "/stop" => {
+                #[derive(Default, Deserialize)]
+                struct StopHttpBody {
+                    #[serde(default)]
+                    acknowledge_lift: bool,
+                    #[serde(default)]
+                    lift_event_id: Option<u64>,
+                }
+                let stop_req: StopHttpBody = serde_json::from_slice(&req_body).unwrap_or_default();
                 let (code, body) = match hub.lock() {
                     Ok(mut g) => {
                         g.pending_replan = None;
@@ -7078,7 +7162,14 @@ fn handle_http_conn(
                         g.finish_roam(now_ms, "operator_stop", None);
                         let out = g.motion.operator_stop_at_us(now_ms, req_us);
                         g.apply_motion_outputs(now_ms, out);
-                        g.clear_lift_interlock_if_idle();
+                        // B3: Unconditional emergency wheel-zeroing ALWAYS executes above, while
+                        // clearing a lift latch requires deliberate acknowledgement with the active lift_event_id.
+                        let lift_acknowledged =
+                            if stop_req.acknowledge_lift && stop_req.lift_event_id.is_some() {
+                                g.acknowledge_lift_if_stationary(stop_req.lift_event_id)
+                            } else {
+                                false
+                            };
                         let status = g.motion_status_json(now_ms);
                         log::info("motion", "POST /stop -> immediate zero-stop");
                         (
@@ -7086,6 +7177,7 @@ fn handle_http_conn(
                             serde_json::to_vec(&json!({
                                 "ok": true,
                                 "stop_request_us": req_us,
+                                "lift_acknowledged": lift_acknowledged,
                                 "status": status,
                             }))
                             .unwrap_or_default(),

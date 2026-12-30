@@ -51,6 +51,10 @@ pub struct ScanEstimate {
     pub integrated: bool,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
@@ -71,6 +75,10 @@ pub enum StreamEvent {
         raw_hex: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         perception: Option<ScanEstimate>,
+        /// True when emitted while the rover is airborne after a lift cutout so downstream
+        /// clients never integrate tilted mid-air rays into local maps or clearance checks.
+        #[serde(default, skip_serializing_if = "is_false")]
+        airborne: bool,
     },
     ServoError {
         mono_ms: u64,
@@ -482,6 +490,7 @@ pub fn stream_replay_session(
                 crc_errors: 0,
                 raw_hex: hex_encode(rev),
                 perception: None,
+                airborne: false,
             },
         )?;
         write_event(
@@ -966,6 +975,7 @@ pub fn stream_live_session(
                             crc_errors: framer.crc_errors,
                             raw_hex: hex_encode(&rev),
                             perception: None,
+                            airborne: false,
                         },
                     )?;
                 }

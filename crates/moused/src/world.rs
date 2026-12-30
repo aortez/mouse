@@ -38,7 +38,9 @@ const MAX_LANDMARKS: usize = 128;
 const MAX_TACTILE_OBSTACLES: usize = 16;
 const TACTILE_OBSTACLE_TTL_MS: u64 = 90_000;
 const TACTILE_OBSTACLE_RADIUS_M: f64 = 0.06;
-const TACTILE_OBSTACLE_MERGE_DIST_M: f64 = 0.15;
+/// Only merge two tactile impacts when strictly inside the disk radius (40 mm < 60 mm)
+/// so merging never loses coverage of a distinct nearby contact point.
+const TACTILE_OBSTACLE_MERGE_DIST_M: f64 = 0.04;
 const VIRTUAL_RING_POINTS: usize = 12;
 pub const MIN_LANDMARK_RADIUS_M: f64 = 0.025;
 pub const MAX_LANDMARK_RADIUS_M: f64 = 0.50;
@@ -457,6 +459,10 @@ impl Navigation {
             .iter_mut()
             .find(|o| (o.x_m - wx).hypot(o.y_m - wy) <= TACTILE_OBSTACLE_MERGE_DIST_M)
         {
+            // Center on the newest physical contact (distance <= 40 mm keeps both old & new
+            // points covered inside the 60 mm disk while guaranteeing exact newest-hit coverage).
+            existing.x_m = wx;
+            existing.y_m = wy;
             existing.expires_mono_ms = expires;
             existing.peak_mg = existing.peak_mg.max(peak_mg);
             existing.hits = existing.hits.saturating_add(1);
@@ -2333,7 +2339,7 @@ mod tests {
         assert!((front.y_m - 2.0).abs() < 1e-3, "got {}", front.y_m);
         assert_eq!(front.hits, 1);
 
-        // Nearby repeated bump merges, refreshes TTL, and keeps max peak_mg.
+        // Nearby repeated bump (<= 40 mm) merges, centers on newest hit, refreshes TTL, keeps max peak_mg.
         let merged = world
             .record_tactile_bump(5_000, "front", 710)
             .expect("merged obstacle");
@@ -2342,27 +2348,40 @@ mod tests {
         assert_eq!(merged.peak_mg, 710);
         assert_eq!(world.tactile_obstacles_at(5_000).len(), 1);
 
+        // B7 regression: a distinct contact 145 mm away must NOT merge into the older disk.
+        world.set_pose_for_test(Pose {
+            x_m: 1.145,
+            y_m: 2.0,
+            heading_deg: 90.0,
+        });
+        let second = world
+            .record_tactile_bump(6_000, "front", 540)
+            .expect("second distinct front bump");
+        assert_ne!(second.id, front.id);
+        assert!((second.x_m - 1.335).abs() < 1e-3);
+        assert_eq!(world.tactile_obstacles_at(6_000).len(), 2);
+
         // Tactile obstacle appears in low_obstacle_body_points_at AND stamps occupied cells on planning_grid_at.
-        assert!(world.has_low_obstacles_at(5_000));
-        let body_pts = world.low_obstacle_body_points_at(5_000);
+        assert!(world.has_low_obstacles_at(6_000));
+        let body_pts = world.low_obstacle_body_points_at(6_000);
         assert!(!body_pts.is_empty());
         assert!(
             body_pts.iter().any(|&(_, by)| by > 0.12 && by < 0.26),
             "expected front tactile ring outside chassis bumper: {body_pts:?}"
         );
-        let grid = world.planning_grid_at(5_000);
+        let grid = world.planning_grid_at(6_000);
         assert!(
             grid.counts().occupied > 0,
             "tactile obstacle must stamp occupied cells into planning grid"
         );
 
-        // Obstacle expires cleanly after 90 s TTL.
+        // Obstacles expire cleanly after 90 s TTL.
         assert!(
             world
-                .tactile_obstacles_at(5_000 + TACTILE_OBSTACLE_TTL_MS)
+                .tactile_obstacles_at(6_000 + TACTILE_OBSTACLE_TTL_MS)
                 .is_empty()
         );
-        assert!(!world.has_low_obstacles_at(5_000 + TACTILE_OBSTACLE_TTL_MS));
+        assert!(!world.has_low_obstacles_at(6_000 + TACTILE_OBSTACLE_TTL_MS));
 
         // Lift pose uncertainty flags map_json and clears along with tactile obstacles on reset_map_at.
         let _ = world.record_tactile_bump(100_000, "left", 480);

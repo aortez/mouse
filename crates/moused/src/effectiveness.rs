@@ -359,6 +359,20 @@ impl EffectivenessTracker {
         &self.events
     }
 
+    /// Annotate a stored event by ID so completed-step summaries and traces match
+    /// the exact surface/vibration metadata emitted on live streams and `/motion`.
+    pub fn annotate_event_surface(
+        &mut self,
+        event_id: u64,
+        surface: &str,
+        vib_rms_mg: u16,
+        rough_active: bool,
+    ) {
+        if let Some(ev) = self.events.iter_mut().rev().find(|e| e.id == event_id) {
+            ev.annotate_surface(surface, vib_rms_mg, rough_active);
+        }
+    }
+
     pub fn active_events(&self) -> Vec<EffectivenessEvent> {
         self.events
             .iter()
