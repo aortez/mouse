@@ -13,10 +13,10 @@
 #include <stdint.h>
 
 #define MOUSE_LINK_RX_LINE_MAX  512U
-#define MOUSE_LINK_TX_FRAME_MAX 192U
+#define MOUSE_LINK_TX_FRAME_MAX 224U
 #define MOUSE_LINK_TX_HI_SLOTS  4U
-#define MOUSE_LINK_TX_MED_SLOTS 4U
-#define MOUSE_LINK_TX_LO_SLOTS  2U
+#define MOUSE_LINK_TX_MED_SLOTS 6U
+#define MOUSE_LINK_TX_LO_SLOTS  4U
 
 struct mouse_rx_framer {
 	char buf[MOUSE_LINK_RX_LINE_MAX];

@@ -43,7 +43,7 @@
 #define IMU_RECOVER_MIN_MS    500U
 #define IMU_REINIT_STALE_MS   1500U
 #define IMU_THREAD_STACK_SIZE 1536U
-#define USB_RX_RING_BYTES     1024U
+#define USB_RX_RING_BYTES     12288U
 #define BOOTLOADER_DELAY_MS   120U
 
 static const struct gpio_dt_spec bat_pwr_latch =
@@ -466,6 +466,34 @@ static void drain_usb_rx(struct mouse_console_state *st, uint32_t now_ms,
 					const size_t n = mouse_proto_fmt_pong(tx, sizeof(tx), st);
 					(void)usb_enqueue_frame(MOUSE_TX_PRIO_LOW, tx, n);
 				}
+				if (res.has_canvas_chunk_ack) {
+					const int n = snprintf(
+						tx, sizeof(tx),
+						"{\"ev\":\"canvas_ack\",\"id\":%lu,\"off\":%lu,"
+						"\"ok\":%s,\"ms\":%lu}\n",
+						(unsigned long)res.canvas_ack_id,
+						(unsigned long)res.canvas_ack_off,
+						res.canvas_ack_ok ? "true" : "false",
+						(unsigned long)now_ms);
+					if ((n > 0) && ((size_t)n < sizeof(tx))) {
+						(void)usb_enqueue_frame(MOUSE_TX_PRIO_MED, tx,
+									(size_t)n);
+					}
+				}
+				if (res.has_canvas_ack) {
+					const int n = snprintf(
+						tx, sizeof(tx),
+						"{\"ev\":\"canvas\",\"id\":%lu,\"ok\":%s,"
+						"\"page\":\"%s\",\"ms\":%lu}\n",
+						(unsigned long)res.canvas_ack_id,
+						res.canvas_ack_ok ? "true" : "false",
+						mouse_page_name(res.canvas_ack_page),
+						(unsigned long)now_ms);
+					if ((n > 0) && ((size_t)n < sizeof(tx))) {
+						(void)usb_enqueue_frame(MOUSE_TX_PRIO_MED, tx,
+									(size_t)n);
+					}
+				}
 				if (res.req_diag) {
 					struct mouse_i2c1_diag dg;
 					mouse_i2c1_get_diag(&dg);
@@ -705,6 +733,9 @@ int main(void)
 			mouse_ui_render(&state);
 			(void)mouse_gfx_present_full();
 		}
+
+		/* Drain USB RX again post-DMA so windowed canvas chunks ACK promptly. */
+		drain_usb_rx(&state, (uint32_t)k_uptime_get(), &rx_framer);
 
 		k_msleep(FRAME_PERIOD_MS);
 	}

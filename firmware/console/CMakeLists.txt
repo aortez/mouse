@@ -8,6 +8,7 @@ project(mouse_console)
 
 target_sources(app PRIVATE
 	src/chiptune.c
+	src/console_canvas.c
 	src/console_link.c
 	src/console_proto.c
 	src/console_ui.c
