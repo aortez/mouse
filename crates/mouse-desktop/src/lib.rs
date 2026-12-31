@@ -1,4 +1,5 @@
 pub mod app;
+pub mod arena_cam;
 pub mod chat_dock;
 pub mod control;
 mod depth_bench;

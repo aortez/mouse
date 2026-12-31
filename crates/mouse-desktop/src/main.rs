@@ -48,6 +48,8 @@ Options:
   --control-socket PATH          Bind local Unix UI Control API socket (env: MOUSE_DESKTOP_CONTROL_SOCKET,
                                  default: ~/.local/state/mouse-desktop/control.sock)
   --no-control-socket            Disable the local Unix UI Control API socket
+  --arena-cam-bin PATH           Path override for the local mouse-arena helper (env: MOUSE_ARENA_BIN)
+  --no-arena-cam                 Start with the integrated overhead Arena Camera paused
   --screenshot FILE.png          Render the configured frame to a PNG and exit
   --size WxH                     Initial window dimensions in pixels (default: 1280x820)
   -h, --help                     Print this help message
@@ -159,6 +161,7 @@ fn main() -> ExitCode {
     let mut explicit_layout_path: Option<PathBuf> = None;
     let mut explicit_control_socket: Option<PathBuf> = None;
     let mut disable_control_socket = false;
+    let mut disable_arena_cam = false;
     let mut size = [1280.0_f32, 820.0_f32];
 
     let mut iter = args.iter().map(String::as_str);
@@ -261,6 +264,8 @@ fn main() -> ExitCode {
                 "--layout-file" => explicit_layout_path = Some(PathBuf::from(val()?)),
                 "--control-socket" => explicit_control_socket = Some(PathBuf::from(val()?)),
                 "--no-control-socket" => disable_control_socket = true,
+                "--arena-cam-bin" => config.arena_cam.bin_override = Some(PathBuf::from(val()?)),
+                "--no-arena-cam" => disable_arena_cam = true,
                 "--screenshot" => config.screenshot_path = Some(PathBuf::from(val()?)),
                 "--size" => size = parse_size(val()?)?,
                 other => return Err(format!("unknown option {other}")),
@@ -273,6 +278,8 @@ fn main() -> ExitCode {
         eprintln!("{err}\n\n{HELP}");
         return ExitCode::from(2);
     }
+
+    config.arena_cam.autostart = !disable_arena_cam && config.screenshot_path.is_none();
 
     config.layout_path = if let Some(path) = explicit_layout_path {
         Some(path)

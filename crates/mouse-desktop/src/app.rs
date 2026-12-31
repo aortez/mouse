@@ -104,6 +104,7 @@ pub struct DesktopConfig {
     pub trace_paths: Vec<PathBuf>,
     pub connect_target: Option<String>,
     pub chat: ChatDockConfig,
+    pub arena_cam: crate::arena_cam::ArenaCameraConfig,
     pub initial_step: Option<usize>,
     pub autoplay: bool,
     pub cell_m: f64,
@@ -137,6 +138,7 @@ impl Default for DesktopConfig {
             trace_paths: Vec::new(),
             connect_target: None,
             chat: ChatDockConfig::default(),
+            arena_cam: crate::arena_cam::ArenaCameraConfig::default(),
             initial_step: None,
             autoplay: false,
             cell_m: DEFAULT_CELL_M,
@@ -217,6 +219,103 @@ struct MapContextPick {
     landmark_name: Option<String>,
 }
 
+struct PendingArenaMock {
+    deadline: Instant,
+    reply_tx: mpsc::SyncSender<Value>,
+    result_rx: mpsc::Receiver<Result<crate::arena_cam::PreparedMockArenaFrame, String>>,
+}
+
+enum ArenaMockRequest {
+    Clear,
+    File(PathBuf),
+    Rgb {
+        width: u32,
+        height: u32,
+        rgb: [u8; 3],
+    },
+}
+
+fn parse_arena_mock_request(req: &Value) -> Result<ArenaMockRequest, String> {
+    if let Some(clear_val) = req.get("clear") {
+        let Some(clear) = clear_val.as_bool() else {
+            return Err("arena.set_mock_frame 'clear' must be a boolean".to_owned());
+        };
+        if clear {
+            if req.get("path").is_some()
+                || req.get("width").is_some()
+                || req.get("height").is_some()
+                || req.get("rgb").is_some()
+            {
+                return Err(
+                    "arena.set_mock_frame cannot combine 'clear: true' with frame parameters"
+                        .to_owned(),
+                );
+            }
+            return Ok(ArenaMockRequest::Clear);
+        }
+    }
+    if let Some(path_val) = req.get("path") {
+        let Some(path_str) = path_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err("arena.set_mock_frame 'path' must be a non-empty string".to_owned());
+        };
+        if req.get("width").is_some() || req.get("height").is_some() || req.get("rgb").is_some() {
+            return Err(
+                "arena.set_mock_frame cannot combine 'path' with width/height/rgb".to_owned(),
+            );
+        }
+        return Ok(ArenaMockRequest::File(PathBuf::from(path_str)));
+    }
+    let width = match req.get("width") {
+        None => 640u32,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .filter(|&n| (16..=1920).contains(&n))
+                .ok_or_else(|| {
+                    "arena.set_mock_frame 'width' must be an integer 16..=1920".to_owned()
+                })?;
+            n as u32
+        }
+    };
+    let height = match req.get("height") {
+        None => 360u32,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .filter(|&n| (16..=1080).contains(&n))
+                .ok_or_else(|| {
+                    "arena.set_mock_frame 'height' must be an integer 16..=1080".to_owned()
+                })?;
+            n as u32
+        }
+    };
+    let rgb = match req.get("rgb") {
+        None => [36, 72, 92],
+        Some(v) => {
+            let arr = v.as_array().filter(|a| a.len() == 3).ok_or_else(|| {
+                "arena.set_mock_frame 'rgb' must be a 3-element array [r, g, b]".to_owned()
+            })?;
+            let r = arr[0]
+                .as_u64()
+                .filter(|&n| n <= 255)
+                .ok_or_else(|| "rgb values must be integers 0..=255".to_owned())?
+                as u8;
+            let g = arr[1]
+                .as_u64()
+                .filter(|&n| n <= 255)
+                .ok_or_else(|| "rgb values must be integers 0..=255".to_owned())?
+                as u8;
+            let b = arr[2]
+                .as_u64()
+                .filter(|&n| n <= 255)
+                .ok_or_else(|| "rgb values must be integers 0..=255".to_owned())?
+                as u8;
+            [r, g, b]
+        }
+    };
+    Ok(ArenaMockRequest::Rgb { width, height, rgb })
+}
+
 pub struct MouseApp {
     mode: WorkbenchMode,
     viewport_mode: ViewportMode,
@@ -276,6 +375,10 @@ pub struct MouseApp {
     live_camera_texture: Option<TextureHandle>,
     live_camera_texture_gen: u64,
     live_camera_texture_rot: u16,
+    arena_cam: crate::arena_cam::ArenaCameraController,
+    arena_camera_texture: Option<TextureHandle>,
+    arena_camera_texture_gen: u64,
+    pending_arena_mock: Option<PendingArenaMock>,
     display_textures: crate::displays::DisplayMirrorTextures,
     theme_applied: bool,
 
@@ -485,6 +588,10 @@ impl MouseApp {
             live_camera_texture: None,
             live_camera_texture_gen: 0,
             live_camera_texture_rot: 0,
+            arena_cam: crate::arena_cam::ArenaCameraController::new(config.arena_cam),
+            arena_camera_texture: None,
+            arena_camera_texture_gen: 0,
+            pending_arena_mock: None,
             display_textures: crate::displays::DisplayMirrorTextures::default(),
             theme_applied: false,
             screenshot_path: config.screenshot_path,
@@ -964,9 +1071,13 @@ impl MouseApp {
             }
         }
         self.chat_dock.poll_background(ctx);
+        self.poll_pending_arena_mock(ctx);
         self.expire_api_screenshot();
         self.poll_control_requests(ctx);
-        if self.chat_dock.is_busy() || self.pending_api_screenshot.is_some() {
+        if self.chat_dock.is_busy()
+            || self.pending_api_screenshot.is_some()
+            || self.pending_arena_mock.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
@@ -1030,6 +1141,19 @@ impl MouseApp {
                         .standby
                         .as_ref()
                         .is_some_and(crate::live::LiveStandbyStatus::is_standby)));
+        let arena_st = self.arena_cam.status();
+        let arena_card_open = self.mode == WorkbenchMode::Live
+            && !self
+                .inspector_layout
+                .is_collapsed(InspectorCard::ArenaCamera)
+            && (self.inspector_layout.column_of(InspectorCard::ArenaCamera)
+                == Some(InspectorColumn::Primary)
+                || self.inspector_layout.secondary_column_open);
+        let want_full_arena = self.mode == WorkbenchMode::Live
+            && self.viewport_mode != ViewportMode::Map
+            && self.live_fpv_source == LiveFpvSource::Arena;
+        let arena_streaming_visible =
+            arena_st.stream_enabled && arena_st.available && (arena_card_open || want_full_arena);
         if self.live.is_stepping()
             || self.live.is_auto_stepping()
             || self.live.is_live_driving()
@@ -1038,8 +1162,30 @@ impl MouseApp {
             || live_fpv_streaming
         {
             ctx.request_repaint_after(Duration::from_millis(33));
-        } else if self.live.is_connected() || self.chat_dock.is_busy() {
+        } else if self.live.is_connected() || self.chat_dock.is_busy() || arena_streaming_visible {
             ctx.request_repaint_after(Duration::from_millis(66));
+        }
+        match self
+            .arena_cam
+            .poll_display_frame(self.arena_camera_texture_gen)
+        {
+            crate::arena_cam::ArenaTextureUpdate::Frame(frame) => {
+                let img =
+                    ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+                match &mut self.arena_camera_texture {
+                    Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                    None => {
+                        self.arena_camera_texture =
+                            Some(ctx.load_texture("arena_camera", img, TextureOptions::LINEAR));
+                    }
+                }
+                self.arena_camera_texture_gen = frame.display_gen;
+            }
+            crate::arena_cam::ArenaTextureUpdate::Clear => {
+                self.arena_camera_texture = None;
+                self.arena_camera_texture_gen = 0;
+            }
+            crate::arena_cam::ArenaTextureUpdate::Unchanged => {}
         }
         let cam_rot = self.inspector_layout.camera_rotation_deg;
         if (self.live.camera_frame_gen != self.live_camera_texture_gen
@@ -1777,6 +1923,7 @@ impl MouseApp {
                 .live
                 .stage2_http_addr()
                 .map(chat_dock::normalize_http_url);
+            let arena_cam_url = self.arena_cam.bridge_url().map(str::to_owned);
             egui::Panel::left("operator_chat_drawer")
                 .resizable(true)
                 .default_size(460.0)
@@ -1788,7 +1935,8 @@ impl MouseApp {
                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 52, 66))),
                 )
                 .show_inside(ui, |ui| {
-                    self.chat_dock.show(ui, live_http_url.as_deref());
+                    self.chat_dock
+                        .show(ui, live_http_url.as_deref(), arena_cam_url.as_deref());
                 });
             if !self.chat_dock.open {
                 ctx.request_repaint();
@@ -3353,6 +3501,7 @@ impl MouseApp {
             InspectorCard::LiveCamera | InspectorCard::FrontTerrain => {
                 self.mode == WorkbenchMode::Live && self.live.stage2_http_addr().is_some()
             }
+            InspectorCard::ArenaCamera => self.mode == WorkbenchMode::Live,
             InspectorCard::LiveDisplays => {
                 self.mode == WorkbenchMode::Live
                     && (self.live.stage2_http_addr().is_some()
@@ -3649,6 +3798,7 @@ impl MouseApp {
         match card {
             InspectorCard::RoverStatus => self.render_card_rover_status(ui, snap),
             InspectorCard::LiveCamera => self.render_card_live_camera(ui),
+            InspectorCard::ArenaCamera => self.render_card_arena_camera(ui),
             InspectorCard::LiveDisplays => self.render_card_live_displays(ui),
             InspectorCard::LiveAcoustic => self.render_card_live_acoustic(ui),
             InspectorCard::FrontTerrain => self.render_card_front_terrain(ui),
@@ -4871,6 +5021,138 @@ impl MouseApp {
         }
     }
 
+    fn render_card_arena_camera(&mut self, ui: &mut Ui) {
+        let st = self.arena_cam.status();
+        let mut stream_enabled = st.stream_enabled;
+        let mut allow_mouse = st.allow_agent_view;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(&mut stream_enabled, "Stream")
+                .on_hover_text("Stream overhead arena camera via local mouse-arena --frames")
+                .changed()
+            {
+                self.arena_cam.set_stream_enabled(stream_enabled);
+                self.logger
+                    .record("arena_cam_stream_toggle", json!({"enabled": stream_enabled}));
+            }
+            if ui
+                .checkbox(&mut allow_mouse, "Allow Mouse")
+                .on_hover_text(
+                    "Allow Mouse Chat to call look_arena and see itself from the overhead arena camera",
+                )
+                .changed()
+            {
+                self.arena_cam.set_allow_agent_view(allow_mouse);
+                self.logger.record(
+                    "arena_cam_allow_mouse_toggle",
+                    json!({"enabled": allow_mouse}),
+                );
+            }
+            if st.mocked {
+                ui.label(
+                    RichText::new("MOCK")
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(105, 227, 206)),
+                );
+            } else if st.stale {
+                ui.label(
+                    RichText::new("STALE")
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(255, 168, 112)),
+                );
+            } else if st.stream_enabled && st.fps > 0.1 {
+                ui.label(
+                    RichText::new(format!("{:.1} fps", st.fps))
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(71, 240, 166)),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Main view")
+                    .on_hover_text("Show the overhead Arena Camera in the main viewport")
+                    .clicked()
+                {
+                    self.live_fpv_source = LiveFpvSource::Arena;
+                    if self.viewport_mode == ViewportMode::Map {
+                        self.viewport_mode = ViewportMode::Split;
+                    }
+                    self.logger
+                        .record("live_fpv_source_change", json!({"source": "Arena"}));
+                }
+            });
+        });
+
+        if !st.available {
+            ui.label(
+                RichText::new("mouse-arena helper not found (install ~/.local/bin/mouse-arena)")
+                    .font(FontId::monospace(10.5))
+                    .color(Color32::from_rgb(142, 162, 180)),
+            );
+            return;
+        }
+
+        if st.stream_enabled || st.mocked {
+            if let Some(tex) = &self.arena_camera_texture {
+                let [tw, th] = tex.size();
+                let aspect = (tw.max(1) as f32) / (th.max(1) as f32);
+                let max_w = ui.available_width().max(120.0_f32);
+                let max_h = 220.0_f32;
+                let (w, h) = if max_w / max_h > aspect {
+                    (max_h * aspect, max_h)
+                } else {
+                    (max_w, max_w / aspect)
+                };
+                let clicked = ui
+                    .vertical_centered(|ui| {
+                        ui.add(
+                            egui::Image::new(egui::load::SizedTexture::new(tex.id(), vec2(w, h)))
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_text("Click to show Arena Camera in main viewport")
+                        .clicked()
+                    })
+                    .inner;
+                if clicked {
+                    self.live_fpv_source = LiveFpvSource::Arena;
+                    if self.viewport_mode == ViewportMode::Map {
+                        self.viewport_mode = ViewportMode::Split;
+                    }
+                }
+                if let Some(err) = &st.error {
+                    ui.label(
+                        RichText::new(err)
+                            .font(FontId::monospace(10.5))
+                            .color(Color32::from_rgb(255, 168, 112)),
+                    );
+                }
+            } else if let Some(err) = &st.error {
+                ui.label(
+                    RichText::new(err)
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(255, 168, 112)),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Connecting to overhead arena camera...")
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(142, 162, 180)),
+                );
+            }
+        } else {
+            let note = if st.allow_agent_view {
+                "Arena stream paused (Mouse look_arena uses on-demand snapshot)"
+            } else {
+                "Arena stream paused (Mouse look_arena disabled)"
+            };
+            ui.label(
+                RichText::new(note)
+                    .font(FontId::monospace(10.5))
+                    .color(Color32::from_rgb(122, 140, 156)),
+            );
+        }
+    }
+
     fn render_card_pi_landmarks(&mut self, ui: &mut Ui) {
         let landmarks: Vec<_> = self
             .live
@@ -5965,6 +6247,47 @@ impl MouseApp {
                 let fps = (self.live.camera_fps > 0.1).then_some(self.live.camera_fps);
                 fpv::draw_camera_pip(&painter, pip_rect, tex, status, fps);
             }
+        } else if self.live_fpv_source == LiveFpvSource::Arena {
+            let st = self.arena_cam.status();
+            let tex = if st.stream_enabled || st.mocked {
+                self.arena_camera_texture
+                    .as_ref()
+                    .map(|t| (t.id(), t.size()))
+            } else {
+                None
+            };
+            let mouse_tag = if st.allow_agent_view {
+                "Mouse ON"
+            } else {
+                "Mouse OFF"
+            };
+            let pill = if st.mocked {
+                format!(
+                    "ARENA · MOCK {}x{} · {mouse_tag}",
+                    st.width.unwrap_or(0),
+                    st.height.unwrap_or(0)
+                )
+            } else if st.stale {
+                format!("ARENA · STALE · {mouse_tag}")
+            } else if st.stream_enabled && st.fps > 0.1 {
+                format!("ARENA · {:.1} fps · {mouse_tag}", st.fps)
+            } else if !st.available {
+                format!("ARENA · unavailable · {mouse_tag}")
+            } else if !st.stream_enabled {
+                format!("ARENA · paused · {mouse_tag}")
+            } else {
+                format!("ARENA · connecting... · {mouse_tag}")
+            };
+            let err = if !st.available {
+                Some("mouse-arena helper not found (install ~/.local/bin/mouse-arena)")
+            } else if !st.stream_enabled && !st.mocked {
+                st.error.as_deref().or(Some(
+                    "Arena camera stream paused — enable Stream in toolbar or Arena Camera card",
+                ))
+            } else {
+                st.error.as_deref()
+            };
+            fpv::render_arena_camera_fpv(&painter, avail, tex, &pill, err, Some(&overlay));
         } else {
             let tex = self
                 .live_camera_texture
@@ -6037,6 +6360,20 @@ impl MouseApp {
                             self.persist_inspector_layout("camera_rotation");
                             self.logger
                                 .record("live_camera_rotation", json!({"deg": deg}));
+                        }
+                    } else if self.live_fpv_source == LiveFpvSource::Arena {
+                        let st = self.arena_cam.status();
+                        let mut stream_on = st.stream_enabled;
+                        let mut allow_mouse = st.allow_agent_view;
+                        if ui.checkbox(&mut stream_on, "Stream").changed() {
+                            self.arena_cam.set_stream_enabled(stream_on);
+                        }
+                        if ui
+                            .checkbox(&mut allow_mouse, "Allow Mouse")
+                            .on_hover_text("Allow Mouse Chat to call look_arena")
+                            .changed()
+                        {
+                            self.arena_cam.set_allow_agent_view(allow_mouse);
                         }
                     } else if ui
                         .selectable_label(self.inspector_layout.sensor_3d_camera_pip, "Cam PiP")
@@ -7515,6 +7852,58 @@ impl MouseApp {
         ctx.request_repaint();
     }
 
+    fn poll_pending_arena_mock(&mut self, ctx: &Context) {
+        let Some(pending) = self.pending_arena_mock.take() else {
+            return;
+        };
+        if Instant::now() >= pending.deadline {
+            let _ = pending
+                .reply_tx
+                .send(json!({ "ok": false, "error": "arena mock preparation timed out" }));
+            return;
+        }
+        match pending.result_rx.try_recv() {
+            Ok(Ok(prepared)) => {
+                match self.arena_cam.apply_prepared_mock_frame(prepared) {
+                    Ok(_) => {
+                        self.logger.record(
+                            "control_api",
+                            json!({"cmd": "arena.set_mock_frame", "ok": true}),
+                        );
+                        let _ = pending
+                            .reply_tx
+                            .send(json!({ "ok": true, "result": self.arena_cam.status_json() }));
+                    }
+                    Err(err) => {
+                        self.logger.record(
+                            "control_api",
+                            json!({"cmd": "arena.set_mock_frame", "ok": false, "error": err}),
+                        );
+                        let _ = pending.reply_tx.send(json!({ "ok": false, "error": err }));
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Ok(Err(err)) => {
+                self.logger.record(
+                    "control_api",
+                    json!({"cmd": "arena.set_mock_frame", "ok": false, "error": err}),
+                );
+                let _ = pending.reply_tx.send(json!({ "ok": false, "error": err }));
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                let _ = pending.reply_tx.send(
+                    json!({ "ok": false, "error": "arena mock preparation worker exited unexpectedly" }),
+                );
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.pending_arena_mock = Some(pending);
+            }
+        }
+    }
+
     fn poll_control_requests(&mut self, ctx: &Context) {
         let requests = match &self.control_server {
             Some(server) => server.drain_requests(),
@@ -7568,6 +7957,70 @@ impl MouseApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
                     ApiScreenshotTag(id),
                 )));
+                ctx.request_repaint();
+                continue;
+            }
+
+            if cmd_name == "arena.set_mock_frame" {
+                match parse_arena_mock_request(&pending.request) {
+                    Err(err) => {
+                        self.logger.record(
+                            "control_api",
+                            json!({"cmd": "arena.set_mock_frame", "ok": false, "error": err}),
+                        );
+                        pending.respond_err(err);
+                    }
+                    Ok(ArenaMockRequest::Clear) => {
+                        let _ = self.arena_cam.clear_mock_frame();
+                        self.arena_camera_texture = None;
+                        self.arena_camera_texture_gen = 0;
+                        self.logger.record(
+                            "control_api",
+                            json!({"cmd": "arena.set_mock_frame", "ok": true}),
+                        );
+                        pending.respond_ok(self.arena_cam.status_json());
+                    }
+                    Ok(work) => {
+                        if self.pending_arena_mock.is_some() {
+                            pending.respond_err(
+                                "another arena mock frame preparation is already in progress",
+                            );
+                            continue;
+                        }
+                        let (_req, req_deadline, reply_tx) = pending.into_async_parts();
+                        let (res_tx, res_rx) = mpsc::sync_channel(1);
+                        let ctx_wake = ctx.clone();
+                        match std::thread::Builder::new()
+                            .name("mouse-arena-mock-prep".into())
+                            .spawn(move || {
+                                let res = match work {
+                                    ArenaMockRequest::File(path) => {
+                                        crate::arena_cam::prepare_mock_frame_file(&path)
+                                    }
+                                    ArenaMockRequest::Rgb { width, height, rgb } => {
+                                        crate::arena_cam::prepare_mock_frame_rgb(width, height, rgb)
+                                    }
+                                    ArenaMockRequest::Clear => unreachable!(),
+                                };
+                                let _ = res_tx.send(res);
+                                ctx_wake.request_repaint();
+                            }) {
+                            Ok(_) => {
+                                self.pending_arena_mock = Some(PendingArenaMock {
+                                    deadline: req_deadline,
+                                    reply_tx,
+                                    result_rx: res_rx,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = reply_tx.send(json!({
+                                    "ok": false,
+                                    "error": format!("failed spawning arena mock worker: {err}"),
+                                }));
+                            }
+                        }
+                    }
+                }
                 ctx.request_repaint();
                 continue;
             }
@@ -7669,9 +8122,11 @@ impl MouseApp {
                     Some(v) => match v.as_str() {
                         Some("camera") => Some(LiveFpvSource::Camera),
                         Some("sensors_3d" | "sensors3d") => Some(LiveFpvSource::Sensors3d),
+                        Some("arena") => Some(LiveFpvSource::Arena),
                         _ => {
                             return Err(
-                                "invalid 'source' (expected 'camera' or 'sensors_3d')".into()
+                                "invalid 'source' (expected 'camera', 'sensors_3d', or 'arena')"
+                                    .into(),
                             );
                         }
                     },
@@ -8221,6 +8676,39 @@ impl MouseApp {
                 }
                 Ok(json!({ "page": page, "dispatched": true }))
             }
+            "arena.status" => Ok(self.arena_cam.status_json()),
+            "arena.set_stream" => {
+                let enabled = req
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| "arena.set_stream requires boolean 'enabled'".to_owned())?;
+                self.arena_cam.set_stream_enabled(enabled);
+                Ok(self.arena_cam.status_json())
+            }
+            "arena.set_allow_mouse" => {
+                let enabled = req
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| "arena.set_allow_mouse requires boolean 'enabled'".to_owned())?;
+                self.arena_cam.set_allow_agent_view(enabled);
+                Ok(self.arena_cam.status_json())
+            }
+            "arena.set_mock_frame" => match parse_arena_mock_request(req)? {
+                ArenaMockRequest::Clear => {
+                    let _ = self.arena_cam.clear_mock_frame();
+                    self.arena_camera_texture = None;
+                    self.arena_camera_texture_gen = 0;
+                    Ok(self.arena_cam.status_json())
+                }
+                ArenaMockRequest::File(path) => {
+                    self.arena_cam.set_mock_frame_file(&path)?;
+                    Ok(self.arena_cam.status_json())
+                }
+                ArenaMockRequest::Rgb { width, height, rgb } => {
+                    self.arena_cam.set_mock_frame_rgb(width, height, rgb)?;
+                    Ok(self.arena_cam.status_json())
+                }
+            },
             "chat.state" => {
                 let include_turns = req
                     .get("include_turns")
@@ -8259,8 +8747,14 @@ impl MouseApp {
                     .live
                     .stage2_http_addr()
                     .map(chat_dock::normalize_http_url);
-                self.chat_dock
-                    .api_connect(ctx, profile, demo, live_http_url.as_deref())
+                let arena_cam_url = self.arena_cam.bridge_url().map(str::to_owned);
+                self.chat_dock.api_connect(
+                    ctx,
+                    profile,
+                    demo,
+                    live_http_url.as_deref(),
+                    arena_cam_url.as_deref(),
+                )
             }
             "chat.disconnect" => {
                 self.chat_dock.disconnect();
@@ -8486,6 +8980,7 @@ impl MouseApp {
                 "selected": self.motion_lab.selected,
                 "current_label": self.motion_lab.current().map(|t| t.trace.label.as_str()),
             },
+            "arena_camera": self.arena_cam.status_json(),
             "chat": self.chat_dock.api_summary(),
             "control_socket": self.control_socket_path().map(|p| p.display().to_string()),
             "log_path": self.logger.path().map(|p| p.display().to_string()),
@@ -8528,6 +9023,7 @@ fn live_fpv_source_slug(src: LiveFpvSource) -> &'static str {
     match src {
         LiveFpvSource::Camera => "camera",
         LiveFpvSource::Sensors3d => "sensors_3d",
+        LiveFpvSource::Arena => "arena",
     }
 }
 

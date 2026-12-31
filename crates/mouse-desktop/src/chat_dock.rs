@@ -671,6 +671,7 @@ impl ChatDock {
         profile: Option<String>,
         demo: bool,
         live_http_url: Option<&str>,
+        arena_cam_url: Option<&str>,
     ) -> Result<Value, String> {
         self.reap_disconnect_worker();
         if self.is_disconnecting() {
@@ -696,7 +697,7 @@ impl ChatDock {
         if demo {
             self.connect_demo(ctx);
         } else {
-            self.connect(ctx, live_http_url);
+            self.connect(ctx, live_http_url, arena_cam_url);
         }
         if let Some(err) = self.connect_error.clone() {
             return Err(err);
@@ -1159,6 +1160,7 @@ impl ChatDock {
                 initial_motion_mode: MotionMode::ReadOnly,
                 ..Default::default()
             },
+            spacewars: Default::default(),
             extra_args: Vec::new(),
             show_close_button: false,
         };
@@ -1172,7 +1174,12 @@ impl ChatDock {
         self.poll_runner(ctx);
     }
 
-    fn connect(&mut self, ctx: &egui::Context, live_http_url: Option<&str>) {
+    fn connect(
+        &mut self,
+        ctx: &egui::Context,
+        live_http_url: Option<&str>,
+        arena_cam_url: Option<&str>,
+    ) {
         self.connect_error = None;
 
         let endpoint_source = if let Some((endpoint, model_lock)) = &self.direct_endpoint {
@@ -1207,6 +1214,7 @@ impl ChatDock {
                     sim_unplugged: false,
                     sim_fixed_camera: false,
                     initial_motion_mode: MotionMode::ReadOnly,
+                    arena_cam: Some(arena_cam_url.unwrap_or("off").to_owned()),
                     ..Default::default()
                 },
                 format!("Live: {url}"),
@@ -1231,6 +1239,7 @@ impl ChatDock {
             workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             state_dir: self.state_dir.clone().unwrap_or_else(default_state_dir),
             mouse: mouse_cfg,
+            spacewars: Default::default(),
             extra_args: Vec::new(),
             show_close_button: false,
         };
@@ -1245,7 +1254,7 @@ impl ChatDock {
     }
 
     /// Render the docked left-side drawer contents.
-    pub fn show(&mut self, ui: &mut Ui, live_http_url: Option<&str>) {
+    pub fn show(&mut self, ui: &mut Ui, live_http_url: Option<&str>, arena_cam_url: Option<&str>) {
         ui.set_max_width(ui.available_width().max(240.0));
         let ctx = ui.ctx().clone();
         self.maybe_autostart(&ctx);
@@ -1325,7 +1334,7 @@ impl ChatDock {
                 }
             }
         } else {
-            self.render_disconnected_setup(ui, &ctx, live_http_url);
+            self.render_disconnected_setup(ui, &ctx, live_http_url, arena_cam_url);
         }
     }
 
@@ -1334,6 +1343,7 @@ impl ChatDock {
         ui: &mut Ui,
         ctx: &egui::Context,
         live_http_url: Option<&str>,
+        arena_cam_url: Option<&str>,
     ) {
         let mut want_connect = false;
         let mut want_demo = false;
@@ -1485,7 +1495,7 @@ impl ChatDock {
             });
 
         if want_connect {
-            self.connect(ctx, live_http_url);
+            self.connect(ctx, live_http_url, arena_cam_url);
         } else if want_demo {
             self.connect_demo(ctx);
         }
@@ -1640,6 +1650,8 @@ mod tests {
                         status: ToolStatus::Done,
                         summary: Some("6/6 stops".to_owned()),
                         detail: None,
+                        started_at_ms: None,
+                        elapsed_ms: None,
                         spatial: Some(MouseSpatialAnnotation::Survey {
                             start_x_m: 0.1,
                             start_y_m: 0.2,
@@ -1660,6 +1672,8 @@ mod tests {
                         status: ToolStatus::Done,
                         summary: Some("ok".to_owned()),
                         detail: None,
+                        started_at_ms: None,
+                        elapsed_ms: None,
                         spatial: Some(MouseSpatialAnnotation::PlannedRoute {
                             label: "goto (preview)".to_owned(),
                             dry_run: true,

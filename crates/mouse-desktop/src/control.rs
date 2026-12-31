@@ -718,7 +718,7 @@ Commands:
   state
   mode <patrol|playground|recorded|live|motion-lab>
   view <map|split|fpv>
-  fpv [--source camera|sensors_3d] [--camera-view first_person|chase|orbit] [--pip on|off]
+  fpv [--source camera|sensors_3d|arena] [--camera-view first_person|chase|orbit] [--pip on|off]
   zen <on|off>
   fit
   layer <name> <on|off>
@@ -730,6 +730,7 @@ Commands:
               layout NAME|controller NAME|live-scanning on|off|
               auto-explore on|off|cruise on|off>
   live <connect [TARGET]|disconnect|stop|integrate on|off|pose X Y DEG|console-page PAGE>
+  arena <status|stream on|off|allow-mouse on|off|mock-frame [clear|W H R G B|FILE]>
   screenshot <PATH.png>
   chat state [--turns]
   chat open | hide
@@ -1239,9 +1240,9 @@ pub fn parse_ctl_request(args: &[String]) -> Result<Value, String> {
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--source" => {
-                        let v = rest
-                            .get(i + 1)
-                            .ok_or_else(|| "--source requires camera|sensors_3d".to_owned())?;
+                        let v = rest.get(i + 1).ok_or_else(|| {
+                            "--source requires camera|sensors_3d|arena".to_owned()
+                        })?;
                         req["source"] = Value::String(v.clone());
                         i += 2;
                     }
@@ -1508,6 +1509,72 @@ pub fn parse_ctl_request(args: &[String]) -> Result<Value, String> {
                     Ok(json!({ "cmd": "live.console_page", "page": page }))
                 }
                 other => Err(format!("unknown live subcommand {other}")),
+            }
+        }
+        "arena" => {
+            let sub = rest
+                .first()
+                .map(String::as_str)
+                .ok_or_else(|| "arena requires status|stream|allow-mouse|mock-frame".to_owned())?;
+            match sub {
+                "status" => Ok(json!({ "cmd": "arena.status" })),
+                "stream" => {
+                    let enabled = parse_bool_flag(
+                        rest.get(1)
+                            .map(String::as_str)
+                            .ok_or_else(|| "arena stream requires on|off".to_owned())?,
+                    )?;
+                    Ok(json!({ "cmd": "arena.set_stream", "enabled": enabled }))
+                }
+                "allow-mouse" => {
+                    let enabled = parse_bool_flag(
+                        rest.get(1)
+                            .map(String::as_str)
+                            .ok_or_else(|| "arena allow-mouse requires on|off".to_owned())?,
+                    )?;
+                    Ok(json!({ "cmd": "arena.set_allow_mouse", "enabled": enabled }))
+                }
+                "mock-frame" => match rest.get(1).map(String::as_str) {
+                    Some("clear") => Ok(json!({ "cmd": "arena.set_mock_frame", "clear": true })),
+                    None => Ok(json!({
+                        "cmd": "arena.set_mock_frame",
+                        "width": 640,
+                        "height": 360,
+                        "rgb": [36, 72, 92],
+                    })),
+                    Some(_) if rest.len() == 6 => {
+                        let w = rest[1]
+                            .parse::<u32>()
+                            .map_err(|_| "invalid mock width".to_owned())?;
+                        let h = rest[2]
+                            .parse::<u32>()
+                            .map_err(|_| "invalid mock height".to_owned())?;
+                        let r = rest[3]
+                            .parse::<u8>()
+                            .map_err(|_| "invalid mock r".to_owned())?;
+                        let g = rest[4]
+                            .parse::<u8>()
+                            .map_err(|_| "invalid mock g".to_owned())?;
+                        let b = rest[5]
+                            .parse::<u8>()
+                            .map_err(|_| "invalid mock b".to_owned())?;
+                        Ok(json!({
+                            "cmd": "arena.set_mock_frame",
+                            "width": w,
+                            "height": h,
+                            "rgb": [r, g, b],
+                        }))
+                    }
+                    Some(path) if rest.len() == 2 => Ok(json!({
+                        "cmd": "arena.set_mock_frame",
+                        "path": path,
+                    })),
+                    _ => Err(
+                        "arena mock-frame expects `clear`, `<FILE>`, or `<W> <H> <R> <G> <B>`"
+                            .into(),
+                    ),
+                },
+                other => Err(format!("unknown arena subcommand {other}")),
             }
         }
         "screenshot" => {
