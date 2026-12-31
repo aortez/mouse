@@ -619,6 +619,7 @@ pub struct StandbySnapshot {
 pub struct UsbPortPowerControl {
     paths: Vec<PathBuf>,
     vbus_off: bool,
+    keep_off_on_drop: bool,
 }
 
 impl UsbPortPowerControl {
@@ -626,6 +627,7 @@ impl UsbPortPowerControl {
         Self {
             paths: Vec::new(),
             vbus_off: false,
+            keep_off_on_drop: false,
         }
     }
 
@@ -635,6 +637,7 @@ impl UsbPortPowerControl {
         Self {
             paths,
             vbus_off: false,
+            keep_off_on_drop: false,
         }
     }
 
@@ -713,6 +716,10 @@ impl UsbPortPowerControl {
         Ok(written)
     }
 
+    pub fn set_keep_off_on_drop(&mut self, keep_off: bool) {
+        self.keep_off_on_drop = keep_off;
+    }
+
     /// Best-effort unconditional restore of all managed USB ports to enabled (`0`).
     pub fn restore_all(&mut self) {
         if self.paths.is_empty() {
@@ -728,7 +735,7 @@ impl UsbPortPowerControl {
 
 impl Drop for UsbPortPowerControl {
     fn drop(&mut self) {
-        if self.vbus_off {
+        if self.vbus_off && !self.keep_off_on_drop {
             self.restore_all();
         }
     }
@@ -780,6 +787,7 @@ struct StandbyInner {
     entries_total: u64,
     last_reason: Option<String>,
     usb_warned_once: bool,
+    host_poweroff_finalized: bool,
 }
 
 /// Thread-safe low-power standby coordinator shared by `HubState`, sensor workers,
@@ -790,7 +798,8 @@ pub struct StandbyCoordinator {
     active_entry_attempt: AtomicU64,
     settled_standby_epoch: AtomicU64,
     physical_wake_inhibited: AtomicBool,
-    host_poweroff_pending: AtomicBool,
+    poweroff_attempt_seq: AtomicU64,
+    active_poweroff_gen: AtomicU64,
     lidar_paused: Arc<AtomicBool>,
     depth_paused: Arc<AtomicBool>,
     rear_depth_paused: Arc<AtomicBool>,
@@ -819,7 +828,8 @@ impl StandbyCoordinator {
             active_entry_attempt: AtomicU64::new(0),
             settled_standby_epoch: AtomicU64::new(0),
             physical_wake_inhibited: AtomicBool::new(false),
-            host_poweroff_pending: AtomicBool::new(false),
+            poweroff_attempt_seq: AtomicU64::new(0),
+            active_poweroff_gen: AtomicU64::new(0),
             lidar_paused: Arc::new(AtomicBool::new(!has_lidar)),
             depth_paused: Arc::new(AtomicBool::new(!has_depth)),
             rear_depth_paused: Arc::new(AtomicBool::new(true)),
@@ -841,6 +851,7 @@ impl StandbyCoordinator {
                 entries_total: 0,
                 last_reason: None,
                 usb_warned_once: false,
+                host_poweroff_finalized: false,
             }),
         }
     }
@@ -1115,6 +1126,9 @@ impl StandbyCoordinator {
     }
 
     fn wake_locked(&self, reason: &str) -> (bool, StandbySnapshot) {
+        if self.inner.lock().is_ok_and(|g| g.host_poweroff_finalized) {
+            return (false, self.snapshot(false));
+        }
         let was_standby = self.standby_requested.load(Ordering::Acquire);
         if !was_standby {
             self.note_activity();
@@ -1154,15 +1168,59 @@ impl StandbyCoordinator {
         (true, self.snapshot(false))
     }
 
-    /// Mark whether `moused` is exiting due to an initiated host `systemctl poweroff`.
-    /// When `true`, daemon shutdown keeps/cuts Pi 5 USB VBUS power instead of restoring it
-    /// so USB peripherals (LD19 LiDAR, touch console) power down cleanly with the Pi.
-    pub fn set_host_poweroff_pending(&self, pending: bool) {
-        self.host_poweroff_pending.store(pending, Ordering::Release);
+    /// Claim a unique generation token for an initiated host `systemctl poweroff` attempt.
+    ///
+    /// Lock-free so callers may invoke it while holding `HubState::lock()`. Inhibits physical
+    /// wakes and marks host poweroff pending until either `finish_daemon_shutdown()` finalizes
+    /// terminal USB VBUS shutoff or `cancel_host_poweroff(gen)` rolls back this exact attempt.
+    pub fn begin_host_poweroff(&self) -> u64 {
+        let attempt_gen = self
+            .poweroff_attempt_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        self.active_poweroff_gen
+            .store(attempt_gen, Ordering::Release);
+        self.physical_wake_inhibited.store(true, Ordering::Release);
+        attempt_gen
+    }
+
+    /// Roll back a failed host poweroff attempt ONLY if `attempt_gen` is still the active attempt
+    /// and terminal shutdown has not already finalized. Safe to call outside `HubState::lock()`.
+    pub fn cancel_host_poweroff(&self, attempt_gen: u64) -> bool {
+        let Ok(_tx) = self.transition_lock.lock() else {
+            return false;
+        };
+        if self.inner.lock().is_ok_and(|g| g.host_poweroff_finalized) {
+            return false;
+        }
+        if self
+            .active_poweroff_gen
+            .compare_exchange(attempt_gen, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.physical_wake_inhibited.store(false, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Lock-free rollback for synchronous mock-hook failures under `HubState::lock()`.
+    pub fn cancel_host_poweroff_flag(&self, attempt_gen: u64) -> bool {
+        if self
+            .active_poweroff_gen
+            .compare_exchange(attempt_gen, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.physical_wake_inhibited.store(false, Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn is_host_poweroff_pending(&self) -> bool {
-        self.host_poweroff_pending.load(Ordering::Acquire)
+        self.active_poweroff_gen.load(Ordering::Acquire) != 0
     }
 
     /// Unconditionally restore USB VBUS on daemon shutdown.
@@ -1178,15 +1236,20 @@ impl StandbyCoordinator {
     /// Finalize Pi 5 USB VBUS state once all USB sensor workers have exited during daemon shutdown.
     ///
     /// During normal daemon restarts (`systemctl restart moused`), restores USB VBUS if standby had
-    /// disabled it. During an initiated host poweroff (`systemctl poweroff`), cuts Pi 5 root-hub
-    /// USB VBUS instead (leaving it off so the LD19 LiDAR and touch console do not stay powered).
+    /// disabled it. During an initiated host poweroff (`systemctl poweroff`), enters a terminal
+    /// poweroff state that cuts Pi 5 root-hub USB VBUS, suppresses destructor restoration, and
+    /// rejects late wakes so the LD19 LiDAR and touch console stay powered down with the Pi.
     pub fn finish_daemon_shutdown(&self) {
+        let _tx = self.transition_lock.lock();
         if !self.is_host_poweroff_pending() {
             self.restore_on_shutdown();
             return;
         }
         self.settled_standby_epoch.store(0, Ordering::Release);
+        self.physical_wake_inhibited.store(true, Ordering::Release);
         if let Ok(mut g) = self.inner.lock() {
+            g.host_poweroff_finalized = true;
+            g.usb_control.set_keep_off_on_drop(true);
             let ports_n = g.usb_control.port_count();
             if ports_n > 0 && !g.usb_control.is_vbus_off() {
                 match g.usb_control.set_disabled(true) {
@@ -1817,7 +1880,8 @@ mod tests {
             "normal daemon restart must restore USB VBUS"
         );
 
-        // 2. Host poweroff exit cuts USB VBUS when active and keeps it off.
+        // 2. Host poweroff exit cuts USB VBUS when active, rejects late wakes, and keeps VBUS
+        //    off even after dropping the final coordinator / UsbPortPowerControl owner (B5).
         let coord_off = StandbyCoordinator::new(
             0,
             UsbPortPowerControl::from_paths(vec![port_file.clone()]),
@@ -1825,12 +1889,30 @@ mod tests {
             false,
             false,
         );
-        coord_off.set_host_poweroff_pending(true);
+        let gen1 = coord_off.begin_host_poweroff();
+        let gen2 = coord_off.begin_host_poweroff();
+        assert!(
+            !coord_off.cancel_host_poweroff(gen1),
+            "N3: stale failed shutdown gen must not cancel newer poweroff attempt"
+        );
+        assert!(coord_off.is_host_poweroff_pending());
         coord_off.finish_daemon_shutdown();
         assert_eq!(
             fs::read_to_string(&port_file).unwrap().trim(),
             "1",
             "host poweroff must cut USB VBUS so LD19/console turn off"
+        );
+        let (late_woke, _) = coord_off.wake("late_client");
+        assert!(
+            !late_woke,
+            "B5: late wake must be rejected after terminal poweroff"
+        );
+        assert!(!coord_off.cancel_host_poweroff(gen2));
+        drop(coord_off);
+        assert_eq!(
+            fs::read_to_string(&port_file).unwrap().trim(),
+            "1",
+            "B5: dropping UsbPortPowerControl after host poweroff must NOT restore VBUS"
         );
 
         let _ = fs::remove_dir_all(&dir);

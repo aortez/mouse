@@ -5580,6 +5580,7 @@ fn recovered_overflow_preserves_frame_one_rapid_replug_protection() {
             ocv_v: 12.2375,
             has_bus_current: true,
             mono_ms: 5_000,
+            allow_exact_float_return: false,
         });
         assert!(tr.matches_provisional_overflow_replug(12.11, 11.92, true, 605_000));
         assert!(!tr.matches_provisional_overflow_replug(12.11, 11.92, true, 605_001));
@@ -5959,6 +5960,7 @@ fn recovered_overflow_preserves_provisional_replug_settling_and_commit_guards() 
             ocv_v: 12.31,
             has_bus_current: true,
             mono_ms: 70_100,
+            allow_exact_float_return: false,
         });
         assert_eq!(
             tr.latest_charging_plateau.unwrap().mono_ms,
@@ -5974,6 +5976,7 @@ fn recovered_overflow_preserves_provisional_replug_settling_and_commit_guards() 
             ocv_v: 12.21,
             has_bus_current: false,
             mono_ms: 70_100,
+            allow_exact_float_return: false,
         });
         assert!(!tr.latest_charging_plateau.unwrap().has_bus_current);
         assert_eq!(tr.stale_replug_ocv_cap_v, Some(prev));
@@ -6209,6 +6212,7 @@ fn recovered_overflow_preserves_provisional_replug_settling_and_commit_guards() 
             ocv_v: 12.2375,
             mono_ms: 0,
             has_bus_current: true,
+            allow_exact_float_return: false,
         });
         tr.attach_suspected_baseline = Some(SuspectedAttach {
             base_v: 12.03,
@@ -6242,6 +6246,7 @@ fn recovered_overflow_preserves_provisional_replug_settling_and_commit_guards() 
             ocv_v: 12.2375,
             mono_ms: 0,
             has_bus_current: true,
+            allow_exact_float_return: false,
         });
         tr.attach_suspected_baseline = Some(SuspectedAttach {
             base_v: 12.03,
@@ -8432,4 +8437,188 @@ fn full_standby_unplug_under_camera_jitter_and_awake_subcv_detach_and_controls()
             .is_none(),
         "sustained_active_awake_discharge must stay blocked across INA219 current loss"
     );
+}
+
+#[test]
+fn b1_b3_n2_plateau_return_flat_taper_spike_and_early_full_confirm_calibration() {
+    let unix0 = 1_798_750_000u64;
+
+    // 1. B1 + N2: Establish Full at 12.20 V @ 0.45 A, descend to float plateau 12.12 V (30 s),
+    //    then drop to 12.08 V (3 s) and operator-confirm disconnected.
+    //    - N2: Confirming early from Full must preserve calibration eligibility (`calib_eligible`).
+    //    - B1: Returning immediately to 12.12 V on the next frame must re-veto motion on frame 1!
+    let mut tr = PowerTracker::new(None);
+    for t in (0u64..975_000).step_by(200) {
+        tr.observe_with_bus(
+            t,
+            unix0 + t / 1000,
+            12.20,
+            true,
+            Some(0.45),
+            Some(12.20 * 0.45),
+        );
+    }
+    assert_eq!(tr.snapshot().state, PowerState::Full);
+    for t in (975_000u64..1_005_000).step_by(200) {
+        tr.observe_with_bus(
+            t,
+            unix0 + t / 1000,
+            12.12,
+            true,
+            Some(0.45),
+            Some(12.12 * 0.45),
+        );
+    }
+    // Add continuing decline to 12.08 V across the second half so sustained_active_awake_discharge
+    // genuinely qualifies, or test a real ramp 12.20 -> 12.12 -> 12.08 V.
+    for t in (1_005_000u64..1_008_200).step_by(200) {
+        tr.observe_with_bus(
+            t,
+            unix0 + t / 1000,
+            12.08,
+            true,
+            Some(0.45),
+            Some(12.08 * 0.45),
+        );
+    }
+    // Even if operator confirms from Full once active-awake discharge qualifies:
+    let mut b1_tr = PowerTracker::new(None);
+    for t in (0u64..975_000).step_by(200) {
+        b1_tr.observe_with_bus(
+            t,
+            unix0 + t / 1000,
+            12.20,
+            true,
+            Some(0.45),
+            Some(12.20 * 0.45),
+        );
+    }
+    assert_eq!(b1_tr.snapshot().state, PowerState::Full);
+    for step in 0..=1_100u64 {
+        let t = 975_000 + step * 200;
+        let v = if t < 1_075_000 {
+            12.20 - 0.08 * ((t - 975_000) as f64 / 100_000.0)
+        } else if t < 1_105_000 {
+            12.12
+        } else {
+            12.12 - 0.04 * ((t - 1_105_000) as f64 / 90_000.0)
+        };
+        b1_tr.observe_with_bus(t, unix0 + t / 1000, v, true, Some(0.45), Some(v * 0.45));
+    }
+    let confirm_t = 975_000 + 1_100 * 200;
+    assert!(
+        b1_tr.can_operator_clear_inferred_charging_at(confirm_t),
+        "continuing active-awake ramp below float plateau should allow operator confirmation"
+    );
+    b1_tr.set_tether_state(
+        TetherState::Disconnected,
+        "operator",
+        confirm_t,
+        unix0 + confirm_t / 1000,
+    );
+    assert_eq!(b1_tr.snapshot().tether_state, TetherState::Disconnected);
+    assert!(
+        b1_tr.calib_eligible,
+        "N2: operator confirmation from Full must preserve pack calibration eligibility"
+    );
+    // Return to 12.12 V on the very next frame -> MUST immediately veto motion (B1)!
+    let ret_t = confirm_t + 200;
+    b1_tr.observe_with_bus(
+        ret_t,
+        unix0 + ret_t / 1000,
+        12.12,
+        true,
+        Some(0.45),
+        Some(12.12 * 0.45),
+    );
+    assert!(
+        b1_tr.motion_block_reason_at(ret_t).is_some(),
+        "B1: returning to departed 12.12 V float plateau must immediately re-veto motion"
+    );
+
+    // 2. B3a: Extending the plugged-in delayed-taper wake trace with alternating loads
+    //    (12.06 V @ 0.59 A <-> 12.02 V @ 0.75 A, constant OCV 12.2075 V) for >210 s must stay
+    //    locked and NEVER detach or permit operator confirmation (from both Charging and Full).
+    for reach_full in [false, true] {
+        let mut flat = build_settled_standby_float();
+        let mut wake = 680_050u64;
+        if reach_full {
+            for t in (680_050u64..1_020_000).step_by(50) {
+                flat.set_low_power_standby(true, t);
+                flat.observe_with_bus(
+                    t,
+                    STANDBY_TEST_UNIX0 + t / 1000,
+                    12.26,
+                    true,
+                    Some(0.35),
+                    Some(12.26 * 0.35),
+                );
+            }
+            assert_eq!(flat.snapshot().state, PowerState::Full);
+            wake = 1_020_050;
+        }
+        flat.set_low_power_standby(false, wake);
+        assert!(flat.standby_wake.is_some());
+        for step in 0..=4_600u64 {
+            let t = wake + step * 50;
+            let elapsed = t - wake;
+            let (v, cur) = if elapsed <= 30_000 {
+                (12.20, 0.59)
+            } else if elapsed <= 35_000 {
+                (
+                    ((12.20 - 0.14 * ((elapsed - 30_000) as f64 / 5_000.0)) * 100.0).round()
+                        / 100.0,
+                    0.59,
+                )
+            } else if ((elapsed - 35_000) / 5_000).is_multiple_of(2) {
+                (12.06, 0.59)
+            } else {
+                (12.02, 0.75)
+            };
+            let evs = flat.observe_with_bus(
+                t,
+                STANDBY_TEST_UNIX0 + t / 1000,
+                v,
+                true,
+                Some(cur),
+                Some(v * cur),
+            );
+            assert_frame_plugged_locked(
+                &flat,
+                &evs,
+                t,
+                if reach_full {
+                    "b3a_full_flat_delayed_taper"
+                } else {
+                    "b3a_charging_flat_delayed_taper"
+                },
+            );
+        }
+    }
+
+    // 3. B3b: Steady 11.78 V charger trace with a single 500 ms spike to 11.92 V aligned with the
+    //    10 s medium_history sampler must NEVER fire ChargerDetached later.
+    let mut spike = PowerTracker::new(None);
+    for t in (0u64..10_000).step_by(200) {
+        spike.observe_with_bus(t, unix0 + t / 1000, 11.40, true, Some(0.50), Some(5.70));
+    }
+    for t in (10_000u64..30_000).step_by(200) {
+        spike.observe_with_bus(t, unix0 + t / 1000, 11.78, true, Some(0.50), Some(5.89));
+    }
+    assert_eq!(spike.snapshot().state, PowerState::Charging);
+    for step in 0..=1_200u64 {
+        let t = 30_000 + step * 200;
+        let v = if (40_000..40_600).contains(&t) {
+            11.92
+        } else {
+            11.78
+        };
+        let evs = spike.observe_with_bus(t, unix0 + t / 1000, v, true, Some(0.50), Some(v * 0.50));
+        assert!(
+            !evs.iter()
+                .any(|e| e.kind == PowerEventKind::ChargerDetached),
+            "B3b: isolated 500 ms spike at 11.78 V must not trigger ChargerDetached at t={t}ms"
+        );
+    }
+    assert_eq!(spike.snapshot().state, PowerState::Charging);
 }

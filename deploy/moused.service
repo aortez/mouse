@@ -33,7 +33,8 @@ ExecStart=__MOUSE_HOME__/.local/bin/moused \
   --chat-log __MOUSE_HOME__/.local/state/mouse/chat.jsonl
 # Cut USB VBUS on host poweroff/halt so LiDAR and touch console turn off with the Pi;
 # otherwise restore USB VBUS unconditionally on service stop, restart, reboot, or crash.
-ExecStopPost=+/bin/sh -c 'val=0; systemctl list-jobs --no-legend 2>/dev/null | grep -Eq "[[:space:]](poweroff|halt)\.target[[:space:]]+start" && val=1; for p in /sys/bus/usb/devices/*-0:1.0/usb*-port*/disable; do [ -w "$p" ] && echo "$val" > "$p" 2>/dev/null || true; done'
+# If systemctl job inspection fails, preserve the state moused already set on exit.
+ExecStopPost=+/bin/sh -c 'jobs=$(systemctl list-jobs --no-legend 2>/dev/null) || exit 0; val=0; printf "%s\n" "$jobs" | grep -Eq "[[:space:]](poweroff|halt)[.]target[[:space:]]+start" && val=1; for p in /sys/bus/usb/devices/*-0:1.0/usb*-port*/disable; do [ -w "$p" ] && echo "$val" > "$p" 2>/dev/null || true; done'
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=5

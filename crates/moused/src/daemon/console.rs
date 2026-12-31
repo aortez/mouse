@@ -2210,18 +2210,21 @@ fn spawn_console_shutdown(
         DeferredConsoleAction::None => {}
         DeferredConsoleAction::ShutdownHook(hook, detail) => {
             camera.force_stop();
-            if let Err(err) = hook(&detail)
-                && let Ok(mut g) = hub.lock()
-            {
-                g.report_operator_shutdown_failure(&err);
+            let standby = hub.lock().ok().map(|g| Arc::clone(&g.standby));
+            let poweroff_gen = standby.as_ref().map(|sb| sb.begin_host_poweroff());
+            if let Err(err) = hook(&detail) {
+                if let Ok(mut g) = hub.lock() {
+                    g.report_operator_shutdown_failure(&err);
+                }
+                if let (Some(sb), Some(attempt_gen)) = (&standby, poweroff_gen) {
+                    let _ = sb.cancel_host_poweroff(attempt_gen);
+                }
             }
         }
         DeferredConsoleAction::ShutdownLiveSpawn => {
             camera.force_stop();
             let standby = hub.lock().ok().map(|g| Arc::clone(&g.standby));
-            if let Some(sb) = &standby {
-                sb.set_host_poweroff_pending(true);
-            }
+            let poweroff_gen = standby.as_ref().map(|sb| sb.begin_host_poweroff());
             let weak_hub = Arc::downgrade(hub);
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(CONSOLE_SHUTDOWN_DELAY_MS));
@@ -2234,22 +2237,15 @@ fn spawn_console_shutdown(
                     Err(err) => Err(format!("failed to invoke systemctl poweroff: {err}")),
                 };
                 if let Err(err) = res {
-                    let still_shutting_down = weak_hub
-                        .upgrade()
-                        .and_then(|hub_arc| {
-                            hub_arc.lock().ok().map(|mut g| {
-                                g.report_operator_shutdown_failure(&err);
-                                g.operator_shutdown_initiated
-                                    || g.power.is_safe_shutdown_triggered()
-                            })
-                        })
-                        .unwrap_or_else(|| {
-                            log::error("power", &err);
-                            false
-                        });
-                    if !still_shutting_down && let Some(sb) = &standby {
-                        sb.set_host_poweroff_pending(false);
-                        sb.allow_physical_wake();
+                    if let Some(hub_arc) = weak_hub.upgrade() {
+                        if let Ok(mut g) = hub_arc.lock() {
+                            g.report_operator_shutdown_failure(&err);
+                        }
+                    } else {
+                        log::error("power", &err);
+                    }
+                    if let (Some(sb), Some(attempt_gen)) = (&standby, poweroff_gen) {
+                        let _ = sb.cancel_host_poweroff(attempt_gen);
                     }
                 }
             });

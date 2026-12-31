@@ -2492,7 +2492,9 @@ impl MotionSupervisor {
             .last_telemetry
             .as_ref()
             .is_some_and(|prev| now_ms.saturating_sub(prev.mono_ms) > MAX_TELEMETRY_AGE_MS);
-        if tel_gap || tel.v_volts >= MIN_BATTERY_V {
+        let moving = !matches!(self.mode, Mode::Idle);
+        // Never silently clear an active low-battery sag timer across telemetry gaps while moving.
+        if tel.v_volts >= MIN_BATTERY_V || (!moving && tel_gap) {
             self.low_battery_since_ms = None;
         }
         if tel.v_volts < MIN_BATTERY_V {
@@ -2553,7 +2555,9 @@ impl MotionSupervisor {
         match &mut self.mode {
             Mode::Idle => {}
             Mode::Drive(_) => {
-                if active_low_batt {
+                if tel_gap {
+                    action = TelAction::HaltDrive(StopReason::StaleTelemetry);
+                } else if active_low_batt {
                     action = TelAction::HaltDrive(StopReason::LowBattery);
                 }
             }
@@ -2633,7 +2637,9 @@ impl MotionSupervisor {
 
                 match &mut st.phase {
                     StepPhase::Driving => {
-                        if active_low_batt {
+                        if tel_gap {
+                            action = TelAction::BeginSettle(StopReason::StaleTelemetry);
+                        } else if active_low_batt {
                             action = TelAction::BeginSettle(StopReason::LowBattery);
                         } else {
                             match &st.mv {
@@ -2891,7 +2897,9 @@ impl MotionSupervisor {
         if now_ms.saturating_sub(tel.mono_ms) > MAX_TELEMETRY_AGE_MS {
             return Err((503, "ESP32 telemetry is stale".to_owned()));
         }
-        if matches!(self.mode, Mode::Drive(_)) {
+        let active_unexpired_drive =
+            matches!(&self.mode, Mode::Drive(drv) if now_ms < drv.lease_expires_ms);
+        if active_unexpired_drive {
             if self.active_low_battery_triggered(now_ms) {
                 let msg = if tel.v_volts < MIN_ACTIVE_BATTERY_V {
                     format!(
@@ -3262,7 +3270,29 @@ impl MotionSupervisor {
         if now_ms.saturating_sub(tel.mono_ms) > MAX_TELEMETRY_AGE_MS {
             return (Err((503, "ESP32 telemetry is stale".to_owned())), out);
         }
-        if tel.v_volts < MIN_BATTERY_V {
+        let active_unexpired_renew = matches!(mode, PathQueueMode::Renew)
+            && matches!(
+                &self.mode,
+                Mode::Step(st)
+                    if matches!(st.phase, StepPhase::Driving)
+                        && st.queue_lease_expires_ms.is_none_or(|exp| now_ms < exp)
+            );
+        if active_unexpired_renew {
+            if self.active_low_battery_triggered(now_ms) {
+                let msg = if tel.v_volts < MIN_ACTIVE_BATTERY_V {
+                    format!(
+                        "battery {:.2} V below {MIN_ACTIVE_BATTERY_V:.2} V active sag floor",
+                        tel.v_volts
+                    )
+                } else {
+                    format!(
+                        "battery {:.2} V sustained below {MIN_BATTERY_V:.2} V floor",
+                        tel.v_volts
+                    )
+                };
+                return (Err((503, msg)), out);
+            }
+        } else if tel.v_volts < MIN_BATTERY_V {
             return (
                 Err((
                     503,
@@ -3762,7 +3792,9 @@ impl MotionSupervisor {
         if now_ms.saturating_sub(tel.mono_ms) > MAX_TELEMETRY_AGE_MS {
             return Err((503, "ESP32 telemetry is stale".to_owned()));
         }
-        if matches!(self.mode, Mode::Drive(_)) {
+        let active_unexpired_drive =
+            matches!(&self.mode, Mode::Drive(drv) if now_ms < drv.lease_expires_ms);
+        if active_unexpired_drive {
             if self.active_low_battery_triggered(now_ms) {
                 let msg = if tel.v_volts < MIN_ACTIVE_BATTERY_V {
                     format!(
@@ -8583,8 +8615,10 @@ mod tests {
         sup.set_virtual_obstacles(Vec::new());
 
         // Renew the lease at t=800 ms for +1000 ms (to t=1800 ms) with healthy sensors.
-        let _ = sup.observe_lidar(750, &clear);
-        let _ = sup.observe_telemetry(tel(750, 11.80, 0.12, 0.12, 100, 100, 0));
+        for t_f in [300u64, 450, 600, 750] {
+            let _ = sup.observe_lidar(t_f, &clear);
+            let _ = sup.observe_telemetry(tel(t_f, 11.80, 0.12, 0.12, 100, 100, 0));
+        }
         let (renewed_res, _) = sup.modify_active_path(
             800,
             PathQueueMode::Renew,
@@ -8597,14 +8631,18 @@ mod tests {
         assert_eq!(renewed.lease_remaining_ms, Some(1_000));
 
         // At t=1200 ms (past original 1110 ms lease, before renewed 1800 ms expiry), still driving!
-        let _ = sup.observe_lidar(1150, &clear);
-        let _ = sup.observe_telemetry(tel(1150, 11.80, 0.12, 0.12, 180, 180, 0));
+        for t_f in [900u64, 1050, 1150] {
+            let _ = sup.observe_lidar(t_f, &clear);
+            let _ = sup.observe_telemetry(tel(t_f, 11.80, 0.12, 0.12, 180, 180, 0));
+        }
         let _ = sup.tick(1200);
         assert_eq!(sup.status(1200).mode, "step");
 
         // Advance past t=1800 ms without further renewal -> lease expires and halts cleanly!
-        let _ = sup.observe_lidar(1750, &clear);
-        let _ = sup.observe_telemetry(tel(1750, 11.80, 0.12, 0.12, 260, 260, 0));
+        for t_f in [1300u64, 1450, 1600, 1750] {
+            let _ = sup.observe_lidar(t_f, &clear);
+            let _ = sup.observe_telemetry(tel(t_f, 11.80, 0.12, 0.12, 260, 260, 0));
+        }
         let exp_out = sup.tick(1850);
         assert!(
             exp_out.uart_lines.iter().any(|l| l == ESP32_ZERO_CMD),
@@ -8694,6 +8732,12 @@ mod tests {
                 // Lease expires at 110 + 500 = 610 ms. Keep sensors fresh up to t_late without
                 // calling tick() at 610 ms first.
                 let t_late = 610 + past_ms;
+                let mut t_f = 250u64;
+                while t_f < t_late - 20 {
+                    let _ = sup.observe_lidar(t_f, &clear);
+                    let _ = sup.observe_telemetry(tel(t_f, 11.80, 0.14, 0.14, 50, 50, 0));
+                    t_f += 150;
+                }
                 let _ = sup.observe_lidar(t_late - 20, &clear);
                 let _ = sup.observe_telemetry(tel(t_late - 20, 11.80, 0.14, 0.14, 100, 100, 0));
                 let (res, out) = sup.modify_active_path(
@@ -8735,6 +8779,12 @@ mod tests {
             let cap_ms = mv.duration_cap_ms();
             let _ = sup.start_step_with_lease(110, mv, Some(10_000)).unwrap();
             let t_late = 110 + cap_ms + 1;
+            let mut t_f = 250u64;
+            while t_f < t_late - 20 {
+                let _ = sup.observe_lidar(t_f, &clear);
+                let _ = sup.observe_telemetry(tel(t_f, 11.80, 0.14, 0.14, 50, 50, 0));
+                t_f += 150;
+            }
             let _ = sup.observe_lidar(t_late - 20, &clear);
             let _ = sup.observe_telemetry(tel(t_late - 20, 11.80, 0.14, 0.14, 50, 50, 0));
             let (res, out) = sup.modify_active_path(
@@ -8813,8 +8863,10 @@ mod tests {
         );
         assert_eq!(ok_renew.unwrap().lease_remaining_ms, Some(500));
 
-        let _ = sup.observe_lidar(810, &clear);
-        let _ = sup.observe_telemetry(tel(810, 11.80, 0.12, 0.12, 120, 120, 0));
+        for t_f in [450u64, 600, 750, 810] {
+            let _ = sup.observe_lidar(t_f, &clear);
+            let _ = sup.observe_telemetry(tel(t_f, 11.80, 0.12, 0.12, 120, 120, 0));
+        }
         let exp_out = sup.tick(830);
         assert!(exp_out.uart_lines.iter().any(|l| l == ESP32_ZERO_CMD));
         assert_eq!(
@@ -10192,5 +10244,68 @@ mod tests {
             "deep sag < 9.90 V must halt immediately"
         );
         assert_eq!(sup.last_stop_reason, Some(StopReason::LowBattery));
+
+        // 5. B4: A >200 ms telemetry gap while moving must immediately halt with StaleTelemetry
+        //    (never silently resetting low_battery_since_ms to postpone the 1.5 s sag floor).
+        sup.observe_lidar_on(4000, &clear, SensorRig::Centered);
+        sup.observe_telemetry(tel(4000, 10.45, 0.0, dist));
+        assert!(sup.set_drive(4000, drive_req).is_ok());
+        sup.observe_telemetry(tel(4050, 10.15, 0.12, dist + 0.6));
+        assert!(sup.is_actively_driving());
+        sup.observe_telemetry(tel(4255, 10.15, 0.12, dist + 3.0));
+        assert!(
+            !sup.is_actively_driving(),
+            "B4: >200 ms telemetry gap during active drive must halt immediately"
+        );
+        assert_eq!(sup.last_stop_reason, Some(StopReason::StaleTelemetry));
+
+        // 6. B6: An expired Mode::Drive lease must NOT get the active-motion sag allowance.
+        sup.observe_lidar_on(5000, &clear, SensorRig::Centered);
+        sup.observe_telemetry(tel(5000, 10.45, 0.0, dist));
+        let short_req = DriveRequest {
+            v_mps: 0.12,
+            omega_rps: 0.0,
+            lease_ms: 50,
+            allow_reverse: false,
+        };
+        assert!(sup.set_drive(5000, short_req).is_ok());
+        sup.observe_telemetry(tel(5045, 10.15, 0.12, dist + 0.5));
+        let expired_res = sup.set_drive(5055, short_req);
+        assert!(
+            expired_res.is_err(),
+            "B6: expired drive lease at 10.15 V (< 10.25 V start floor) must be rejected"
+        );
+        let _ = sup.tick(5055);
+        assert!(!sup.is_actively_driving());
+
+        // 7. N1: Active unexpired PathQueueMode::Renew receives active sag allowance, while
+        //    starting a new path below 10.25 V is still rejected.
+        sup.observe_lidar_on(6000, &clear, SensorRig::Centered);
+        sup.observe_telemetry(tel(6000, 10.45, 0.0, dist));
+        let path_res = sup.start_step_with_lease(
+            6000,
+            StepMove::Path {
+                waypoints: vec![(0.40, 0.0)],
+                final_heading_deg: None,
+            },
+            Some(1000),
+        );
+        assert!(path_res.is_ok(), "starting path at 10.45 V should succeed");
+        sup.observe_lidar_on(6450, &clear, SensorRig::Centered);
+        sup.observe_telemetry(tel(6150, 10.15, 0.12, dist + 1.8));
+        sup.observe_telemetry(tel(6300, 10.15, 0.12, dist + 3.6));
+        sup.observe_telemetry(tel(6450, 10.15, 0.12, dist + 5.4));
+        let (renew_res, _) = sup.modify_active_path(
+            6450,
+            PathQueueMode::Renew,
+            PathWaypointFrame::Rover,
+            &[],
+            Some(1000),
+            None,
+        );
+        assert!(
+            renew_res.is_ok(),
+            "N1: active unexpired path renew during brief 450 ms sag should succeed: {renew_res:?}"
+        );
     }
 }
