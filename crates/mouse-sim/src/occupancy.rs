@@ -221,6 +221,9 @@ impl OccupancyGrid {
     }
 
     pub fn cell_of(&self, x_m: f64, y_m: f64) -> Option<(usize, usize)> {
+        if !x_m.is_finite() || !y_m.is_finite() {
+            return None;
+        }
         let col = ((x_m - self.min_x_m) / self.cell_m).floor() as isize;
         let row = ((y_m - self.min_y_m) / self.cell_m).floor() as isize;
         if col >= 0 && (col as usize) < self.cols && row >= 0 && (row as usize) < self.rows {

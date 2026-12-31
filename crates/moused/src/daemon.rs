@@ -1391,10 +1391,9 @@ impl HubState {
         let rear_configured = self.has_rear_tof();
         let front = self.world.live_front_hazard(now_ms);
         let rear = self.world.live_rear_hazard(now_ms);
-        let cutoff_ms = self.lift.detected_mono_ms.unwrap_or(0);
-        let front_post_lift =
-            front.available && front.burst_start_ms.is_some_and(|t| t >= cutoff_ms);
-        let rear_post_lift = rear.available && rear.burst_start_ms.is_some_and(|t| t >= cutoff_ms);
+        let after_lift = |t| self.lift.after_last_cutout(t);
+        let front_post_lift = front.available && front.burst_start_ms.is_some_and(after_lift);
+        let rear_post_lift = rear.available && rear.burst_start_ms.is_some_and(after_lift);
 
         let (grounded, reason) = if self.standby.is_standby() {
             (false, "standby_active")
@@ -1475,7 +1474,6 @@ impl HubState {
         let now_ms = self.mono_ms();
         let tof_clearance = self.tof_ground_status_for_lift_clear(now_ms);
         let lift_event_id = self.lift.event_id;
-        let cutoff_ms = self.lift.detected_mono_ms.unwrap_or(0);
         let active_id = (lift_event_id > 0).then_some(lift_event_id);
 
         if !self.lift.is_airborne() {
@@ -1523,7 +1521,7 @@ impl HubState {
                     ..
                 } => {
                     now_ms.saturating_sub(*mono_ms) <= crate::motion::MAX_TELEMETRY_AGE_MS
-                        && *mono_ms >= cutoff_ms
+                        && self.lift.after_last_cutout(*mono_ms)
                         && l_mps.abs() <= 0.01
                         && r_mps.abs() <= 0.01
                 }

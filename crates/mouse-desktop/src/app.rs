@@ -16,6 +16,7 @@ use mouse_sim::{
     comparison::bearing_deg,
     frontier::{CandidateView, ExplorePolicy, recommend_views},
     ld19::Sample,
+    mission::{Action as MissionAction, Phase as MissionPhase},
     occupancy::{CellState, DEFAULT_CELL_M, Mount, OccupancyGrid, Pose, RayKind},
     patrol::{ROVER_RADIUS_M, RoomLayout, SCAN_DT_S, TRACK_WIDTH_M},
     polar::PolarObservation,
@@ -338,6 +339,11 @@ pub struct MouseApp {
     runtime: ExperimentRuntime,
     saved_checkpoint: Option<(RuntimeCheckpoint, depth_view::Cache)>,
     dragging_box: bool,
+    click_drive: bool,
+    drive_arcs: bool,
+    exploration: crate::missions::Options,
+    compare_poses: bool,
+    retry_goal: Option<[f64; 2]>,
     live: LiveRoverState,
     poweroff_confirm_until: Option<Instant>,
     motion_lab: MotionLabState,
@@ -392,7 +398,7 @@ pub struct MouseApp {
     rendered_frames: u32,
     logger: Logger,
 
-    gamepad: GamepadMonitor,
+    gamepad: Option<GamepadMonitor>,
     gamepad_enabled: bool,
     gamepad_layout: GamepadDriveLayout,
     analog_clutch_on_rstick: bool,
@@ -556,6 +562,11 @@ impl MouseApp {
             runtime,
             saved_checkpoint: None,
             dragging_box: false,
+            click_drive: false,
+            drive_arcs: true,
+            exploration: Default::default(),
+            compare_poses: false,
+            retry_goal: None,
             live,
             poweroff_confirm_until: None,
             motion_lab,
@@ -603,7 +614,7 @@ impl MouseApp {
             suppress_live_drive_pass: None,
             rendered_frames: 0,
             logger: config.logger,
-            gamepad: GamepadMonitor::spawn(),
+            gamepad: None,
             gamepad_enabled: true,
             gamepad_layout: GamepadDriveLayout::TwinStick,
             analog_clutch_on_rstick: false,
@@ -982,7 +993,7 @@ impl MouseApp {
 
     fn active_pose(&self) -> Pose {
         match self.mode {
-            WorkbenchMode::Playground => self.runtime.pose(),
+            WorkbenchMode::Playground => self.runtime.navigation_pose(),
             WorkbenchMode::Live => self.live.pose(),
             _ => self
                 .active_timeline()
@@ -1039,6 +1050,7 @@ impl MouseApp {
 
     fn dispatch_playground_candidate(&mut self, idx: usize) {
         if let Some(cand) = self.cached_candidates.get(idx).cloned() {
+            self.click_drive = false;
             self.logger.record(
                 "dispatch_candidate",
                 json!({
@@ -1211,13 +1223,18 @@ impl MouseApp {
         }
         let drive_mode_active =
             matches!(self.mode, WorkbenchMode::Playground | WorkbenchMode::Live);
-        self.gamepad
-            .set_wake_enabled(self.gamepad_enabled && drive_mode_active);
+        if let Some(gamepad) = &self.gamepad {
+            gamepad.set_wake_enabled(self.gamepad_enabled && drive_mode_active);
+        }
         if self.mode == WorkbenchMode::MotionLab {
             return;
         }
         let dt_f32 = ctx.input(|i| i.stable_dt.clamp(0.005, 0.1));
-        self.gamepad_snapshot = self.gamepad.snapshot();
+        self.gamepad_snapshot = self
+            .gamepad
+            .as_ref()
+            .map(GamepadMonitor::snapshot)
+            .unwrap_or_default();
         let pad_active = self.gamepad_enabled && self.gamepad_snapshot.connected;
         let pad_deflected = pad_active
             && (self.gamepad_snapshot.lx.abs() > 0.08
@@ -1255,6 +1272,15 @@ impl MouseApp {
         if self.mode == WorkbenchMode::Playground {
             if self.time_machine.is_open() {
                 return;
+            }
+            if self.runtime.has_destination()
+                && (d_estop > 0
+                    || (!ctx.text_edit_focused() && ctx.input(|i| i.key_pressed(Key::Escape))))
+            {
+                if self.runtime.mission().is_some() {
+                    self.click_drive = false;
+                }
+                self.runtime.execute(RuntimeCommand::CancelGoal);
             }
             if !ctx.egui_wants_keyboard_input()
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Space))
@@ -1739,6 +1765,226 @@ impl MouseApp {
         self.time_machine.open(&self.runtime, &self.depth_cache);
     }
 
+    fn leave_click_drive(&mut self) {
+        self.click_drive = false;
+        if self.runtime.has_destination() {
+            self.runtime.execute(RuntimeCommand::CancelGoal);
+        }
+    }
+
+    fn navigation_modes(&mut self, ui: &mut Ui, enabled: bool) {
+        let mission = self.runtime.mission().is_some();
+        let select = ui
+            .add_enabled(
+                enabled,
+                egui::Button::selectable(self.click_drive && !mission, "Click to drive"),
+            )
+            .on_hover_text("Simulated Mouse C · Pick or replace a destination on the map")
+            .on_disabled_hover_text(
+                "Select D03 with its default calibration and enable Live 10 Hz LiDAR",
+            );
+        if select.clicked() {
+            let turn_on = mission || !self.click_drive;
+            self.leave_click_drive();
+            self.click_drive = turn_on;
+            if turn_on && self.viewport_mode == ViewportMode::Fpv {
+                self.viewport_mode = ViewportMode::Split;
+            }
+        }
+
+        let action = if mission {
+            MissionAction::Cancel
+        } else {
+            MissionAction::New
+        };
+        if ui.add_enabled(enabled, egui::Button::selectable(mission, "Mission"))
+            .on_hover_text("Queue stops on the map and return to the starting position. Selecting again cancels the mission.")
+            .clicked()
+            && let Err(message) = self.mission_action(action)
+        {
+            ui.colored_label(depth_view::DROP, message);
+        }
+    }
+
+    fn mission_action(&mut self, action: MissionAction) -> Result<(), String> {
+        if self.mode != WorkbenchMode::Playground || self.time_machine.is_open() {
+            return Err("Missions require the running Playground".into());
+        }
+        self.runtime.mission_action(action)?;
+        self.click_drive = action != MissionAction::Cancel;
+        self.retry_goal = None;
+        if self.click_drive && self.viewport_mode == ViewportMode::Fpv {
+            self.viewport_mode = ViewportMode::Split;
+        }
+        self.logger.record("sim_mission", json!(action));
+        Ok(())
+    }
+
+    fn start_click_drive(&mut self, x: f64, y: f64) -> Result<(), String> {
+        if self.mode != WorkbenchMode::Playground || self.time_machine.is_open() {
+            return Err("Click to drive requires the running Playground".into());
+        }
+        if !self.runtime.supports_drive_to() || !self.runtime.snapshot().live_scanning {
+            return Err("Use D03 with physical calibration and live scanning".into());
+        }
+        if !x.is_finite() || !y.is_finite() || self.runtime.grid().cell_of(x, y).is_none() {
+            return Err("Destination outside the Playground map".into());
+        }
+        self.click_drive = true;
+        self.retry_goal = None;
+        self.runtime.execute(RuntimeCommand::DriveTo([x, y]));
+        self.logger.record("sim_drive_to", json!({"x_m":x,"y_m":y}));
+        Ok(())
+    }
+
+    fn click_drive_state(&self) -> Value {
+        self.runtime.drive_frame().map_or(Value::Null, |f| {
+            json!({
+                "goal_m":f.goal, "status":f.status, "active":f.status.active(),
+                "remaining_m":f.status.active().then(||f.remaining_m()),
+                "estimated_s":f.status.active().then_some(f.estimated_s),
+                "map_clearance_m":f.status.active().then_some(f.clearance_m),
+                "first_unknown":f.first_unknown,
+                "aim_m":f.aim,"reroutes":f.reroutes,"depth_points":f.remembered.len()
+            })
+        })
+    }
+
+    fn set_localization(
+        &mut self,
+        settings: mouse_sim::localization::Settings,
+    ) -> Result<(), String> {
+        if self.mode != WorkbenchMode::Playground
+            || self.time_machine.is_open()
+            || !self.runtime.supports_drive_to()
+            || !self.runtime.snapshot().live_scanning
+        {
+            return Err(
+                "Localization requires the running D03 Playground with live scanning".into(),
+            );
+        }
+        let draft = self.runtime.mission().cloned();
+        if draft
+            .as_ref()
+            .is_some_and(|m| m.phase != MissionPhase::Draft)
+        {
+            return Err("Close the mission before restarting localization".into());
+        }
+        let goal = self
+            .runtime
+            .drive_frame()
+            .map(|f| f.goal)
+            .or(self.retry_goal);
+        self.runtime
+            .execute(RuntimeCommand::SetLocalization(settings));
+        self.restart_playground_history();
+        self.click_drive = true;
+        self.retry_goal = goal;
+        if let Some(m) = draft {
+            self.runtime.mission_action(MissionAction::New)?;
+            for &p in &m.stops {
+                self.runtime.mission_action(MissionAction::Add(p))?;
+            }
+            self.runtime
+                .mission_action(MissionAction::Return(m.return_home))?;
+        }
+        self.candidates_key = None;
+        self.texture_key = None;
+        self.refresh_candidates();
+        self.logger.record("sim_localization", json!(settings));
+        Ok(())
+    }
+
+    fn drive_bar(&mut self, ui: &mut Ui) {
+        let mission = self.runtime.mission().cloned();
+        if let Some(m) = &mission {
+            if let Some(action) =
+                crate::missions::controls(ui, m, &mut self.drive_arcs, &mut self.exploration)
+                && let Err(message) = self.mission_action(action)
+            {
+                ui.colored_label(depth_view::DROP, message);
+            }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("MOUSE C")
+                        .monospace()
+                        .strong()
+                        .color(crate::time_machine::STEER),
+                );
+                if let Some(drive) = self.runtime.drive_frame() {
+                    let label = if drive.status.active() {
+                        "Stop drive"
+                    } else {
+                        "Clear goal"
+                    };
+                    if ui
+                        .button(label)
+                        .on_hover_text("Esc · Clear the destination")
+                        .clicked()
+                    {
+                        self.runtime.execute(RuntimeCommand::CancelGoal);
+                    } else {
+                        crate::drive::summary(ui, drive);
+                        if drive.status == mouse_sim::destination::Status::Driving {
+                            ui.colored_label(
+                                crate::time_machine::STEER,
+                                drive.steering.action.label(),
+                            );
+                        }
+                    }
+                } else {
+                    ui.label("Click a point on the map to drive there.");
+                }
+                ui.separator();
+                crate::drive::legend(ui, &mut self.drive_arcs);
+            });
+        }
+        if let Some(r) = self.runtime.localization() {
+            ui.horizontal_wrapped(|ui| {
+                let mut settings = r.settings;
+                let editable = mission
+                    .as_ref()
+                    .is_none_or(|m| m.phase == MissionPhase::Draft);
+                crate::time_machine::pose::controls(
+                    ui,
+                    &mut settings,
+                    &mut self.compare_poses,
+                    editable,
+                );
+                if !editable {
+                    if let Some(d) = self.runtime.drive_frame() {
+                        crate::drive::summary(ui, d);
+                    }
+                    return;
+                }
+                let goal = self
+                    .runtime
+                    .drive_frame()
+                    .map(|f| f.goal)
+                    .or(self.retry_goal);
+                let retry = mission.is_none()
+                    && ui
+                        .add_enabled(goal.is_some(), egui::Button::new("Run again"))
+                        .on_hover_text(goal.map_or_else(String::new, |[x, y]| {
+                            format!("Restart the room and drive to ({x:+.2}, {y:+.2}) m.")
+                        }))
+                        .clicked();
+                ui.weak("Changing pose source or conditions restarts the room.");
+                if settings != r.settings || retry {
+                    if let Err(message) = self.set_localization(settings) {
+                        ui.colored_label(crate::depth_view::DROP, message);
+                    } else if retry
+                        && let Some([x, y]) = goal
+                        && let Err(message) = self.start_click_drive(x, y)
+                    {
+                        ui.colored_label(crate::depth_view::DROP, message);
+                    }
+                }
+            });
+        }
+    }
+
     fn step_playground(&mut self, dt: f64, lin: f64, turn: f64) -> bool {
         let half_diff = 0.5 * turn * TRACK_WIDTH_M;
         let tapered = self.playground_soft_wall(lin);
@@ -1754,6 +2000,9 @@ impl MouseApp {
 
         // Nonzero manual wheels take priority in the runtime. Keep that
         // priority when the cockpit has reduced the operator's input to zero.
+        if self.runtime.mission().is_some() && (lin.abs() > 1e-4 || half_diff.abs() > 1e-4) {
+            self.leave_click_drive();
+        }
         if limit.is_some() && left_mps.abs() <= 1e-4 && right_mps.abs() <= 1e-4 {
             let snap = self.runtime.snapshot();
             if snap.cruise {
@@ -1810,6 +2059,8 @@ impl MouseApp {
     }
 
     fn restart_playground_history(&mut self) {
+        self.retry_goal = None;
+        self.click_drive &= self.runtime.supports_drive_to();
         self.time_machine.reset();
         self.depth_cache = Default::default();
         self.clear_playground_reflex();
@@ -1877,9 +2128,6 @@ impl MouseApp {
         if !self.theme_applied {
             Self::apply_theme(&ctx);
             self.set_egui_ctx(ctx.clone());
-            let ctx_wake = ctx.clone();
-            self.gamepad
-                .set_on_event(move || ctx_wake.request_repaint());
             self.theme_applied = true;
         }
         self.tick(&ctx);
@@ -2126,7 +2374,12 @@ impl MouseApp {
     fn render_cockpit_hud(&mut self, ui: &mut Ui) {
         let pad_connected = self.gamepad_snapshot.connected;
         let inp = self.cockpit_input;
-        let cmd = self.cockpit_cmd;
+        let mut cmd = self.cockpit_cmd;
+        if self.mode == WorkbenchMode::Playground && self.runtime.driving() {
+            let (l, r) = self.runtime.snapshot().last_commanded_wheels;
+            cmd.v_mps = (l + r) * 0.5;
+            cmd.omega_rps = (l - r) / TRACK_WIDTH_M;
+        }
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -2276,6 +2529,10 @@ impl MouseApp {
                     ("SIM · REFLEX STOP".to_owned(), Color32::from_rgb(235, 96, 96))
                 } else if self.runtime.is_active() && let Some(reason) = self.time_machine.shadow_stop() {
                     (format!("SHADOW ONLY · STOP · {reason}"), depth_view::LOW)
+                } else if let Some(m) = self.runtime.mission() {
+                    crate::missions::status(m)
+                } else if let Some(drive) = self.runtime.drive_frame() {
+                    (format!("SIM · C · {}",drive.status.label()), crate::drive::status_color(drive.status))
                 } else if s < 0.98 {
                     (
                         format!("SIM · SOFT WALL {:.0}%", s * 100.0),
@@ -2468,7 +2725,17 @@ impl MouseApp {
                     self.open_time_machine();
                     ui.ctx().request_repaint();
                 }
+                if self.mode == WorkbenchMode::Playground && ui.button("Trials")
+                    .on_hover_text("Run paired D03 obstacle trials in the Sensor time machine")
+                    .clicked() {
+                    self.open_time_machine();
+                    self.time_machine.open_trials();
+                    ui.ctx().request_repaint();
+                }
                 ui.toggle_value(&mut self.bench.open,"Depth bench").on_hover_text("Compare depth frames with the D03 drawing. Trial adjustments are local to this preview.");
+            }
+            if self.mode == WorkbenchMode::Playground && ui.available_size_before_wrap().x < 305. {
+                ui.end_row();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.mode != WorkbenchMode::MotionLab {
@@ -2512,6 +2779,7 @@ impl MouseApp {
         });
 
         if previous_mode != self.mode {
+            self.leave_click_drive();
             self.bench = Default::default();
             self.cockpit_cmd = CockpitCommand::default();
             self.cockpit_input = CockpitInput::default();
@@ -2528,8 +2796,13 @@ impl MouseApp {
             return;
         }
         if self.mode == WorkbenchMode::Playground {
+            let can_drive =
+                self.runtime.supports_drive_to() && self.runtime.snapshot().live_scanning;
+            self.click_drive = can_drive && (self.click_drive || self.runtime.has_destination());
             ui.horizontal_wrapped(|ui| {
                 let snap = self.runtime.snapshot();
+                self.navigation_modes(ui, can_drive);
+                ui.separator();
                 let mut live_scanning = snap.live_scanning;
                 if ui
                     .checkbox(&mut live_scanning, "Live 10 Hz LiDAR")
@@ -2540,6 +2813,7 @@ impl MouseApp {
                 }
                 let mut auto_explore = snap.auto_explore;
                 if ui.checkbox(&mut auto_explore, "Auto-Explore").changed() {
+                    self.click_drive = false;
                     self.runtime
                         .execute(RuntimeCommand::SetAutoExplore(auto_explore));
                     self.logger.record(
@@ -2556,6 +2830,7 @@ impl MouseApp {
                     .changed()
                 {
                     self.runtime.execute(RuntimeCommand::SetCruise(cruise));
+                    self.click_drive = false;
                     self.logger.record("sim_cruise", json!({"enabled": cruise}));
                 }
                 if ui.button("Single scan").clicked() {
@@ -2591,6 +2866,8 @@ impl MouseApp {
                 {
                     self.time_machine.reset();
                     self.runtime.restore(ckpt);
+                    self.retry_goal = None;
+                    self.click_drive = self.runtime.has_destination();
                     self.depth_cache = cache;
                     self.clear_playground_reflex();
                     self.candidates_key = None;
@@ -2608,8 +2885,17 @@ impl MouseApp {
                     self.refresh_candidates();
                 }
                 ui.separator();
+                if !self.click_drive && let Some(r) = self.runtime.localization() && r.settings != Default::default() {
+                    ui.colored_label(crate::depth_view::LOW, format!("Pose {:?} · {:?}", r.settings.mode, r.settings.profile));
+                }
                 ui.label(
-                    RichText::new("WASD / Arrows · Click A/B/C or Auto-Explore · Drag amber box")
+                    RichText::new(if self.runtime.mission().is_some() {
+                        "H = home · Esc to cancel · Space for replay"
+                    } else if self.click_drive {
+                        "Click to retarget · Esc to stop · Drag amber box · Space for replay"
+                    } else {
+                        "WASD / Arrows · Click A/B/C or Auto-Explore · Drag amber box"
+                    })
                         .size(12.5)
                         .color(Color32::from_rgb(162, 182, 199)),
                 );
@@ -2641,9 +2927,13 @@ impl MouseApp {
                 }
                 ui.separator();
                 ui.label(
-                    RichText::new("Controller:")
-                        .size(12.0)
-                        .color(Color32::from_rgb(162, 182, 199)),
+                    RichText::new(if self.click_drive {
+                        "Explore controller"
+                    } else {
+                        "Controller:"
+                    })
+                    .size(12.0)
+                    .color(Color32::from_rgb(162, 182, 199)),
                 );
                 for ctrl in [NavControllerKind::Scripted, NavControllerKind::Learned] {
                     if ui
@@ -2679,6 +2969,10 @@ impl MouseApp {
                 self.candidates_key = None;
                 self.texture_key = None;
                 self.refresh_candidates();
+            }
+            if self.click_drive {
+                ui.add_space(4.);
+                self.drive_bar(ui);
             }
             return;
         }
@@ -3614,7 +3908,18 @@ impl MouseApp {
         col: InspectorColumn,
     ) -> Option<CardAction> {
         let collapsed = self.inspector_layout.is_collapsed(card);
-        let title = card.title();
+        let title = if self.mode == WorkbenchMode::Playground && self.click_drive {
+            match card {
+                InspectorCard::Viewpoints if self.runtime.mission().is_some() => {
+                    "Mission · Stops and steering"
+                }
+                InspectorCard::Viewpoints => "Mouse C · Local steering",
+                InspectorCard::MapMetrics => "Localization · Same drive",
+                _ => card.title(),
+            }
+        } else {
+            card.title()
+        };
         let can_up = self
             .inspector_layout
             .can_move_up(card, |c| self.card_is_visible(c));
@@ -5216,6 +5521,18 @@ impl MouseApp {
     }
 
     fn render_card_map_metrics(&self, ui: &mut Ui, snap: &InspectorSnapshot) {
+        if self.mode == WorkbenchMode::Playground
+            && self.click_drive
+            && let Some(r) = self.runtime.localization()
+        {
+            self.time_machine.pose_panel(ui, &self.runtime, r);
+            ui.collapsing("Map metrics", |ui| Self::map_counts(ui, snap));
+        } else {
+            Self::map_counts(ui, snap);
+        }
+    }
+
+    fn map_counts(ui: &mut Ui, snap: &InspectorSnapshot) {
         let free_m2 = snap.metrics.counts.free as f64 * snap.cell_m * snap.cell_m;
         let known_pct = 100.0 * (snap.metrics.counts.free + snap.metrics.counts.occupied) as f64
             / snap.total_cells.max(1) as f64;
@@ -5268,6 +5585,13 @@ impl MouseApp {
     }
 
     fn render_card_viewpoints(&mut self, ui: &mut Ui) {
+        if self.mode == WorkbenchMode::Playground && self.click_drive {
+            if let Some(m) = self.runtime.mission() {
+                crate::missions::inspector(ui, m, self.runtime.pose());
+            }
+            crate::drive::inspector(ui, &self.runtime, self.drive_arcs);
+            return;
+        }
         let cand_out = render_candidates_panel(
             ui,
             &self.cached_candidates,
@@ -5292,12 +5616,16 @@ impl MouseApp {
     fn render_card_polar_brain(&self, ui: &mut Ui, snap: &InspectorSnapshot) {
         if self.mode == WorkbenchMode::Playground {
             let ctrl = self.runtime.snapshot().controller;
-            let desc = match ctrl {
-                NavControllerKind::Scripted => {
-                    "Active controller: Scripted polar follower + Reflex"
-                }
-                NavControllerKind::Learned => {
-                    "Active controller: Learned 111->32->16->2 MLP + Reflex"
+            let desc = if self.runtime.driving() {
+                "Active controller · Mouse C local steering"
+            } else {
+                match ctrl {
+                    NavControllerKind::Scripted => {
+                        "Active controller: Scripted polar follower + Reflex"
+                    }
+                    NavControllerKind::Learned => {
+                        "Active controller: Learned 111->32->16->2 MLP + Reflex"
+                    }
                 }
             };
             ui.label(
@@ -5306,12 +5634,18 @@ impl MouseApp {
                     .color(Color32::from_rgb(105, 227, 206)),
             );
         }
-        let goal_xy = self
+        let mut goal_xy = self
             .runtime
             .active_goal()
             .filter(|_| self.mode == WorkbenchMode::Playground)
             .or_else(|| self.cached_candidates.get(self.selected_candidate))
             .map(|c| (c.pose.x_m, c.pose.y_m));
+        if self.mode == WorkbenchMode::Playground && self.click_drive {
+            goal_xy = self
+                .runtime
+                .drive_frame()
+                .and_then(|f| f.aim.map(Into::into));
+        }
         let active_samples: &[Sample] = match self.mode {
             WorkbenchMode::Playground => self.runtime.last_samples(),
             WorkbenchMode::Live => self.live.last_samples(),
@@ -5321,8 +5655,12 @@ impl MouseApp {
                 .map_or(&[], |f| f.samples.as_slice()),
         };
         let active_mount = self.active_mount().clone();
-        let polar_obs =
-            PolarObservation::from_scan(snap.pose, &active_mount, active_samples, goal_xy);
+        let pose = if self.mode == WorkbenchMode::Playground {
+            self.runtime.navigation_pose()
+        } else {
+            snap.pose
+        };
+        let polar_obs = PolarObservation::from_scan(pose, &active_mount, active_samples, goal_xy);
         render_polar_ring(ui, &polar_obs);
     }
 
@@ -5693,6 +6031,11 @@ impl MouseApp {
             WorkbenchMode::Playground => {
                 let snap = self.runtime.snapshot();
                 let physical = self.runtime.physical_mount();
+                inspection.destination = self
+                    .runtime
+                    .drive_frame()
+                    .cloned()
+                    .map(|d| (d, self.drive_arcs));
                 optics = if *physical == SensorRig::Centered.lidar() {
                     Optics::d03()
                 } else {
@@ -6026,7 +6369,11 @@ impl MouseApp {
                 self.runtime.room(),
                 &mount,
                 self.runtime.last_samples(),
-                &self.cached_candidates,
+                if self.click_drive {
+                    &[]
+                } else {
+                    &self.cached_candidates
+                },
                 &overlay,
             );
         } else if self.mode == WorkbenchMode::Recorded {
@@ -6696,6 +7043,21 @@ impl MouseApp {
         } else if self.mode == WorkbenchMode::Playground {
             if response.clicked_by(egui::PointerButton::Primary) {
                 self.map_context_pick = None;
+                if self.click_drive
+                    && let Some(ptr) = response.interact_pointer_pos()
+                    && map_rect.contains(ptr)
+                {
+                    let (x, y) = to_world(ptr);
+                    if let Some(m) = self.runtime.mission() {
+                        if m.phase == MissionPhase::Draft
+                            && self.mission_action(MissionAction::Add([x, y])).is_ok()
+                        {
+                            ctx.request_repaint();
+                        }
+                    } else if self.start_click_drive(x, y).is_ok() {
+                        ctx.request_repaint();
+                    }
+                }
             }
             if response.drag_started_by(egui::PointerButton::Primary)
                 && let Some(ptr) = response.interact_pointer_pos()
@@ -6923,11 +7285,11 @@ impl MouseApp {
             }
         }
 
-        if self.show_candidates {
+        let point_mode = self.mode == WorkbenchMode::Playground && self.click_drive;
+        if self.show_candidates && !point_mode {
             let click_pos = response
-                .clicked_by(egui::PointerButton::Primary)
-                .then(|| response.interact_pointer_pos())
-                .flatten();
+                .interact_pointer_pos()
+                .filter(|_| !shift_held && response.clicked_by(egui::PointerButton::Primary));
             if let Some(clicked_idx) = draw_candidates_on_map(
                 &painter,
                 map_rect,
@@ -7484,6 +7846,12 @@ impl MouseApp {
         if let Some(obs) = &inspection.depth {
             depth_view::map_points(&painter, obs, &to_screen);
         }
+        if point_mode && let Some(m) = self.runtime.mission() {
+            crate::missions::forecast(&painter, m, to_screen);
+        }
+        if let Some((drive, arcs)) = &inspection.destination {
+            crate::drive::paint(&painter, drive, true, *arcs, |[x, y]| Some(to_screen(x, y)));
+        }
         draw_rover(
             &painter,
             to_screen(pose.x_m, pose.y_m),
@@ -7492,6 +7860,22 @@ impl MouseApp {
             px_per_m,
         );
 
+        if point_mode && let Some(r) = self.runtime.localization() {
+            let trail = self
+                .runtime
+                .estimate_trail()
+                .iter()
+                .copied()
+                .filter(|_| self.show_trail);
+            crate::time_machine::pose::paint(
+                &painter,
+                r,
+                trail,
+                self.compare_poses,
+                px_per_m,
+                to_screen,
+            );
+        }
         if self.mode == WorkbenchMode::Playground && self.layers.clearance {
             for wheel in mouse_sim::chassis::wheels(self.runtime.room(), pose) {
                 let pt = to_screen(wheel.xy[0], wheel.xy[1]);
@@ -7513,7 +7897,40 @@ impl MouseApp {
         }
 
         // Hover cell inspector badge.
-        if let Some(ptr) = response.hover_pos()
+        if point_mode && let Some(m) = self.runtime.mission() {
+            crate::missions::paint(&painter, m, self.runtime.navigation_pose(), to_screen);
+        }
+        if point_mode
+            && !shift_held
+            && self.runtime.mission().is_none_or(|m| {
+                m.phase == MissionPhase::Draft && m.stops.len() < mouse_sim::mission::MAX_STOPS
+            })
+        {
+            if let Some(ptr) = response.hover_pos().filter(|p| map_rect.contains(*p)) {
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                let (x, y) = to_world(ptr);
+                let pos = pos2(
+                    (ptr.x + 12.).min(avail.right() - 150.),
+                    (ptr.y - 28.).max(avail.top() + 4.),
+                );
+                painter.rect_filled(
+                    Rect::from_min_size(pos, vec2(142., 22.)),
+                    4.,
+                    crate::time_machine::INK,
+                );
+                painter.text(
+                    pos + vec2(7., 11.),
+                    Align2::LEFT_CENTER,
+                    if self.runtime.mission().is_some() {
+                        format!("Add {x:+.2}  {y:+.2} m")
+                    } else {
+                        format!("Go  {x:+.2}  {y:+.2} m")
+                    },
+                    FontId::monospace(12.),
+                    depth_view::FLOOR,
+                );
+            }
+        } else if let Some(ptr) = response.hover_pos()
             && map_rect.contains(ptr)
         {
             let (wx, wy) = to_world(ptr);
@@ -8091,6 +8508,7 @@ impl MouseApp {
                     self.playing = false;
                 }
                 if prev != next {
+                    self.leave_click_drive();
                     self.time_machine.close();
                     self.cockpit_cmd = CockpitCommand::default();
                     self.cockpit_input = CockpitInput::default();
@@ -8415,6 +8833,35 @@ impl MouseApp {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "playground.action requires string 'action'".to_owned())?;
                 match action {
+                    "mission" => {
+                        let action = serde_json::from_value(req["mission"].clone())
+                            .map_err(|e| format!("Invalid mission action · {e}"))?;
+                        self.mission_action(action)?;
+                    }
+                    "localization" => {
+                        let settings = serde_json::from_value(req["settings"].clone())
+                            .map_err(|e| format!("Invalid localization settings · {e}"))?;
+                        self.set_localization(settings)?;
+                    }
+                    "drive_to" => {
+                        let x = req
+                            .get("x_m")
+                            .and_then(Value::as_f64)
+                            .ok_or("drive_to requires x_m")?;
+                        let y = req
+                            .get("y_m")
+                            .and_then(Value::as_f64)
+                            .ok_or("drive_to requires y_m")?;
+                        self.start_click_drive(x, y)?;
+                    }
+                    "stop_drive" => {
+                        if self.mode != WorkbenchMode::Playground {
+                            return Err("stop_drive requires the Playground".into());
+                        }
+                        if self.runtime.has_destination() {
+                            self.runtime.execute(RuntimeCommand::CancelGoal);
+                        }
+                    }
                     "single_scan" => {
                         self.runtime.execute(RuntimeCommand::TriggerSingleScan {
                             advance_time_s: SCAN_DT_S,
@@ -8445,6 +8892,8 @@ impl MouseApp {
                         })?;
                         self.time_machine.reset();
                         self.runtime.restore(ckpt);
+                        self.retry_goal = None;
+                        self.click_drive = self.runtime.has_destination();
                         self.depth_cache = cache;
                         self.clear_playground_reflex();
                         self.candidates_key = None;
@@ -8509,6 +8958,7 @@ impl MouseApp {
                             })?;
                         self.runtime
                             .execute(RuntimeCommand::SetAutoExplore(enabled));
+                        self.click_drive = false;
                         self.logger.record(
                             "auto_explore",
                             json!({"enabled": enabled, "policy": format!("{:?}", self.policy)}),
@@ -8520,6 +8970,9 @@ impl MouseApp {
                             .and_then(Value::as_bool)
                             .ok_or_else(|| "set_cruise requires boolean 'enabled'".to_owned())?;
                         self.runtime.execute(RuntimeCommand::SetCruise(enabled));
+                        if enabled {
+                            self.click_drive = false;
+                        }
                         self.logger
                             .record("sim_cruise", json!({"enabled": enabled}));
                     }
@@ -8536,6 +8989,9 @@ impl MouseApp {
                     "cruise": snap.cruise,
                     "movable_box_present": snap.movable_box_present,
                     "has_checkpoint": self.saved_checkpoint.is_some(),
+                    "drive": self.click_drive_state(),
+                "localization": self.runtime.localization(),
+                "mission": self.runtime.mission().map(|m|m.as_ref()),
                 }))
             }
             "live.connect" => {
@@ -8930,6 +9386,9 @@ impl MouseApp {
             "playground": {
                 "layout": pg.layout.slug(),
                 "controller": pg.controller.slug(),
+                "drive": self.click_drive_state(),
+                "localization": self.runtime.localization(),
+                "mission": self.runtime.mission().map(|m|m.as_ref()),
                 "scan_seq": pg.scan_seq,
                 "tick_count": pg.tick_count,
                 "live_scanning": pg.live_scanning,
@@ -9050,6 +9509,14 @@ impl eframe::App for MouseApp {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // Only an interactive native window should listen for physical
+        // input. Headless draw calls must not take over a simulated drive.
+        if self.gamepad.is_none() && self.screenshot_path.is_none() {
+            let gamepad = GamepadMonitor::spawn();
+            let ctx = ui.ctx().clone();
+            gamepad.set_on_event(move || ctx.request_repaint());
+            self.gamepad = Some(gamepad);
+        }
         self.draw(ui);
     }
 }

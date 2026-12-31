@@ -417,6 +417,21 @@ impl DynamicRoom {
                         seg.cast_local_ray(&ray, physical_mount.max_range_m as f32, true)
                     })
                     .min_by(f32::total_cmp)
+                    .or_else(|| {
+                        // A ray exactly through a shared corner can miss
+                        // both f32 segments. Retry in the same solid scene
+                        // as depth before declaring an absent return.
+                        let (s, c) = bearing.to_radians().sin_cos();
+                        let range = Scene::new(self, chassis_pose).cast(
+                            [
+                                physical_mount.right_offset_m,
+                                physical_mount.forward_offset_m,
+                                0.15,
+                            ],
+                            [s, c, 0.],
+                        );
+                        (range <= physical_mount.max_range_m).then_some(range as f32)
+                    })
                     .map_or(0, |r| (r * 1000.0).round() as u16);
                 Sample {
                     angle_deg,
@@ -531,6 +546,22 @@ pub fn simulated_patrol(physical_mount: &Mount) -> Vec<ScanFrame> {
 mod tests {
     use super::*;
     use crate::occupancy::{CellState, DEFAULT_CELL_M, OccupancyGrid};
+
+    #[test]
+    fn a_slalom_corner_has_no_crack_between_segments_and_respects_range() {
+        let room = DynamicRoom::from_layout(RoomLayout::Slalom);
+        let pose = Pose {
+            x_m: 0.12520246535093316,
+            y_m: 1.1792633982298055,
+            heading_deg: -55.067424782415486,
+        };
+        let mut laser = SensorRig::Centered.lidar();
+        let angle = [360. * 93. / RAY_COUNT as f64];
+        let hit = room.simulate_scan_at(pose, &laser, angle)[0];
+        assert!((1790..=1820).contains(&hit.range_mm), "{hit:?}");
+        laser.max_range_m = 1.;
+        assert_eq!(room.simulate_scan_at(pose, &laser, angle)[0].range_mm, 0);
+    }
 
     #[test]
     fn patrol_discovers_room_and_clears_removed_movable_box() {

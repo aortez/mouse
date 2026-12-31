@@ -46,7 +46,7 @@ const HELP: &str = "Usage: mouse status [HOST[:7421]] [--rover HOST[:7421]] [--j
        mouse tether [HOST[:7421]] [connected|disconnected|unknown] [--json]
        mouse look [HOST[:7421]] [PAN [TILT] | center] [--speed N] [--acc N] [--save FILE.jpg] [--no-wait] [--json]
        mouse gym one-more-scan
-       mouse gym brain [--session FILE.ndjson | --replay EVENTS] [--goal X,Y] [--ndjson]
+       mouse gym brain [--session FILE.ndjson | --replay EVENTS] [--goal X,Y] [--route] [--ndjson]
        mouse gym sensors [--session FILE.ndjson | --capture DIR | --acoustic DIR | --replay EVENTS] [--record | --ndjson]
        mouse gym sensors --imu-study PROFILES --capture DIR
        mouse gym sensors --imu-flight PROFILES STREAM.ndjson

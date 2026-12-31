@@ -15,6 +15,8 @@ pub(super) struct Scene {
     truth: bool,
     belief: bool,
     layers: Layers,
+    navigation: bool,
+    arcs: bool,
 }
 
 impl Default for Scene {
@@ -25,6 +27,8 @@ impl Default for Scene {
             inset: true,
             truth: true,
             belief: true,
+            navigation: false,
+            arcs: true,
             layers: Layers {
                 depth: true,
                 lidar: true,
@@ -35,7 +39,50 @@ impl Default for Scene {
 }
 
 impl Scene {
-    pub(super) fn show(&mut self, ui: &mut Ui, f: &Frame) {
+    pub(super) fn navigation_view() -> Self {
+        Self {
+            map: true,
+            navigation: true,
+            inset: false,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, frames: &VecDeque<Frame>, index: usize) {
+        self.controls(ui, false);
+        self.viewport(ui, frames, index, self.inset);
+    }
+
+    pub(super) fn compare(&mut self, ui: &mut Ui, pair: &trials::Replay, index: usize) {
+        self.controls(ui, true);
+        ui.columns(pair.histories.len(), |cols| {
+            for (i, ui) in cols.iter_mut().enumerate() {
+                let f = &pair.histories[i].frames[index];
+                let (name, color) = [
+                    ("A   /   LiDAR Reflex", BLUE),
+                    ("B   /   Reflex + depth", FLOOR),
+                    ("C   /   Local steering", STEER),
+                ][i];
+                ui.horizontal(|ui| {
+                    ui.label(mono(name, color).strong());
+                    let (action, ink) = if f.contacts > 0 {
+                        ("Contact", DROP)
+                    } else if let Some(d) = f.decision {
+                        readings::action(d.output, d.halted())
+                    } else {
+                        ("End", DIM)
+                    };
+                    ui.colored_label(ink, action);
+                    if let Some((mm, true)) = f.clearance() {
+                        ui.label(mono(format!("{mm:.0} mm gap"), DIM));
+                    }
+                });
+                self.viewport(ui, &pair.histories[i].frames, index, false);
+            }
+        });
+    }
+
+    fn controls(&mut self, ui: &mut Ui, paired: bool) {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.map, false, "Orbit");
             ui.selectable_value(&mut self.map, true, "Map");
@@ -44,16 +91,31 @@ impl Scene {
                 ui.checkbox(&mut self.truth, "Truth");
                 ui.checkbox(&mut self.belief, "Belief");
             } else {
-                ui.checkbox(&mut self.inset, "Map inset");
+                if !paired {
+                    ui.checkbox(&mut self.inset, "Map inset");
+                }
                 ui.checkbox(&mut self.layers.clearance, "Path");
             }
             ui.checkbox(&mut self.layers.lidar, "LiDAR");
             ui.checkbox(&mut self.layers.depth, "Depth");
+            if self.navigation {
+                ui.separator();
+                ui.checkbox(&mut self.arcs,"C arcs").on_hover_text("Show predicted paths at the last steering update. A cross marks the last clear point on a shortened arc.");
+                if self.arcs {
+                    ui.label(mono("● Chosen", STEER));
+                    ui.label(mono("× Limited", DROP));
+                    ui.label(mono("○ Clear", BLUE));
+                }
+            }
             if !self.map && ui.button("Reset view").clicked() {
                 self.orbit = Orbit::lane();
             }
         });
         ui.add_space(5.);
+    }
+
+    fn viewport(&mut self, ui: &mut Ui, frames: &VecDeque<Frame>, index: usize, inset: bool) {
+        let f = &frames[index];
         let rect = ui.available_rect_before_wrap();
         if rect.width() < 80. || rect.height() < 110. {
             return;
@@ -61,7 +123,7 @@ impl Scene {
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         let p = ui.painter_at(rect);
         if self.map {
-            self.paint_map(&p, rect, f, false);
+            self.paint_map(&p, rect, frames, index, false);
             return;
         }
         if response.hovered() {
@@ -81,6 +143,19 @@ impl Scene {
             &[]
         };
         fpv::render_sim_scene(&p, rect, &f.room, &f.estimated, samples, &[], &overlay);
+        if self.arcs && f.steering.is_some() && f.destination.is_none() {
+            let project = fpv::orbit_projector(f.pose, self.orbit, rect);
+            paths(&p, f, false, |[x, y]| {
+                let z = f
+                    .room
+                    .fixtures()
+                    .filter(|s| s.kind == Fixture::Ramp && s.contains([x, y]))
+                    .map(|s| s.height(y))
+                    .next()
+                    .unwrap_or(0.);
+                project([x, y, z + 0.008])
+            });
+        }
         let label = format!(
             "{}   /   {}   /   {}",
             f.room.layout.label(),
@@ -99,12 +174,12 @@ impl Scene {
             FLOOR,
         );
         let size = (rect.width() * 0.31).min(rect.height() * 0.46).min(296.);
-        if self.inset && size >= 172. {
+        if inset && size >= 172. {
             let inset = Rect::from_min_size(
                 rect.left_bottom() + vec2(10., -size - 10.),
                 vec2(size, size),
             );
-            self.paint_map(&p.with_clip_rect(inset), inset, f, true);
+            self.paint_map(&p.with_clip_rect(inset), inset, frames, index, true);
         }
         if rect.width() > 400. {
             p.text(
@@ -137,7 +212,7 @@ impl Scene {
                 return Some(Explanation::simulated(stop, optics.height_m));
             }
             if d.halted()
-                && let Some((scanner, bin, age)) = d.limit?.evidence
+                && let Some((scanner, bin, age)) = d.limit.and_then(|limit| limit.evidence)
             {
                 return Some(Explanation::laser(
                     "LiDAR soft wall",
@@ -149,7 +224,7 @@ impl Scene {
                 ));
             }
             let block = d.block?;
-            let rear = output.0 < 0.;
+            let rear = path.0 < 0.;
             let sensor = f.sensor(rear)?;
             let point = sensor
                 .low_points
@@ -161,7 +236,8 @@ impl Scene {
             let z = (capture.attitude.pivot_mm + point.z_mm.max(0.)) * 0.001;
             Some(Explanation {
                 title: format!(
-                    "SHADOW STOP · {} {}",
+                    "{} STOP · {} {}",
+                    if d.halted() { "DEPTH" } else { "SHADOW" },
                     if rear { "rear" } else { "front" },
                     if block.kind == HazardKind::Drop {
                         "drop"
@@ -189,6 +265,7 @@ impl Scene {
             gimbal_pan_deg: self.orbit.azimuth_deg,
             gimbal_tilt_deg: -self.orbit.elevation_deg,
             inspection: Inspection {
+                destination: f.destination.clone().map(|d| (d, self.arcs)),
                 layers: self.layers,
                 optics: Some(optics),
                 orbit: self.orbit,
@@ -218,14 +295,40 @@ impl Scene {
         }
     }
 
-    fn paint_map(&self, p: &Painter, rect: Rect, f: &Frame, inset: bool) {
+    fn paint_map(
+        &self,
+        p: &Painter,
+        rect: Rect,
+        frames: &VecDeque<Frame>,
+        index: usize,
+        inset: bool,
+    ) {
+        let f = &frames[index];
         p.rect_filled(rect, 6., INK);
         let sweep = &f.sweep;
         let area = rect.shrink2(vec2(8., 29.));
         let size = area.width().min(area.height());
-        let scale = if inset { size / 1.5 } else { size / 1.85 };
+        let (center, span) = if !inset && f.navigating() {
+            let rows = sweep.cells.len() / sweep.cols;
+            let middle = [
+                sweep.origin[0] + sweep.cols as f64 * sweep.cell / 2.,
+                sweep.origin[1] + rows as f64 * sweep.cell / 2.,
+            ];
+            (middle, (sweep.cols.max(rows) as f64 * sweep.cell) as f32)
+        } else {
+            ([f.pose.x_m, f.pose.y_m], 0.)
+        };
+        let scale = if span > 0. {
+            size / span
+        } else if inset {
+            size / 1.5
+        } else if self.navigation {
+            size / 1.92
+        } else {
+            size / 1.85
+        };
         let project = |x: f64, y: f64| {
-            area.center() + vec2((x - f.pose.x_m) as f32, (f.pose.y_m - y) as f32) * scale
+            area.center() + vec2((x - center[0]) as f32, (center[1] - y) as f32) * scale
         };
         let painter = p.with_clip_rect(area);
         let truth = inset || self.truth;
@@ -296,6 +399,27 @@ impl Scene {
         {
             depth_view::map_points(&painter, obs, &project);
         }
+        if self.navigation {
+            if let Some(m) = &f.mission {
+                crate::missions::forecast(&painter, m, project);
+            }
+            let travelled = frames
+                .iter()
+                .take(index + 1)
+                .map(|f| project(f.pose.x_m, f.pose.y_m))
+                .collect::<Vec<_>>();
+            if travelled.len() > 1 {
+                let color = if f.navigating() { FLOOR } else { LOW };
+                painter.add(egui::Shape::line(travelled, Stroke::new(2.5_f32, color)));
+            }
+            if let Some(drive) = &f.destination {
+                crate::drive::paint(&painter, drive, true, self.arcs, |[x, y]| {
+                    Some(project(x, y))
+                });
+            } else if self.arcs {
+                paths(&painter, f, true, |[x, y]| Some(project(x, y)));
+            }
+        }
         let body = |pt| {
             let [x, y] = world_xy(f.pose, pt);
             project(x, y)
@@ -306,10 +430,22 @@ impl Scene {
             Stroke::new(1.3_f32, Color32::WHITE),
         ));
         painter.arrow(
-            area.center(),
-            body([0., 0.09]) - area.center(),
+            body([0., 0.]),
+            body([0., 0.09]) - body([0., 0.]),
             Stroke::new(2.0_f32, FLOOR),
         );
+        if f.navigating()
+            && let Some(r) = f.localization
+        {
+            let trail = frames
+                .iter()
+                .take(index + 1)
+                .filter_map(|q| q.localization.map(|l| l.selected().pose));
+            super::pose::paint(&painter, r, trail, false, scale, project);
+            if let Some(m) = &f.mission {
+                crate::missions::paint(&painter, m, r.selected().pose, project);
+            }
+        }
         p.rect_stroke(
             rect,
             6.,
@@ -334,7 +470,19 @@ impl Scene {
                 DROP,
             )
         } else {
-            (format!("{:.0} mm grid · north up", sweep.cell * 1000.), DIM)
+            (
+                if f.navigating() && !inset {
+                    format!(
+                        "{}   ·   North up   ·   Solid trail = actual   ·   Dashes = estimate",
+                        seconds(f.ms)
+                    )
+                } else if self.navigation && !inset {
+                    format!("{}   ·   North up   ·   Gold trail", seconds(f.ms))
+                } else {
+                    format!("{:.0} mm grid · north up", sweep.cell * 1000.)
+                },
+                DIM,
+            )
         };
         p.text(
             pos2(rect.left() + 9., rect.bottom() - 8.),
@@ -343,5 +491,18 @@ impl Scene {
             FontId::monospace(11.),
             color,
         );
+    }
+}
+
+fn paths(p: &Painter, f: &Frame, map: bool, project: impl Fn([f64; 2]) -> Option<egui::Pos2>) {
+    if let Some((origin, plan)) = &f.steering {
+        if map {
+            for &hit in &plan.depth_points {
+                if let Some(pos) = project(world_xy(*origin, hit)) {
+                    p.circle_stroke(pos, 3., Stroke::new(1.1_f32, LOW));
+                }
+            }
+        }
+        crate::drive::paths(p, *origin, plan, map, true, project);
     }
 }

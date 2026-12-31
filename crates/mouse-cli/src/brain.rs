@@ -103,6 +103,7 @@ fn emit(
     prediction: Option<Prediction>,
     goal: (f64, f64),
     ndjson: bool,
+    route: bool,
 ) -> Result<(), String> {
     let event = point.last_event().ok_or("missing scan event")?;
     let scan = point.scan().ok_or("missing scan")?;
@@ -119,10 +120,15 @@ fn emit(
     } else {
         "stale"
     };
+    // Only the LiDAR evidence at this scan is available. No live terrain,
+    // keep-outs, motion dispatch or feedback are implied by a replay plan.
+    let quote = (route && prediction.is_some())
+        .then(|| moused::planner::plan_clearance_path(point.grid(), scan.pose, goal.0, goal.1, 0.));
+    let route_status = |partial: bool| if partial { "partial" } else { "planned" };
     if ndjson {
         let p = prediction.as_ref();
         let candidates = p.map(|v| v.candidates.iter().map(candidate_json).collect::<Vec<_>>());
-        let row = json!({
+        let mut row = json!({
             "schema": "mouse.polar.v1",
             "source": match point.source() { Source::Live => "live", Source::Simulation => "simulation", Source::Replay => "replay" },
             "availability": match point.source() { Source::Simulation => "simulated", Source::Live | Source::Replay => match stamp.timing {
@@ -142,6 +148,19 @@ fn emit(
             "features": p.map(|p| p.features.as_slice()),
             "nav_output": p.map(|p| p.output), "candidates": candidates,
         });
+        if route {
+            row["route"] = match quote {
+                Some(Ok(plan)) => json!({
+                    "status":route_status(plan.truncated),
+                    "goal_world":plan.goal_world,
+                    "path_world":plan.world_waypoints,
+                    "length_m":plan.total_length_m,
+                    "map_clearance_m":plan.min_clearance_m,
+                }),
+                Some(Err(reason)) => json!({"status":"no_plan","reason":reason}),
+                None => serde_json::Value::Null,
+            };
+        }
         writeln!(out, "{row}").map_err(|e| e.to_string())
     } else {
         let result = match prediction {
@@ -153,9 +172,19 @@ fn emit(
             ),
             None => format!("{status} scan, prediction skipped"),
         };
+        let detail = match quote {
+            Some(Ok(plan)) => format!(
+                "  ·  {}  {:.3} m  ·  map clearance {:.2} m",
+                route_status(plan.truncated),
+                plan.total_length_m,
+                plan.min_clearance_m
+            ),
+            Some(Err(reason)) => format!("  ·  {reason}"),
+            None => String::new(),
+        };
         writeln!(
             out,
-            "scan {:>4}  gap {:>2}  age {:>3} ms  map {}.{}  {result}",
+            "scan {:>4}  gap {:>2}  age {:>3} ms  map {}.{}  {result}{detail}",
             scan.seq,
             event.missing_before,
             age,
@@ -179,6 +208,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut recording = None;
     let mut goal = (0.8, 0.6);
     let mut ndjson = false;
+    let mut route = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -202,6 +232,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 goal = (coord(x)?, coord(y)?);
             }
             "--ndjson" => ndjson = true,
+            "--route" => route = true,
             other => return Err(format!("unknown mouse gym brain argument {other}")),
         }
     }
@@ -231,7 +262,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             {
                 last_index = point.cursor().index();
                 let prediction = predict(&net, &point, spec)?;
-                emit(&mut out, &point, prediction, goal, ndjson)?;
+                emit(&mut out, &point, prediction, goal, ndjson, route)?;
                 scans += 1;
             }
             Ok(())
@@ -242,13 +273,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else if let Some(path) = session {
         let input = File::open(path).map_err(|e| format!("cannot open session: {e}"))?;
         replay_scans(BufReader::new(input), |point| {
-            emit(&mut out, &point, predict(&net, &point, spec)?, goal, ndjson)
+            emit(
+                &mut out,
+                &point,
+                predict(&net, &point, spec)?,
+                goal,
+                ndjson,
+                route,
+            )
         })?;
     } else {
         let points = checked_demo(&net, spec)?;
         let count = points.len();
         for (point, prediction) in points {
-            emit(&mut out, &point, Some(prediction), goal, ndjson)?;
+            emit(&mut out, &point, Some(prediction), goal, ndjson, route)?;
         }
         if !ndjson {
             writeln!(

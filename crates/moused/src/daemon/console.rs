@@ -483,7 +483,7 @@ pub(super) struct LiftInterlockState {
     pub latched: bool,
     /// Monotonic ID of the most recent lift cutout event (required for explicit HTTP acknowledgement).
     pub event_id: u64,
-    /// Host monotonic timestamp when the active lift cutout fired (post-lift telemetry/ToF must be >= this).
+    /// Host monotonic timestamp of the most recent lift cutout.
     pub detected_mono_ms: Option<u64>,
     /// Earliest host monotonic timestamp at which an idle lift hold may clear once steady flat
     /// ground rest (`LIFT_GROUND_REST_MS`) is positively confirmed.
@@ -506,6 +506,13 @@ pub(super) struct LiftInterlockState {
 }
 
 impl LiftInterlockState {
+    /// Samples in the cutout's millisecond may have arrived before the stop.
+    /// Require a later timestamp for both wheel telemetry and depth bursts.
+    pub(super) fn after_last_cutout(&self, sample_ms: u64) -> bool {
+        self.detected_mono_ms
+            .is_none_or(|cutoff| sample_ms > cutoff)
+    }
+
     pub fn is_airborne(&self) -> bool {
         self.latched || self.hold_until_mono_ms.is_some()
     }
@@ -4530,7 +4537,12 @@ mod tests {
         // and moving post-lift telemetry MUST ALL fail to clear lift_latched!
         let lift_id = hub.lift.event_id;
         assert_eq!(lift_id, 1);
-        // Ensure hub.mono_ms() advances strictly past pre-lift telemetry so pre-lift sample predates lift.
+        // Simulate a pre-lift stationary sample delivered in the same host
+        // millisecond as the cutout, independent of the test runner's speed.
+        let Some(StreamEvent::Telemetry { mono_ms, .. }) = &mut hub.last_telemetry else {
+            panic!("expected stationary telemetry");
+        };
+        *mono_ms = hub.lift.detected_mono_ms.unwrap();
         assert!(!hub.acknowledge_lift_if_stationary(Some(lift_id)));
         assert!(hub.lift.latched);
 
@@ -5682,6 +5694,12 @@ mod tests {
         );
         let (roam_code, _) = hub.start_roam(t_high, default_roam_config());
         assert_eq!(roam_code, 409);
+        // The first 600 mm frame still corroborated the previous drop via
+        // the three-frame median. Wait for a burst entirely after that cutout.
+        let mixed = hub.acknowledge_lift_with_diagnostics(Some(1));
+        assert!(!mixed.acknowledged);
+        assert_eq!(mixed.reason, "pre_lift_tof_observation");
+        feed_tof_per_role(&mut hub, Some(fg600), Some(rg600), false, 1);
         let diag_high = hub.acknowledge_lift_with_diagnostics(Some(1));
         assert!(!diag_high.acknowledged);
         assert_eq!(diag_high.reason, "no_floor_support");
@@ -5727,6 +5745,28 @@ mod tests {
         assert_eq!(hub.lift.event_id, 2);
         assert_eq!(hub.lift.count, 2);
         assert_eq!(hub.world.lift_relocations(), 2);
+    }
+
+    #[test]
+    fn lift_clearance_requires_a_full_floor_burst_after_the_cutout() {
+        let (mut hub, _rx) = make_driving_test_hub();
+        let (fm, rm) = d03_tof_mounts();
+        hub.world.depth_override = Some((fm, "test_front".to_owned()));
+        hub.world.rear_depth_override = Some((rm, "test_rear".to_owned()));
+        hub.front_tof_configured = true;
+        hub.rear_tof_configured = true;
+        let front = Some(synth_floor_grid(fm, 0.));
+        let rear = Some(synth_floor_grid(rm, 0.));
+
+        // The first frame precedes the lift within a single millisecond.
+        let lift_ms = feed_tof_per_role(&mut hub, front, rear, false, 1);
+        hub.trigger_lift_cutout(lift_ms, now_unix_s(), 0, "console_lift");
+        let t = feed_tof_per_role(&mut hub, front, rear, false, 2);
+        let mixed = hub.tof_ground_status_for_lift_clear(t);
+        assert_eq!(mixed.reason, "pre_lift_tof_observation");
+        assert!(!mixed.front_post_lift && !mixed.rear_post_lift);
+        let t = feed_tof_per_role(&mut hub, front, rear, false, 1);
+        assert!(hub.tof_ground_status_for_lift_clear(t).grounded);
     }
 
     #[test]

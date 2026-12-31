@@ -1927,6 +1927,16 @@ pub fn render_sim_fpv_3d(
     draw_fpv_hud(&painter.with_clip_rect(rect), rect, overlay);
 }
 
+/// Project recorded trial annotations with the same lens as the orbit scene.
+pub(crate) fn orbit_projector(
+    pose: Pose,
+    orbit: Orbit,
+    rect: Rect,
+) -> impl Fn([f64; 3]) -> Option<Pos2> {
+    let cam = FpvCamera::for_orbit(pose, orbit, rect);
+    move |[x, y, z]| cam.project_world(x, y, z).map(|(p, _)| p)
+}
+
 /// Scene without live driving instruments for the paused inspector.
 pub(crate) fn render_sim_scene(
     painter: &Painter,
@@ -2035,6 +2045,18 @@ pub(crate) fn render_sim_scene(
         orbit::draw_room(&p, &cam, &segs, &mut any_depth_buf, room.fixtures());
     }
 
+    if let Some((drive, arcs)) = &overlay.inspection.destination {
+        crate::drive::paint(&p, drive, false, *arcs, |[x, y]| {
+            let z = room
+                .fixtures()
+                .filter(|s| s.kind == mouse_sim::depth::Fixture::Ramp && s.contains([x, y]))
+                .map(|s| s.height(y))
+                .next()
+                .unwrap_or(0.);
+            let (pt, depth) = cam.project_world(x, y, z + 0.008)?;
+            (rect.contains(pt) && depth <= any_depth_buf.at(pt) + 0.015).then_some(pt)
+        });
+    }
     // 4. Keep the steering guides on the floor and sensor markers above the body.
     draw_vehicle_layer(&p, &cam, overlay, mount, laser_height_m);
 
@@ -2343,6 +2365,9 @@ fn reflex_callout_badge(overlay: &FpvOverlayState) -> Option<(String, Color32)> 
 }
 
 fn draw_steering_guides(p: &Painter, cam: &FpvCamera, overlay: &FpvOverlayState) {
+    if overlay.inspection.destination.is_some() {
+        return;
+    }
     // Project the padded driving corridor in the body frame, independent of pan.
     let ribbon_col = if overlay.reflex_veto || overlay.reflex_scale <= 0.01 {
         Color32::from_rgba_unmultiplied(240, 88, 88, 220)

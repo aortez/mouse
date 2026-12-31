@@ -64,6 +64,24 @@ defaulting to `0.8,0.6`. At zero heading, +X is right and +Y is forward.
 Headings increase clockwise. A reset changes the physical meaning of those
 coordinates. No recorded intent or action label is inferred.
 
+Add `--route` to check the rover's Go To planner independently at each
+usable scan. It uses the recorded pose and the LiDAR map available at that
+point, with zero standoff. No live terrain, keep-outs or motion commands
+are involved.
+
+```sh
+cargo run --locked -- gym brain --session work/session.ndjson --goal 0.8,0.6 --route --ndjson
+```
+
+With this flag, the extra `route` field reports `planned` or `partial` with
+the chosen map goal, waypoints, length and minimum map clearance. A
+`partial` path covers only the first bounded segment. Clearance measures
+distance from the path centre to mapped obstacles. Allow for the body
+width when interpreting it. A refusal reports `no_plan` and a reason,
+including when the recording uses a different cell size from the rover's
+50 mm grid. Invalid or stale scans have a null route. Omitting `--route`
+keeps the original export format.
+
 ### One NDJSON row per scan
 
 * `schema` is `mouse.polar.v1`. The file defines one run. With `--session`,

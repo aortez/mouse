@@ -7,15 +7,20 @@ use std::collections::VecDeque;
 use rapier2d::prelude::{PointQuery, Segment, Vector};
 
 use crate::comparison::bearing_deg;
+use crate::destination::{Drive, DriveFrame, Status};
 use crate::frontier::{CandidateView, ExplorePolicy, recommend_views};
 use crate::ld19::Sample;
 use crate::learned_nav::NavNet;
+use crate::localization::{Exposure, Localizer, Reading, Settings};
+use crate::mission::{Action as MissionAction, Mission, MissionFrame, Phase};
 use crate::occupancy::{
     CellCounts, CellState, DEFAULT_CELL_M, IntegrateStats, Mount, OccupancyGrid, Pose,
 };
 use crate::patrol::{DynamicRoom, RoomLayout, SCAN_DT_S};
 use crate::polar::{PolarObservation, drive_toward_view_raw};
-use crate::reflex::{MAX_SCAN_AGE_S, ReflexVeto, supervise_with_motion};
+use crate::reflex::{
+    ForwardClearance, MAX_SCAN_AGE_S, Passage, ReflexVeto, supervise_with_passage,
+};
 use crate::roam::{RoamConfig, RoamController};
 
 /// Fixed 50 Hz physics & control quantum (`5 * 0.02 s = 0.10 s = SCAN_DT_S`).
@@ -185,11 +190,17 @@ impl SimRng {
 }
 
 #[derive(Clone, Debug)]
+enum ScanOrigin {
+    Reference(Pose),
+    Measured(Exposure),
+}
+
+#[derive(Clone, Debug)]
 struct DelayedScan {
     deliver_tick: u64,
     seq: u64,
     captured_at_s: f64,
-    captured_pose: Pose,
+    origin: ScanOrigin,
     captured_travel_m: f64,
     samples: Vec<Sample>,
 }
@@ -226,6 +237,12 @@ pub enum RuntimeCommand {
     SetController(NavControllerKind),
     /// Dispatch closed-loop navigation toward `CandidateView`.
     DispatchGoal(CandidateView),
+    /// Navigate to a point on the simulated D03 belief map.
+    DriveTo([f64; 2]),
+    /// Edit or control an ordered D03 mission.
+    Mission(MissionAction),
+    /// Restart a D03 experiment with a new pose source and sensor preset.
+    SetLocalization(Settings),
     /// Cancel any active navigation goal.
     CancelGoal,
     /// Toggle or set presence of the movable west box in the underlying world truth.
@@ -339,6 +356,8 @@ pub struct RuntimeCheckpoint {
 #[derive(Clone, Debug)]
 struct RuntimeState {
     initial_room: DynamicRoom,
+    localizer: Option<Localizer>,
+    estimate_trail: VecDeque<Pose>,
     initial_pose: Pose,
     room: DynamicRoom,
     physical_mount: Mount,
@@ -365,6 +384,8 @@ struct RuntimeState {
     controller: NavControllerKind,
     manual_wheels: (f64, f64),
     active_goal: Option<CandidateView>,
+    drive: Option<Drive>,
+    mission: Option<Mission>,
     waypoint_idx: usize,
     goal_elapsed_ticks: u32,
     goal_blocked_ticks: u32,
@@ -406,9 +427,24 @@ pub struct ExperimentRuntime {
 
 impl ExperimentRuntime {
     pub fn new(config: RuntimeConfig) -> Self {
+        let d03 = config.simulate_depth
+            && config.physical_mount == crate::rig::SensorRig::Centered.lidar();
+        Self::create(config, d03)
+    }
+
+    /// Isolated controller comparisons keep their original reference map
+    /// for scoring. DriveTo requires a sensor-derived pose.
+    pub fn sensor_trial(config: RuntimeConfig) -> Self {
+        Self::create(config, false)
+    }
+
+    fn create(config: RuntimeConfig, localized: bool) -> Self {
         let mut rt = Self {
             state: RuntimeState {
                 initial_room: config.room.clone(),
+                localizer: localized
+                    .then(|| Localizer::new(config.start_pose, Settings::default())),
+                estimate_trail: VecDeque::new(),
                 initial_pose: config.start_pose,
                 room: config.room,
                 physical_mount: config.physical_mount,
@@ -435,6 +471,8 @@ impl ExperimentRuntime {
                 controller: config.controller,
                 manual_wheels: (0.0, 0.0),
                 active_goal: None,
+                drive: None,
+                mission: None,
                 waypoint_idx: 0,
                 goal_elapsed_ticks: 0,
                 goal_blocked_ticks: 0,
@@ -480,7 +518,8 @@ impl ExperimentRuntime {
     pub fn active_transit_context(&self) -> Option<TransitContext> {
         let goal = self.state.active_goal.as_ref()?;
         let goal_xy = (goal.pose.x_m, goal.pose.y_m);
-        if (goal_xy.0 - self.state.pose.x_m).hypot(goal_xy.1 - self.state.pose.y_m) <= 0.055 {
+        let pose = self.navigation_pose();
+        if (goal_xy.0 - pose.x_m).hypot(goal_xy.1 - pose.y_m) <= 0.055 {
             return None;
         }
         let next_wp = goal
@@ -511,7 +550,7 @@ impl ExperimentRuntime {
             cruise_target_xy: self.state.cruise_target_xy,
             policy: self.state.policy,
             controller: self.state.controller,
-            has_active_goal: self.state.active_goal.is_some(),
+            has_active_goal: self.state.active_goal.is_some() || self.driving(),
             last_goal_outcome: self.state.last_goal_outcome,
             completed_goals: self.state.completed_goals,
             actual_travel_m: self.state.actual_travel_m,
@@ -557,8 +596,40 @@ impl ExperimentRuntime {
         &self.state.estimated_mount
     }
 
+    /// Ground truth for rendering, generating observations and scoring.
     pub fn pose(&self) -> Pose {
         self.state.pose
+    }
+
+    pub fn localization(&self) -> Option<Reading> {
+        self.state.localizer.as_ref().map(|l| l.reading)
+    }
+
+    pub fn navigation_pose(&self) -> Pose {
+        self.state
+            .localizer
+            .as_ref()
+            .map_or_else(|| self.pose(), |l| l.reading.selected().pose)
+    }
+
+    pub fn estimate_trail(&self) -> &VecDeque<Pose> {
+        &self.state.estimate_trail
+    }
+
+    fn odometer_m(&self) -> f64 {
+        self.state
+            .localizer
+            .as_ref()
+            .map_or(self.state.actual_travel_m, |l| l.travel_m)
+    }
+
+    fn measured_motion(&self) -> ((f64, f64), f64) {
+        self.state
+            .localizer
+            .as_ref()
+            .map_or((self.state.actual_wheels, self.state.yaw_dps), |l| {
+                (l.encoders, l.yaw_dps)
+            })
     }
 
     pub fn grid(&self) -> &OccupancyGrid {
@@ -589,6 +660,119 @@ impl ExperimentRuntime {
         self.state.active_goal.as_ref()
     }
 
+    pub fn drive_frame(&self) -> Option<&std::sync::Arc<DriveFrame>> {
+        self.state
+            .mission
+            .as_ref()
+            .and_then(Mission::drive_frame)
+            .or_else(|| self.state.drive.as_ref().map(|d| &d.frame))
+    }
+
+    pub fn mission(&self) -> Option<&std::sync::Arc<MissionFrame>> {
+        self.state.mission.as_ref().map(|m| &m.frame)
+    }
+
+    pub fn driving(&self) -> bool {
+        if let Some(m) = self.mission() {
+            return m.phase.active();
+        }
+        self.drive_frame().is_some_and(|f| f.status.active())
+    }
+
+    pub fn has_destination(&self) -> bool {
+        self.state.drive.is_some() || self.state.mission.is_some()
+    }
+
+    /// Checked counterpart to execute for interactive and socket clients.
+    pub fn mission_action(&mut self, action: MissionAction) -> Result<(), &'static str> {
+        self.apply_mission(action)?;
+        self.recorded_commands
+            .push((self.state.tick_count, RuntimeCommand::Mission(action)));
+        Ok(())
+    }
+
+    fn apply_mission(&mut self, action: MissionAction) -> Result<(), &'static str> {
+        if !self.supports_drive_to() || !self.state.live_scanning {
+            return Err("Use D03 with physical calibration and live scanning");
+        }
+        match action {
+            MissionAction::New => {
+                if self.mission().is_some_and(|f| f.phase.active()) {
+                    return Err("Cancel the running mission first");
+                }
+                self.take_drive_control();
+                self.state.mission = Some(Mission::default());
+            }
+            MissionAction::Cancel => {
+                if self.state.mission.is_none() {
+                    return Err("No mission to cancel");
+                }
+                self.clear_drive();
+                return Ok(());
+            }
+            _ => {
+                let estimate = self.localization().expect("D03 mission").selected();
+                self.state
+                    .mission
+                    .as_mut()
+                    .ok_or("Create a mission first")?
+                    .command(
+                        action,
+                        estimate.pose,
+                        estimate.radius_m,
+                        self.state.tick_count,
+                        &self.state.grid,
+                    )?;
+            }
+        }
+        self.state.last_commanded_wheels = (0., 0.);
+        self.update_mission_outcome();
+        Ok(())
+    }
+
+    fn update_mission_outcome(&mut self) {
+        let m = self.mission().expect("mission in progress");
+        self.state.last_goal_outcome = match m.phase {
+            Phase::Draft => None,
+            Phase::Held => Some(GoalOutcome::Blocked),
+            // A timed exploration can retire a viewpoint and still reach home.
+            // Explicit queues require every requested stop for full completion.
+            Phase::Finished if m.exploration.is_none() && m.skipped() != 0 => {
+                Some(GoalOutcome::Cancelled)
+            }
+            Phase::Finished => Some(GoalOutcome::Arrived),
+            _ => Some(GoalOutcome::InProgress),
+        };
+    }
+
+    pub fn supports_drive_to(&self) -> bool {
+        let d03 = crate::rig::SensorRig::Centered.lidar();
+        self.state.localizer.is_some()
+            && self.state.depth.is_some()
+            && self.physical_mount() == &d03
+            && self.estimated_mount() == &d03
+    }
+
+    fn clear_drive(&mut self) {
+        if self.driving() || self.mission().is_some_and(|m| m.phase == Phase::Paused) {
+            self.state.last_goal_outcome = Some(GoalOutcome::Cancelled);
+            self.state.last_commanded_wheels = (0., 0.);
+        }
+        self.state.drive = None;
+        self.state.mission = None;
+    }
+
+    fn take_drive_control(&mut self) {
+        self.clear_drive();
+        self.state.auto_explore = false;
+        self.state.cruise = false;
+        self.state.cruise_target_xy = None;
+        self.state.manual_wheels = (0., 0.);
+        self.state.last_commanded_wheels = (0., 0.);
+        self.state.active_goal = None;
+        self.state.reflex_stop = None;
+    }
+
     pub fn recorded_commands(&self) -> &[(u64, RuntimeCommand)] {
         &self.recorded_commands
     }
@@ -602,7 +786,7 @@ impl ExperimentRuntime {
     pub fn candidates(&self) -> Vec<CandidateView> {
         recommend_views(
             &self.state.grid,
-            self.state.pose,
+            self.navigation_pose(),
             &self.state.estimated_mount,
             self.state.policy,
         )
@@ -610,7 +794,7 @@ impl ExperimentRuntime {
 
     pub fn polar_observation(&self, goal_xy: Option<(f64, f64)>) -> PolarObservation {
         PolarObservation::from_scan(
-            self.state.pose,
+            self.navigation_pose(),
             &self.state.estimated_mount,
             &self.state.last_samples,
             goal_xy,
@@ -642,6 +826,7 @@ impl ExperimentRuntime {
                 let moving = left_mps.abs() > 1e-4 || right_mps.abs() > 1e-4;
                 self.state.manual_wheels = (left_mps, right_mps);
                 if moving {
+                    self.clear_drive();
                     self.state.auto_explore = false;
                     self.state.cruise = false;
                     self.state.cruise_target_xy = None;
@@ -657,9 +842,13 @@ impl ExperimentRuntime {
                 self.capture_scan();
             }
             RuntimeCommand::SetLiveScanning(enabled) => {
+                if !enabled {
+                    self.clear_drive();
+                }
                 self.state.live_scanning = enabled;
             }
             RuntimeCommand::SetAutoExplore(enabled) => {
+                self.clear_drive();
                 self.state.auto_explore = enabled;
                 if enabled {
                     self.state.cruise = false;
@@ -670,6 +859,9 @@ impl ExperimentRuntime {
                 }
             }
             RuntimeCommand::SetCruise(enabled) => {
+                if enabled {
+                    self.clear_drive();
+                }
                 self.state.cruise = enabled;
                 if enabled {
                     self.state.auto_explore = false;
@@ -688,11 +880,35 @@ impl ExperimentRuntime {
                 self.state.controller = controller;
             }
             RuntimeCommand::DispatchGoal(goal) => {
+                self.clear_drive();
                 self.state.cruise = false;
                 self.state.cruise_target_xy = None;
                 self.start_goal(goal);
             }
+            RuntimeCommand::SetLocalization(settings) => {
+                if let Some(l) = &mut self.state.localizer {
+                    self.state.perturbation = settings.profile.perturbation();
+                    l.reading.settings = settings;
+                    self.reset_state();
+                }
+            }
+            RuntimeCommand::Mission(action) => {
+                let _ = self.apply_mission(action);
+            }
+            RuntimeCommand::DriveTo(goal) => {
+                self.take_drive_control();
+                if self.supports_drive_to()
+                    && self.state.live_scanning
+                    && goal.iter().all(|x| x.is_finite())
+                {
+                    self.state.drive = Some(Drive::new(self.navigation_pose(), goal));
+                    self.state.last_goal_outcome = Some(GoalOutcome::InProgress);
+                } else {
+                    self.state.last_goal_outcome = Some(GoalOutcome::Blocked);
+                }
+            }
             RuntimeCommand::CancelGoal => {
+                self.clear_drive();
                 if self.state.active_goal.is_some() {
                     self.finish_goal(GoalOutcome::Cancelled, false);
                 }
@@ -706,6 +922,12 @@ impl ExperimentRuntime {
                 self.state.failed_goals.clear();
             }
             RuntimeCommand::SetEstimatedMount(mount) => {
+                self.clear_drive();
+                if mount != self.state.estimated_mount
+                    && let Some(l) = &mut self.state.localizer
+                {
+                    l.reset_reference();
+                }
                 self.state.estimated_mount = mount;
             }
             RuntimeCommand::AddSensorOverride(ov) => {
@@ -738,6 +960,10 @@ impl ExperimentRuntime {
         let policy = self.state.policy;
         self.state.room = self.state.initial_room.clone();
         self.state.pose = self.state.initial_pose;
+        self.state.estimate_trail.clear();
+        if let Some(l) = &mut self.state.localizer {
+            *l = Localizer::new(self.state.initial_pose, l.reading.settings);
+        }
         self.state.physical_mount = physical_mount;
         self.state.estimated_mount = estimated_mount;
         self.state.grid.reset();
@@ -763,6 +989,8 @@ impl ExperimentRuntime {
         self.state.policy = policy;
         self.state.manual_wheels = (0.0, 0.0);
         self.state.active_goal = None;
+        self.state.drive = None;
+        self.state.mission = None;
         self.state.waypoint_idx = 0;
         self.state.goal_elapsed_ticks = 0;
         self.state.goal_blocked_ticks = 0;
@@ -789,10 +1017,10 @@ impl ExperimentRuntime {
     }
 
     fn start_goal(&mut self, goal: CandidateView) {
-        self.state.goal_best_dist_m =
-            (goal.pose.x_m - self.state.pose.x_m).hypot(goal.pose.y_m - self.state.pose.y_m);
+        let pose = self.navigation_pose();
+        self.state.goal_best_dist_m = (goal.pose.x_m - pose.x_m).hypot(goal.pose.y_m - pose.y_m);
         self.state.goal_best_yaw_err_deg =
-            bearing_deg(goal.pose.heading_deg, self.state.pose.heading_deg).abs();
+            bearing_deg(goal.pose.heading_deg, pose.heading_deg).abs();
         self.state.goal_elapsed_ticks = 0;
         self.state.goal_blocked_ticks = 0;
         self.state.goal_no_progress_ticks = 0;
@@ -818,6 +1046,7 @@ impl ExperimentRuntime {
     pub fn is_active(&self) -> bool {
         let (ml, mr) = self.state.manual_wheels;
         self.state.live_scanning
+            || self.driving()
             || self.state.auto_explore
             || self.state.cruise
             || self.state.active_goal.is_some()
@@ -831,8 +1060,8 @@ impl ExperimentRuntime {
         self.step_observed(dt_s, |_, _| {})
     }
 
-    /// Observe each fixed tick with its requested wheel speeds immediately after
-    /// Reflex, before actuator lag, motion or a new scan. Even on a slow display
+    /// Observe each fixed tick immediately after Reflex or Mouse C's swept
+    /// clearance check, before actuator lag, motion or a new scan. Even on a slow display
     /// the observer sees exactly the inputs and output of every decision.
     pub fn step_observed(&mut self, dt_s: f64, mut observe: impl FnMut(&Self, (f64, f64))) -> u64 {
         if !dt_s.is_finite() || dt_s <= 0.0 || !self.is_active() {
@@ -845,7 +1074,10 @@ impl ExperimentRuntime {
             self.state.step_accum_s =
                 (self.state.step_accum_s - ticks as f64 * FIXED_STEP_S).max(0.0);
             for _ in 0..ticks {
-                self.step_single_tick(&mut observe);
+                self.step_with_veto(ForwardClearance::Polar, |rt, request, _| {
+                    observe(rt, request);
+                    false
+                });
             }
         }
         ticks
@@ -854,12 +1086,60 @@ impl ExperimentRuntime {
     /// Advance the runtime by an exact number of fixed `0.02 s` ticks.
     pub fn step_ticks(&mut self, ticks: u64) {
         for _ in 0..ticks {
-            self.step_single_tick(&mut |_, _| {});
+            self.step_with_veto(ForwardClearance::Polar, |_, _, _| false);
         }
     }
 
-    fn step_single_tick(&mut self, observe: &mut impl FnMut(&Self, (f64, f64))) {
+    /// Advance one fixed tick with an optional additional simulated brake.
+    /// Select the LiDAR geometry before Reflex. The callback then sees
+    /// the post-Reflex snapshot, request and passage evidence. Returning
+    /// true zeros the motor targets before lag. It cannot undo a veto.
+    /// During DriveTo, C checks the full swept hull instead of the polar
+    /// gate. The callback receives its checked wheels and no passage.
+    pub fn step_with_veto(
+        &mut self,
+        clearance: ForwardClearance,
+        veto: impl FnOnce(&Self, (f64, f64), Option<Passage>) -> bool,
+    ) {
         self.deliver_due_scans();
+        let pose = self.navigation_pose();
+        if let Some(mut mission) = self.state.mission.take() {
+            let arrivals = mission.frame.arrivals();
+            let wheels = mission.step(
+                self.state.tick_count,
+                self.grid(),
+                self.localization().expect("D03 mission"),
+                self.steering_input(0.36),
+            );
+            self.state.completed_goals += mission.frame.arrivals() - arrivals;
+            self.state.mission = Some(mission);
+            self.update_mission_outcome();
+            self.apply_checked_drive(wheels, veto);
+            return;
+        }
+        if self.driving() {
+            let mut drive = self.state.drive.take().unwrap();
+            let wheels = drive.step(
+                self.grid(),
+                self.localization().expect("D03 drive"),
+                self.steering_input(0.36),
+            );
+            self.state.last_goal_outcome = Some(match drive.frame.status {
+                Status::Arrived => {
+                    self.state.completed_goals += 1;
+                    GoalOutcome::Arrived
+                }
+                Status::TimedOut => GoalOutcome::TimedOut,
+                Status::Stalled => GoalOutcome::Stalled,
+                Status::Unreachable | Status::GoalBlocked | Status::SensorStop => {
+                    GoalOutcome::Blocked
+                }
+                _ => GoalOutcome::InProgress,
+            });
+            self.state.drive = Some(drive);
+            self.apply_checked_drive(wheels, veto);
+            return;
+        }
         let (manual_l, manual_r) = self.state.manual_wheels;
         let manual_moving = manual_l.abs() > 1e-4 || manual_r.abs() > 1e-4;
 
@@ -883,7 +1163,7 @@ impl ExperimentRuntime {
         if !manual_moving && self.state.cruise {
             let polar = self.polar_observation(None);
             let out = self.state.roam.step(
-                self.state.pose,
+                pose,
                 &polar,
                 &self.state.grid,
                 self.state.sim_time_s,
@@ -899,7 +1179,7 @@ impl ExperimentRuntime {
         } else if !manual_moving && let Some(goal) = self.state.active_goal.clone() {
             while self.state.waypoint_idx + 1 < goal.path.len() {
                 let wp = goal.path[self.state.waypoint_idx];
-                if (wp.0 - self.state.pose.x_m).hypot(wp.1 - self.state.pose.y_m) <= 0.075 {
+                if (wp.0 - pose.x_m).hypot(wp.1 - pose.y_m) <= 0.075 {
                     self.state.waypoint_idx += 1;
                 } else {
                     break;
@@ -915,14 +1195,14 @@ impl ExperimentRuntime {
             // point and never loses the obstacle veto behind a double supervision pass.
             let nav_cmd = match self.state.controller {
                 NavControllerKind::Scripted => drive_toward_view_raw(
-                    self.state.pose,
+                    pose,
                     &polar,
                     next_wp,
                     (goal.pose.x_m, goal.pose.y_m),
                     goal.pose.heading_deg,
                 ),
                 NavControllerKind::Learned => self.nav_net.drive_toward_view_raw(
-                    self.state.pose,
+                    pose,
                     &polar,
                     (goal.pose.x_m, goal.pose.y_m),
                     goal.pose.heading_deg,
@@ -949,12 +1229,23 @@ impl ExperimentRuntime {
 
         let scan_age_s = self.scan_age_s();
         let reflex_polar = self.polar_observation(None);
-        let supervised = supervise_with_motion(
+        let passage = match clearance {
+            ForwardClearance::Polar => None,
+            ForwardClearance::D03 => Passage::measure(
+                (desired_l, desired_r),
+                self.estimated_mount(),
+                self.last_samples(),
+                scan_age_s,
+                self.state.travel_since_scan_m,
+            ),
+        };
+        let supervised = supervise_with_passage(
             desired_l,
             desired_r,
             (!self.state.last_samples.is_empty()).then_some(&reflex_polar),
             scan_age_s,
             self.state.travel_since_scan_m,
+            passage,
         );
         self.state.reflex_stop = supervised.veto.map(|reason| ReflexStop {
             reason,
@@ -972,12 +1263,73 @@ impl ExperimentRuntime {
             self.state.reflex_veto_ticks += 1;
         }
 
-        observe(self, (desired_l, desired_r));
+        if veto(self, (desired_l, desired_r), passage) {
+            self.state.last_commanded_wheels = (0.0, 0.0);
+        }
 
+        self.advance_motors();
+    }
+
+    fn apply_checked_drive(
+        &mut self,
+        wheels: (f64, f64),
+        veto: impl FnOnce(&Self, (f64, f64), Option<Passage>) -> bool,
+    ) {
+        self.state.reflex_stop = None;
+        self.state.last_commanded_wheels = wheels;
+        if veto(self, wheels, None) {
+            self.state.last_commanded_wheels = (0., 0.);
+        }
+        self.advance_motors();
+    }
+
+    /// One isolated navigation trial tick. Only the trial controller sees
+    /// sensor data. The same motor lag, slip, contact and sensor clocks as
+    /// step_with_veto run after the decision has been recorded.
+    pub fn step_steered(
+        &mut self,
+        steering: &mut crate::steering::Steering,
+        limit: f64,
+        observe: impl FnOnce(&Self, std::sync::Arc<crate::steering::Plan>),
+    ) {
+        self.deliver_due_scans();
+        let plan = steering.update(self.steering_input(limit));
+        self.state.reflex_stop = None;
+        self.state.last_commanded_wheels = plan.wheels;
+        observe(self, plan);
+        self.advance_motors();
+    }
+
+    fn steering_input(&self, limit: f64) -> crate::steering::Input<'_> {
+        let depth = self.depth_window().last();
+        let now = (self.state.sim_time_s * 1000.).round() as u64;
+        let scan_time = now.checked_sub((self.scan_age_s() * 1000.).round() as u64);
+        let scan_up = self
+            .depth_window()
+            .iter()
+            .find(|d| Some(d.ms) == scan_time)
+            .map(|d| d.attitude.up_body);
+        let (encoders, yaw_dps) = self.measured_motion();
+        crate::steering::Input {
+            limit,
+            mount: self.estimated_mount(),
+            samples: self.last_samples(),
+            age_s: self.scan_age_s(),
+            front: depth.map(|f| &f.front),
+            rear: depth.and_then(|f| f.rear.as_ref()),
+            up: depth.map_or([0.; 3], |f| f.attitude.up_body),
+            scan_up,
+            depth_age_ms: depth.map_or(u64::MAX, |f| now.saturating_sub(f.ms)),
+            encoders,
+            yaw_dps,
+        }
+    }
+
+    fn advance_motors(&mut self) {
         // Apply simulated actuator asymmetry, first-order motor lag, and wheel slip.
         let pert = self.state.perturbation;
-        let target_l = supervised.left_mps * pert.left_wheel_scale;
-        let target_r = supervised.right_mps * pert.right_wheel_scale;
+        let target_l = self.state.last_commanded_wheels.0 * pert.left_wheel_scale;
+        let target_r = self.state.last_commanded_wheels.1 * pert.right_wheel_scale;
         let (mut actual_l, mut actual_r) = if pert.motor_lag_s > 1e-6 {
             let alpha = (FIXED_STEP_S / (pert.motor_lag_s + FIXED_STEP_S)).clamp(0.0, 1.0);
             let nl = self.state.actual_wheels.0 + alpha * (target_l - self.state.actual_wheels.0);
@@ -1017,7 +1369,9 @@ impl ExperimentRuntime {
             );
             let step_dist = (next_pose.x_m - prev.x_m).hypot(next_pose.y_m - prev.y_m);
             self.state.actual_travel_m += step_dist;
-            self.state.travel_since_scan_m += step_dist;
+            if self.state.localizer.is_none() {
+                self.state.travel_since_scan_m += step_dist;
+            }
             let turn_deg = bearing_deg(next_pose.heading_deg, prev.heading_deg);
             self.state.actual_turn_deg += turn_deg.abs();
             self.state.yaw_dps = turn_deg / FIXED_STEP_S;
@@ -1027,13 +1381,18 @@ impl ExperimentRuntime {
             self.state.pose = next_pose;
         }
 
-        // Monitor true spatial/angular goal progress (never treating in-place oscillation as progress).
+        if let Some(l) = &mut self.state.localizer {
+            let prev = l.travel_m;
+            l.predict(self.state.actual_wheels, self.state.yaw_dps);
+            self.state.travel_since_scan_m += l.travel_m - prev;
+        }
+        // Monitor progress in the controller's own coordinate frame.
+        let pose = self.navigation_pose();
         if let Some(goal) = self.state.active_goal.clone() {
             self.state.goal_elapsed_ticks += 1;
 
-            let dist =
-                (goal.pose.x_m - self.state.pose.x_m).hypot(goal.pose.y_m - self.state.pose.y_m);
-            let yaw_err = bearing_deg(goal.pose.heading_deg, self.state.pose.heading_deg).abs();
+            let dist = (goal.pose.x_m - pose.x_m).hypot(goal.pose.y_m - pose.y_m);
+            let yaw_err = bearing_deg(goal.pose.heading_deg, pose.heading_deg).abs();
 
             let made_progress = if dist > 0.055 {
                 if dist + 0.02 < self.state.goal_best_dist_m {
@@ -1056,7 +1415,7 @@ impl ExperimentRuntime {
             }
 
             let obstacle_veto = matches!(
-                supervised.veto,
+                self.state.reflex_stop.map(|stop| stop.reason),
                 Some(
                     ReflexVeto::ForwardObstacle
                         | ReflexVeto::ReverseObstacle
@@ -1064,7 +1423,7 @@ impl ExperimentRuntime {
                         | ReflexVeto::InsufficientReverseCoverage
                 )
             );
-            if obstacle_veto && scan_age_s <= MAX_SCAN_AGE_S {
+            if obstacle_veto && self.scan_age_s() <= MAX_SCAN_AGE_S {
                 self.state.goal_blocked_ticks += 1;
             } else {
                 self.state.goal_blocked_ticks = 0;
@@ -1097,6 +1456,7 @@ impl ExperimentRuntime {
     }
 
     fn capture_scan_inner(&mut self, immediate: bool) {
+        let (encoders, yaw_dps) = self.measured_motion();
         if let Some(depth) = &mut self.state.depth {
             let ms = (self.state.sim_time_s * 1000.).round() as u64;
             if depth.last().is_some_and(|d| d.ms == ms) {
@@ -1111,8 +1471,8 @@ impl ExperimentRuntime {
                 &self.state.physical_mount,
                 ms,
             );
-            capture.wheel_mps = self.state.actual_wheels;
-            capture.yaw_dps = self.state.yaw_dps;
+            capture.wheel_mps = encoders;
+            capture.yaw_dps = yaw_dps;
             depth.push(capture);
         }
         self.state.scan_seq += 1;
@@ -1193,8 +1553,11 @@ impl ExperimentRuntime {
             deliver_tick: self.state.tick_count + delay_ticks,
             seq,
             captured_at_s: self.state.sim_time_s,
-            captured_pose: self.state.pose,
-            captured_travel_m: self.state.actual_travel_m,
+            origin: match &self.state.localizer {
+                Some(l) => ScanOrigin::Measured(l.exposure()),
+                None => ScanOrigin::Reference(self.state.pose),
+            },
+            captured_travel_m: self.odometer_m(),
             samples,
         };
         if delay_ticks == 0 {
@@ -1218,17 +1581,55 @@ impl ExperimentRuntime {
     }
 
     fn apply_delivered_scan(&mut self, scan: DelayedScan) {
+        let mut map_scan = true;
+        let pose = match scan.origin {
+            ScanOrigin::Reference(p) => p,
+            ScanOrigin::Measured(exposure) => {
+                let l = self
+                    .state
+                    .localizer
+                    .as_mut()
+                    .expect("localizer owns pending scans");
+                let reacquire = l.reading.settings.mode == crate::localization::Mode::Fused
+                    && self
+                        .state
+                        .mission
+                        .as_ref()
+                        .is_some_and(|m| m.relocalizing(self.state.tick_count))
+                    && l.encoders.0.abs().max(l.encoders.1.abs()) < 0.001;
+                let p = l.register(
+                    exposure,
+                    scan.captured_at_s,
+                    &self.state.estimated_mount,
+                    &scan.samples,
+                    reacquire,
+                );
+                // A rejected match must not rewrite the reference map or
+                // feed new obstacles into the route at an untrusted pose.
+                map_scan = l.reading.can_map();
+                let trail = &mut self.state.estimate_trail;
+                if trail
+                    .back()
+                    .is_none_or(|q| (p.x_m - q.x_m).hypot(p.y_m - q.y_m) >= 0.005)
+                {
+                    if trail.len() == MAX_SERIES_LEN {
+                        trail.pop_front();
+                    }
+                    trail.push_back(p);
+                }
+                p
+            }
+        };
         let last_scan = self.state.grid.integrate_scan(
-            scan.captured_pose,
+            pose,
             &self.state.estimated_mount,
-            &scan.samples,
+            if map_scan { &scan.samples } else { &[] },
         );
         self.state.frontiers = self.state.grid.frontiers();
         self.state.last_samples = scan.samples;
         self.state.last_scan_time_s = Some(scan.captured_at_s);
-        self.state.last_scan_pose = scan.captured_pose;
-        self.state.travel_since_scan_m =
-            (self.state.actual_travel_m - scan.captured_travel_m).max(0.0);
+        self.state.last_scan_pose = pose;
+        self.state.travel_since_scan_m = (self.odometer_m() - scan.captured_travel_m).max(0.0);
 
         if self.state.trail.last().is_none_or(|p| {
             (p.x_m - self.state.pose.x_m).hypot(p.y_m - self.state.pose.y_m) > 0.02
@@ -1383,6 +1784,124 @@ pub fn score_against_room(room: &DynamicRoom, grid: &OccupancyGrid) -> RoomScore
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracking_loss_wins_over_a_simultaneous_return_budget_check() {
+        use crate::{exploration::Strategy, mission::Issue, rig::SensorRig};
+        let mut rt = ExperimentRuntime::new(RuntimeConfig {
+            physical_mount: SensorRig::Centered.lidar(),
+            estimated_mount: SensorRig::Centered.lidar(),
+            simulate_depth: true,
+            ..RuntimeConfig::for_layout(RoomLayout::TwoBoxes)
+        });
+        rt.mission_action(MissionAction::New).unwrap();
+        rt.mission_action(MissionAction::Explore {
+            seconds: 60,
+            strategy: Strategy::Lookahead,
+        })
+        .unwrap();
+        let reading = &mut rt.state.localizer.as_mut().unwrap().reading;
+        reading.rejected_scans = 3;
+        reading.fused.pose.x_m = 10.;
+        rt.step_ticks(1);
+        let m = rt.mission().unwrap();
+        assert_eq!(m.issue, Some(Issue::Lost));
+        let e = m.exploration.as_ref().unwrap();
+        assert_eq!(e.elapsed_s, FIXED_STEP_S);
+        assert!(e.home_s.is_none() && e.ending.is_none());
+        assert!(m.visits.is_empty());
+        assert_eq!(rt.snapshot().last_commanded_wheels, (0., 0.));
+    }
+
+    #[test]
+    fn one_missing_route_home_stops_for_new_evidence_and_keeps_the_viewpoint() {
+        use crate::{exploration::Strategy, rig::SensorRig};
+        let mut rt = ExperimentRuntime::new(RuntimeConfig {
+            physical_mount: SensorRig::Centered.lidar(),
+            estimated_mount: SensorRig::Centered.lidar(),
+            simulate_depth: true,
+            ..RuntimeConfig::for_layout(RoomLayout::TwoBoxes)
+        });
+        rt.mission_action(MissionAction::New).unwrap();
+        rt.mission_action(MissionAction::Explore {
+            seconds: 60,
+            strategy: Strategy::Lookahead,
+        })
+        .unwrap();
+        let target = rt.mission().unwrap().target().unwrap();
+        let map = std::mem::replace(
+            &mut rt.state.grid,
+            OccupancyGrid::centered(2., DEFAULT_CELL_M),
+        );
+        rt.step_ticks(1);
+        assert_eq!(rt.mission().unwrap().phase, Phase::Recovering);
+        assert_eq!(rt.snapshot().last_commanded_wheels, (0., 0.));
+        rt.state.grid = map;
+        rt.step_ticks(50);
+        let m = rt.mission().unwrap();
+        assert_eq!(m.phase, Phase::Running);
+        assert_eq!(m.recoveries, 1);
+        assert!(m.visits.is_empty());
+        assert_eq!(m.target(), Some(target));
+        assert!(m.exploration.as_ref().unwrap().home_s.is_some());
+    }
+
+    #[test]
+    fn rejected_fused_pose_keeps_depth_local_and_leaves_the_world_map_untouched() {
+        use crate::{
+            depth::{Fixture, Lane},
+            rig::SensorRig,
+        };
+        for mission in [false, true] {
+            let mut rt = ExperimentRuntime::new(RuntimeConfig {
+                room: DynamicRoom::test_lane(Lane {
+                    front: Fixture::LowBox,
+                    rear: Fixture::Clear,
+                    opening_mm: 650,
+                }),
+                physical_mount: SensorRig::Centered.lidar(),
+                estimated_mount: SensorRig::Centered.lidar(),
+                simulate_depth: true,
+                ..RuntimeConfig::for_layout(RoomLayout::TestLane)
+            });
+            let target = [0., 1.25];
+            if mission {
+                rt.mission_action(MissionAction::New).unwrap();
+                rt.mission_action(MissionAction::Add(target)).unwrap();
+                rt.mission_action(MissionAction::Start).unwrap();
+            } else {
+                rt.execute(RuntimeCommand::DriveTo(target));
+            }
+            let before = rt.grid().clone();
+            // A full ring passes coverage checks but cannot align to the
+            // room. Empty sweeps would never reach the depth-guidance path.
+            let mut samples = rt.last_samples().to_vec();
+            for sample in &mut samples {
+                sample.range_mm = 550;
+            }
+            rt.apply_delivered_scan(DelayedScan {
+                deliver_tick: 0,
+                seq: 2,
+                captured_at_s: 0.,
+                origin: ScanOrigin::Measured(rt.state.localizer.as_ref().unwrap().exposure()),
+                captured_travel_m: 0.,
+                samples,
+            });
+            assert_eq!(rt.localization().unwrap().rejected_scans, 1);
+            for r in 0..before.rows() {
+                for c in 0..before.cols() {
+                    assert_eq!(before.log_odds(c, r), rt.grid().log_odds(c, r));
+                }
+            }
+            rt.step_ticks(1);
+            let f = rt.drive_frame().unwrap();
+            assert!(!f.steering.depth_points.is_empty());
+            assert!(f.remembered.is_empty());
+            rt.step_ticks(5);
+            assert_eq!(rt.localization().unwrap().rejected_scans, 0);
+            assert!(!rt.drive_frame().unwrap().remembered.is_empty());
+        }
+    }
 
     #[test]
     fn lane_scores_blocked_areas_independently_of_what_the_laser_can_see() {

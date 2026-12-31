@@ -55,6 +55,7 @@ Options:
   -h, --help                     Print this help message
 
 Subcommands:
+  trials [--navigation [--stress]] [--json]  Run D03 trials headlessly
   ctl [OPTIONS] <COMMAND>        Inspect or drive a running mouse-desktop window (run `mouse-desktop ctl --help`)";
 
 fn parse_station(spec: &str) -> Result<RecordingInput, String> {
@@ -129,6 +130,9 @@ fn parse_size(spec: &str) -> Result<[f32; 2], String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("trials") {
+        return mouse_desktop::run_trials(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("ctl") {
         return mouse_desktop::control::run_ctl(&args[1..]);
     }

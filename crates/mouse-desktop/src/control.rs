@@ -727,8 +727,11 @@ Commands:
             [--camera-rot 0|90|180|270] [--reset]
   timeline [--step N | --delta N] [--play | --pause] [--speed F]
   playground <single-scan|toggle-west-box|checkpoint|restore|reset|
-              layout NAME|controller NAME|live-scanning on|off|
+              layout NAME|controller NAME|drive-to X Y|stop-drive|live-scanning on|off|
+              localization wheels|inertial|fused ideal|slip|drift|
               auto-explore on|off|cruise on|off>
+  playground mission <new|add X Y|undo|return on|off|start|pause|resume|skip|home|cancel>
+  playground mission explore [seconds] [nearest|geometry|lookahead]
   live <connect [TARGET]|disconnect|stop|integrate on|off|pose X Y DEG|console-page PAGE>
   arena <status|stream on|off|allow-mouse on|off|mock-frame [clear|W H R G B|FILE]>
   screenshot <PATH.png>
@@ -1201,6 +1204,33 @@ fn parse_bool_flag(raw: &str) -> Result<bool, String> {
     }
 }
 
+fn parse_mission(args: &[String]) -> Result<mouse_sim::mission::Action, String> {
+    use mouse_sim::mission::Action;
+    let coordinate = |value: &str| {
+        value
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or("mission add requires finite X Y in metres")
+    };
+    match args {
+        [action, options @ ..] if action == "explore" && options.len() <= 2 => {
+            let seconds = options.first()
+                .map_or(Ok(60), |s| s.parse::<u16>())
+                .map_err(|_| "Expected whole seconds")?;
+            let name = options.get(1).map_or("lookahead", String::as_str);
+            let strategy = serde_json::from_value(json!(name))
+                .map_err(|_| "Expected nearest, geometry or lookahead")?;
+            Ok(Action::Explore { seconds, strategy })
+        }
+        [action, value] if action == "return" => Ok(Action::Return(parse_bool_flag(value)?)),
+        [action, x, y] if action == "add" => Ok(Action::Add([coordinate(x)?, coordinate(y)?])),
+        [action] => serde_json::from_value(json!(action))
+            .map_err(|_| format!("Invalid mission action or missing arguments for {action}")),
+        _ => Err("Expected mission new, add X Y, undo, return on|off, start, explore [seconds] [strategy], pause, resume, skip, home or cancel".into()),
+    }
+}
+
 /// Convert `mouse-desktop ctl` subcommand arguments into a wire JSON request.
 pub fn parse_ctl_request(args: &[String]) -> Result<Value, String> {
     let cmd = args
@@ -1397,6 +1427,34 @@ pub fn parse_ctl_request(args: &[String]) -> Result<Value, String> {
                 .map(String::as_str)
                 .ok_or_else(|| "playground requires an action".to_owned())?;
             match sub {
+                "mission" => {
+                    let mission = parse_mission(&rest[1..])?;
+                    Ok(json!({"cmd":"playground.action","action":"mission","mission":mission}))
+                }
+                "localization" => {
+                    let [_, mode, profile] = rest else {
+                        return Err(
+                            "localization requires wheels|inertial|fused and ideal|slip|drift"
+                                .into(),
+                        );
+                    };
+                    Ok(
+                        json!({"cmd":"playground.action","action":"localization","settings":{"mode":mode,"profile":profile}}),
+                    )
+                }
+                "drive-to" => {
+                    let coordinate = |s: &String| s.parse::<f64>().ok().filter(|v| v.is_finite());
+                    let [_, x, y] = rest else {
+                        return Err("drive-to requires X Y in metres".into());
+                    };
+                    let (Some(x), Some(y)) = (coordinate(x), coordinate(y)) else {
+                        return Err("drive-to requires two finite coordinates".into());
+                    };
+                    Ok(json!({"cmd":"playground.action","action":"drive_to","x_m":x,"y_m":y}))
+                }
+                "stop-drive" if rest.len() == 1 => {
+                    Ok(json!({"cmd":"playground.action","action":"stop_drive"}))
+                }
                 "single-scan" => Ok(json!({ "cmd": "playground.action", "action": "single_scan" })),
                 "toggle-west-box" => {
                     Ok(json!({ "cmd": "playground.action", "action": "toggle_west_box" }))

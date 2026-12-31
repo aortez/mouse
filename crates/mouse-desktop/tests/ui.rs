@@ -2698,3 +2698,386 @@ fn live_rover_displays_mirror_oled_console_pages_standby_and_charged_badge() {
     let _ = http_server.join();
     let _ = tcp_server.join();
 }
+
+#[test]
+fn time_machine_trials_open_at_contact_and_return_to_the_frozen_drive() {
+    use eframe::egui::Key;
+    use std::time::{Duration, Instant};
+
+    let app = MouseApp::new(DesktopConfig {
+        mode: WorkbenchMode::Playground,
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+    let mut h = Harness::builder()
+        .with_size([1050., 740.])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+    h.run_steps(4);
+    h.get_by_label("Trials").click();
+    h.run_steps(3);
+    h.get_by_label("Obstacle trials");
+    let before = h.state().runtime().snapshot();
+    let inputs = h.state().runtime().recorded_commands().len();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while h.query_by_label("Low box · Baseline").is_none() {
+        assert!(Instant::now() < deadline, "first pair did not finish");
+        std::thread::sleep(Duration::from_millis(15));
+        h.step();
+    }
+    h.get_by_label("B failed").click();
+    h.run_steps(2);
+    assert!(h.query_by_label("Low box · Baseline").is_none());
+    h.get_by_label("Any failure").click();
+    h.run_steps(2);
+    h.get_by_label("Low box · Baseline").click();
+    h.run_steps(3);
+    h.get_by_label("Back to trials");
+    h.get_by_label("Contact");
+    h.get_by_label("Mouse B").click();
+    h.run_steps(2);
+    h.get_by_label("Split view").click();
+    h.run_steps(2);
+    h.get_by_label("Map").click();
+    h.key_press(Key::Home);
+    h.run_steps(2);
+    h.get_by_label("1 of 141");
+    h.get_by_label("A contact  1.84 s").click();
+    h.run_steps(2);
+    h.get_by_label("93 of 141");
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    h.get_by_label("Navigation").click();
+    h.run_steps(2);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while h.query_by_label("Offset doorway · Baseline").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "first navigation run did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+        h.step();
+    }
+    h.get_by_label("Offset doorway · Baseline").click();
+    h.run_steps(3);
+    h.get_by_label("Track the clearest forward arc");
+    h.get_by_label("C arcs").click();
+    h.run_steps(2);
+    h.get_by_label("Split view").click();
+    h.run_steps(2);
+    h.get_by_label("Mouse A").click();
+    h.run_steps(2);
+    h.get_by_label("Mouse C").click();
+    h.run_steps(2);
+    h.key_press(Key::Home);
+    h.run_steps(2);
+    h.get_by_label("1 of 336");
+    h.get_by_label("C steer  0.30 s").click();
+    h.run_steps(2);
+    h.get_by_label("16 of 336");
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    h.get_by_label("My drive").click();
+    h.run_steps(2);
+    h.get_by_label("Shadow");
+    let rt = h.state().runtime();
+    assert_eq!(before.tick_count, rt.snapshot().tick_count);
+    assert_eq!(before.scan_seq, rt.snapshot().scan_seq);
+    assert_eq!(before.pose, rt.pose());
+    assert_eq!(inputs, rt.recorded_commands().len());
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    assert!(h.state().runtime().snapshot().tick_count > before.tick_count);
+}
+
+#[test]
+fn trials_cli_reports_every_pair_without_a_display() {
+    let cmd = || Command::new(env!("CARGO_BIN_EXE_mouse-desktop"));
+    let report = cmd()
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .args(["trials", "--json"])
+        .output()
+        .unwrap();
+    assert!(report.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    let pairs = json["trials"].as_array().unwrap();
+    let labels: std::collections::HashSet<_> = pairs
+        .iter()
+        .map(|p| {
+            let case = &p["case"];
+            assert_eq!(p["scores"].as_array().unwrap().len(), 2);
+            (
+                case["scenario"].as_str().unwrap(),
+                case["profile"]["name"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(labels.len(), 48);
+    assert_eq!(pairs.len(), 48);
+    assert_eq!(json["totals"][1]["successes"], 48);
+    assert_eq!(json["totals"][1]["contacts"], 0);
+    assert_eq!(json["totals"][1]["blocked"], 0);
+    for side in 0..2 {
+        let totals = &json["totals"][side];
+        assert_eq!(totals["runs"], pairs.len());
+        assert_eq!(totals["passable"], 18);
+        assert_eq!(totals["hazards"], 24);
+        let contacts = pairs
+            .iter()
+            .filter(|row| row["scores"][side]["contact_ms"].is_number())
+            .count();
+        assert_eq!(totals["contacts"], contacts);
+    }
+    assert!(
+        !cmd()
+            .args(["trials", "--unknown"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn navigation_benchmark_measures_all_three_independent_drives() {
+    let output = Command::new(env!("CARGO_BIN_EXE_mouse-desktop"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .args(["trials", "--navigation", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = report["trials"].as_array().unwrap();
+    assert_eq!(rows.len(), 36);
+    assert_eq!(report["policies"].as_array().unwrap().len(), 3);
+    let mut min = f64::INFINITY;
+    for row in rows {
+        let scores = row["scores"].as_array().unwrap();
+        assert_eq!(scores.len(), 3);
+        let c = &scores[2];
+        assert!(c["contact_ms"].is_null());
+        let nav = &c["navigation"];
+        assert!(nav["finish_ms"].is_number(), "{row}");
+        min = min.min(nav["min_gap_mm"].as_f64().unwrap());
+        match row["case"]["scenario"].as_str().unwrap() {
+            "BlockedRamp" => assert_eq!(c["verdict"], "Stopped"),
+            "DeadEnd" => assert_eq!(c["verdict"], "Recovered"),
+            _ => assert_eq!(c["verdict"], "Passed"),
+        }
+    }
+    let totals = &report["totals"][2];
+    assert_eq!(totals["successes"], 36);
+    assert_eq!(totals["contacts"], 0);
+    assert_eq!(totals["navigation"]["below_buffer"], 0);
+    assert_eq!(totals["navigation"]["min_gap_mm"], min);
+    assert!(min >= 25.);
+}
+
+#[test]
+fn click_to_drive_uses_the_playground_map_and_replay_leaves_it_paused() {
+    use eframe::egui::{self, Key};
+    let app = MouseApp::new(DesktopConfig {
+        mode: WorkbenchMode::Playground,
+        layout: RoomLayout::TwoRooms,
+        viewport_mode: ViewportMode::Fpv,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut h = Harness::builder()
+        .with_size([1460., 940.])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+    h.run_steps(3);
+    h.get_by_label("Click to drive").click();
+    h.run_steps(3);
+    assert_eq!(h.state().viewport_mode(), ViewportMode::Split);
+    h.get_by_label("2D Map").click();
+    h.run_steps(3);
+    for x in [375., 182.] {
+        let pos = egui::pos2(x, 300.);
+        h.hover_at(pos);
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            });
+            h.step();
+        }
+        h.run_steps(12);
+        let rt = h.state().runtime();
+        let frame = rt.drive_frame().unwrap();
+        assert!(rt.driving());
+        assert!((frame.goal[0] - (x as f64 - 375.) / 168.).abs() < 0.15);
+        assert!(frame.goal[1] > 1.0);
+        assert!(!frame.route.is_empty());
+    }
+    h.get_by_label("Predicted gap");
+    let goal = h.state().runtime().drive_frame().unwrap().goal;
+    h.get_by_label("Slip + delay + bias").click();
+    h.run_steps(3);
+    assert!(h.state().runtime().drive_frame().is_none());
+    h.get_by_label("A · Wheels").click();
+    h.run_steps(3);
+    h.get_by_label("All ghosts").click();
+    h.run_steps(2);
+    h.get_by_label("Run again").click();
+    h.run_steps(40);
+    let rt = h.state().runtime();
+    let reading = rt.localization().unwrap();
+    assert_eq!(reading.settings.mode, mouse_sim::localization::Mode::Wheels);
+    assert_eq!(
+        reading.settings.profile,
+        mouse_sim::localization::Profile::Drift
+    );
+    assert_eq!(rt.drive_frame().unwrap().goal, goal);
+    assert!(reading.corrections > 1);
+    assert_ne!(rt.navigation_pose(), rt.pose());
+    h.get_by_label("C arcs").click();
+    h.run_steps(2);
+    h.key_press(Key::Space);
+    h.run_steps(2);
+    let paused = h.state().runtime().snapshot();
+    let destination = h.state().runtime().drive_frame().unwrap().clone();
+    let frozen = h.state().runtime().localization();
+    h.get_by_label("Previous fix").click();
+    h.run_steps(3);
+    h.get_by_label("Next fix").click();
+    h.run_steps(3);
+    assert_eq!(frozen, h.state().runtime().localization());
+    h.get_by_label("C arcs");
+    h.key_press(Key::Home);
+    h.run_steps(2);
+    h.key_press(Key::End);
+    h.run_steps(2);
+    h.get_by_label("Orbit").click();
+    h.run_steps(2);
+    assert_eq!(paused.tick_count, h.state().runtime().snapshot().tick_count);
+    assert!(std::sync::Arc::ptr_eq(
+        &destination,
+        h.state().runtime().drive_frame().unwrap()
+    ));
+    h.get_by_label("Resume Playground").click();
+    h.run_steps(3);
+    assert!(h.state().runtime().driving());
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(h.state().runtime().drive_frame().is_none());
+    assert_eq!(
+        h.state().runtime().snapshot().last_commanded_wheels,
+        (0., 0.)
+    );
+    h.get_by_label("Live Rover").click();
+    h.run_steps(2);
+    assert!(h.query_by_label("Click to drive").is_none());
+    assert!(h.query_by_label("C · Full fusion").is_none());
+}
+
+#[test]
+fn mission_map_pause_replay_and_checkpoint_preserve_the_queue() {
+    use eframe::egui::{self, Key};
+    use mouse_sim::mission::Phase;
+    let app = MouseApp::new(DesktopConfig {
+        mode: WorkbenchMode::Playground,
+        layout: RoomLayout::TwoRooms,
+        viewport_mode: ViewportMode::Map,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut h = Harness::builder()
+        .with_size([1460., 940.])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+    h.run_steps(3);
+    h.get_by_label("Mission").click();
+    h.run_steps(3);
+    for pos in [egui::pos2(309., 389.), egui::pos2(576., 322.)] {
+        h.hover_at(pos);
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            });
+            h.step();
+        }
+        h.run_steps(2);
+    }
+    let draft = h.state().runtime().mission().unwrap().clone();
+    assert_eq!(draft.stops.len(), 2);
+    h.get_by_label("Slip + delay + bias").click();
+    h.run_steps(3);
+    assert_eq!(h.state().runtime().mission().unwrap(), &draft);
+    h.get_by_label("Start mission").click();
+    h.run_steps(45);
+    assert!(h.state().runtime().driving());
+    h.get_by_label("Pause mission").click();
+    h.run_steps(15);
+    let rt = h.state().runtime();
+    let paused = rt.mission().unwrap().clone();
+    assert_eq!(paused.phase, Phase::Paused);
+    assert_eq!(rt.snapshot().last_commanded_wheels, (0., 0.));
+    let tick = rt.snapshot().tick_count;
+    h.key_press(Key::Space);
+    h.run_steps(3);
+    h.get_by_label("Previous leg").click();
+    h.run_steps(3);
+    h.get_by_label("Next leg");
+    h.key_press(Key::End);
+    h.run_steps(2);
+    assert_eq!(tick, h.state().runtime().snapshot().tick_count);
+    assert_eq!(h.state().runtime().mission().unwrap(), &paused);
+    h.get_by_label("Resume Playground").click();
+    h.run_steps(3);
+    h.get_by_label("Checkpoint").click();
+    h.run_steps(3);
+    h.get_by_label("Return now").click();
+    h.run_steps(3);
+    assert_eq!(h.state().runtime().mission().unwrap().skipped(), 2);
+    h.get_by_label("Restore").click();
+    h.run_steps(3);
+    assert_eq!(h.state().runtime().mission().unwrap(), &paused);
+    h.get_by_label("Resume mission").click();
+    h.run_steps(3);
+    assert!(h.state().runtime().driving());
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(!h.state().runtime().has_destination());
+    assert!(h.query_by_label("C · Full fusion").is_none());
+}
+
+#[test]
+fn explore_and_return_displays_its_time_budget_and_frozen_selection_in_replay() {
+    let app = MouseApp::new(DesktopConfig {
+        mode: WorkbenchMode::Playground,
+        layout: RoomLayout::TwoRooms,
+        viewport_mode: ViewportMode::Map,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut h = Harness::builder()
+        .with_size([1460., 940.])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+    h.run_steps(3);
+    h.get_by_label("Mission").click();
+    h.run_steps(3);
+    h.get_by_label("Explore & return").click();
+    h.run_steps(12);
+    let m = h.state().runtime().mission().unwrap().clone();
+    let e = m.exploration.as_ref().unwrap();
+    assert_eq!(e.seconds, 60);
+    assert!(e.decision.chosen().is_some());
+    h.get_by_label("Forecast");
+    h.key_press(eframe::egui::Key::Space);
+    h.run_steps(3);
+    h.get_by_label("Forecast");
+    assert_eq!(h.state().runtime().mission().unwrap(), &m);
+    h.get_by_label("Resume Playground").click();
+    h.run_steps(3);
+    h.get_by_label("Return now").click();
+    h.run_steps(3);
+    assert!(h.state().runtime().mission().unwrap().returning());
+}
