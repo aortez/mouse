@@ -442,7 +442,8 @@ impl DynamicRoom {
         self.step_drive_with_mount(pose, left_mps, right_mps, dt_s, None)
     }
 
-    pub(crate) fn step_drive_with_mount(
+    /// As with step_drive_checked, including clearance of the physical scanner.
+    pub fn step_drive_with_mount(
         &self,
         pose: Pose,
         left_mps: f64,

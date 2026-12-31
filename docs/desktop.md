@@ -229,6 +229,64 @@ a level floor. The dots beyond the brink are the actual depth samples.
   The ground-truth score counts the low box, table leg, shelf and drop as
   blocked. A false-free cell can reveal a gap in LiDAR coverage.
 
+### Inspect a drive in the Sensor time machine
+
+In **Live Playground**, press **Space** or click **Time machine** to freeze
+the simulation. Choose **Rear drop** to start at the first shadow stop. Click
+**Rear drop 0.20 s** to jump back to the first confirmed brink. In **Map**,
+toggle **Truth** and **Belief**. The hatching marks whole cells the laser
+mapped free over the drop. With the default 50 mm grid, there are 112.
+
+- **My drive** holds up to 30 seconds of virtual time in memory. Large
+  custom grids shorten that window to keep the stored maps within 48 MiB.
+  A reset, layout or fixture change, rig change or checkpoint restore starts
+  a new history. The examples use separate simulations.
+- Drag either timeline track to scrub. **Space** plays or pauses replay.
+  Use **←** and **→** to move one frame, **Shift** for five, and **Home**
+  or **End** for the edges. The buttons below the tracks jump to the
+  first event of each kind in the retained window. Teal means translation,
+  blue means pivot, red means a translation veto and grey means idle or
+  no command. Red dots mark physical contacts.
+- Drag in **Orbit** to look around the frozen rover. Scroll to zoom.
+  Enable **Path** to see the requested motion. **Map** centers on the
+  rover with north up. Blue cells are occupied, dark teal cells are free
+  and the darkest cells are unknown. White lines show physical walls.
+- Hover a depth cell for its raw axial distance and any confirmed hazard.
+  Amber marks low objects and red marks brinks. The white outline identifies
+  the point limiting the shadow decision. Hover the LiDAR chart for the
+  nearest bearing or click to pin a ray. Enter a ray number to inspect an
+  exact sample. IMU and wheel telemetry share the depth capture time.
+- **Esc** or **Resume Playground** continues at the original paused pose.
+  Seeking never changes the controller, map, simulation clock or checkpoint.
+  The control API reports `time_machine_open` and rejects `playground.action`
+  while inspecting a drive. Switching modes closes the viewer.
+
+#### Compare the two policies
+
+Each 20 ms decision records the request, controller output and sensor data
+available before that movement. A new 100 ms scan may arrive after a command.
+The paused endpoint shows the latest sensors and links to the last decision.
+The examples send constant wheel requests directly to simulated Reflex after
+300 ms at rest. In **My drive**, manual requests also include the effect of
+the cockpit's LiDAR soft wall. Hover either output for wheel speeds.
+
+**Shadow** keeps every controller veto. For translation it checks confirmed
+low objects and drops from the camera facing the direction of motion. It
+would stop both wheels if the predicted margin along the curved path falls
+below 35 mm. The calculation uses the motion supervisor's swept body box,
+scan age and braking allowance. Missing, stale (over 350 ms) or unconfirmed
+depth leaves the controller output unchanged. A shadow stop appears on the
+Playground HUD but never commands the simulator or physical rover.
+
+**First stop** gives the first translation veto for each policy on the
+recorded trajectory. Click the reading to jump there. **Gap** measures
+how far the rover center could travel along the requested arc before CAD
+contact or loss of wheel support. The probe stops at 500 mm or two seconds,
+whichever comes first. A greater-than sign indicates no contact within that
+distance. This independent measurement uses the simulated world and never
+feeds the shadow policy. After a disagreement both rows still describe the
+same recorded path. They do not predict a separate drive after braking.
+
 ### Compare a parked depth frame
 
 Open **Depth bench** in Playground or Live Rover. Choose **Front** or **Rear**.

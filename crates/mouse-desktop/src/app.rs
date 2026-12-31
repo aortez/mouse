@@ -226,6 +226,7 @@ pub struct MouseApp {
     orbit: Orbit,
     orbit_started: bool,
     depth_cache: depth_view::Cache,
+    time_machine: crate::time_machine::TimeMachine,
     bench: crate::depth_bench::Bench,
     last_stop: Option<(WorkbenchMode, Instant, Explanation)>,
     soft_limit: Option<(Pose, mouse_sim::polar::PolarBin, f64)>,
@@ -438,6 +439,7 @@ impl MouseApp {
             orbit: Orbit::default(),
             orbit_started: false,
             depth_cache: Default::default(),
+            time_machine: Default::default(),
             bench: Default::default(),
             last_stop: None,
             soft_limit: None,
@@ -1093,6 +1095,18 @@ impl MouseApp {
         let d_arm = edge_delta(6);
         self.gamepad_prev_edges = edges;
 
+        if self.mode == WorkbenchMode::Playground {
+            if self.time_machine.is_open() {
+                return;
+            }
+            if !ctx.egui_wants_keyboard_input()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Space))
+            {
+                self.time_machine.open(&self.runtime, &mut self.depth_cache);
+                return;
+            }
+        }
+
         if pad_active && matches!(self.mode, WorkbenchMode::Live | WorkbenchMode::Playground) {
             for _ in 0..d_up {
                 self.cockpit_gear = self.cockpit_gear.shift_up();
@@ -1509,8 +1523,9 @@ impl MouseApp {
             };
 
             // Keep cockpit_cmd in operator units for the swept-path preview.
-            let lin = self.playground_soft_wall(lin);
             let half_diff = 0.5 * turn * TRACK_WIDTH_M;
+            let requested = (lin + half_diff, lin - half_diff);
+            let lin = self.playground_soft_wall(lin);
             let manual_l = lin + half_diff;
             let manual_r = lin - half_diff;
 
@@ -1519,7 +1534,17 @@ impl MouseApp {
                 right_mps: manual_r,
             });
             let active = self.runtime.is_active();
-            let ticks = self.runtime.step(dt);
+            // Preserve operator intent through a soft-wall slowdown. Autonomous
+            // requests are only known at the fixed-tick Reflex gate.
+            let snap = self.runtime.snapshot();
+            let manual = (self.playground_reflex_scale < 1.
+                && (manual_l.abs() > 1e-4
+                    || manual_r.abs() > 1e-4
+                    || !(snap.cruise || snap.auto_explore || snap.has_active_goal)))
+                .then_some((requested, self.playground_reflex_scale));
+            let ticks =
+                self.time_machine
+                    .step(&mut self.runtime, &mut self.depth_cache, dt, manual);
             if active || ticks > 0 {
                 ctx.request_repaint();
             }
@@ -1610,6 +1635,12 @@ impl MouseApp {
         requested * scale
     }
 
+    fn restart_playground_history(&mut self) {
+        self.time_machine.reset();
+        self.depth_cache = Default::default();
+        self.clear_playground_reflex();
+    }
+
     fn clear_playground_reflex(&mut self) {
         self.playground_reflex_scale = 1.0;
         self.playground_fwd_clearance_m = None;
@@ -1637,7 +1668,7 @@ impl MouseApp {
             live_scanning: snap.live_scanning,
             ..RuntimeConfig::for_layout(snap.layout)
         });
-        self.clear_playground_reflex();
+        self.restart_playground_history();
         self.saved_checkpoint = None;
         self.candidates_key = None;
         self.texture_key = None;
@@ -1678,6 +1709,12 @@ impl MouseApp {
             self.theme_applied = true;
         }
         self.tick(&ctx);
+        if self.time_machine.is_open() {
+            self.time_machine.show(ui);
+            self.handle_api_screenshot(&ctx);
+            self.handle_headless_screenshot(&ctx);
+            return;
+        }
 
         let zen = self.zen_active();
 
@@ -2061,6 +2098,8 @@ impl MouseApp {
                 let s = self.playground_reflex_scale;
                 if s <= 0.01 || (self.runtime.is_active() && self.runtime.snapshot().last_veto.is_some()) {
                     ("SIM · REFLEX STOP".to_owned(), Color32::from_rgb(235, 96, 96))
+                } else if self.runtime.is_active() && let Some(reason) = self.time_machine.shadow_stop() {
+                    (format!("SHADOW ONLY · STOP · {reason}"), depth_view::LOW)
                 } else if s < 0.98 {
                     (
                         format!("SIM · SOFT WALL {:.0}%", s * 100.0),
@@ -2247,6 +2286,12 @@ impl MouseApp {
 
             if matches!(self.mode,WorkbenchMode::Live|WorkbenchMode::Playground) {
                 ui.separator();
+                if self.mode == WorkbenchMode::Playground && ui.button("Time machine")
+                    .on_hover_text("Space · Pause and inspect sensors, decisions and the shadow policy")
+                    .clicked() {
+                    self.time_machine.open(&self.runtime, &mut self.depth_cache);
+                    ui.ctx().request_repaint();
+                }
                 ui.toggle_value(&mut self.bench.open,"Depth bench").on_hover_text("Compare depth frames with the D03 drawing. Trial adjustments are local to this preview.");
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2341,6 +2386,7 @@ impl MouseApp {
                     self.runtime.execute(RuntimeCommand::TriggerSingleScan {
                         advance_time_s: SCAN_DT_S,
                     });
+                    self.time_machine.snapshot(&self.runtime, &mut self.depth_cache);
                     self.refresh_candidates();
                 }
                 let box_label = if snap.movable_box_present {
@@ -2367,6 +2413,7 @@ impl MouseApp {
                 if let Some((ckpt, cache)) = self.saved_checkpoint.clone()
                     && ui.button("Restore").clicked()
                 {
+                    self.time_machine.reset();
                     self.runtime.restore(ckpt);
                     self.depth_cache = cache;
                     self.clear_playground_reflex();
@@ -2380,7 +2427,7 @@ impl MouseApp {
                 }
                 if ui.button("Reset playground").clicked() {
                     self.runtime.execute(RuntimeCommand::Reset);
-                    self.clear_playground_reflex();
+                    self.restart_playground_history();
                     self.candidates_key = None;
                     self.refresh_candidates();
                 }
@@ -2408,7 +2455,7 @@ impl MouseApp {
                         if layout == RoomLayout::TestLane {
                             self.inspect_lane();
                         }
-                        self.clear_playground_reflex();
+                        self.restart_playground_history();
                         self.saved_checkpoint = None;
                         self.candidates_key = None;
                         self.refresh_candidates();
@@ -2452,7 +2499,7 @@ impl MouseApp {
             {
                 self.runtime.execute(RuntimeCommand::SetTestLane(new));
                 self.saved_checkpoint = None;
-                self.clear_playground_reflex();
+                self.restart_playground_history();
                 self.candidates_key = None;
                 self.texture_key = None;
                 self.refresh_candidates();
@@ -7536,6 +7583,7 @@ impl MouseApp {
                     self.playing = false;
                 }
                 if prev != next {
+                    self.time_machine.close();
                     self.cockpit_cmd = CockpitCommand::default();
                     self.cockpit_input = CockpitInput::default();
                     self.clear_playground_reflex();
@@ -7849,6 +7897,9 @@ impl MouseApp {
                 }))
             }
             "playground.action" => {
+                if self.time_machine.is_open() {
+                    return Err("Playground is paused in the time machine".into());
+                }
                 let action = req
                     .get("action")
                     .and_then(Value::as_str)
@@ -7858,6 +7909,8 @@ impl MouseApp {
                         self.runtime.execute(RuntimeCommand::TriggerSingleScan {
                             advance_time_s: SCAN_DT_S,
                         });
+                        self.time_machine
+                            .snapshot(&self.runtime, &mut self.depth_cache);
                         self.refresh_candidates();
                     }
                     "toggle_west_box" => {
@@ -7880,6 +7933,7 @@ impl MouseApp {
                         let (ckpt, cache) = self.saved_checkpoint.clone().ok_or_else(|| {
                             "no saved playground checkpoint to restore".to_owned()
                         })?;
+                        self.time_machine.reset();
                         self.runtime.restore(ckpt);
                         self.depth_cache = cache;
                         self.clear_playground_reflex();
@@ -7888,7 +7942,7 @@ impl MouseApp {
                     }
                     "reset" => {
                         self.runtime.execute(RuntimeCommand::Reset);
-                        self.clear_playground_reflex();
+                        self.restart_playground_history();
                         self.candidates_key = None;
                         self.refresh_candidates();
                     }
@@ -7903,7 +7957,7 @@ impl MouseApp {
                         if layout == RoomLayout::TestLane {
                             self.inspect_lane();
                         }
-                        self.clear_playground_reflex();
+                        self.restart_playground_history();
                         self.saved_checkpoint = None;
                         self.candidates_key = None;
                         self.refresh_candidates();
@@ -8278,6 +8332,7 @@ impl MouseApp {
         json!({
             "pid": std::process::id(),
             "mode": workbench_mode_slug(self.mode),
+            "time_machine_open": self.time_machine.is_open(),
             "viewport": viewport_mode_slug(self.viewport_mode),
             "live_fpv_source": live_fpv_source_slug(self.live_fpv_source),
             "sensor_camera_view": sensor_camera_view_slug(self.sensor_camera_view),

@@ -1920,6 +1920,20 @@ pub fn render_sim_fpv_3d(
     candidates: &[CandidateView],
     overlay: &FpvOverlayState,
 ) {
+    render_sim_scene(painter, rect, room, mount, samples, candidates, overlay);
+    draw_fpv_hud(&painter.with_clip_rect(rect), rect, overlay);
+}
+
+/// Scene without live driving instruments for the paused inspector.
+pub(crate) fn render_sim_scene(
+    painter: &Painter,
+    rect: Rect,
+    room: &DynamicRoom,
+    mount: &Mount,
+    samples: &[Sample],
+    candidates: &[CandidateView],
+    overlay: &FpvOverlayState,
+) {
     let p = painter.with_clip_rect(rect);
     let segs = collect_room_segments(room);
     let laser_height_m = overlay
@@ -2051,9 +2065,7 @@ pub fn render_sim_fpv_3d(
         tall_depth_buf.as_ref().unwrap_or(&any_depth_buf),
     );
 
-    // 7. Compass and clearance HUD.
     draw_reflex_evidence(&p, rect, &cam, overlay);
-    draw_fpv_hud(&p, rect, overlay);
 }
 
 /// Render the live 30 fps rover MJPEG video frame letterboxed cleanly into `rect`,
