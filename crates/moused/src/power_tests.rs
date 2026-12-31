@@ -7716,6 +7716,8 @@ fn charging_soc_anchors_overpotential_without_plugin_jump_and_slews_realisticall
         charging_estimator_active: true,
         charge_overpotential_v: 0.28,
         charge_anchor_v: 12.40,
+        charge_alert_latched: false,
+        charge_alert_latched_soc_pct: None,
     };
     fs::write(&state_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
     let mut warm = PowerTracker::with_config(None, Some(state_path), 0);
@@ -7958,4 +7960,219 @@ fn missing_current_and_falling_voltage_never_freeze_soc_and_load_cycles_stay_unb
         "outage must not receive retroactive Full convergence credit: {pre_gap_soc} -> {}",
         gap_tr.snapshot().soc_pct
     );
+}
+
+#[test]
+fn charge_target_alert_fires_once_persists_across_warm_restart_clears_on_detach_and_respects_config()
+ {
+    let unix0 = 1_799_800_000u64;
+    let dir = std::env::temp_dir().join(format!(
+        "mouse-charge-alert-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log_path = dir.join("power.jsonl");
+    let state_path = dir.join("power-state.json");
+
+    // 1. Climb on charger from 11.39 V (~47%) past 90% -> fires ChargeTargetReached ONCE.
+    let mut tr = PowerTracker::with_config(Some(log_path.clone()), Some(state_path.clone()), 0);
+    tr.set_charge_alert_soc_pct(Some(90.0));
+    tr.observe_with_bus(0, unix0, 11.39, true, Some(0.38), Some(4.33));
+    for ms in (50u64..=10_000).step_by(50) {
+        tr.observe_with_bus(ms, unix0 + ms / 1000, 11.39, true, Some(0.38), Some(4.33));
+    }
+    let mut t = 10_000u64;
+    let mut alert_events = 0usize;
+    let mut last_v = 11.76_f64;
+    for i in 1..=2400u64 {
+        t += 1_000;
+        let v = (11.76 + (12.52 - 11.76) * (i as f64 / 2400.0)).min(12.52);
+        last_v = v;
+        let evs = tr.observe_with_bus(t, unix0 + t / 1000, v, true, Some(0.38), Some(v * 0.38));
+        alert_events += evs
+            .iter()
+            .filter(|e| e.kind == PowerEventKind::ChargeTargetReached)
+            .count();
+    }
+    // Hold at 12.52 V through Full confirmation: must NOT re-fire ChargeTargetReached.
+    for _ in 0..160u64 {
+        t += 1_000;
+        let evs = tr.observe_with_bus(t, unix0 + t / 1000, 12.52, true, Some(0.35), Some(4.38));
+        alert_events += evs
+            .iter()
+            .filter(|e| e.kind == PowerEventKind::ChargeTargetReached)
+            .count();
+    }
+    assert_eq!(
+        alert_events, 1,
+        "ChargeTargetReached must fire once per cycle"
+    );
+    assert!(tr.snapshot().charge_alert_reached);
+    assert_eq!(tr.snapshot().charge_alert_soc_pct, Some(90.0));
+    tr.save_state();
+
+    // 2. B2: Real state-file persistence on a stationary 12.23 V float plateau across warm
+    //    restart must preserve the latch even when post-restart telemetry confirms Charging
+    //    via `reset_cycle()` (never firing ChargeTargetReached a second time).
+    let float_state = dir.join("float-state.json");
+    let mut fl = PowerTracker::with_config(None, Some(float_state.clone()), 0);
+    fl.set_charge_alert_soc_pct(Some(90.0));
+    let mut fl_alerts = 0usize;
+    let mut ft = 0u64;
+    for _ in 0..=1050u64 {
+        let evs = fl.observe_with_bus(ft, unix0 + ft / 1000, 12.23, true, Some(0.45), Some(5.50));
+        fl_alerts += evs
+            .iter()
+            .filter(|e| e.kind == PowerEventKind::ChargeTargetReached)
+            .count();
+        ft += 1_000;
+    }
+    assert_eq!(fl_alerts, 1, "stationary 12.23 V float must fire once");
+    assert!(fl.snapshot().charge_alert_reached);
+    fl.save_state();
+
+    let mut fl_warm = PowerTracker::with_config(None, Some(float_state.clone()), 0);
+    fl_warm.set_charge_alert_soc_pct(Some(90.0));
+    let mut fl_warm_alerts = 0usize;
+    for step in 0..=700u64 {
+        let evs = fl_warm.observe_with_bus(
+            step * 1_000,
+            unix0 + ft / 1000 + 5 + step,
+            12.23,
+            true,
+            Some(0.45),
+            Some(5.50),
+        );
+        fl_warm_alerts += evs
+            .iter()
+            .filter(|e| e.kind == PowerEventKind::ChargeTargetReached)
+            .count();
+    }
+    assert_eq!(
+        fl_warm_alerts, 0,
+        "warm restart on persisted float state must not fire ChargeTargetReached a second time"
+    );
+    assert!(fl_warm.snapshot().charge_alert_reached);
+
+    // 3. N7: Raising the configured target across a warm restart (90% -> 100% while at 95.8%)
+    //    must NOT inherit the 90% latch; it re-arms cleanly until 100%.
+    let raised_state = dir.join("raised-state.json");
+    let persisted_90 = PersistedPowerState {
+        version: 1,
+        saved_unix_s: unix0 + 100,
+        soc_pct: 95.8,
+        usable_wh: 29.0,
+        soc_calibrated: false,
+        last_v_volts: 12.30,
+        last_state: PowerState::Charging,
+        cycle_wh: 2.0,
+        cycle_ah: 0.16,
+        cycle_duration_s: 600,
+        cycle_start_v: 11.80,
+        full_start_anchor: false,
+        calib_eligible: false,
+        calib_discharge_wh: 0.0,
+        calib_start_v: 0.0,
+        charging_estimator_active: true,
+        charge_overpotential_v: 0.25,
+        charge_anchor_v: 12.30,
+        charge_alert_latched: true,
+        charge_alert_latched_soc_pct: Some(90.0),
+    };
+    std::fs::write(&raised_state, serde_json::to_vec(&persisted_90).unwrap()).unwrap();
+    let mut raised = PowerTracker::with_config(None, Some(raised_state), 0);
+    raised.set_charge_alert_soc_pct(Some(100.0));
+    raised.observe_with_bus(0, unix0 + 110, 12.30, true, Some(0.45), Some(5.53));
+    assert!(
+        !raised.snapshot().charge_alert_reached,
+        "raising target 90% -> 100% at 95.8% must not inherit old 90% latch"
+    );
+
+    // 4. Warm restart with alert disabled (`None`) must expose charge_alert_reached=false from frame 0.
+    let mut disabled = PowerTracker::with_config(None, Some(state_path.clone()), 0);
+    disabled.set_charge_alert_soc_pct(None);
+    let ev_dis = disabled.observe_with_bus(
+        0,
+        unix0 + t / 1000 + 5,
+        last_v,
+        true,
+        Some(0.35),
+        Some(4.38),
+    );
+    assert!(
+        !ev_dis
+            .iter()
+            .any(|e| e.kind == PowerEventKind::ChargeTargetReached)
+    );
+    assert_eq!(disabled.snapshot().charge_alert_soc_pct, None);
+    assert!(!disabled.snapshot().charge_alert_reached);
+
+    // 5. B3: Physical GPIO switch reporting Disconnected at 12.40 V clears the latch and
+    //    suppresses immediate re-triggering on subsequent telemetry frames.
+    let mut gpio_tr = PowerTracker::new(None);
+    gpio_tr.set_charge_alert_soc_pct(Some(90.0));
+    gpio_tr.observe_with_bus(0, unix0, 12.40, true, Some(0.45), Some(5.58));
+    assert!(gpio_tr.snapshot().charge_alert_reached);
+    let _ = gpio_tr.set_tether_state(TetherState::Disconnected, "gpio_switch", 50, unix0);
+    assert!(!gpio_tr.snapshot().charge_alert_reached);
+    let ev_after_gpio = gpio_tr.observe_with_bus(150, unix0, 12.40, true, Some(0.45), Some(5.58));
+    assert!(
+        !ev_after_gpio
+            .iter()
+            .any(|e| e.kind == PowerEventKind::ChargeTargetReached),
+        "GPIO switch Disconnected must suppress re-triggering ChargeTargetReached at 12.40 V"
+    );
+    assert!(!gpio_tr.snapshot().charge_alert_reached);
+
+    // 4. Detach / unplug clears the latch; a fresh charge cycle crossing a custom 80% target fires again.
+    let mut cycle2 = PowerTracker::new(None);
+    cycle2.set_charge_alert_soc_pct(Some(80.0));
+    cycle2.observe_with_bus(0, unix0, 11.40, true, Some(0.45), Some(5.13));
+    for ms in (50u64..=10_000).step_by(50) {
+        cycle2.observe_with_bus(ms, unix0 + ms / 1000, 11.40, true, Some(0.45), Some(5.13));
+    }
+    let mut c2t = 10_000u64;
+    let mut first_fired = 0usize;
+    for i in 1..=1800u64 {
+        c2t += 1_000;
+        let v = (11.78 + (12.40 - 11.78) * (i as f64 / 1800.0)).min(12.40);
+        let evs =
+            cycle2.observe_with_bus(c2t, unix0 + c2t / 1000, v, true, Some(0.45), Some(v * 0.45));
+        first_fired += evs
+            .iter()
+            .filter(|e| e.kind == PowerEventKind::ChargeTargetReached)
+            .count();
+    }
+    assert_eq!(first_fired, 1);
+    assert!(cycle2.snapshot().charge_alert_reached);
+    // Unplug drop (12.40 -> 11.45 V) detaches charger and clears charge_alert_reached.
+    for _ in 0..200u64 {
+        c2t += 50;
+        cycle2.observe_with_bus(c2t, unix0 + c2t / 1000, 11.45, true, Some(0.45), Some(5.15));
+    }
+    assert_eq!(cycle2.snapshot().state, PowerState::Discharging);
+    assert!(!cycle2.snapshot().charge_alert_reached);
+    // Re-attach and climb past 80% again -> fires once more for the new cycle.
+    let mut second_fired = 0usize;
+    for i in 1..=1800u64 {
+        c2t += 1_000;
+        let v = (11.82 + (12.45 - 11.82) * (i as f64 / 1800.0)).min(12.45);
+        let evs =
+            cycle2.observe_with_bus(c2t, unix0 + c2t / 1000, v, true, Some(0.45), Some(v * 0.45));
+        second_fired += evs
+            .iter()
+            .filter(|e| e.kind == PowerEventKind::ChargeTargetReached)
+            .count();
+    }
+    assert_eq!(
+        second_fired, 1,
+        "new charge cycle after detach must fire ChargeTargetReached once again"
+    );
+    assert!(cycle2.snapshot().charge_alert_reached);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

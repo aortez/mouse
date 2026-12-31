@@ -3,6 +3,7 @@ pub mod chat_dock;
 pub mod control;
 mod depth_bench;
 mod depth_view;
+pub mod displays;
 pub mod fpv;
 pub mod inspection;
 pub mod inspector;

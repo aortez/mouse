@@ -276,6 +276,7 @@ pub struct MouseApp {
     live_camera_texture: Option<TextureHandle>,
     live_camera_texture_gen: u64,
     live_camera_texture_rot: u16,
+    display_textures: crate::displays::DisplayMirrorTextures,
     theme_applied: bool,
 
     screenshot_path: Option<PathBuf>,
@@ -484,6 +485,7 @@ impl MouseApp {
             live_camera_texture: None,
             live_camera_texture_gen: 0,
             live_camera_texture_rot: 0,
+            display_textures: crate::displays::DisplayMirrorTextures::default(),
             theme_applied: false,
             screenshot_path: config.screenshot_path,
             screenshot_requested: false,
@@ -997,6 +999,15 @@ impl MouseApp {
         );
         self.live
             .set_terrain_fast_poll(live_sensor_fpv && self.live.is_connected());
+        let displays_card_open = self.mode == WorkbenchMode::Live
+            && self.live.is_connected()
+            && !self
+                .inspector_layout
+                .is_collapsed(InspectorCard::LiveDisplays)
+            && (self.inspector_layout.column_of(InspectorCard::LiveDisplays)
+                == Some(InspectorColumn::Primary)
+                || self.inspector_layout.secondary_column_open);
+        self.live.set_displays_poll_enabled(displays_card_open);
         let want_full_cam = self.mode == WorkbenchMode::Live
             && self.viewport_mode != ViewportMode::Map
             && self.live_fpv_source == LiveFpvSource::Camera;
@@ -3342,6 +3353,12 @@ impl MouseApp {
             InspectorCard::LiveCamera | InspectorCard::FrontTerrain => {
                 self.mode == WorkbenchMode::Live && self.live.stage2_http_addr().is_some()
             }
+            InspectorCard::LiveDisplays => {
+                self.mode == WorkbenchMode::Live
+                    && (self.live.stage2_http_addr().is_some()
+                        || self.live.oled_display.is_some()
+                        || self.live.console_display.is_some())
+            }
             InspectorCard::LiveAcoustic => {
                 self.mode == WorkbenchMode::Live
                     && (self.live.acoustic.features.is_some()
@@ -3632,6 +3649,7 @@ impl MouseApp {
         match card {
             InspectorCard::RoverStatus => self.render_card_rover_status(ui, snap),
             InspectorCard::LiveCamera => self.render_card_live_camera(ui),
+            InspectorCard::LiveDisplays => self.render_card_live_displays(ui),
             InspectorCard::LiveAcoustic => self.render_card_live_acoustic(ui),
             InspectorCard::FrontTerrain => self.render_card_front_terrain(ui),
             InspectorCard::PiLandmarks => self.render_card_pi_landmarks(ui),
@@ -3641,6 +3659,19 @@ impl MouseApp {
             InspectorCard::BeliefHistory => self.render_card_belief_history(ui),
             InspectorCard::Layers => self.render_card_layers(ui),
             InspectorCard::Calibration => self.render_card_calibration(ui),
+        }
+    }
+
+    fn render_card_live_displays(&mut self, ui: &mut Ui) {
+        let standby_usb_off = self.live.standby.as_ref().is_some_and(|s| s.usb_vbus_off);
+        if let Some(page) = crate::displays::render_rover_displays_card(
+            ui,
+            self.live.oled_display.as_ref(),
+            self.live.console_display.as_ref(),
+            standby_usb_off,
+            &mut self.display_textures,
+        ) {
+            self.live.set_console_page(page);
         }
     }
 
@@ -3735,8 +3766,15 @@ impl MouseApp {
             }
         }
         if self.mode == WorkbenchMode::Live {
+            if let Some(v_volts) = self
+                .live
+                .telemetry
+                .map(|t| t.v_volts)
+                .or_else(|| self.live.power.as_ref().map(|p| p.v_volts))
+            {
+                draw_battery_estimator_widget(ui, v_volts, self.live.power.as_ref());
+            }
             if let Some(tel) = self.live.telemetry {
-                draw_battery_estimator_widget(ui, tel.v_volts, self.live.power.as_ref());
                 let camera_status = if !self.live.has_gimbal() {
                     "Camera: fixed front CSI (IMX708)".to_owned()
                 } else {
@@ -8165,6 +8203,24 @@ impl MouseApp {
                     "pose": { "x_m": p.x_m, "y_m": p.y_m, "heading_deg": p.heading_deg },
                 }))
             }
+            "live.console_page" => {
+                let page = req
+                    .get("page")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "live.console_page requires string 'page'".to_owned())?;
+                if !crate::displays::CONSOLE_PAGES
+                    .iter()
+                    .any(|(key, _)| *key == page)
+                {
+                    return Err(format!(
+                        "invalid console page '{page}' (expected face|radar|controls|thought|imu|canvas)"
+                    ));
+                }
+                if !self.live.set_console_page(page) {
+                    return Err("live console page requires an active live connection".to_owned());
+                }
+                Ok(json!({ "page": page, "dispatched": true }))
+            }
             "chat.state" => {
                 let include_turns = req
                     .get("include_turns")
@@ -8409,6 +8465,20 @@ impl MouseApp {
                     "x_m": live_pose.x_m,
                     "y_m": live_pose.y_m,
                     "heading_deg": live_pose.heading_deg,
+                },
+                "charge_alert_soc_pct": self.live.power.as_ref().and_then(|p| p.charge_alert_soc_pct),
+                "charge_alert_reached": self.live.power.as_ref().is_some_and(|p| p.charge_alert_reached),
+                "displays": {
+                    "oled_fresh": self.live.oled_display.as_ref().is_some_and(crate::displays::LiveOledDisplay::is_fresh),
+                    "oled_mode": self.live.oled_display.as_ref().filter(|o| o.is_fresh()).map(|o| o.mode.as_str()),
+                    "oled_layout": self.live.oled_display.as_ref().filter(|o| o.is_fresh()).map(|o| o.layout.as_str()),
+                    "oled_has_bitmap": self.live.oled_display.as_ref().is_some_and(|o| o.is_fresh() && o.bitmap.is_some()),
+                    "console_fresh": self.live.console_display.as_ref().is_some_and(crate::displays::LiveConsoleDisplay::is_fresh),
+                    "console_has_display": self.live.console_display.as_ref().is_some_and(|c| c.is_fresh() && c.has_display),
+                    "console_connected": self.live.console_display.as_ref().is_some_and(|c| c.is_fresh() && c.connected),
+                    "console_page": self.live.console_display.as_ref().filter(|c| c.is_fresh()).map(|c| c.page.as_str()),
+                    "console_pill": self.live.console_display.as_ref().filter(|c| c.is_fresh() && c.has_display).map(|c| c.display.pill.as_str()),
+                    "console_has_canvas": self.live.console_display.as_ref().is_some_and(|c| c.is_fresh() && c.canvas.is_some()),
                 },
             },
             "motion_lab": {
@@ -8694,6 +8764,7 @@ fn draw_battery_estimator_widget(
     let state = power.map_or(moused::power::PowerState::Unknown, |p| p.state);
     let level = power.map_or(moused::power::BatteryLevel::Ok, |p| p.level);
     let on_charger = state.is_on_charger();
+    let charge_alert_reached = on_charger && power.is_some_and(|p| p.charge_alert_reached);
     let calibrated = power.is_some_and(|p| p.soc_calibrated);
 
     let fill_col = if on_charger {
@@ -8708,6 +8779,7 @@ fn draw_battery_estimator_widget(
 
     let primary_status = match state {
         moused::power::PowerState::Full => "Full".to_owned(),
+        moused::power::PowerState::Charging if charge_alert_reached => "Charged".to_owned(),
         moused::power::PowerState::Charging => "Charging".to_owned(),
         _ => power
             .and_then(|p| p.remaining_minutes)
@@ -8716,8 +8788,23 @@ fn draw_battery_estimator_widget(
     };
 
     let frame = egui::Frame::new()
-        .fill(Color32::from_rgb(13, 24, 34))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(38, 56, 72)))
+        .fill(if charge_alert_reached {
+            Color32::from_rgb(12, 34, 28)
+        } else {
+            Color32::from_rgb(13, 24, 34)
+        })
+        .stroke(Stroke::new(
+            if charge_alert_reached {
+                1.4_f32
+            } else {
+                1.0_f32
+            },
+            if charge_alert_reached {
+                Color32::from_rgb(71, 240, 166)
+            } else {
+                Color32::from_rgb(38, 56, 72)
+            },
+        ))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(8, 6));
 
@@ -8821,6 +8908,43 @@ fn draw_battery_estimator_widget(
                             .font(FontId::monospace(10.5))
                             .color(Color32::from_rgb(154, 176, 194)),
                     );
+                    if charge_alert_reached {
+                        let target = power
+                            .and_then(|p| p.charge_alert_soc_pct)
+                            .unwrap_or(moused::power::DEFAULT_CHARGE_ALERT_SOC_PCT);
+                        let accent = Color32::from_rgb(96, 248, 182);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (chk, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                            let p = ui.painter();
+                            let s = Stroke::new(1.8_f32, accent);
+                            p.line_segment(
+                                [
+                                    pos2(chk.min.x + 1.0, chk.min.y + 5.5),
+                                    pos2(chk.min.x + 3.8, chk.max.y - 1.5),
+                                ],
+                                s,
+                            );
+                            p.line_segment(
+                                [
+                                    pos2(chk.min.x + 3.8, chk.max.y - 1.5),
+                                    pos2(chk.max.x - 1.0, chk.min.y + 1.5),
+                                ],
+                                s,
+                            );
+                            let ready_label = if soc_pct + 0.05 >= target {
+                                format!("Ready to unplug (≥{target:.0}%)")
+                            } else {
+                                "Ready to unplug (Full)".to_owned()
+                            };
+                            ui.label(
+                                RichText::new(ready_label)
+                                    .font(FontId::monospace(10.0))
+                                    .strong()
+                                    .color(accent),
+                            );
+                        });
+                    }
                 });
             });
         })

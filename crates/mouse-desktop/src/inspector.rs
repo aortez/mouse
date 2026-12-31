@@ -38,6 +38,7 @@ impl InspectorColumn {
 pub enum InspectorCard {
     RoverStatus,
     LiveCamera,
+    LiveDisplays,
     LiveAcoustic,
     FrontTerrain,
     PiLandmarks,
@@ -51,9 +52,10 @@ pub enum InspectorCard {
 
 impl InspectorCard {
     /// Canonical list of every card in default order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::RoverStatus,
         Self::LiveCamera,
+        Self::LiveDisplays,
         Self::Viewpoints,
         Self::FrontTerrain,
         Self::LiveAcoustic,
@@ -69,6 +71,7 @@ impl InspectorCard {
         match self {
             Self::RoverStatus => "rover_status",
             Self::LiveCamera => "live_camera",
+            Self::LiveDisplays => "live_displays",
             Self::LiveAcoustic => "live_acoustic",
             Self::FrontTerrain => "front_terrain",
             Self::PiLandmarks => "pi_landmarks",
@@ -85,6 +88,7 @@ impl InspectorCard {
         match key {
             "rover_status" => Some(Self::RoverStatus),
             "live_camera" => Some(Self::LiveCamera),
+            "live_displays" => Some(Self::LiveDisplays),
             "live_acoustic" => Some(Self::LiveAcoustic),
             "front_terrain" => Some(Self::FrontTerrain),
             "pi_landmarks" => Some(Self::PiLandmarks),
@@ -102,6 +106,7 @@ impl InspectorCard {
         match self {
             Self::RoverStatus => "Rover status",
             Self::LiveCamera => "Live Camera",
+            Self::LiveDisplays => "Rover Displays",
             Self::LiveAcoustic => "Live Acoustic",
             Self::FrontTerrain => "Front Terrain (8x8 ToF)",
             Self::PiLandmarks => "Pi Landmarks",
@@ -116,7 +121,9 @@ impl InspectorCard {
 
     pub const fn default_column(self) -> InspectorColumn {
         match self {
-            Self::RoverStatus | Self::LiveCamera | Self::Viewpoints => InspectorColumn::Primary,
+            Self::RoverStatus | Self::LiveCamera | Self::LiveDisplays | Self::Viewpoints => {
+                InspectorColumn::Primary
+            }
             Self::FrontTerrain
             | Self::LiveAcoustic
             | Self::MapMetrics
@@ -149,6 +156,7 @@ impl Default for InspectorLayout {
             primary_cards: vec![
                 InspectorCard::RoverStatus,
                 InspectorCard::LiveCamera,
+                InspectorCard::LiveDisplays,
                 InspectorCard::Viewpoints,
             ],
             secondary_cards: vec![
@@ -460,8 +468,10 @@ mod tests {
     #[test]
     fn move_up_and_down_skip_hidden_cards() {
         let mut layout = InspectorLayout::default();
-        // In Patrol mode, LiveCamera is hidden between RoverStatus and Viewpoints.
-        let patrol_visible = |c: InspectorCard| !matches!(c, InspectorCard::LiveCamera);
+        // In Patrol mode, LiveCamera and LiveDisplays are hidden between RoverStatus and Viewpoints.
+        let patrol_visible = |c: InspectorCard| {
+            !matches!(c, InspectorCard::LiveCamera | InspectorCard::LiveDisplays)
+        };
 
         assert!(!layout.can_move_up(InspectorCard::RoverStatus, patrol_visible));
         assert!(layout.can_move_up(InspectorCard::Viewpoints, patrol_visible));

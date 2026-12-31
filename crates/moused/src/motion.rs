@@ -4126,6 +4126,8 @@ pub struct OledStatus<'a> {
     pub standby: bool,
     /// Monotonic step index driving gentle `±2 px` burn-in pixel shifting during standby.
     pub standby_shift_step: u64,
+    /// True once the active charge cycle reached its target SoC ("ready to unplug").
+    pub charge_alert_reached: bool,
 }
 
 pub const OLED_LINE_CHARS: usize = 20;

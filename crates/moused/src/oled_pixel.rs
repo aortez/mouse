@@ -483,25 +483,31 @@ fn select_icon(status: &OledStatus<'_>, scene: &OledScene<'_>) -> StateIcon {
     if status.battery_level == "low" {
         return StateIcon::Alert;
     }
+    let charged_done = status.power_state == "full"
+        || (status.power_state == "charging" && status.charge_alert_reached);
     match scene {
         OledScene::Moving { .. } => {
-            if status.power_state == "charging" {
+            if charged_done {
+                StateIcon::Full
+            } else if status.power_state == "charging" {
                 StateIcon::Charging
             } else {
                 StateIcon::Driving
             }
         }
         OledScene::Standby => {
-            if status.power_state == "charging" {
-                StateIcon::Charging
-            } else if status.power_state == "full" {
+            if charged_done {
                 StateIcon::Full
+            } else if status.power_state == "charging" {
+                StateIcon::Charging
             } else {
                 StateIcon::Sleep
             }
         }
         OledScene::Speech { mood, .. } => {
-            if status.power_state == "charging" {
+            if charged_done {
+                StateIcon::Full
+            } else if status.power_state == "charging" {
                 StateIcon::Charging
             } else if matches!(*mood, Some("sleep" | "nap" | "tired")) {
                 StateIcon::Sleep
@@ -514,10 +520,10 @@ fn select_icon(status: &OledStatus<'_>, scene: &OledScene<'_>) -> StateIcon {
         | OledScene::PoweringOff
         | OledScene::Lifted
         | OledScene::RawBitmap(_) => {
-            if status.power_state == "charging" {
-                StateIcon::Charging
-            } else if status.power_state == "full" {
+            if charged_done {
                 StateIcon::Full
+            } else if status.power_state == "charging" {
+                StateIcon::Charging
             } else if status.tether_state == "connected" {
                 StateIcon::Cord
             } else {
@@ -1006,6 +1012,7 @@ mod tests {
             critical_shutdown_in_s: None,
             standby: false,
             standby_shift_step: 0,
+            charge_alert_reached: false,
         }
     }
 
@@ -1385,5 +1392,53 @@ mod tests {
         assert!(actor.encode_if_dirty(&idle).is_none());
         actor.invalidate_written();
         assert!(actor.encode_if_dirty(&idle).is_some());
+    }
+
+    #[test]
+    fn charging_with_charge_alert_reached_renders_checkmark_icon() {
+        let mut actor = OledMouseActor::new();
+        let base = sample_status();
+        let charging_bolt = actor.render_frame(
+            &OledStatus {
+                soc_pct: Some(90.0),
+                power_state: "charging",
+                charge_alert_reached: false,
+                ..base
+            },
+            &OledScene::Idle,
+            false,
+        );
+        let charging_ready = actor.render_frame(
+            &OledStatus {
+                soc_pct: Some(90.0),
+                power_state: "charging",
+                charge_alert_reached: true,
+                ..base
+            },
+            &OledScene::Idle,
+            false,
+        );
+        let full_check = actor.render_frame(
+            &OledStatus {
+                soc_pct: Some(90.0),
+                power_state: "full",
+                charge_alert_reached: true,
+                ..base
+            },
+            &OledScene::Idle,
+            false,
+        );
+        assert_ne!(
+            charging_bolt.as_bytes(),
+            charging_ready.as_bytes(),
+            "reaching charge alert target while charging must switch bolt icon to checkmark"
+        );
+        assert_eq!(
+            charging_ready.as_bytes(),
+            full_check.as_bytes(),
+            "charging with charge_alert_reached must render identical checkmark icon as Full"
+        );
+        let (min_x, min_y, max_x, max_y) = bounding_box(&charging_ready).unwrap();
+        assert!(min_x >= 2 && max_x <= 125 && min_y >= 3 && max_y <= 28);
     }
 }

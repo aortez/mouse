@@ -11,7 +11,9 @@ mod console;
 #[cfg(target_os = "linux")]
 mod depth;
 mod imu_flight;
-pub use console::{ConsoleEventRecord, ConsoleImuSample};
+pub use console::{
+    CONSOLE_CANVAS_BYTES, CONSOLE_CANVAS_H, CONSOLE_CANVAS_W, ConsoleEventRecord, ConsoleImuSample,
+};
 pub use imu_flight::ImuFlightConfig;
 use mouse_brain::terrain::{Alignment, Terrain};
 
@@ -297,6 +299,7 @@ pub struct DaemonConfig {
     pub replay_bytes: Option<Vec<u8>>,
     pub status_interval_secs: u64,
     pub critical_shutdown_secs: u64,
+    pub charge_alert_soc_pct: Option<f64>,
     pub idle_standby_secs: u64,
     pub usb_power_control: bool,
     pub usb_port_disable_paths: Option<Vec<PathBuf>>,
@@ -333,6 +336,7 @@ impl Default for DaemonConfig {
             replay_bytes: None,
             status_interval_secs: DEFAULT_STATUS_INTERVAL_SECS,
             critical_shutdown_secs: 0,
+            charge_alert_soc_pct: Some(crate::power::DEFAULT_CHARGE_ALERT_SOC_PCT),
             idle_standby_secs: 0,
             usb_power_control: true,
             usb_port_disable_paths: None,
@@ -883,6 +887,7 @@ struct HubState {
     standby_physical_wake: PhysicalWakeDetector,
     pending_physical_wake: Option<(u64, PhysicalWakeTrigger)>,
     pending_charger_attach_wake_epoch: Option<u64>,
+    pending_charge_target_wake_attempt: Option<u64>,
     pickup_wake_hold: PickupWakeHold,
     last_oled_refresh: Instant,
     oled_dirty: bool,
@@ -1036,6 +1041,7 @@ impl HubState {
             standby_physical_wake: PhysicalWakeDetector::new(),
             pending_physical_wake: None,
             pending_charger_attach_wake_epoch: None,
+            pending_charge_target_wake_attempt: None,
             pickup_wake_hold: PickupWakeHold::new(),
             last_oled_refresh: started_at - OLED_REFRESH_INTERVAL,
             oled_dirty: true,
@@ -1573,6 +1579,7 @@ impl HubState {
         self.operator_shutdown_initiated = true;
         self.standby.set_physical_wake_inhibited_flag(true);
         self.reset_standby_physical_wake();
+        self.clear_charge_alert_state();
         self.oled_dirty = true;
         if let Some(ref mut c) = self.console {
             c.dirty = true;
@@ -1948,10 +1955,21 @@ impl HubState {
         self.wake_uart_writer();
     }
 
+    fn clear_charge_alert_state(&mut self) {
+        self.pending_charge_target_wake_attempt = None;
+        if let Some(ref mut c) = self.console {
+            c.clear_charge_alert();
+        }
+        self.mark_oled_dirty();
+    }
+
     fn reset_standby_physical_wake(&mut self) {
         self.standby_physical_wake.reset();
         self.pending_physical_wake = None;
         self.pending_charger_attach_wake_epoch = None;
+        if self.standby.standby_entry_attempt().is_none() {
+            self.pending_charge_target_wake_attempt = None;
+        }
     }
 
     fn on_standby_entered(&mut self, new_epoch: u64) {
@@ -1974,6 +1992,27 @@ impl HubState {
             .is_some_and(|ep| ep != new_epoch)
         {
             self.pending_charger_attach_wake_epoch = None;
+        }
+        let current_attempt = self.standby.standby_entry_attempt();
+        if current_attempt.is_some() && self.pending_charge_target_wake_attempt == current_attempt {
+            self.pending_charge_target_wake_attempt = None;
+            let now_ms = self.mono_ms();
+            if self.pending_physical_wake.is_none()
+                && !self.operator_shutdown_initiated
+                && self.motion.is_idle()
+                && self.power.snapshot().state.is_on_charger()
+                && self.power.allows_physical_wake_at(now_ms, None)
+            {
+                self.pending_physical_wake = Some((
+                    new_epoch,
+                    PhysicalWakeTrigger {
+                        reason: PhysicalWakeReason::ChargeTargetReached,
+                        parked_gravity_unit: None,
+                    },
+                ));
+            }
+        } else if self.pending_charge_target_wake_attempt != current_attempt {
+            self.pending_charge_target_wake_attempt = None;
         }
         self.force_refresh_oled();
     }
@@ -2199,16 +2238,20 @@ impl HubState {
                 let keep_operator_lock = gpio_state == TetherState::Disconnected
                     && cur.tether_source == "operator"
                     && !cur.tether_state.is_safe_for_motion();
-                if !keep_operator_lock
-                    && let Some(ev) = self
+                if !keep_operator_lock {
+                    if gpio_state == TetherState::Disconnected {
+                        self.clear_charge_alert_state();
+                    }
+                    if let Some(ev) = self
                         .power
                         .set_tether_state(gpio_state, gpio_src, now_ms, unix_s)
-                {
-                    log::info("power", &format!("{}: {}", ev.kind.as_str(), ev.detail));
-                    self.record_power_history(ev.clone());
-                    let power_ev =
-                        build_power_stream_event(now_ms, &self.power.snapshot(), Some(&ev));
-                    self.broadcast_event(&power_ev);
+                    {
+                        log::info("power", &format!("{}: {}", ev.kind.as_str(), ev.detail));
+                        self.record_power_history(ev.clone());
+                        let power_ev =
+                            build_power_stream_event(now_ms, &self.power.snapshot(), Some(&ev));
+                        self.broadcast_event(&power_ev);
+                    }
                 }
             }
         }
@@ -2243,6 +2286,7 @@ impl HubState {
         self.standby.set_physical_wake_inhibited_flag(false);
         self.oled_dirty = true;
         if let Some(ref mut c) = self.console {
+            c.clear_charge_alert();
             c.dirty = true;
         }
         let now_ms = self.mono_ms();
@@ -2433,6 +2477,7 @@ impl HubState {
             critical_shutdown_in_s: p.critical_shutdown_in_s,
             standby,
             standby_shift_step,
+            charge_alert_reached: p.charge_alert_reached,
         };
 
         let driving = self.active_driving_state(now_ms);
@@ -2743,6 +2788,7 @@ impl HubState {
             let power_ev = build_power_stream_event(now_ms, &snap, Some(ev));
             self.broadcast_event(&power_ev);
         }
+        self.clear_charge_alert_state();
         if let Some(ref mut c) = self.console {
             c.dirty = true;
         }
@@ -3294,8 +3340,46 @@ impl HubState {
                     || prev_power.critical_shutdown_in_s != cur_power.critical_shutdown_in_s
                     || prev_power.state != cur_power.state
                     || prev_power.level != cur_power.level
+                    || prev_power.charge_alert_reached != cur_power.charge_alert_reached
                 {
                     self.mark_oled_dirty();
+                }
+                let charger_attached = emitted
+                    .iter()
+                    .any(|ev| ev.kind == PowerEventKind::ChargerAttached);
+                let charger_detached = emitted
+                    .iter()
+                    .any(|ev| ev.kind == PowerEventKind::ChargerDetached);
+                let charge_target_reached = emitted
+                    .iter()
+                    .any(|ev| ev.kind == PowerEventKind::ChargeTargetReached);
+                if charger_detached {
+                    self.clear_charge_alert_state();
+                }
+                if charge_target_reached && !self.operator_shutdown_initiated {
+                    if let Some(ref mut c) = self.console {
+                        let soc = cur_power.soc_pct.round().clamp(0.0, 100.0) as u8;
+                        let target = cur_power
+                            .charge_alert_soc_pct
+                            .unwrap_or(crate::power::DEFAULT_CHARGE_ALERT_SOC_PCT)
+                            .round()
+                            .clamp(0.0, 100.0) as u8;
+                        c.trigger_charge_alert(soc, target, Instant::now());
+                    }
+                    if !esp32_reset
+                        && self.standby.settled_standby_epoch().is_none()
+                        && let Some(attempt) = self.standby.standby_entry_attempt()
+                    {
+                        // Standby entry is mid-transition (USB workers pausing); remember this
+                        // attempt so the wake triggers as soon as its epoch settles.
+                        self.pending_charge_target_wake_attempt = Some(attempt);
+                    }
+                }
+                let active_standby_attempt = self.standby.standby_entry_attempt();
+                if self.pending_charge_target_wake_attempt != active_standby_attempt
+                    || !self.power.snapshot().state.is_on_charger()
+                {
+                    self.pending_charge_target_wake_attempt = None;
                 }
                 let device_seq = frame_diag.as_ref().and_then(|d| d.esp32_seq);
                 let device_ms = frame_diag.as_ref().and_then(|d| d.esp32_ms);
@@ -3313,9 +3397,6 @@ impl HubState {
                         imu_gyro_samples,
                     );
                 }
-                let charger_attached = emitted
-                    .iter()
-                    .any(|ev| ev.kind == PowerEventKind::ChargerAttached);
                 if let Some(standby_epoch) = self.standby.settled_standby_epoch()
                     && !esp32_reset
                     && !self.operator_shutdown_initiated
@@ -3331,7 +3412,12 @@ impl HubState {
                     if self.power.allows_physical_wake_at(*mono_ms, Some(*v_volts)) {
                         let deferred_charger_wake =
                             self.pending_charger_attach_wake_epoch.take() == Some(standby_epoch);
+                        let deferred_charge_target_wake = active_standby_attempt.is_some()
+                            && self.pending_charge_target_wake_attempt.take()
+                                == active_standby_attempt;
                         let wants_charger_wake = charger_attached || deferred_charger_wake;
+                        let wants_charge_target_wake =
+                            charge_target_reached || deferred_charge_target_wake;
                         if self
                             .pending_physical_wake
                             .is_none_or(|(ep, _)| ep != standby_epoch)
@@ -3365,6 +3451,13 @@ impl HubState {
                                     self.standby_physical_wake.reset();
                                     Some(PhysicalWakeTrigger {
                                         reason: PhysicalWakeReason::ChargerAttached,
+                                        parked_gravity_unit: None,
+                                    })
+                                }
+                                _ if wants_charge_target_wake => {
+                                    self.standby_physical_wake.reset();
+                                    Some(PhysicalWakeTrigger {
+                                        reason: PhysicalWakeReason::ChargeTargetReached,
                                         parked_gravity_unit: None,
                                     })
                                 }
@@ -3721,6 +3814,8 @@ impl HubState {
             "tether_state": p.tether_state,
             "tether_source": p.tether_source,
             "battery_level": p.level,
+            "charge_alert_soc_pct": p.charge_alert_soc_pct,
+            "charge_alert_reached": p.charge_alert_reached,
         });
         if let Some(port) = self.teleop_port {
             out["teleop_port"] = json!(port);
@@ -4230,6 +4325,24 @@ impl HubState {
                 out,
                 "mouse_battery_soc_calibrated {}",
                 if p.soc_calibrated { 1 } else { 0 }
+            );
+            if let Some(target_pct) = p.charge_alert_soc_pct {
+                let _ = writeln!(
+                    out,
+                    "# HELP mouse_battery_charge_alert_soc_pct Configured one-shot charge-target alert SoC percentage."
+                );
+                let _ = writeln!(out, "# TYPE mouse_battery_charge_alert_soc_pct gauge");
+                let _ = writeln!(out, "mouse_battery_charge_alert_soc_pct {:.1}", target_pct);
+            }
+            let _ = writeln!(
+                out,
+                "# HELP mouse_battery_charge_alert_reached 1 when the current charge cycle has reached the configured charge-target alert threshold."
+            );
+            let _ = writeln!(out, "# TYPE mouse_battery_charge_alert_reached gauge");
+            let _ = writeln!(
+                out,
+                "mouse_battery_charge_alert_reached {}",
+                if p.charge_alert_reached { 1 } else { 0 }
             );
             if let Some(secs) = p.critical_shutdown_in_s {
                 let _ = writeln!(
@@ -4783,6 +4896,8 @@ fn build_power_stream_event(
         remaining_to_low_minutes: snap.remaining_to_low_minutes,
         ema_load_w: snap.ema_load_w,
         soc_calibrated: snap.soc_calibrated,
+        charge_alert_soc_pct: snap.charge_alert_soc_pct,
+        charge_alert_reached: snap.charge_alert_reached,
         recent_event: recent.map(|e| format!("{}: {}", e.kind.as_str(), e.detail)),
     }
 }
@@ -5009,6 +5124,9 @@ pub fn run_daemon_with_listeners(
         config.enable_motion,
         uart_tx,
     );
+    hub_init
+        .power
+        .set_charge_alert_soc_pct(config.charge_alert_soc_pct);
     hub_init
         .motion
         .set_effectiveness_policy(config.effectiveness_policy);
@@ -7754,6 +7872,12 @@ fn handle_http_conn(
                                 let power_ev = build_power_stream_event(now_ms, &snap, Some(ev));
                                 g.broadcast_event(&power_ev);
                             }
+                            if req.state == TetherState::Disconnected {
+                                g.clear_charge_alert_state();
+                                if let Some(ref mut c) = g.console {
+                                    c.dirty = true;
+                                }
+                            }
                             (
                                 200u16,
                                 serde_json::to_vec(&json!({ "ok": true, "power": snap }))
@@ -8528,10 +8652,24 @@ fn handle_http_conn(
                 .map(|mut guard| {
                     let g = &mut *guard;
                     let now_ms = g.mono_ms();
+                    let standby_usb_off = g.standby.snapshot(false).usb_vbus_off;
+                    let cpu_temp_c = g.cached_oled_host.as_ref().and_then(|c| c.cpu_temp_c);
+                    let display = console::build_telemetry_value(g, cpu_temp_c);
                     let val = if let Some(ref mut c) = g.console {
-                        c.status_json(now_ms, &g.lift)
+                        c.status_json_with_display(
+                            now_ms,
+                            &g.lift,
+                            Some(display),
+                            true,
+                            Some(standby_usb_off),
+                        )
                     } else {
-                        json!({"enabled": false, "connected": false})
+                        json!({
+                            "enabled": false,
+                            "connected": false,
+                            "standby_usb_off": standby_usb_off,
+                            "display": display,
+                        })
                     };
                     serde_json::to_vec_pretty(&val).unwrap_or_default()
                 })
@@ -10136,6 +10274,7 @@ mod tests {
             critical_shutdown_in_s: None,
             standby: false,
             standby_shift_step: 0,
+            charge_alert_reached: false,
         });
         assert_eq!(normal.len(), 4);
         assert!(normal[0].contains("58% 11.62V 1h25m"), "{}", normal[0]);
@@ -10158,6 +10297,7 @@ mod tests {
             critical_shutdown_in_s: None,
             standby: true,
             standby_shift_step: 0,
+            charge_alert_reached: false,
         });
         assert_eq!(nap.len(), 4);
         assert!(nap[0].contains("MOUSE STANDBY"), "{}", nap[0]);
@@ -10180,6 +10320,7 @@ mod tests {
             critical_shutdown_in_s: Some(12),
             standby: false,
             standby_shift_step: 0,
+            charge_alert_reached: false,
         });
         assert!(crit[0].contains("CRITICAL BATT"), "{}", crit[0]);
         assert!(crit[2].contains("POWEROFF IN 12s"), "{}", crit[2]);
@@ -15151,5 +15292,355 @@ mod tests {
             "deferred ChargerAttached wake must fire once BatteryRecovered clears Critical"
         );
         assert!(!n2_standby.is_standby());
+    }
+
+    #[test]
+    fn standby_charge_target_alert_wakes_queues_console_chime_and_serves_console_display() {
+        let stop = AtomicBool::new(false);
+        let started_at = Instant::now() - Duration::from_secs(60);
+        let standby = Arc::new(StandbyCoordinator::new(
+            300,
+            UsbPortPowerControl::disabled(),
+            false,
+            false,
+            false,
+        ));
+        let hub = Arc::new(Mutex::new(HubState::new(
+            "live".into(),
+            started_at,
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            None,
+        )));
+        {
+            let mut g = hub.lock().unwrap();
+            g.standby = Arc::clone(&standby);
+            g.power.set_charge_alert_soc_pct(Some(90.0));
+            g.console = Some(console::ConsoleState::new("auto".to_owned()));
+        }
+
+        let make_fw8_tel = |mono_ms: u64, seq: u64, v_volts: f64, ma: i64| -> StreamEvent {
+            let v_cv = (v_volts * 100.0).round() as i64;
+            let mw = ((v_volts * ma as f64).round()) as i64;
+            let raw = format!(
+                "{{\"T\":1001,\"seq\":{seq},\"ms\":{},\"fw\":8,\"pl\":0,\"pr\":0,\"stall\":0,\"stalls\":0,\"rec_l\":0,\"rec_r\":0,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8800,\"gx\":0,\"gy\":0,\"gz\":0,\"gn\":{},\"odl\":0.00,\"odr\":0.00,\"el\":0,\"er\":0,\"v\":{v_cv},\"ma\":{ma},\"mw\":{mw}}}\r\n",
+                50_000 + mono_ms,
+                seq * 3
+            );
+            crate::parse_esp32_telemetry(&raw, mono_ms).unwrap()
+        };
+
+        // 1. Discharge baseline at 11.39 V, attach charger at 11.76 V while awake, then enter standby.
+        let mut t = 60_000u64;
+        let mut seq = 1u64;
+        for _ in 0..160u64 {
+            hub.lock()
+                .unwrap()
+                .observe_event(make_fw8_tel(t, seq, 11.39, 380));
+            t += 50;
+            seq += 1;
+        }
+        for _ in 0..160u64 {
+            hub.lock()
+                .unwrap()
+                .observe_event(make_fw8_tel(t, seq, 11.76, 380));
+            t += 50;
+            seq += 1;
+        }
+        assert_eq!(
+            hub.lock().unwrap().power.snapshot().state,
+            crate::power::PowerState::Charging
+        );
+        standby
+            .enter_standby("idle_timeout", || {}, || false, &stop)
+            .unwrap();
+        let ep = standby.settled_standby_epoch().unwrap();
+        hub.lock().unwrap().on_standby_entered(ep);
+        hub.lock().unwrap().console.as_mut().unwrap().connected = false;
+
+        // 2. Climb past 90% SoC while in standby -> wakes with ChargeTargetReached & queues chime.
+        let mut wake_trig = None;
+        for i in 1..=2400u64 {
+            t += 1_000;
+            seq += 1;
+            let v = (11.76 + (12.52 - 11.76) * (i as f64 / 2400.0)).min(12.52);
+            hub.lock()
+                .unwrap()
+                .observe_event(make_fw8_tel(t, seq, v, 380));
+            let pending = hub.lock().unwrap().take_pending_physical_wake();
+            if let Some((wake_ep, trig)) = pending {
+                assert!(wake_from_standby_if_epoch(&standby, &hub, wake_ep, trig));
+                wake_trig = Some(trig);
+                break;
+            }
+        }
+        assert_eq!(
+            wake_trig.map(|tr| tr.reason),
+            Some(PhysicalWakeReason::ChargeTargetReached),
+            "crossing 90% charge target during standby must wake once with ChargeTargetReached"
+        );
+        assert!(!standby.is_standby());
+        {
+            let g = hub.lock().unwrap();
+            assert!(g.power.snapshot().charge_alert_reached);
+            assert!(
+                g.console.as_ref().unwrap().pending_charge_alert.is_some(),
+                "console must retain pending charge alert for post-wake handshake delivery"
+            );
+        }
+
+        // 3. Verify HTTP /health, /metrics, and /console expose charge alert & live display payload.
+        let call_http = |method: &str, path: &str, body: &str| -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hub_bg = Arc::clone(&hub);
+            let standby_bg = Arc::clone(&standby);
+            let camera = Arc::new(CameraStream::new(None));
+            let stop_http = Arc::new(AtomicBool::new(false));
+            let srv = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                handle_http_conn(stream, &hub_bg, &camera, &standby_bg, &stop_http);
+            });
+            let resp = if method == "POST" {
+                http_post(addr, path, body)
+            } else {
+                http_get(addr, path)
+            };
+            srv.join().unwrap();
+            resp
+        };
+
+        let health_raw = call_http("GET", "/health", "");
+        let health: Value =
+            serde_json::from_str(health_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(health["charge_alert_soc_pct"], 90.0);
+        assert_eq!(health["charge_alert_reached"], true);
+
+        let metrics_raw = call_http("GET", "/metrics", "");
+        assert!(
+            metrics_raw.contains("mouse_battery_charge_alert_soc_pct 90.0"),
+            "{metrics_raw}"
+        );
+        assert!(
+            metrics_raw.contains("mouse_battery_charge_alert_reached 1"),
+            "{metrics_raw}"
+        );
+
+        let console_raw = call_http("GET", "/console", "");
+        let console_json: Value =
+            serde_json::from_str(console_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(console_json["standby_usb_off"], false);
+        assert_eq!(console_json["display"]["mood"], "happy");
+        assert_eq!(console_json["display"]["pill"], "CHARGED");
+
+        // 4. Unplug + POST /tether disconnected clears charge_alert_reached and console alert.
+        for _ in 0..200u64 {
+            t += 50;
+            seq += 1;
+            hub.lock()
+                .unwrap()
+                .observe_event(make_fw8_tel(t, seq, 11.40, 380));
+        }
+        hub.lock().unwrap().started_at = Instant::now() - Duration::from_millis(t);
+        let tether_resp = call_http("POST", "/tether", r#"{"state":"disconnected"}"#);
+        assert!(
+            tether_resp.starts_with("HTTP/1.1 200 OK"),
+            "unexpected tether resp: {tether_resp}"
+        );
+        {
+            let g = hub.lock().unwrap();
+            assert!(!g.power.snapshot().charge_alert_reached);
+            assert!(g.console.as_ref().unwrap().pending_charge_alert.is_none());
+        }
+
+        // 5. Operator shutdown clears any queued console charge alert and chime immediately.
+        hub.lock()
+            .unwrap()
+            .console
+            .as_mut()
+            .unwrap()
+            .trigger_charge_alert(95, 90, Instant::now());
+        let (_ev, io) = hub.lock().unwrap().begin_operator_shutdown("test");
+        drop(io);
+        assert!(
+            hub.lock()
+                .unwrap()
+                .console
+                .as_ref()
+                .unwrap()
+                .pending_charge_alert
+                .is_none()
+        );
+        assert!(
+            hub.lock()
+                .unwrap()
+                .console
+                .as_ref()
+                .unwrap()
+                .pending_charge_chime
+                .is_none()
+        );
+
+        // 6. B3: GPIO switch unplug at lower voltage clears console banner & charge alert
+        //    immediately even when no inferred ChargerDetached event is emitted.
+        let gpio_dir =
+            std::env::temp_dir().join(format!("mouse-gpio-charge-alert-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&gpio_dir);
+        let gpio_file = gpio_dir.join("tether_gpio");
+        std::fs::write(&gpio_file, "1\n").unwrap();
+        let gpio_hub = Arc::new(Mutex::new(HubState::new(
+            "live".into(),
+            started_at,
+            None,
+            None,
+            0,
+            Some(gpio_file.clone()),
+            false,
+            None,
+            true,
+            None,
+        )));
+        {
+            let mut g = gpio_hub.lock().unwrap();
+            g.power.set_charge_alert_soc_pct(Some(90.0));
+            let mut c = console::ConsoleState::new("auto".to_owned());
+            c.connected = true;
+            c.session_ready = true;
+            g.console = Some(c);
+            g.observe_event(make_fw8_tel(60_000, 1, 12.23, 450));
+            // Trigger banner explicitly at lower charging plateau.
+            g.console
+                .as_mut()
+                .unwrap()
+                .trigger_charge_alert(90, 90, Instant::now());
+            assert!(g.console.as_ref().unwrap().charge_alert_banner.is_some());
+        }
+        std::fs::write(&gpio_file, "0\n").unwrap();
+        {
+            let mut g = gpio_hub.lock().unwrap();
+            g.refresh_tether_gpio(true);
+            assert!(g.console.as_ref().unwrap().charge_alert_banner.is_none());
+            assert!(g.console.as_ref().unwrap().pending_charge_chime.is_none());
+            assert!(!g.power.snapshot().charge_alert_reached);
+            let disp = console::build_telemetry_value(&mut g, None);
+            assert_ne!(disp["pill"], "CHARGED");
+        }
+        let _ = std::fs::remove_dir_all(&gpio_dir);
+
+        // 7. B4: Target crossing occurring mid-`enter_standby()` (while USB workers are still
+        //    pausing and `settled_standby_epoch()` is None) must still wake once entry settles!
+        let mid_standby = Arc::new(StandbyCoordinator::new(
+            300,
+            UsbPortPowerControl::disabled(),
+            true, // has_lidar: holds enter_standby() until set_lidar_paused(true)
+            false,
+            false,
+        ));
+        let mid_hub = Arc::new(Mutex::new(HubState::new(
+            "live".into(),
+            started_at,
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            None,
+        )));
+        {
+            let mut g = mid_hub.lock().unwrap();
+            g.standby = Arc::clone(&mid_standby);
+            g.power.set_charge_alert_soc_pct(Some(90.0));
+            g.console = Some(console::ConsoleState::new("auto".to_owned()));
+        }
+        let mut mt = 60_000u64;
+        let mut mseq = 1u64;
+        for _ in 0..160u64 {
+            mid_hub
+                .lock()
+                .unwrap()
+                .observe_event(make_fw8_tel(mt, mseq, 11.39, 380));
+            mt += 50;
+            mseq += 1;
+        }
+        // Climb right below 90% (~89.2%) while awake on charger.
+        for i in 1..=3000u64 {
+            mt += 1_000;
+            mseq += 1;
+            let v = (11.76 + (12.52 - 11.76) * (i as f64 / 2400.0)).min(12.52);
+            mid_hub
+                .lock()
+                .unwrap()
+                .observe_event(make_fw8_tel(mt, mseq, v, 380));
+            if mid_hub.lock().unwrap().power.snapshot().soc_pct >= 89.2 {
+                break;
+            }
+        }
+        assert!(
+            mid_hub.lock().unwrap().power.snapshot().soc_pct >= 89.0,
+            "pre-standby ramp should be right below 90%, got {}",
+            mid_hub.lock().unwrap().power.snapshot().soc_pct
+        );
+        assert!(
+            !mid_hub
+                .lock()
+                .unwrap()
+                .power
+                .snapshot()
+                .charge_alert_reached
+        );
+
+        // Start enter_standby() in background; it blocks waiting for lidar_paused=true.
+        let sb_bg = Arc::clone(&mid_standby);
+        let enter_thr = thread::spawn(move || {
+            let s = AtomicBool::new(false);
+            sb_bg.enter_standby("idle_timeout", || {}, || false, &s)
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while mid_standby.standby_entry_attempt().is_none() && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(mid_standby.standby_entry_attempt().is_some());
+        assert!(mid_standby.settled_standby_epoch().is_none());
+
+        // Cross 90% target while standby entry is in progress!
+        let mut crossed = false;
+        for _ in 0..400u64 {
+            mt += 1_000;
+            mseq += 1;
+            mid_hub
+                .lock()
+                .unwrap()
+                .observe_event(make_fw8_tel(mt, mseq, 12.52, 380));
+            if mid_hub
+                .lock()
+                .unwrap()
+                .power
+                .snapshot()
+                .charge_alert_reached
+            {
+                crossed = true;
+                break;
+            }
+        }
+        assert!(crossed, "expected target crossing during standby entry");
+
+        // Now release lidar pause so enter_standby() completes and publishes settled_standby_epoch.
+        mid_standby.set_lidar_paused(true);
+        enter_thr.join().unwrap().unwrap();
+        let settled_ep = mid_standby.settled_standby_epoch().unwrap();
+        mid_hub.lock().unwrap().on_standby_entered(settled_ep);
+        let pending = mid_hub.lock().unwrap().take_pending_physical_wake();
+        assert_eq!(
+            pending.map(|(ep, tr)| (ep, tr.reason)),
+            Some((settled_ep, PhysicalWakeReason::ChargeTargetReached)),
+            "target crossing during enter_standby() must wake as soon as the epoch settles"
+        );
     }
 }

@@ -128,8 +128,17 @@ gap to prevent extrapolating wheel travel across a lost connection.
     trajectory ribbon (color-coded green/amber/red by Soft-Wall Reflex),
     in-place pivot indicator, top compass heading tape with gimbal pan/tilt
     readout, clearance callout, and gear/speed/clutch badge.
-- **Live Acoustic & Front Terrain inspector cards:** When connected to `moused`,
-  the **Live Acoustic** card renders the live `StreamEvent::Acoustic` 5-band
+- **Rover Displays, Live Acoustic & Front Terrain inspector cards:** When
+  connected to `moused`, the **Rover Displays** card (`live_displays`) polls
+  `GET /oled` and `GET /console` at 2 Hz while open and renders both physical
+  rover screens side-by-side: a pixel-exact nearest-neighbor mirror of the
+  0.91" `128×32` monochrome SSD1306 OLED plus a rounded-corner bezel mirror of
+  the 1.69" `240×280` color touch console across all six pages (`Face`,
+  `Radar`, `Ctrl`, `Note`, `IMU`, and pixel-exact `104×104` 16-color `Art`
+  canvas, or `USB STANDBY` / `SCREEN OFF` when VBUS is gated) with clickable page-switch
+  pills (`POST /console`). In **Rover status**, the battery gauge highlights
+  `Ready to unplug (≥90%)` once `moused`'s charge-target alert triggers.
+  The **Live Acoustic** card renders the live `StreamEvent::Acoustic` 5-band
   spectrum (`SUB`/`LOW`/`MID`/`HI`/`ULTRA`), stationary-idle baseline deltas,
   transient/clip/gap indicators, rolling ~4 s RMS sparkline, and DSP/xrun health.
   The **Front Terrain (8x8 ToF)** card polls `GET /terrain` at ~2 Hz while open
@@ -427,6 +436,7 @@ mouse-desktop ctl view split
 mouse-desktop ctl fpv --source sensors_3d --camera-view chase --pip off
 mouse-desktop ctl layer rays on
 mouse-desktop ctl inspector --secondary off --collapse rover_status
+mouse-desktop ctl live console-page canvas
 mouse-desktop ctl playground single-scan
 
 # Drive the docked Operator Chat live inside the open desktop window
