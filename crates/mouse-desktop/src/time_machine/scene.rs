@@ -117,7 +117,7 @@ impl Scene {
         }
     }
 
-    fn overlay(&self, f: &Frame) -> FpvOverlayState {
+    pub(super) fn overlay(&self, f: &Frame) -> FpvOverlayState {
         let mut optics = if f.physical == SensorRig::Centered.lidar() {
             Optics::d03()
         } else {
@@ -128,13 +128,25 @@ impl Scene {
             .decision
             .as_ref()
             .map_or((0., 0.), |d| motion_of(d.output));
-        let requested = f
+        let path = f
             .decision
             .as_ref()
-            .map_or((0., 0.), |d| motion_of(d.request));
+            .map_or((0., 0.), |d| motion_of(d.path()));
         let explanation = f.decision.as_ref().and_then(|d| {
-            if let Some(stop) = d.reflex.filter(|_| d.stopped()) {
+            if let Some(stop) = d.reflex.filter(|_| d.halted()) {
                 return Some(Explanation::simulated(stop, optics.height_m));
+            }
+            if d.halted()
+                && let Some((scanner, bin, age)) = d.limit?.evidence
+            {
+                return Some(Explanation::laser(
+                    "LiDAR soft wall",
+                    scanner,
+                    Some(bin),
+                    age,
+                    optics.height_m,
+                    true,
+                ));
             }
             let block = d.block?;
             let rear = output.0 < 0.;
@@ -180,17 +192,23 @@ impl Scene {
                 layers: self.layers,
                 optics: Some(optics),
                 orbit: self.orbit,
-                motion: requested,
+                motion: path,
                 scan_pose: Some(f.sweep.pose),
                 scan_support: support(f.sweep.pose),
                 support: support(f.pose),
-                scan_age_s: f.scan_age_s,
+                scan_age_s: if f.decision.as_ref().is_some_and(|d| d.block.is_some()) {
+                    f.depth.as_ref().map_or(f.scan_age_s, |d| {
+                        f.ms.saturating_sub(d.raw.ms) as f64 * 0.001
+                    })
+                } else {
+                    f.scan_age_s
+                },
                 depth: f.observation().filter(|_| self.layers.depth).cloned(),
                 explanation,
             },
             forward_clearance_m: None,
-            reflex_scale: f.decision.as_ref().map_or(1., |d| d.soft_scale),
-            reflex_veto: f.decision.as_ref().is_some_and(Decision::stopped),
+            reflex_scale: f.decision.and_then(|d| d.limit).map_or(1., |m| m.scale),
+            reflex_veto: f.decision.as_ref().is_some_and(Decision::halted),
             reflex_blocker_label: None,
             gear_label: "",
             clutch_label: "",

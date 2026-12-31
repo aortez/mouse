@@ -2259,3 +2259,79 @@ fn time_machine_scrubs_examples_and_resumes_the_untouched_playground() {
     h.step();
     assert_eq!(h.state().runtime().snapshot().tick_count, 0);
 }
+
+#[test]
+fn time_machine_keyboard_respects_ray_edits_and_focused_buttons() {
+    use eframe::egui::Key;
+    let app = MouseApp::new(DesktopConfig {
+        mode: WorkbenchMode::Playground,
+        layout: RoomLayout::TestLane,
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+    let mut h = Harness::builder()
+        .with_size([1280., 960.])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+    h.key_press(Key::Space);
+    h.run_steps(2);
+    h.get_by_label("Rear drop").click();
+    h.run_steps(2);
+    h.get_by_label("16 of 76");
+    h.query_all_by_label("Ray").last().unwrap().click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused());
+    for key in [
+        Key::ArrowLeft,
+        Key::ArrowRight,
+        Key::End,
+        Key::Home,
+        Key::Space,
+        Key::Escape,
+    ] {
+        h.key_press(key);
+        h.run_steps(2);
+        h.get_by_label("16 of 76");
+        h.get_by_label("Play");
+    }
+    h.get_by_label("Resume Playground").focus();
+    h.run_steps(2);
+    h.key_press(Key::Space);
+    h.run_steps(2);
+    h.get_by_label("Pause");
+    h.get_by_label("Resume Playground");
+}
+
+#[test]
+fn time_machine_starts_fresh_at_the_restored_checkpoint() {
+    use eframe::egui::{Context, Key};
+    use serde_json::json;
+    let mut app = MouseApp::new(DesktopConfig {
+        mode: WorkbenchMode::Playground,
+        layout: RoomLayout::TestLane,
+        ..Default::default()
+    })
+    .unwrap();
+    let ctx = Context::default();
+    for action in [
+        "set_live_scanning",
+        "single_scan",
+        "single_scan",
+        "checkpoint",
+        "single_scan",
+        "restore",
+    ] {
+        app.execute_control_request(
+            &ctx,
+            &json!({"cmd":"playground.action","action":action,"enabled":false}),
+        )
+        .unwrap();
+    }
+    assert_eq!(app.runtime().depth_window().last().unwrap().ms, 200);
+    let mut h = Harness::builder()
+        .with_size([1280., 960.])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+    h.key_press(Key::Space);
+    h.run_steps(2);
+    h.get_by_label("1 of 1");
+    h.get_by_label("Rear drop  0.20 s");
+}

@@ -1102,7 +1102,7 @@ impl MouseApp {
             if !ctx.egui_wants_keyboard_input()
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Space))
             {
-                self.time_machine.open(&self.runtime, &mut self.depth_cache);
+                self.open_time_machine();
                 return;
             }
         }
@@ -1522,30 +1522,7 @@ impl MouseApp {
                 (0.0, 0.0)
             };
 
-            // Keep cockpit_cmd in operator units for the swept-path preview.
-            let half_diff = 0.5 * turn * TRACK_WIDTH_M;
-            let requested = (lin + half_diff, lin - half_diff);
-            let lin = self.playground_soft_wall(lin);
-            let manual_l = lin + half_diff;
-            let manual_r = lin - half_diff;
-
-            self.runtime.execute(RuntimeCommand::SetManualWheels {
-                left_mps: manual_l,
-                right_mps: manual_r,
-            });
-            let active = self.runtime.is_active();
-            // Preserve operator intent through a soft-wall slowdown. Autonomous
-            // requests are only known at the fixed-tick Reflex gate.
-            let snap = self.runtime.snapshot();
-            let manual = (self.playground_reflex_scale < 1.
-                && (manual_l.abs() > 1e-4
-                    || manual_r.abs() > 1e-4
-                    || !(snap.cruise || snap.auto_explore || snap.has_active_goal)))
-                .then_some((requested, self.playground_reflex_scale));
-            let ticks =
-                self.time_machine
-                    .step(&mut self.runtime, &mut self.depth_cache, dt, manual);
-            if active || ticks > 0 {
+            if self.step_playground(dt, lin, turn) {
                 ctx.request_repaint();
             }
             self.refresh_candidates();
@@ -1598,6 +1575,46 @@ impl MouseApp {
             tl.seek(next, &mount);
         }
         self.refresh_candidates();
+    }
+
+    fn open_time_machine(&mut self) {
+        self.dragging_box = false;
+        self.time_machine.open(&self.runtime, &self.depth_cache);
+    }
+
+    fn step_playground(&mut self, dt: f64, lin: f64, turn: f64) -> bool {
+        let half_diff = 0.5 * turn * TRACK_WIDTH_M;
+        let tapered = self.playground_soft_wall(lin);
+        let left_mps = tapered + half_diff;
+        let right_mps = tapered - half_diff;
+        let limit = (self.playground_reflex_scale < 1. && lin > 1e-4).then_some(
+            crate::time_machine::ManualLimit {
+                request: (lin + half_diff, lin - half_diff),
+                scale: self.playground_reflex_scale,
+                evidence: self.soft_limit,
+            },
+        );
+
+        // Nonzero manual wheels take priority in the runtime. Keep that
+        // priority when the cockpit has reduced the operator's input to zero.
+        if limit.is_some() && left_mps.abs() <= 1e-4 && right_mps.abs() <= 1e-4 {
+            let snap = self.runtime.snapshot();
+            if snap.cruise {
+                self.runtime.execute(RuntimeCommand::SetCruise(false));
+            }
+            if snap.auto_explore || snap.has_active_goal {
+                self.runtime.execute(RuntimeCommand::SetAutoExplore(false));
+            }
+        }
+        self.runtime.execute(RuntimeCommand::SetManualWheels {
+            left_mps,
+            right_mps,
+        });
+        let active = self.runtime.is_active();
+        let ticks = self
+            .time_machine
+            .step(&mut self.runtime, &mut self.depth_cache, dt, limit);
+        active || ticks > 0
     }
 
     fn playground_soft_wall(&mut self, requested: f64) -> f64 {
@@ -2289,7 +2306,7 @@ impl MouseApp {
                 if self.mode == WorkbenchMode::Playground && ui.button("Time machine")
                     .on_hover_text("Space · Pause and inspect sensors, decisions and the shadow policy")
                     .clicked() {
-                    self.time_machine.open(&self.runtime, &mut self.depth_cache);
+                    self.open_time_machine();
                     ui.ctx().request_repaint();
                 }
                 ui.toggle_value(&mut self.bench.open,"Depth bench").on_hover_text("Compare depth frames with the D03 drawing. Trial adjustments are local to this preview.");
@@ -8961,6 +8978,31 @@ mod tests {
         app.cockpit_cmd.v_mps = 0.2;
         app.cockpit_cmd.omega_rps = 1.35;
         app
+    }
+
+    #[test]
+    fn time_machine_keeps_a_blocked_operator_stop_with_scanning_off() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let mut app = playground_at_wall(0.240);
+        app.runtime.execute(RuntimeCommand::SetCruise(true));
+        let pose = app.runtime.pose();
+        assert!(!app.step_playground(0.02, 0.38, 0.));
+        assert!(!app.runtime.snapshot().cruise);
+        app.runtime.execute(RuntimeCommand::SetAutoExplore(true));
+        assert!(!app.step_playground(0.02, 0.38, 0.));
+        assert!(!app.runtime.snapshot().auto_explore);
+        assert_eq!(app.runtime.pose(), pose);
+        assert_eq!(app.runtime.snapshot().tick_count, 0);
+        app.dragging_box = true;
+        app.open_time_machine();
+        assert!(!app.dragging_box);
+        let mut h = Harness::builder()
+            .with_size([1240., 940.])
+            .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+        h.run_steps(2);
+        h.get_by_label("1 of 1");
+        h.get_by_label("Controller stop  0.00 s");
+        h.get_by_label("LiDAR soft wall · 0% speed");
     }
 
     #[test]

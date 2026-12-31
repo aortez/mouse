@@ -177,7 +177,7 @@ fn history_limits_time_and_keeps_manual_scan_and_calibration_boundaries() {
     let mut cache = Cache::default();
     let mut tm = TimeMachine::default();
     tm.step(&mut rt, &mut cache, 0.08, None);
-    tm.open(&rt, &mut cache);
+    tm.open(&rt, &cache);
     tm.close();
     rt.execute(RuntimeCommand::SetEstimatedMount(Mount::mouse()));
     rt.execute(RuntimeCommand::SetMovableBoxPresent(true));
@@ -201,4 +201,175 @@ fn history_limits_time_and_keeps_manual_scan_and_calibration_boundaries() {
     tm.reset();
     assert!(tm.drive.frames.is_empty());
     assert!(!tm.is_open());
+}
+
+#[test]
+fn tapered_arc_drives_shadow_overlay_and_clearance_even_at_crawl_speed() {
+    let mut rt = ExperimentRuntime::new(lane());
+    let mut history = History::default();
+    let mut cache = Cache::default();
+    history.step(&mut rt, &mut cache, 0.3, None);
+    let half = 1.35 * TRACK_WIDTH_M / 2.;
+    let limited = (0.116 + half, 0.116 - half);
+    rt.execute(RuntimeCommand::SetManualWheels {
+        left_mps: limited.0,
+        right_mps: limited.1,
+    });
+    history.step(
+        &mut rt,
+        &mut cache,
+        0.02,
+        Some(ManualLimit {
+            request: (0.38 + half, 0.38 - half),
+            scale: 0.116 / 0.38,
+            evidence: None,
+        }),
+    );
+    let f = history.frames.back().unwrap();
+    let d = f.decision.unwrap();
+    assert_eq!(d.path(), limited);
+    assert_eq!(
+        scene::Scene::default().overlay(f).inspection.motion,
+        motion_of(limited)
+    );
+    // A slow straight approach must probe the same distance as a fast one.
+    let mut slow = ExperimentRuntime::new(lane());
+    slow.execute(drive(0.017));
+    let mut history = History::default();
+    history.step(&mut slow, &mut Cache::default(), 0.02, None);
+    let (mm, hit) = history.frames[0].clearance().unwrap();
+    assert!(hit && (mm - 248.45).abs() < 0.1);
+}
+
+#[test]
+fn stale_scan_pivot_veto_is_a_stop_and_depth_has_its_own_jump() {
+    let mut rt = ExperimentRuntime::new(RuntimeConfig {
+        live_scanning: false,
+        ..lane()
+    });
+    rt.step_ticks(20);
+    rt.execute(RuntimeCommand::SetManualWheels {
+        left_mps: 0.2,
+        right_mps: -0.2,
+    });
+    let mut history = History::default();
+    let mut cache = Cache::default();
+    history.step(&mut rt, &mut cache, 0.02, None);
+    let f = &history.frames[0];
+    let d = f.decision.unwrap();
+    assert!(d.halted() && !d.translation_stopped());
+    assert_eq!(d.reflex.unwrap().reason, ReflexVeto::MissingOrStaleScan);
+    assert_eq!(d.shadow(), (0., 0.));
+    assert!(f.clearance().is_none());
+    let overlay = scene::Scene::default().overlay(f);
+    assert!(overlay.reflex_veto);
+    assert!(
+        overlay
+            .inspection
+            .explanation
+            .unwrap()
+            .title
+            .contains("stale")
+    );
+    assert_eq!(view::first_stop(&history.frames, true), Some(0));
+    assert!(view::first_depth_stop(&history.frames).is_none());
+    rt.execute(drive(0.));
+    rt.execute(RuntimeCommand::SetLiveScanning(true));
+    history.step(&mut rt, &mut cache, 0.4, None);
+    rt.execute(drive(0.38));
+    history.step(&mut rt, &mut cache, 0.02, None);
+    let depth_stop = view::first_depth_stop(&history.frames).unwrap();
+    assert_eq!(history.frames[depth_stop].ms, 820);
+    assert_eq!(view::first_stop(&history.frames, false), Some(0));
+}
+
+#[test]
+fn blocked_without_scanning_keeps_laser_evidence_through_pause_and_backing_out() {
+    let mut rt = ExperimentRuntime::new(RuntimeConfig {
+        live_scanning: false,
+        ..lane()
+    });
+    let mut cache = Cache::default();
+    let mut tm = TimeMachine::default();
+    let scanner = rt.estimated_mount().scanner_pose(rt.last_scan_pose());
+    let bin = rt
+        .polar_observation(None)
+        .bins
+        .into_iter()
+        .find(|b| b.range_m.is_some())
+        .unwrap();
+    let limit = ManualLimit {
+        request: (0.38, 0.38),
+        scale: 0.,
+        evidence: Some((scanner, bin, 0.)),
+    };
+    for _ in 0..10 {
+        tm.step(&mut rt, &mut cache, 0.02, Some(limit));
+    }
+    tm.open(&rt, &cache);
+    tm.close();
+    assert_eq!(tm.drive.frames.len(), 1);
+    let overlay = scene::Scene::default().overlay(&tm.drive.frames[0]);
+    let evidence = overlay.inspection.explanation.unwrap();
+    assert!(evidence.title.contains("soft wall") && evidence.point.is_some());
+    rt.execute(drive(-0.15));
+    tm.step(&mut rt, &mut cache, 0.02, None);
+    assert_eq!(tm.drive.frames.len(), 2);
+    assert!(tm.drive.frames[0].decision.unwrap().halted());
+    assert_eq!(tm.drive.frames[1].decision.unwrap().output, (-0.15, -0.15));
+}
+
+#[test]
+fn pausing_preserves_shadow_hud_and_budget_counts_distinct_sweeps() {
+    let mut rt = ExperimentRuntime::new(lane());
+    let mut cache = Cache::default();
+    let mut tm = TimeMachine::default();
+    tm.step(&mut rt, &mut cache, 0.3, None);
+    rt.execute(drive(-0.28));
+    tm.step(&mut rt, &mut cache, 0.1, None);
+    assert_eq!(tm.shadow_stop(), Some("REAR DROP"));
+    tm.open(&rt, &cache);
+    tm.close();
+    assert_eq!(tm.shadow_stop(), Some("REAR DROP"));
+    assert_eq!(tm.drive.frames.len(), 20);
+    let two_maps = tm.drive.frames[0].sweep.cells.len() * 2;
+    tm.drive.trim(two_maps);
+    assert_eq!(tm.drive.frames.len(), 10);
+    assert_eq!(tm.drive.frames[0].ms, 200);
+    assert_eq!(tm.drive.frames[9].ms, 380);
+}
+
+#[test]
+fn autonomous_decisions_and_settle_scan_follow_virtual_time() {
+    let mut rt = ExperimentRuntime::new(lane());
+    let mut history = History::default();
+    let mut cache = Cache::default();
+    rt.execute(RuntimeCommand::SetCruise(true));
+    history.step(&mut rt, &mut cache, 0.2, None);
+    assert!(history.frames.iter().any(|f| {
+        f.decision
+            .is_some_and(|d| d.request != (0., 0.) && d.limit.is_none())
+    }));
+    let here = rt.pose();
+    rt.execute(RuntimeCommand::DispatchGoal(
+        mouse_sim::frontier::CandidateView {
+            id: 'A',
+            kind: "test",
+            pose: here,
+            path: vec![(here.x_m, here.y_m)],
+            travel_m: 0.,
+            turn_deg: 0.,
+            cost: 0.,
+            predicted_unknown_cells: Vec::new(),
+            predicted_unknown_m2: 0.,
+            geometry_score: 0.,
+        },
+    ));
+    history.step(&mut rt, &mut cache, 0.02, None);
+    let settled = history.frames.back().unwrap();
+    assert_eq!(settled.ms, 300);
+    assert_eq!(settled.sweep.pose, here);
+    assert_eq!(settled.depth.as_ref().unwrap().raw.ms, 300);
+    assert_eq!(settled.decision.unwrap().request, (0., 0.));
+    assert_eq!(rt.snapshot().completed_goals, 1);
 }

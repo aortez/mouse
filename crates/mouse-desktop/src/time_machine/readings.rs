@@ -76,14 +76,14 @@ pub(super) fn show(
             ui.strong(name);
             if let Some(d) = &f.decision {
                 let out = if shadow {d.shadow()} else {d.output};
-                let (label,color) = action(out,d.stopped() || shadow && d.block.is_some());
+                let (label,color) = action(out,d.halted() || shadow && d.block.is_some());
                 ui.label(RichText::new(label).strong().color(color))
                     .on_hover_text(format!("Wheel command   L {:+.3}   R {:+.3} m/s",out.0,out.1));
             } else { ui.label("—"); }
             if let Some(i) = view::first_stop(frames,shadow) {
                 let stop = &frames[i];
                 if ui.button(mono(format!("{} · {}",seconds(stop.ms),clearance(stop)),if shadow {LOW} else {BLUE}))
-                    .on_hover_text("Jump to first translation veto in this window. Gap is simulated travel to contact along the requested arc.")
+                    .on_hover_text("Jump to the first veto in this window. The gap measures travel along the evaluated arc. Pivots have no linear gap.")
                     .clicked() {seek = Some(i);}
             } else {ui.label(mono("No veto",DIM));}
             ui.end_row();
@@ -108,14 +108,14 @@ pub(super) fn show(
             );
             ui.label(mono(format!("Swept margin {:+.0} mm  <  {:.0} mm",b.margin_m*1000., STOP_MARGIN_M*1000.),DIM))
                 .on_hover_text("Minimum predicted clearance of the Reflex body box to a confirmed depth point. Negative means overlap along the projected path.");
-        } else if let Some(stop) = d.reflex.filter(|_| d.stopped()) {
+        } else if let Some(stop) = d.reflex.filter(|_| d.halted()) {
             let evidence = crate::inspection::Explanation::simulated(stop, 0.);
             ui.colored_label(DROP, evidence.title);
             ui.label(mono(evidence.detail, DIM));
-        } else if d.soft_scale < 1. {
+        } else if let Some(limit) = d.limit {
             ui.colored_label(
                 LOW,
-                format!("LiDAR soft wall · {:.0}% speed", 100. * d.soft_scale),
+                format!("LiDAR soft wall · {:.0}% speed", 100. * limit.scale),
             );
         } else if motion_of(d.output).0.abs() > 1e-4 {
             let sensor = f.sensor(motion_of(d.output).0 < 0.);
@@ -129,7 +129,7 @@ pub(super) fn show(
         }
         if motion_of(d.request).0.abs() > 1e-4 {
             ui.label(mono(format!("CAD travel to contact   {}",clearance(f)),BLUE))
-                .on_hover_text("Independent ground truth along the requested path. Limited to 500 mm or two seconds. The shadow policy cannot see it.");
+                .on_hover_text("Independent ground truth along the evaluated path. Limited to 500 mm or a half turn. The shadow policy cannot see it.");
         }
     }
     // Keep both sensor grids still while the decision changes during playback.
@@ -145,7 +145,7 @@ pub(super) fn show(
 
     section(ui, "TIME OF FLIGHT   /   RAW MM");
     if let Some(depth) = &f.depth {
-        let age = f.ms - depth.raw.ms;
+        let age = f.ms.saturating_sub(depth.raw.ms);
         ui.label(mono(
             format!("Captured {}   ·   {age} ms old", seconds(depth.raw.ms)),
             if age > LIVE_MAX_AGE_MS { DROP } else { DIM },
@@ -373,10 +373,15 @@ fn lidar(ui: &mut Ui, f: &Frame, ray: &mut Option<usize>) {
     let mut chosen = ray.unwrap_or(closest.1).min(samples.len() - 1);
     if !response.hovered() {
         ui.horizontal(|ui| {
-            ui.label(mono("Ray", DIM));
+            let label = ui.label(mono("Ray", DIM));
             let mut number = chosen + 1;
             if ui
-                .add(egui::DragValue::new(&mut number).range(1..=samples.len()))
+                .add(
+                    egui::DragValue::new(&mut number)
+                        .range(1..=samples.len())
+                        .update_while_editing(false),
+                )
+                .labelled_by(label.id)
                 .changed()
             {
                 chosen = number - 1;

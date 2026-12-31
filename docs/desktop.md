@@ -244,12 +244,13 @@ mapped free over the drop. With the default 50 mm grid, there are 112.
 - Drag either timeline track to scrub. **Space** plays or pauses replay.
   Use **←** and **→** to move one frame, **Shift** for five, and **Home**
   or **End** for the edges. The buttons below the tracks jump to the
-  first event of each kind in the retained window. Teal means translation,
-  blue means pivot, red means a translation veto and grey means idle or
-  no command. Red dots mark physical contacts.
+  first event of each kind in the retained window. **Depth stop** jumps
+  to the first extra stop proposed by depth, even after an earlier LiDAR
+  stop. Teal means translation, blue means pivot, red means a veto and
+  grey means idle or no command. Red dots mark physical contacts.
 - Drag in **Orbit** to look around the frozen rover. Scroll to zoom.
-  Enable **Path** to see the requested motion. **Map** centers on the
-  rover with north up. Blue cells are occupied, dark teal cells are free
+  Enable **Path** to see the arc evaluated by the controller. **Map**
+  centers on the rover with north up. Blue cells are occupied, dark teal cells are free
   and the darkest cells are unknown. White lines show physical walls.
 - Hover a depth cell for its raw axial distance and any confirmed hazard.
   Amber marks low objects and red marks brinks. The white outline identifies
@@ -268,7 +269,12 @@ available before that movement. A new 100 ms scan may arrive after a command.
 The paused endpoint shows the latest sensors and links to the last decision.
 The examples send constant wheel requests directly to simulated Reflex after
 300 ms at rest. In **My drive**, manual requests also include the effect of
-the cockpit's LiDAR soft wall. Hover either output for wheel speeds.
+the cockpit's LiDAR soft wall. The request shows the original input. The
+path and CAD probe follow the reduced speed through a turn. At a stop they
+use the command immediately before the veto. Hover either output for wheel
+speeds. A manual forward request still overrides simulated cruise and
+exploration if the soft wall brings it to zero. The stop stays visible
+even with continuous scanning off and the clock stationary.
 
 **Shadow** keeps every controller veto. For translation it checks confirmed
 low objects and drops from the camera facing the direction of motion. It
@@ -278,14 +284,15 @@ scan age and braking allowance. Missing, stale (over 350 ms) or unconfirmed
 depth leaves the controller output unchanged. A shadow stop appears on the
 Playground HUD but never commands the simulator or physical rover.
 
-**First stop** gives the first translation veto for each policy on the
-recorded trajectory. Click the reading to jump there. **Gap** measures
-how far the rover center could travel along the requested arc before CAD
-contact or loss of wheel support. The probe stops at 500 mm or two seconds,
-whichever comes first. A greater-than sign indicates no contact within that
-distance. This independent measurement uses the simulated world and never
-feeds the shadow policy. After a disagreement both rows still describe the
-same recorded path. They do not predict a separate drive after braking.
+**First stop** gives the first veto for each policy on the recorded
+trajectory. Click the reading to jump there. **Gap** measures how far the
+rover center could travel along the evaluated arc before CAD contact or loss
+of wheel support. The probe stops at 500 mm or half a turn, whichever comes
+first. A greater-than sign indicates no contact within that distance.
+An in-place pivot has no linear gap. This independent measurement uses
+the simulated world and never feeds the shadow policy. After a disagreement
+both rows still describe the same recorded path. They do not predict a
+separate drive after braking.
 
 ### Compare a parked depth frame
 

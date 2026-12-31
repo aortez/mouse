@@ -3,6 +3,8 @@ use super::*;
 use egui::{Align, Align2, FontId, Key, Layout, Margin, Rect, Sense, Stroke, Ui, pos2, vec2};
 
 pub(super) struct Viewer {
+    drive: History,
+    editing_ray: bool,
     example: Option<(Example, History)>,
     player: Player,
     scene: scene::Scene,
@@ -37,12 +39,12 @@ impl Player {
         self.playing = !self.playing;
     }
     fn advance(&mut self, frames: &VecDeque<Frame>, dt: f64) {
-        if !self.playing {
+        if !self.playing || !dt.is_finite() || dt <= 0. {
             return;
         }
-        self.elapsed_ms += dt * self.speed * 1000.;
+        self.elapsed_ms += dt.min(0.1) * self.speed * 1000.;
         while let Some(next) = frames.get(self.index + 1) {
-            let delta = (next.ms - frames[self.index].ms) as f64;
+            let delta = next.ms.saturating_sub(frames[self.index].ms) as f64;
             if self.elapsed_ms < delta {
                 return;
             }
@@ -60,17 +62,21 @@ impl Player {
             if i.consume_key(egui::Modifiers::NONE, Key::Space) {
                 self.toggle(last);
             }
-            let stride = if i.modifiers.shift { 5 } else { 1 };
-            if i.key_pressed(Key::Home) {
+            let (modifiers, stride) = if i.modifiers.shift {
+                (egui::Modifiers::SHIFT, 5)
+            } else {
+                (egui::Modifiers::NONE, 1)
+            };
+            if i.consume_key(modifiers, Key::Home) {
                 self.seek(0);
             }
-            if i.key_pressed(Key::End) {
+            if i.consume_key(modifiers, Key::End) {
                 self.seek(last);
             }
-            if i.key_pressed(Key::ArrowLeft) {
+            if i.consume_key(modifiers, Key::ArrowLeft) {
                 self.seek(self.index.saturating_sub(stride));
             }
-            if i.key_pressed(Key::ArrowRight) {
+            if i.consume_key(modifiers, Key::ArrowRight) {
                 self.seek((self.index + stride).min(last));
             }
             false
@@ -129,7 +135,7 @@ impl Player {
         self.scrubber(ui, frames);
         ui.horizontal_wrapped(|ui| {
             ui.label(mono("FIRST IN VIEW", DIM))
-                .on_hover_text("First sightings and translation vetoes within the retained window");
+                .on_hover_text("First sightings and vetoes within the retained window");
             let mut any = false;
             for (rear, name) in [(false, "Front"), (true, "Rear")] {
                 for (drop, label, color) in [(false, "low", LOW), (true, "drop", DROP)] {
@@ -161,7 +167,7 @@ impl Player {
                 }
             }
             for (label, color, index) in [
-                ("Shadow stop", LOW, first_stop(frames, true)),
+                ("Depth stop", LOW, first_depth_stop(frames)),
                 ("Controller stop", BLUE, first_stop(frames, false)),
                 (
                     "Contact",
@@ -192,8 +198,8 @@ impl Player {
         let left = rect.left() + 92.;
         let width = (rect.width() - 104.).max(1.);
         let start = frames[0].ms;
-        let span = (frames.back().unwrap().ms - start).max(1);
-        let x = |ms: u64| left + (ms - start) as f32 / span as f32 * width;
+        let span = frames.back().unwrap().ms.saturating_sub(start).max(1);
+        let x = |ms: u64| left + ms.saturating_sub(start) as f32 / span as f32 * width;
         if (response.clicked() || response.dragged())
             && let Some(pos) = response.interact_pointer_pos()
         {
@@ -208,6 +214,7 @@ impl Player {
                 },
             );
         }
+        let tick_ms = (FIXED_STEP_S * 1000.).round() as u64;
         for (n, label) in ["Controller", "Shadow"].iter().enumerate() {
             let y = rect.top() + 26. + n as f32 * 17.;
             p.text(
@@ -219,10 +226,9 @@ impl Player {
             );
             let strip = |a, b| Rect::from_min_max(pos2(a, y - 5.), pos2(b, y + 5.));
             p.rect_filled(strip(left, left + width), 2., Color32::from_rgb(38, 56, 72));
-            for i in 0..frames.len() - 1 {
-                let f = &frames[i];
+            for (i, f) in frames.iter().enumerate() {
                 let Some(d) = &f.decision else { continue };
-                let color = if d.stopped() || n == 1 && d.block.is_some() {
+                let color = if d.halted() || n == 1 && d.block.is_some() {
                     DROP
                 } else if motion_of(d.output).0.abs() > 1e-4 {
                     FLOOR
@@ -232,16 +238,15 @@ impl Player {
                     continue;
                 };
                 let a = x(f.ms);
-                p.rect_filled(
-                    strip(a, x((f.ms + 20).min(frames[i + 1].ms)).max(a + 1.)),
-                    0.,
-                    color.gamma_multiply(0.8),
-                );
+                let end = frames
+                    .get(i + 1)
+                    .map_or(f.ms, |next| next.ms.min(f.ms.saturating_add(tick_ms)));
+                p.rect_filled(strip(a, x(end).max(a + 1.)), 0., color.gamma_multiply(0.8));
             }
         }
         let steps = ((width / 115.).floor() as u64)
             .clamp(1, 10)
-            .min((span / 20).max(1));
+            .min((span / tick_ms).max(1));
         for k in 0..=steps {
             if span == 1 && k > 0 {
                 break;
@@ -274,29 +279,50 @@ impl Player {
             Stroke::new(2.0_f32, Color32::WHITE),
         );
         p.circle_filled(pos2(x, rect.bottom() - 6.), 4., Color32::WHITE);
-        response.on_hover_text("Drag to seek  ·  Teal moves, red vetoes translation, blue pivots, grey idles. Red dots mark physical contact.");
+        response.on_hover_text("Drag to seek  ·  Teal moves, red marks a veto, blue pivots, grey idles. Red dots mark physical contact.");
     }
+}
+
+pub(super) fn first_depth_stop(frames: &VecDeque<Frame>) -> Option<usize> {
+    frames
+        .iter()
+        .position(|f| f.decision.is_some_and(|d| d.block.is_some()))
 }
 
 pub(super) fn first_stop(frames: &VecDeque<Frame>, shadow: bool) -> Option<usize> {
     frames.iter().position(|f| {
         f.decision
             .as_ref()
-            .is_some_and(|d| d.stopped() || shadow && d.block.is_some())
+            .is_some_and(|d| d.halted() || shadow && d.block.is_some())
     })
 }
 
 impl Viewer {
-    pub(super) fn new(history: &History) -> Self {
+    pub(super) fn new(drive: History) -> Self {
         Self {
+            player: Player::new(drive.frames.len() - 1),
+            drive,
+            editing_ray: false,
             example: None,
-            player: Player::new(history.frames.len() - 1),
             scene: Default::default(),
             ray: None,
         }
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, drive: &History) -> bool {
+    pub(super) fn show(&mut self, ui: &mut Ui) -> bool {
+        let drive = &self.drive;
+        let frames = &self.example.as_ref().map_or(drive, |e| &e.1).frames;
+        self.player
+            .advance(frames, ui.input(|i| f64::from(i.stable_dt)));
+        // Escape can clear focus before egui builds this frame. Remember
+        // the editor across that transition. Consume playback keys before
+        // the focused header button can interpret Space as a click.
+        if !self.editing_ray
+            && !ui.ctx().text_edit_focused()
+            && self.player.keyboard(ui, frames.len() - 1)
+        {
+            return true;
+        }
         let mut close = false;
         let mut pick = self.example.as_ref().map(|e| e.0);
         let bar = egui::Frame::new()
@@ -342,11 +368,6 @@ impl Viewer {
             );
         }
         let frames = &self.example.as_ref().map_or(drive, |e| &e.1).frames;
-        self.player
-            .advance(frames, ui.input(|i| f64::from(i.stable_dt)));
-        if self.player.keyboard(ui, frames.len() - 1) {
-            close = true;
-        }
         egui::Panel::bottom("replay_timeline")
             .resizable(false)
             .frame(bar)
@@ -366,6 +387,7 @@ impl Viewer {
             });
         egui::CentralPanel::default()
             .show_inside(ui, |ui| self.scene.show(ui, &frames[self.player.index]));
+        self.editing_ray = ui.ctx().text_edit_focused();
         if self.player.playing {
             ui.ctx().request_repaint();
         }

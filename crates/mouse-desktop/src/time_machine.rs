@@ -143,18 +143,46 @@ fn depth_block(wheels: Wheels, sensor: &LiveFrontHazard, age_ms: u64) -> Option<
         .min_by(|a, b| a.margin_m.total_cmp(&b.margin_m))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ManualLimit {
+    pub request: Wheels,
+    pub scale: f64,
+    pub evidence: Option<(Pose, mouse_sim::polar::PolarBin, f64)>,
+}
+
+#[derive(Clone, Copy)]
 struct Decision {
     request: Wheels,
     output: Wheels,
     reflex: Option<ReflexStop>,
-    soft_scale: f64,
+    limit: Option<ManualLimit>,
     block: Option<Block>,
 }
 
 impl Decision {
-    fn stopped(&self) -> bool {
+    fn translation_stopped(&self) -> bool {
         motion_of(self.request).0.abs() > 1e-4 && motion_of(self.output).0.abs() <= 1e-4
     }
+    fn halted(&self) -> bool {
+        self.translation_stopped()
+            || (self.reflex.is_some()
+                && (self.request.0.abs() > 1e-4 || self.request.1.abs() > 1e-4)
+                && self.output.0.abs() <= 1e-4
+                && self.output.1.abs() <= 1e-4)
+    }
+
+    // Use the same arc the two policies evaluated. If translation was
+    // vetoed, show the motion immediately upstream of the blocking gate.
+    fn path(&self) -> Wheels {
+        if motion_of(self.output).0.abs() > 1e-4 {
+            self.output
+        } else if let Some(stop) = self.reflex {
+            stop.requested_wheels
+        } else {
+            self.request
+        }
+    }
+
     fn shadow(&self) -> Wheels {
         if self.block.is_some() {
             (0., 0.)
@@ -164,6 +192,7 @@ impl Decision {
     }
 }
 
+#[derive(Clone)]
 struct Frame {
     ms: u64,
     pose: Pose,
@@ -200,23 +229,30 @@ impl Frame {
     /// arc through the real contact solver, refining the first touching tick.
     /// Returns (millimetres of centre travel, contact within the horizon).
     fn measure_clearance(&self) -> Option<(f64, bool)> {
-        let request = self.decision.as_ref()?.request;
-        let speed = motion_of(request).0.abs();
-        if speed <= 1e-4 {
+        let path = self.decision.as_ref()?.path();
+        let (v, omega) = motion_of(path);
+        if v.abs() <= 1e-4 {
             return None;
         }
-        let mut pose = self.pose;
+        // Normalize the whole arc to one second so even a crawl gets the
+        // same spatial resolution. Limit tight turns to a half revolution.
+        let duration = (0.5 / v.abs()).min(std::f64::consts::PI / omega.abs());
+        let distance_mm = duration * v.abs() * 1000.;
         let step = |pose, dt| {
-            self.room
-                .step_drive_with_mount(pose, request.0, request.1, dt, Some(&self.physical))
+            self.room.step_drive_with_mount(
+                pose,
+                path.0 * duration,
+                path.1 * duration,
+                dt,
+                Some(&self.physical),
+            )
         };
-        let mut t = 0.;
-        let horizon = (0.5 / speed).min(2.);
-        while t < horizon {
-            let dt = FIXED_STEP_S.min(horizon - t);
-            let (next, contact) = step(pose, dt);
+        let mut pose = self.pose;
+        const DT: f64 = 1. / 128.; // At most 3.91 mm per probe.
+        for i in 0..128 {
+            let (next, contact) = step(pose, DT);
             if contact {
-                let (mut lo, mut hi) = (0., dt);
+                let (mut lo, mut hi) = (0., DT);
                 for _ in 0..8 {
                     let mid = (lo + hi) * 0.5;
                     if step(pose, mid).1 {
@@ -225,28 +261,39 @@ impl Frame {
                         lo = mid;
                     }
                 }
-                return Some(((t + lo) * speed * 1000., true));
+                return Some(((f64::from(i) * DT + lo) * distance_mm, true));
             }
             pose = next;
-            t += dt;
         }
-        Some((horizon * speed * 1000., false))
+        Some((distance_mm, false))
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct History {
     frames: VecDeque<Frame>,
 }
 
 impl History {
-    fn capture(&mut self, rt: &ExperimentRuntime, cache: &mut Cache, input: Option<(Wheels, f64)>) {
+    fn capture(
+        &mut self,
+        rt: &ExperimentRuntime,
+        cache: &mut Cache,
+        input: Option<(Wheels, Option<ManualLimit>)>,
+    ) {
         let snap = rt.snapshot();
         let ms = (snap.sim_time_s * 1000.).round() as u64;
-        // A paused head or manual snapshot may later acquire a real decision
-        // at the same instant. Never attach the preceding tick's command to it.
-        if self.frames.back().is_some_and(|f| f.ms == ms) {
-            self.frames.pop_back();
+        // A manual scan can acquire a decision at the same instant. With
+        // scanning off a fully blocked input leaves the clock stationary.
+        // Keep one such stop even when the next moving tick shares its time.
+        if let Some(last) = self.frames.back().filter(|f| f.ms == ms) {
+            if last.decision.is_some() {
+                if input.is_none() || !rt.is_active() {
+                    return;
+                }
+            } else {
+                self.frames.pop_back();
+            }
         }
         let last = self.frames.back();
         let sweep = last
@@ -276,23 +323,32 @@ impl History {
             clearance: OnceCell::new(),
             decision: None,
         };
-        if let Some((request, soft_scale)) = input {
+        if let Some((requested, limit)) = input {
             let output = snap.last_commanded_wheels;
             let block = frame.sensor(motion_of(output).0 < 0.).and_then(|sensor| {
                 let age = ms.checked_sub(frame.depth.as_ref()?.raw.ms)?;
                 depth_block(output, sensor, age)
             });
             frame.decision = Some(Decision {
-                request,
+                request: limit.map_or(requested, |m| m.request),
                 output,
-                reflex: snap.reflex_stop,
-                soft_scale,
+                // An idle soft-wall stop has no new Reflex verdict.
+                reflex: snap.reflex_stop.filter(|_| rt.is_active()),
+                limit,
                 block,
             });
         }
-        let max_sweeps = (MAP_BUDGET / frame.sweep.cells.len().max(1)).max(1);
-        let epoch = frame.sweep.epoch;
         self.frames.push_back(frame);
+        self.trim(MAP_BUDGET);
+    }
+
+    fn trim(&mut self, map_budget: usize) {
+        let Some(newest) = self.frames.back() else {
+            return;
+        };
+        let max_sweeps = (map_budget / newest.sweep.cells.len().max(1)).max(1);
+        let epoch = newest.sweep.epoch;
+        let ms = newest.ms;
         while self.frames.front().is_some_and(|f| {
             ms.saturating_sub(f.ms) > HISTORY_MS
                 || epoch.saturating_sub(f.sweep.epoch) as usize >= max_sweeps
@@ -306,11 +362,18 @@ impl History {
         rt: &mut ExperimentRuntime,
         cache: &mut Cache,
         dt: f64,
-        manual: Option<(Wheels, f64)>,
+        manual: Option<ManualLimit>,
     ) -> u64 {
-        rt.step_observed(dt, |rt, requested| {
-            self.capture(rt, cache, Some(manual.unwrap_or((requested, 1.))));
-        })
+        let ticks = rt.step_observed(dt, |rt, requested| {
+            self.capture(rt, cache, Some((requested, manual)));
+        });
+        if ticks == 0
+            && !rt.is_active()
+            && let Some(limit) = manual
+        {
+            self.capture(rt, cache, Some((limit.request, Some(limit))));
+        }
+        ticks
     }
 
     fn example(example: Example) -> Self {
@@ -385,9 +448,12 @@ impl TimeMachine {
         *self = Self::default();
     }
 
-    pub fn open(&mut self, rt: &ExperimentRuntime, cache: &mut Cache) {
-        self.snapshot(rt, cache);
-        self.viewer = Some(view::Viewer::new(&self.drive));
+    pub fn open(&mut self, rt: &ExperimentRuntime, cache: &Cache) {
+        // Maps and sensor data are shared via Arc. Give the viewer its own
+        // endpoint so inspection cannot evict a decision or clear the HUD.
+        let mut paused = self.drive.clone();
+        paused.capture(rt, &mut cache.clone(), None);
+        self.viewer = Some(view::Viewer::new(paused));
     }
 
     pub fn snapshot(&mut self, rt: &ExperimentRuntime, cache: &mut Cache) {
@@ -399,14 +465,14 @@ impl TimeMachine {
         rt: &mut ExperimentRuntime,
         cache: &mut Cache,
         dt: f64,
-        manual: Option<(Wheels, f64)>,
+        manual: Option<ManualLimit>,
     ) -> u64 {
         self.drive.step(rt, cache, dt, manual)
     }
 
     pub fn show(&mut self, ui: &mut eframe::egui::Ui) {
         if let Some(viewer) = &mut self.viewer
-            && viewer.show(ui, &self.drive)
+            && viewer.show(ui)
         {
             self.viewer = None;
             ui.ctx().request_repaint();
