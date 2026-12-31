@@ -1786,6 +1786,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tracking_loss_wins_over_a_simultaneous_return_budget_check() {
+        use crate::{exploration::Strategy, mission::Issue, rig::SensorRig};
+        let mut rt = ExperimentRuntime::new(RuntimeConfig {
+            physical_mount: SensorRig::Centered.lidar(),
+            estimated_mount: SensorRig::Centered.lidar(),
+            simulate_depth: true,
+            ..RuntimeConfig::for_layout(RoomLayout::TwoBoxes)
+        });
+        rt.mission_action(MissionAction::New).unwrap();
+        rt.mission_action(MissionAction::Explore {
+            seconds: 60,
+            strategy: Strategy::Lookahead,
+        })
+        .unwrap();
+        let reading = &mut rt.state.localizer.as_mut().unwrap().reading;
+        reading.rejected_scans = 3;
+        reading.fused.pose.x_m = 10.;
+        rt.step_ticks(1);
+        let m = rt.mission().unwrap();
+        assert_eq!(m.issue, Some(Issue::Lost));
+        let e = m.exploration.as_ref().unwrap();
+        assert_eq!(e.elapsed_s, FIXED_STEP_S);
+        assert!(e.home_s.is_none() && e.ending.is_none());
+        assert!(m.visits.is_empty());
+        assert_eq!(rt.snapshot().last_commanded_wheels, (0., 0.));
+    }
+
+    #[test]
     fn one_missing_route_home_stops_for_new_evidence_and_keeps_the_viewpoint() {
         use crate::{exploration::Strategy, rig::SensorRig};
         let mut rt = ExperimentRuntime::new(RuntimeConfig {

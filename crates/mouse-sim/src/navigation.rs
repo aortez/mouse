@@ -198,6 +198,9 @@ impl<'a> Navigator<'a> {
     }
 
     pub fn steering_target(&self, route: &Route, ahead_m: f64) -> Option<Point> {
+        if !ahead_m.is_finite() || ahead_m <= 0. {
+            return None;
+        }
         self.field(route.refined)
             .steering_target(&route.points, ahead_m)
     }
@@ -551,6 +554,9 @@ mod tests {
         let grid = OccupancyGrid::centered(1., 0.05);
         let nav = Navigator::new(&grid, &[[0., 0.]], Policy::Tentative);
         let route = nav.plan([-0.30, 0.], [0.30, 0.]).unwrap();
+        for ahead in [0., -0.1, f64::NAN, f64::INFINITY] {
+            assert!(nav.steering_target(&route, ahead).is_none());
+        }
         let target = nav.steering_target(&route, 0.70).unwrap();
         assert!(nav.native.visible(route.points[0], target));
         assert_ne!(Some(&target), route.points.last());

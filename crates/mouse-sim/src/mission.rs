@@ -312,7 +312,7 @@ impl Mission {
     /// Charge active simulation time including rescans. Reprice the route
     /// home from the current estimate twice per second. The budget never
     /// forces a motion command or interrupts the trip back.
-    fn check_budget(&mut self, pose: Pose, tick: u64, grid: &OccupancyGrid) -> bool {
+    fn check_budget(&mut self, reading: Reading, tick: u64, grid: &OccupancyGrid) -> bool {
         if self.frame.exploration.is_none() {
             return false;
         }
@@ -325,6 +325,13 @@ impl Mission {
         let f = Arc::make_mut(&mut self.frame);
         let e = f.exploration.as_mut().unwrap();
         e.elapsed_s = self.explore_ticks as f64 * FIXED_STEP_S;
+        // Charge active time, but never abandon a viewpoint or infer a
+        // blocked route home from a rejected localization fix.
+        if !reading.can_map() {
+            e.home_s = None;
+            return false;
+        }
+        let pose = reading.selected().pose;
         let hazards = self
             .drive
             .as_ref()
@@ -484,7 +491,7 @@ impl Mission {
             self.recover(Issue::Uncertain, tick, grid.epoch());
             return STOP;
         }
-        if self.check_budget(pose, tick, grid) {
+        if self.check_budget(reading, tick, grid) {
             return STOP;
         }
         if self.frame.phase == Phase::Recovering {
@@ -496,6 +503,10 @@ impl Mission {
         }
         if reading.settings.mode == Mode::Fused && reading.rejected_scans >= 3 {
             self.recover(Issue::Lost, tick, grid.epoch());
+            return STOP;
+        }
+        if self.recheck_home {
+            // Wait for a trusted pose before resuming from the rescan.
             return STOP;
         }
         if self.frame.phase == Phase::Settling {
