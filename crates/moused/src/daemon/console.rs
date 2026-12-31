@@ -2210,14 +2210,21 @@ fn spawn_console_shutdown(
         DeferredConsoleAction::None => {}
         DeferredConsoleAction::ShutdownHook(hook, detail) => {
             camera.force_stop();
-            if let Err(err) = hook(&detail)
-                && let Ok(mut g) = hub.lock()
-            {
-                g.report_operator_shutdown_failure(&err);
+            let standby = hub.lock().ok().map(|g| Arc::clone(&g.standby));
+            let poweroff_gen = standby.as_ref().map(|sb| sb.begin_host_poweroff());
+            if let Err(err) = hook(&detail) {
+                if let Ok(mut g) = hub.lock() {
+                    g.report_operator_shutdown_failure(&err);
+                }
+                if let (Some(sb), Some(attempt_gen)) = (&standby, poweroff_gen) {
+                    let _ = sb.cancel_host_poweroff(attempt_gen);
+                }
             }
         }
         DeferredConsoleAction::ShutdownLiveSpawn => {
             camera.force_stop();
+            let standby = hub.lock().ok().map(|g| Arc::clone(&g.standby));
+            let poweroff_gen = standby.as_ref().map(|sb| sb.begin_host_poweroff());
             let weak_hub = Arc::downgrade(hub);
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(CONSOLE_SHUTDOWN_DELAY_MS));
@@ -2236,6 +2243,9 @@ fn spawn_console_shutdown(
                         }
                     } else {
                         log::error("power", &err);
+                    }
+                    if let (Some(sb), Some(attempt_gen)) = (&standby, poweroff_gen) {
+                        let _ = sb.cancel_host_poweroff(attempt_gen);
                     }
                 }
             });
