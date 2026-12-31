@@ -200,6 +200,264 @@ matches use the mounts reported by Mouse. Editing the desktop calibration can
 move the mapped scan dots away from those hardware positions. Older sessions
 with only a rig identifier use its default optics and omit unrecorded rear sensors.
 
+### Click to drive Mouse C in the Playground
+
+```sh
+cargo run --release --locked -p mouse-desktop -- --mode playground --layout two-rooms --view map
+```
+
+1. Choose **Click to drive** and click in the upper left room, just above
+   the amber box. A good first goal is **(−1.15, +1.26) m**. The map is
+   north up. The **Mouse C** panel keeps the nose pointing up.
+2. Watch Mouse line up with the doorway and turn left. **Split** shows
+   the same decision in 3D. A second click replaces the goal. Dragging
+   still moves the box or pans the map. Shift-click still pins a chat point.
+3. Press **Space** to inspect **My drive**. Jump to **Route**, **Detour**
+   or **Result** when available. Scrubbing shows the plan at that instant.
+   Resume to continue, or use **Checkpoint** and **Restore** in the
+   Playground to repeat a maneuver with the original controller state.
+4. **Esc** or **Stop drive** cancels. Keyboard and gamepad driving take
+   over immediately. Choosing Cruise, Auto-Explore, another mode or rig,
+   changing calibration, or turning off continuous scanning ends the drive.
+
+For a moving obstacle, try **Two Boxes**. Click to the right of Mouse at
+**(+1.21, −0.33) m** and drag the west box across to **(+0.72, −0.35) m**
+while Mouse turns. It replans when sensors detect the change. Dropping
+the box directly on the rover can still create a physical overlap.
+
+| Mark | Meaning |
+| --- | --- |
+| Green ring and line | Destination and route through observed floor |
+| Pale dots | Proposed route beyond the first unobserved cell |
+| Green dot | Short-range steering target |
+| Violet | Selected steering arc and predicted body positions |
+| Gold rings | Depth hazards remembered for this drive or mission |
+| Blue circles and red crosses | Clear and shortened alternatives, toggled with **C arcs** |
+
+**Click to drive** requires the D03 calibration, both depth cameras and
+**Live 10 Hz LiDAR**. Mouse starts at a known pose. From then on the selected
+estimate places LiDAR returns and remembered depth hazards, guides A* and
+determines arrival. A* prefers observed space and wide passages. Mouse C
+checks the rotated CAD body against sensor returns before moving, including
+turns in place. It updates at 10 Hz and can stop between updates. The
+global planner reserves turning space plus a grid allowance, so it may
+reject a narrow gap that a straight drive could clear.
+
+Arrival requires observed floor and an estimated distance of at most 30 mm.
+That leaves 10 mm for drift and motor coast inside the 40 mm scoring tolerance.
+The inspector shows both estimated and actual distances to the goal. Mouse holds
+when the goal is blocked or no route remains. Coverage loss stops motion
+immediately and ends the attempt after 1.5 s. Four seconds without 40 mm
+of displacement or 45 seconds overall also ends the attempt. Click again
+to retry. These controls operate entirely in simulation.
+
+With the Playground running, the desktop control socket accepts the same
+destination in map metres. Check `playground.drive` in the state response.
+
+```sh
+mouse-desktop ctl playground drive-to -1.15 1.26
+mouse-desktop ctl state
+mouse-desktop ctl playground stop-drive
+```
+
+### Compare localization on the same drive
+
+In **Two Rooms → Click to drive**, select **Slip + delay + bias** and
+**A · Wheels**. Click **(0.00, +1.20) m** beyond the doorway. Watch the
+solid trail of the actual rover separate from the dashed trail of its
+translucent estimate. Check **Actual to goal** even if Mouse reports arrival.
+Select **B · Wheels + IMU** and press **Run again**, then repeat with C.
+Changing the pose source or conditions resets the room, sensors, map and
+history. The last goal stays available for **Run again**. These settings
+apply to the simulated D03 Playground until changed or the rig is replaced.
+
+| Pose source | Measurements used to estimate pose |
+| --- | --- |
+| A · Wheels | Wheel encoders for both distance and heading |
+| B · Wheels + IMU | Wheel distance and gyroscope heading |
+| C · Full fusion (default) | B plus LiDAR scan matching |
+
+All three estimates run on each drive. The highlighted row controls navigation.
+All modes still use LiDAR and depth to detect obstacles. **All ghosts** shows
+where the other estimators would place Mouse on that same trajectory.
+The ring visualizes an approximate error budget based on wheel travel and
+heading drift. Its statistical coverage has not been calibrated.
+
+The chart shows position error against simulator truth for up to ten seconds.
+Pink ticks mark corrections to C. The magnified circle shows the latest
+correction, north up, with its scale and scan time. Press **Space** and use
+**Previous fix** or **Next fix** to inspect the moment each correction arrived.
+The estimator matches a sweep against an earlier reference sweep using
+point-to-line distances. It applies corrections at capture time and carries
+forward subsequent motion. Sparse, ambiguous or excessive adjustments are
+rejected. C continues on encoders and gyro until a match succeeds. This is
+local tracking from a known start, with no global relocalization.
+
+The socket accepts `localization wheels|inertial|fused ideal|slip|drift`.
+Check `playground.localization` for all three estimates and the last correction.
+
+```sh
+mouse-desktop ctl playground localization fused drift
+mouse-desktop ctl playground drive-to 0 1.20
+mouse-desktop ctl state
+```
+
+Run the headless comparison from the repository root.
+
+```sh
+cargo run --release --locked -p mouse-sim --example localization > drives.csv
+```
+
+Each pose source drives independently to the same 156 goals across five
+rooms. **Ideal** uses nominal sensors. **Slip + delay** uses seed 42, 25 mm/s
+wheel-slip standard deviation, 40 ms motor lag and 120 ms LiDAR delay.
+**Slip + delay + bias** adds +3.5% left and −0.5% right encoder errors and
++0.35°/s gyro bias while moving. These are simulation settings. The benchmark
+uses instantaneous sweeps with millimetre range rounding and no extra range noise.
+The CSV separates the controller's status from the physical result.
+`within_40mm` requires arrival, zero contacts and a true goal distance of
+at most 40 mm both at the stop tick and 0.5 s later. `pose_error_mm` measures
+the distance between the estimate and the actual rover at the stop tick.
+
+### Run a mission and return home
+
+In **Live Playground → Two Rooms**, choose **D03**, enable **Live 10 Hz LiDAR**
+and select **Mission**. This runs only in simulation. For a first trip, use
+**C · Full fusion** and **Slip + delay + bias**.
+
+1. Click the map at about **(−0.4, +0.8)**, **(+1.2, +1.2)** and
+   **(+1.2, −0.8) m**. Mouse visits the numbered stops in click order.
+   You can add up to 32 stops, undo the last one or switch off **Return home**.
+   Changing the sensor settings resets the room but keeps your draft.
+2. Press **Start mission**. **H** marks the estimated position at launch.
+   Returning targets that position, with no requirement to match the launch
+   heading. Mouse plans one leg at a time and carries the map and remembered
+   depth hazards across legs. At each stop it waits at least half a second,
+   then verifies the estimated distance, observed floor and stopped wheels
+   before it counts the visit.
+3. Try dragging the amber box into the doorway before Mouse enters. Watch
+   **Mission · Stops and steering** for the active stop and any detours.
+   Use **Remove West Box** to open the door again. If Mouse is already
+   **Held**, choose **Retry leg**. A held mission stays stopped until you act.
+4. **Pause mission** stops motion while sensing continues. **Resume mission**
+   replans from the current estimate. **Return now** marks remaining stops
+   skipped and routes to H. **Skip stop** is available for a held route or
+   progress failure. It cannot skip home or bypass a sensor fault. **Esc**
+   or taking manual control cancels the queue.
+5. Press **Space** for a frozen replay. **Recovery**, **Held**, **Home leg**
+   and **Result** jump to the first recorded event of each kind. **Previous
+   leg** and **Next leg** move between leg starts. **Checkpoint** and
+   **Restore** in the Playground also preserve the queue and retry state.
+
+Each leg gets up to two automatic retries. Mouse waits at least 0.8 s and
+requires two new usable sweeps while stationary. After 3 s without enough
+evidence it holds. Three consecutive rejected LiDAR matches in full fusion
+trigger a stop and a local search near the last estimate. Corrections are
+limited to 50 mm and 3° and ambiguous matches are rejected. An estimated
+uncertainty radius above 120 mm puts the mission on hold immediately.
+This threshold uses the heuristic error budget shown by the ghost ring.
+
+With the same room open, the control socket accepts map coordinates in metres.
+
+```sh
+mouse-desktop ctl playground localization fused drift
+mouse-desktop ctl playground mission new
+mouse-desktop ctl playground mission add -0.4 0.8
+mouse-desktop ctl playground mission add 1.2 1.2
+mouse-desktop ctl playground mission add 1.2 -0.8
+mouse-desktop ctl playground mission start
+mouse-desktop ctl state
+```
+
+Inspect `playground.mission` for stops, visits, phase, issue and retries.
+Use `mission undo` or `mission return off` before starting. During the run,
+use `mission pause`, `resume`, `skip`, `home` or `cancel`. The `resume`
+command also retries a held leg.
+
+Run the headless round trips from the repository root.
+
+```sh
+cargo run --release --locked -p mouse-sim --example missions > missions.csv
+```
+
+The benchmark drives a three-stop route in both orders in each of five rooms
+under all three sensor presets with full fusion. Success requires completing
+every stop and returning within 40 mm of the true launch point, with no
+contacts and at most 40 mm of actual error at each confirmed stop.
+
+### Explore and return
+
+In **Live Playground → Crossroads**, choose **D03**, **Live 10 Hz LiDAR**
+and **Mission**. With the stop list empty, leave **Lookahead** and **60 s**
+selected and click **Explore & return**. Try **C · Full fusion** with
+**Slip + delay + bias**. This is a simulated mission. The existing
+**Auto-Explore** toggle and the Playtime Explorer behavior are separate.
+
+Mouse proposes viewpoints on observed floor. Each needs a route out and
+a route back to **H**. **Nearest** and **Geometry** use their usual
+ordering among feasible candidates. **Lookahead** also checks pairs of
+viewpoints, discounts cells visible from both and accounts for turns,
+clearance and pose uncertainty. Mouse commits to just the first stop.
+After arrival it chooses again using the updated map. In **Two Boxes**,
+the first visit can reveal enough to drop the proposed second stop.
+
+- Gold cells show what Mouse expects to learn at the chosen stop. Blue
+  dashes show a possible next leg. Violet dashes show the route home from
+  the chosen stop at departure. The green route updates as Mouse drives.
+- **Mission · Stops and steering** lists the alternatives and why any were
+  rejected. Hover over a candidate for its map coordinates and, when a
+  round trip exists, clearance and estimated return time. **Seen at stops**
+  counts forecast cells classified as floor or obstacle by each confirmed
+  arrival. Press **Space** and use **Previous leg** and **Next leg** to
+  inspect the decisions in up to 90 seconds of retained history.
+- The budget is 10–180 seconds of active simulation time, including
+  rescans and the return trip. Pauses and holds do not count. The estimate
+  uses 0.28 m/s, 85°/s and 1.3 s per leg. Mouse rechecks the trip home every
+  half second and reserves an extra 20% plus 2 s. This is a planning target.
+  Running out of time never interrupts the return or overrides a stop.
+- If a route or progress problem persists after two retries, Mouse can
+  skip a self-selected stop and choose again. Hover over the skipped row
+  for the cause. Explicit stops still need an operator decision. Sensor
+  and localization failures and a blocked trip home can put the mission
+  on hold. **Return now** ends exploration early.
+
+With the Playground open, inspect `playground.mission.exploration` in the
+control response. The strategy argument also accepts `nearest` or `geometry`.
+
+```sh
+mouse-desktop ctl playground mission new
+mouse-desktop ctl playground mission explore 60 lookahead
+mouse-desktop ctl state
+```
+
+Run the same timed mission with all three strategies in five layouts and
+three sensor presets with full fusion.
+
+```sh
+cargo run --release --locked -p mouse-sim --example explore > explore.csv
+```
+
+The scorer uses world truth to measure floor coverage, contacts and
+distance to home. Success requires at least one confirmed viewpoint,
+finishing within 60 seconds, zero contacts and a final position within
+40 mm of launch. The CSV counts skipped stops separately.
+
+### Reuse a route calculation
+
+Build a [`Navigator`](../crates/mouse-sim/src/navigation.rs) for one
+occupancy map and set of remembered obstacles. Call `plan` for a route
+or `round_trip` to compare destinations with separate checks in each
+direction. Rebuild after observations change. The planner has no access
+to simulator truth or motor commands.
+
+- `Observed` keeps D03 exploration on mapped floor with depth hazards.
+- `Tentative` lets simulated clicks and explicit missions price paths
+  through unknown cells. Local steering still checks sensor evidence.
+- `Onboard` uses the rover's 50 mm grid and known-floor search. The
+  [Go To adapter](../crates/moused/src/planner.rs) handles goal selection,
+  standoff, smoothing and bounded motion segments. Try it against
+  [recorded scans](observations.md#inspect-a-desktop-recording) offline.
+
 ### Try the test lane
 
 Choose **Live Playground → Test lane → FPV** or launch it directly.
@@ -232,9 +490,9 @@ a level floor. The dots beyond the brink are the actual depth samples.
   millimetres. A missing return is 4000. These ideal samples omit optical
   noise and material effects. The desktop uses the rover's three-frame
   terrain observer with simulated gravity, wheel speeds and yaw rate. A fast
-  turn or a change in wheel speed can suppress a tilt update. Depth warnings
-  are observational.
-  The Playground drive supervisor and occupancy grid still use LiDAR.
+  turn or a change in wheel speed can suppress a tilt update. The occupancy
+  grid uses LiDAR. Depth warnings are observational during manual drives.
+  Mouse C checks depth directly during click-to-drive.
   The ground-truth score counts the low box, table leg, shelf and drop as
   blocked. A false-free cell can reveal a gap in LiDAR coverage.
 
@@ -246,7 +504,8 @@ the simulation. Choose **Rear drop** to start at the first shadow stop. Click
 toggle **Truth** and **Belief**. The hatching marks whole cells the laser
 mapped free over the drop. With the default 50 mm grid, there are 112.
 
-- **My drive** holds up to 30 seconds of virtual time in memory. Large
+- **My drive** holds up to 30 seconds of virtual time in memory, or 90 seconds
+  while a mission is open. Large
   custom grids shorten that window to keep the stored maps within 48 MiB.
   A reset, layout or fixture change, rig change or checkpoint restore starts
   a new history. The examples use separate simulations.
@@ -259,7 +518,8 @@ mapped free over the drop. With the default 50 mm grid, there are 112.
   grey means idle or no command. Red dots mark physical contacts.
 - Drag in **Orbit** to look around the frozen rover. Scroll to zoom.
   Enable **Path** to see the arc evaluated by the controller. **Map**
-  centers on the rover with north up. Blue cells are occupied, dark teal cells are free
+  centers on the rover with north up. Destination frames show the full map.
+  Blue cells are occupied, dark teal cells are free
   and the darkest cells are unknown. White lines show physical walls.
 - Hover a depth cell for its raw axial distance and any confirmed hazard.
   Amber marks low objects and red marks brinks. The white outline identifies
@@ -302,6 +562,153 @@ An in-place pivot has no linear gap. This independent measurement uses
 the simulated world and never feeds the shadow policy. After a disagreement
 both rows still describe the same recorded path. They do not predict a
 separate drive after braking.
+
+### Run paired obstacle trials
+
+In **Live Playground**, click **Trials**. You can also choose **Obstacle
+trials** inside the Sensor time machine. **Braking** opens the original
+48 pairs. **Navigation** compares three controllers on six steering courses.
+The suite pauses the Playground and runs in the background.
+Pick a pair under **Braking** to open two synchronized replays.
+For example, select **Low box** under **Baseline** to see the first
+contact. Click **Split** on the timeline to return to the first different
+motor command. **Mouse A** and **Mouse B** switch the sensor inspector.
+Clear **Split view** to enlarge the selected scene. **Esc** returns to the
+results. **Resume Playground** continues the original drive.
+
+Each cell shows A on the left and B on the right. Hover for the seed, input
+settings, travel, stop and contact times, and measurable settled gap. Filters
+limit the visible cells. The totals always cover all completed pairs.
+A replay regenerates one pair from its seed and settings.
+
+- **A** runs the simulator's standard LiDAR Reflex. **B** also applies
+  depth braking and the two checks below. Both use the centered D03 rig, a
+  300 ms warmup, identical scripted wheel requests, 40 ms motor lag and
+  400 ms to settle. Each has its own physics, sensors, map and observer.
+  The scripts feed Reflex directly, as in the examples. The cockpit speed
+  taper, cruise and route planner are outside this comparison.
+- The baseline requests 0.30 m/s. The other profiles test 0.48 m/s, +5°
+  yaw, 160 ms LiDAR latency, 0.025 m/s wheel slip standard deviation, or a
+  mix of 0.44 m/s, −4°, 140 ms and 0.020 m/s. Depth continues at 10 Hz.
+- **Success** requires no contact and meeting the scenario goal. For the
+  box, rear drop, table leg and wall turn, Mouse must move and finish the
+  requested drive with translation vetoed. **Contact** counts each run once,
+  including loss of wheel support. A **miss** is contact before the first
+  veto on these four approaches. A collision after braking still fails.
+  **Min gap** is the smallest measurable CAD travel left after settling
+  on successful stops, along the last requested arc. The replay's **First
+  stop** gap is measured earlier, at the veto.
+- The 280 mm doorway, rug and ramp require the whole rover to clear the
+  far edge without a veto. A veto on these passable routes counts as a
+  **false stop**. **Missing scans** drops six LiDAR sweeps from 600 through
+  1100 ms. Mouse must command zero on stale data (over 350 ms) and resume
+  driving when fresh scans arrive.
+
+#### Inspect the two extra checks on Mouse B
+
+- **Narrow doorway** — Click **B side gaps** to jump to the closest
+  measured side clearance. For straight forward motion, B checks the
+  individual LiDAR rays against the lateral bounds of the D03 CAD outline.
+  It requires fresh returns in every degree from −135° to +135°, surfaces
+  on both sides and at least 25 mm of clearance per side. The check
+  includes scan age and braking distance. Low depth points outside that
+  same buffered path can pass. Drop points still apply. With incomplete
+  evidence or on turns and reverse moves, the standard LiDAR rules apply.
+- **Ramp** — Click **B floor** to see when pitch changes made the last
+  steady tilt unreliable. B reprojects the original front depth rays using
+  each exposure's own simulated accelerometer sample. The newest and one
+  earlier frame must show a level patch across neighboring columns.
+  The heatmaps keep the original classification so you can see why the
+  extra check mattered.
+
+Both checks run only in B's isolated simulation. The Playground shadow
+and live rover keep their existing policies. B's controller cannot see
+fixture labels, the rover's true pose, contact flags or ground-truth scores.
+
+Run the same suite without a window or rover connection.
+
+```sh
+cargo run --release --locked -p mouse-desktop -- trials
+cargo run --release --locked -p mouse-desktop -- trials --json > trials.json
+```
+
+The JSON lists policies, totals and each pair's settings, scores and first
+command difference (`split_ms`). Arrays follow A, B order. B's scores include
+the first floor confirmation (`floor_confirmed_ms`) and the left and right
+gaps at the tightest measured passage (`closest_sides`) when available.
+A null stopping gap means there was no applicable stop or no contact
+within the probe horizon. A
+successful command exit means the suite ran to completion. Individual failures
+are benchmark results. These fixed simulated cases don't estimate how often
+Mouse will encounter hazards on a real drive.
+
+### Compare local steering in simulation
+
+In **Trials → Navigation**, select **Slalom** under **Baseline**. The three
+cells in each result run from A through C. All three simulations start from
+the same position and use the same profile, clock, seed and drive duration.
+A and B get the same straight drive request. C treats the requested speed
+as a limit and can turn, slow down, stop and back out. The trials give C
+no route or destination. Click-to-drive uses the same sensor checks with
+a target from the simulated map. The physical rover keeps its own controls.
+
+The replay opens at C's first steering correction or reverse maneuver.
+Use **Split view** to compare all three, or pick **Mouse A**, **Mouse B**
+or **Mouse C** to inspect its sensor frames. **C closest** jumps to the
+smallest measured gap over the entire run, including settling. **C goal**
+marks the first time Mouse reached the objective. Later contact still
+fails the run.
+
+With **C arcs** enabled, violet shows the selected path. The map outlines
+the predicted D03 body along it, including the tires and plugs. A blue
+circle marks a clear alternative. A red cross marks the last clear sample
+on a shortened path. C can choose a shorter path at reduced speed when
+it has room to brake. The gold line traces the drive so far. Gold rings
+mark recent depth returns retained by C as it turns.
+
+| Course | What counts as success |
+| --- | --- |
+| Offset doorway | Start 100 mm off center and clear a 280 mm opening. |
+| Slalom | Pass left of the 80 mm high box and right of the 68 mm wide post. |
+| Blind corner | Turn right into the hidden corridor and cross its finish line. |
+| Narrow passage | Clear the full 620 mm length of a 280 mm wide channel. |
+| Dead end | Enter the alley, stop, then reverse until the whole body is outside. |
+| Blocked ramp | Climb onto the ramp and finish stopped before the barrier. |
+
+Each course requires zero contacts and at least **25 mm** between the
+CAD outline and solids at every recorded 20 ms tick. **Under 25 mm**
+includes contact. The scorer uses the true pose and room geometry after
+the drive. The controller sees only simulated ranges, calibrated sensor
+mounts, wheel speeds, gyro and gravity.
+
+C checks 37 directions at each 10 Hz depth exposure. It samples each
+turn and its straight exit every 8 mm for up to 616 mm. It accounts for
+motion since the LiDAR scan, checks the rotated CAD hull and slows down
+when room is limited. A missing degree of LiDAR coverage, a scan older
+than 350 ms or missing near-floor depth coverage stops motion. On a forward
+descent C accepts a sampled miss directly behind it (within 25° of aft)
+only when the matching IMU sample shows that ray pointed upward. Reversing
+requires hits all around. When three sides stay blocked, C can reverse
+along a separately checked path until
+both side walls clear the nose, with a 1.2 m reverse limit.
+
+The simulated depth model keeps returns more than 42 mm above or 60 mm
+below the estimated floor for up to 2.2 seconds. Smaller steps and real
+sensor noise need separate validation. These results apply to the test
+courses only.
+
+```sh
+cargo run --release --locked -p mouse-desktop -- trials --navigation
+cargo run --release --locked -p mouse-desktop -- trials --navigation --json > navigation.json
+cargo run --release --locked -p mouse-desktop -- trials --navigation --stress --json > stress.json
+```
+
+The standard sweep covers 36 cases. The headless stress sweep runs 144
+additional cases with speeds of 0.18–0.50 m/s, initial headings from
+−6° to +6°, 60 or 120 ms of LiDAR delay and optional wheel slip.
+JSON scores follow A, B, C order. Each score's `navigation` section
+includes clearance in millimeters and the times of the first steering
+correction, reverse command, closest approach and goal in milliseconds.
 
 ### Compare a parked depth frame
 

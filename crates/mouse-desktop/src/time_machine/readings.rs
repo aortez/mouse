@@ -19,7 +19,7 @@ fn clearance(f: &Frame) -> String {
     )
 }
 
-fn action(wheels: Wheels, stopped: bool) -> (&'static str, Color32) {
+pub(super) fn action(wheels: Wheels, stopped: bool) -> (&'static str, Color32) {
     let (v, w) = motion_of(wheels);
     if stopped && w.abs() > 1e-4 {
         ("Pivot only", LOW)
@@ -41,11 +41,72 @@ pub(super) fn show(
     frames: &VecDeque<Frame>,
     index: usize,
     ray: &mut Option<usize>,
+    pair: Option<(&trials::Replay, usize)>,
 ) -> Option<usize> {
     let f = &frames[index];
     let mut seek = None;
     let top = ui.cursor().top();
     ui.label(mono("DRIVE DECISION   /   SIMULATION", FLOOR).strong());
+    if let Some(m) = &f.mission {
+        ui.horizontal_wrapped(|ui| crate::missions::summary(ui, m));
+        let boundary = |&i: &usize| {
+            let Some(after) = &frames[i].mission else {
+                return false;
+            };
+            let before = i.checked_sub(1).and_then(|j| frames[j].mission.as_ref());
+            after.target().is_some()
+                && before.is_none_or(|b| b.home.is_none() || b.visits.len() != after.visits.len())
+        };
+        ui.horizontal(|ui| {
+            for (label, target) in [
+                ("Previous leg", (0..index).rev().find(boundary)),
+                ("Next leg", (index + 1..frames.len()).find(boundary)),
+            ] {
+                if ui
+                    .add_enabled(target.is_some(), egui::Button::new(label))
+                    .clicked()
+                {
+                    seek = target;
+                }
+            }
+        });
+        crate::missions::inspector(ui, m, f.pose);
+    }
+    if let Some(drive) = &f.destination {
+        ui.horizontal_wrapped(|ui| {
+            crate::drive::summary(ui, drive);
+        });
+        ui.label(mono(
+            format!("{} depth points in memory", drive.remembered.len()),
+            LOW,
+        ));
+    }
+    if f.navigating()
+        && let Some(r) = f.localization
+    {
+        super::pose::report(ui, r, f.pose);
+        super::pose::correction(ui, r);
+        let is_fix = |&i: &usize| {
+            let before = frames[i - 1].localization;
+            let after = frames[i].localization;
+            before
+                .zip(after)
+                .is_some_and(|(a, b)| b.corrections > a.corrections)
+        };
+        ui.horizontal(|ui| {
+            for (label, target) in [
+                ("Previous fix", (1..index).rev().find(is_fix)),
+                ("Next fix", (index + 1..frames.len()).find(is_fix)),
+            ] {
+                if ui
+                    .add_enabled(target.is_some(), egui::Button::new(label))
+                    .clicked()
+                {
+                    seek = target;
+                }
+            }
+        });
+    }
     ui.add_space(4.);
     if let Some(d) = &f.decision {
         let (v, w) = motion_of(d.request);
@@ -72,15 +133,21 @@ pub(super) fn show(
         ui.label(mono("Output",DIM));
         ui.label(mono("First stop · gap",DIM));
         ui.end_row();
-        for (shadow,name) in [(false,"Controller"),(true,"Shadow")] {
+        let rows = if let Some((pair,_)) = pair {
+            pair.histories.iter().zip(["A · LiDAR", "B · Depth", "C · Steer"])
+                .map(|(h,name)| (&h.frames,false,name)).collect::<Vec<_>>()
+        } else {
+            vec![(frames,false,"Controller"),(frames,true,"Shadow")]
+        };
+        for (frames,shadow,name) in rows {
             ui.strong(name);
-            if let Some(d) = &f.decision {
+            if let Some(d) = &frames[index].decision {
                 let out = if shadow {d.shadow()} else {d.output};
                 let (label,color) = action(out,d.halted() || shadow && d.block.is_some());
                 ui.label(RichText::new(label).strong().color(color))
                     .on_hover_text(format!("Wheel command   L {:+.3}   R {:+.3} m/s",out.0,out.1));
             } else { ui.label("—"); }
-            if let Some(i) = view::first_stop(frames,shadow) {
+            if let Some(i) = first_stop(frames,shadow) {
                 let stop = &frames[i];
                 if ui.button(mono(format!("{} · {}",seconds(stop.ms),clearance(stop)),if shadow {LOW} else {BLUE}))
                     .on_hover_text("Jump to the first veto in this window. The gap measures travel along the evaluated arc. Pivots have no linear gap.")
@@ -91,13 +158,29 @@ pub(super) fn show(
     });
     ui.add_space(4.);
     if let Some(d) = &f.decision {
-        if let Some(b) = d.block {
+        if let Some((_, plan)) = &f.steering {
+            let (v, w) = motion_of(plan.wheels);
+            ui.colored_label(if d.halted() { LOW } else { STEER }, plan.action.label());
+            if !plan.arcs.is_empty() {
+                let cut = plan.arcs.iter().filter(|a| a.blocked).count();
+                ui.label(mono(format!("{:+.2} m/s   {:+.2} rad/s   ·   {cut}/{} cut short",v,w,plan.arcs.len()),DIM))
+                    .on_hover_text("Each arc starts at a different turn rate, then continues straight. Red tips mark paths shortened by the clearance check.");
+                if let Some(a) = plan.selected() {
+                    ui.label(mono(format!("Plan {:.0} mm  ·  gap {}{:.0} mm  ·  need 25",a.distance_m*1000.,if a.gap_m >= 0.1299 {"≥"} else {""}, a.gap_m*1000.),STEER))
+                        .on_hover_text("Clear travel and minimum predicted clearance of the D03 outline on the selected path. Gap scoring saturates at 130 mm.");
+                }
+                ui.label(mono(
+                    format!("LiDAR + {} retained depth hits", plan.depth_points.len()),
+                    DIM,
+                ));
+            }
+        } else if let Some(b) = d.block {
             let hazard = if b.kind == HazardKind::Drop {
                 "drop"
             } else {
                 "low object"
             };
-            let side = if motion_of(d.output).0 < 0. {
+            let side = if motion_of(d.path()).0 < 0. {
                 "Rear"
             } else {
                 "Front"
@@ -108,6 +191,27 @@ pub(super) fn show(
             );
             ui.label(mono(format!("Swept margin {:+.0} mm  <  {:.0} mm",b.margin_m*1000., STOP_MARGIN_M*1000.),DIM))
                 .on_hover_text("Minimum predicted clearance of the Reflex body box to a confirmed depth point. Negative means overlap along the projected path.");
+        } else if d.floor_confirmed {
+            ui.colored_label(FLOOR,"Floor confirmed through pitch change")
+                .on_hover_text("The apparent hazard lies on a level patch in two or more depth frames, including the newest. Each uses its own IMU sample.");
+            ui.label(mono("Front ToF  ·  matched IMU samples", DIM));
+        } else if let Some(gap) = d.passage {
+            let (title, ink) = if gap.fits() {
+                ("D03 fits between LiDAR returns", FLOOR)
+            } else {
+                ("Side clearance below buffer", LOW)
+            };
+            ui.colored_label(ink,title)
+                .on_hover_text("Minimum raw LiDAR clearance on each side of the CAD outline along the straight path. The side buffer also applies to low depth points.");
+            ui.label(mono(
+                format!(
+                    "L {:.1}  ·  R {:.1} mm  ·  need {:.0} mm",
+                    gap.left_m * 1000.,
+                    gap.right_m * 1000.,
+                    mouse_sim::reflex::Passage::SIDE_PAD_M * 1000.
+                ),
+                DIM,
+            ));
         } else if let Some(stop) = d.reflex.filter(|_| d.halted()) {
             let evidence = crate::inspection::Explanation::simulated(stop, 0.);
             ui.colored_label(DROP, evidence.title);
@@ -119,7 +223,9 @@ pub(super) fn show(
             );
         } else if motion_of(d.output).0.abs() > 1e-4 {
             let sensor = f.sensor(motion_of(d.output).0 < 0.);
-            ui.label(if sensor.is_some_and(|h| h.available) {
+            ui.label(if matches!(pair, Some((_, 0))) {
+                "LiDAR Reflex allowed translation"
+            } else if sensor.is_some_and(|h| h.available) {
                 "No extra depth veto on this arc"
             } else {
                 "Depth unavailable · Controller only"
@@ -127,9 +233,15 @@ pub(super) fn show(
         } else {
             ui.label("No translation requested");
         }
-        if motion_of(d.request).0.abs() > 1e-4 {
+        if let Some(nav) = pair.and_then(|(p, i)| p.result.scores[i].navigation) {
+            if ui.button(mono(format!("Closest CAD gap  {:.1} mm  ·  {}",nav.min_gap_mm, seconds(nav.closest_ms)),BLUE))
+                .on_hover_text("Jump to the smallest measured gap over the whole run. Only scoring sees the simulated walls and pose.")
+                .clicked() {
+                seek = Some(frames.partition_point(|f|f.ms<nav.closest_ms));
+            }
+        } else if motion_of(d.request).0.abs() > 1e-4 {
             ui.label(mono(format!("CAD travel to contact   {}",clearance(f)),BLUE))
-                .on_hover_text("Independent ground truth along the evaluated path. Limited to 500 mm or a half turn. The shadow policy cannot see it.");
+                .on_hover_text("Independent ground truth along the evaluated path. Limited to 500 mm or a half turn. The controllers cannot see it.");
         }
     }
     // Keep both sensor grids still while the decision changes during playback.
@@ -138,9 +250,13 @@ pub(super) fn show(
         ui.add_space(remaining);
     }
     ui.label(
-        RichText::new("Shadow uses the same path and never drives.")
-            .size(11.5)
-            .color(DIM),
+        RichText::new(if pair.is_some() {
+            "Each row shows its own simulated motor command."
+        } else {
+            "Shadow uses the same path and never drives."
+        })
+        .size(11.5)
+        .color(DIM),
     );
 
     section(ui, "TIME OF FLIGHT   /   RAW MM");
@@ -212,7 +328,7 @@ fn camera(ui: &mut Ui, f: &Frame, cam: Camera, rear: bool, width: f32) {
     let blocker = f
         .decision
         .as_ref()
-        .filter(|d| (motion_of(d.output).0 < 0.) == rear)
+        .filter(|d| (motion_of(d.path()).0 < 0.) == rear)
         .and_then(|d| d.block);
     let side = width / 8.;
     let (rect, response) = ui.allocate_exact_size(vec2(width, width), Sense::hover());

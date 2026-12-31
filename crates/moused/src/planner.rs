@@ -2,16 +2,14 @@
 //!
 //! Runs directly on `moused`'s live 2D occupancy grid (with pinned `low_obstacle`
 //! landmarks stamped as occupied rings):
-//! - Computes a fast BFS distance-to-obstacle field across the 5 cm grid.
+//! - Builds the shared two-pass distance-to-obstacle field across the 5 cm grid.
 //! - Runs 8-connected A* with a quadratic clearance penalty so routes naturally
 //!   stay centered down corridors and doorways rather than hugging sharp corners.
 //! - Applies clearance-preserving line-of-sight shortcutting and smooth corner
 //!   rounding respecting Mouse's physical minimum turning radius (`R_min ≈ 16–20 cm`).
 //! - Emits validated `StepMove::Waypoint` / `StepMove::Path` routes ready for `MotionSupervisor`.
 
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
-
+use mouse_sim::navigation::{COMFORT_CLEARANCE_TENTHS, HARD_CLEARANCE_TENTHS, Navigator, Policy};
 use mouse_sim::occupancy::{CellState, OccupancyGrid, Pose};
 use serde::Serialize;
 
@@ -21,12 +19,6 @@ use crate::motion::{
 };
 use crate::world::LocalWaypointDto;
 
-/// Hard inflation radius in tenths of a 5 cm cell (`34 * 5 mm = 17.0 cm` isotropic Euclidean
-/// clearance via 10/14 chamfer transform, covering Mouse's `10.5 cm` physical half-width +
-/// `3.5 cm` Reflex margin + `2.5 cm` half-cell quantization in all directions).
-const HARD_CLEARANCE_TENTHS: u16 = 34;
-/// Distance-to-obstacle threshold beyond which no extra centering penalty is added (`40 cm`).
-const COMFORT_CLEARANCE_TENTHS: u16 = 80;
 /// Shortcut preservation cap (`26 cm`): shortcuts never pinch back inside this clearance when
 /// both endpoints are generously clear.
 const SHORTCUT_KEEP_CLEARANCE_TENTHS: u16 = 52;
@@ -50,77 +42,6 @@ pub struct PlannedRoute {
     pub step_move: StepMove,
 }
 
-/// Two-pass 10/14 chamfer distance transform (in tenths of a cell = `5 mm` units on a 5 cm grid)
-/// to the nearest `Occupied` cell. Isotropic within ~1% of true Euclidean distance so diagonal
-/// passages never undercut Mouse's physical curved-arc Reflex margin.
-fn compute_obstacle_distance_field(grid: &OccupancyGrid) -> Vec<u16> {
-    let cols = grid.cols();
-    let rows = grid.rows();
-    const INF: u16 = 30_000;
-    let mut dist = vec![INF; cols * rows];
-    let mut any_occupied = false;
-
-    for r in 0..rows {
-        for c in 0..cols {
-            if grid.state(c, r) == CellState::Occupied {
-                dist[r * cols + c] = 0;
-                any_occupied = true;
-            }
-        }
-    }
-
-    // If no walls have been mapped yet, treat every cell as generously clear.
-    if !any_occupied {
-        dist.fill(COMFORT_CLEARANCE_TENTHS + 20);
-        return dist;
-    }
-
-    // Forward pass (top-left -> bottom-right).
-    for r in 0..rows {
-        for c in 0..cols {
-            let idx = r * cols + c;
-            let mut best = dist[idx];
-            if c > 0 {
-                best = best.min(dist[idx - 1].saturating_add(10));
-            }
-            if r > 0 {
-                let up = (r - 1) * cols + c;
-                best = best.min(dist[up].saturating_add(10));
-                if c > 0 {
-                    best = best.min(dist[up - 1].saturating_add(14));
-                }
-                if c + 1 < cols {
-                    best = best.min(dist[up + 1].saturating_add(14));
-                }
-            }
-            dist[idx] = best;
-        }
-    }
-
-    // Backward pass (bottom-right -> top-left).
-    for r in (0..rows).rev() {
-        for c in (0..cols).rev() {
-            let idx = r * cols + c;
-            let mut best = dist[idx];
-            if c + 1 < cols {
-                best = best.min(dist[idx + 1].saturating_add(10));
-            }
-            if r + 1 < rows {
-                let dn = (r + 1) * cols + c;
-                best = best.min(dist[dn].saturating_add(10));
-                if c > 0 {
-                    best = best.min(dist[dn - 1].saturating_add(14));
-                }
-                if c + 1 < cols {
-                    best = best.min(dist[dn + 1].saturating_add(14));
-                }
-            }
-            dist[idx] = best;
-        }
-    }
-    dist
-}
-
 fn world_to_cell(grid: &OccupancyGrid, wx: f64, wy: f64) -> Option<(usize, usize)> {
     let c = ((wx - grid.min_x_m()) / grid.cell_m()).floor() as isize;
     let r = ((wy - grid.min_y_m()) / grid.cell_m()).floor() as isize;
@@ -128,40 +49,6 @@ fn world_to_cell(grid: &OccupancyGrid, wx: f64, wy: f64) -> Option<(usize, usize
         return None;
     }
     Some((c as usize, r as usize))
-}
-
-fn cell_clearance_penalty(d_tenths: u16) -> f64 {
-    if d_tenths >= COMFORT_CLEARANCE_TENTHS {
-        0.0
-    } else {
-        let gap_cells = f64::from(COMFORT_CLEARANCE_TENTHS - d_tenths) * 0.1;
-        0.45 * gap_cells * gap_cells
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-struct HeapNode {
-    f_cost: f64,
-    g_cost: f64,
-    cell: usize,
-}
-
-impl Eq for HeapNode {}
-
-impl Ord for HeapNode {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .f_cost
-            .total_cmp(&self.f_cost)
-            .then_with(|| other.g_cost.total_cmp(&self.g_cost))
-            .then_with(|| self.cell.cmp(&other.cell))
-    }
-}
-
-impl PartialOrd for HeapNode {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
 }
 
 /// Find the closest reachable `Free` cell with `dist >= HARD_CLEARANCE_TENTHS` near `(gx, gy)`.
@@ -514,12 +401,12 @@ pub fn plan_clearance_path(
         return Err("goal coordinates must be finite".to_owned());
     }
     let cols = grid.cols();
-    let rows = grid.rows();
     let Some((sc, sr)) = world_to_cell(grid, pose.x_m, pose.y_m) else {
         return Err("rover pose is outside the occupancy grid".to_owned());
     };
-    let dist = compute_obstacle_distance_field(grid);
-    let Some((gc, gr)) = select_goal_cell(grid, &dist, pose, goal_x_m, goal_y_m, standoff_m) else {
+    let nav = Navigator::new(grid, &[], Policy::Onboard);
+    let dist = nav.clearance_tenths();
+    let Some((gc, gr)) = select_goal_cell(grid, dist, pose, goal_x_m, goal_y_m, standoff_m) else {
         return Err(format!(
             "goal ({goal_x_m:+.2}, {goal_y_m:+.2}) is unreachable or inside an obstacle"
         ));
@@ -531,111 +418,13 @@ pub fn plan_clearance_path(
         return Err("already at destination".to_owned());
     }
 
-    let mut g_score = vec![f64::INFINITY; cols * rows];
-    let mut came_from = vec![usize::MAX; cols * rows];
-    let mut heap = BinaryHeap::new();
-
-    let h = |c: usize, r: usize| -> f64 {
-        let dc = c as f64 - gc as f64;
-        let dr = r as f64 - gr as f64;
-        dc.hypot(dr)
-    };
-
-    g_score[start_idx] = 0.0;
-    heap.push(HeapNode {
-        f_cost: h(sc, sr),
-        g_cost: 0.0,
-        cell: start_idx,
-    });
-
-    const NEIGHBORS: [(isize, isize, f64); 8] = [
-        (1, 0, 1.0),
-        (-1, 0, 1.0),
-        (0, 1, 1.0),
-        (0, -1, 1.0),
-        (1, 1, std::f64::consts::SQRT_2),
-        (1, -1, std::f64::consts::SQRT_2),
-        (-1, 1, std::f64::consts::SQRT_2),
-        (-1, -1, std::f64::consts::SQRT_2),
-    ];
-
-    let mut found = false;
-    while let Some(HeapNode { g_cost, cell, .. }) = heap.pop() {
-        if cell == goal_idx {
-            found = true;
-            break;
-        }
-        if g_cost > g_score[cell] + 1e-9 {
-            continue;
-        }
-        let c = cell % cols;
-        let r = cell / cols;
-        let cur_d = dist[cell];
-
-        for &(dc, dr, step_len) in &NEIGHBORS {
-            let nc = c as isize + dc;
-            let nr = r as isize + dr;
-            if nc < 0 || nr < 0 || nc >= cols as isize || nr >= rows as isize {
-                continue;
-            }
-            let (nc, nr) = (nc as usize, nr as usize);
-            let nidx = nr * cols + nc;
-            if grid.state(nc, nr) != CellState::Free {
-                continue;
-            }
-            let nd = dist[nidx];
-            // Allow escaping if rover starts slightly inside the inflation zone by stepping
-            // strictly outward to greater clearance.
-            if nd < HARD_CLEARANCE_TENTHS && !(cur_d < HARD_CLEARANCE_TENTHS && nd > cur_d) {
-                continue;
-            }
-            // Prevent diagonal corner cutting through two adjacent tight/occupied cells.
-            if dc != 0 && dr != 0 {
-                let adj1 = r * cols + nc;
-                let adj2 = nr * cols + c;
-                if grid.state(nc, r) != CellState::Free
-                    || grid.state(c, nr) != CellState::Free
-                    || (dist[adj1] < HARD_CLEARANCE_TENTHS && dist[adj2] < HARD_CLEARANCE_TENTHS)
-                {
-                    continue;
-                }
-            }
-
-            let ng = g_cost + step_len + cell_clearance_penalty(nd);
-            if ng + 1e-9 < g_score[nidx] {
-                g_score[nidx] = ng;
-                came_from[nidx] = cell;
-                heap.push(HeapNode {
-                    f_cost: ng + h(nc, nr),
-                    g_cost: ng,
-                    cell: nidx,
-                });
-            }
-        }
-    }
-
-    if !found {
-        return Err(format!(
-            "no collision-free path to ({goal_x_m:+.2}, {goal_y_m:+.2})"
-        ));
-    }
-
-    let mut raw_world = Vec::new();
-    let mut cur = goal_idx;
-    while cur != usize::MAX {
-        let (wx, wy) = grid.cell_center(cur % cols, cur / cols);
-        raw_world.push([wx, wy]);
-        if cur == start_idx {
-            break;
-        }
-        cur = came_from[cur];
-    }
-    raw_world.reverse();
-    raw_world[0] = [pose.x_m, pose.y_m];
     let (final_gx, final_gy) = grid.cell_center(gc, gr);
-
-    let smoothed = simplify_and_smooth_polyline(grid, &dist, &raw_world);
-    package_planned_route(pose, grid, &dist, &smoothed, [final_gx, final_gy])
+    let raw_world = nav
+        .plan([pose.x_m, pose.y_m], [final_gx, final_gy])
+        .map_err(|_| format!("no collision-free path to ({goal_x_m:+.2}, {goal_y_m:+.2})"))?
+        .points;
+    let smoothed = simplify_and_smooth_polyline(grid, dist, &raw_world);
+    package_planned_route(pose, grid, dist, &smoothed, [final_gx, final_gy])
 }
 
 /// Plan a clearance-balanced continuous 360° orbit around `(center_x_m, center_y_m)` on `grid`.
@@ -655,7 +444,8 @@ pub fn plan_landmark_orbit(
     if !center_x_m.is_finite() || !center_y_m.is_finite() {
         return Err("orbit center coordinates must be finite".to_owned());
     }
-    let dist = compute_obstacle_distance_field(grid);
+    let nav = Navigator::new(grid, &[], Policy::Onboard);
+    let dist = nav.clearance_tenths();
     let cols = grid.cols();
 
     let min_safe_r = (object_radius_m + 0.22).clamp(0.24, 0.70);
@@ -720,7 +510,7 @@ pub fn plan_landmark_orbit(
             ));
         };
         if let Some(&prev) = ring_pts.last()
-            && segment_min_clearance_cells(grid, &dist, prev, pt)
+            && segment_min_clearance_cells(grid, dist, prev, pt)
                 .is_none_or(|d| d < HARD_CLEARANCE_TENTHS)
         {
             return Err(format!(
@@ -743,7 +533,7 @@ pub fn plan_landmark_orbit(
         full_world.extend(ring_pts.into_iter().skip(1));
     }
 
-    let route = package_planned_route(pose, grid, &dist, &full_world, entry)?;
+    let route = package_planned_route(pose, grid, dist, &full_world, entry)?;
     let closed_gap_m = route.world_waypoints.last().map_or(f64::INFINITY, |last| {
         (last[0] - entry[0]).hypot(last[1] - entry[1])
     });

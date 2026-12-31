@@ -1811,6 +1811,7 @@ dependencies = [
  "mouse-sim",
  "moused",
  "playtime-chat-ui",
+ "serde",
  "serde_json",
 ]
 

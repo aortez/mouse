@@ -138,6 +138,7 @@ impl Optics {
 
 #[derive(Clone, Debug, Default)]
 pub struct Inspection {
+    pub(crate) destination: Option<(std::sync::Arc<mouse_sim::destination::DriveFrame>, bool)>,
     pub(crate) layers: Layers,
     pub(crate) optics: Option<Optics>,
     pub(crate) orbit: Orbit,

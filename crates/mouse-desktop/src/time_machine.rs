@@ -2,7 +2,7 @@
 //! inspecting a frame never rewinds the controller, RNG, world or observer.
 use crate::depth_view::{Cache, DROP, FLOOR, LOW, Observation};
 use eframe::egui::{self, Color32, RichText};
-use mouse_brain::terrain::live::{HazardKind, LIVE_MAX_AGE_MS, LiveFrontHazard};
+use mouse_brain::terrain::live::{HazardKind, HazardPoint, LIVE_MAX_AGE_MS, LiveFrontHazard};
 use mouse_sim::{
     depth::{Capture, Fixture, Lane},
     ld19::Sample,
@@ -14,13 +14,19 @@ use mouse_sim::{
 use moused::motion;
 use std::{cell::OnceCell, collections::VecDeque, sync::Arc};
 
+mod dashboard;
+pub(crate) mod pose;
 mod readings;
 mod scene;
+mod trials;
 mod view;
 
-const BLUE: Color32 = Color32::from_rgb(125, 196, 255);
+pub use trials::run_trials;
+
+pub(crate) const BLUE: Color32 = Color32::from_rgb(125, 196, 255);
+pub(crate) const STEER: Color32 = Color32::from_rgb(211, 177, 255);
 const DIM: Color32 = Color32::from_rgb(155, 177, 197);
-const INK: Color32 = Color32::from_rgb(9, 17, 25);
+pub(crate) const INK: Color32 = Color32::from_rgb(9, 17, 25);
 
 fn mono(label: impl Into<String>, color: Color32) -> RichText {
     RichText::new(label).monospace().size(12.).color(color)
@@ -117,10 +123,19 @@ struct Block {
     col: usize,
 }
 
-// A counterfactual extra gate. Its only inputs are the existing output, a
+// An extra gate, actuated only in isolated trials. Inputs are the existing output, a
 // three-frame sensor classification and its age. The simulator's geometry,
 // pose, contact flags and occupancy labels are deliberately out of scope.
 fn depth_block(wheels: Wheels, sensor: &LiveFrontHazard, age_ms: u64) -> Option<Block> {
+    depth_block_where(wheels, sensor, age_ms, |_| true)
+}
+
+fn depth_block_where(
+    wheels: Wheels,
+    sensor: &LiveFrontHazard,
+    age_ms: u64,
+    mut keep: impl FnMut(&HazardPoint) -> bool,
+) -> Option<Block> {
     let (v, w) = motion_of(wheels);
     if !sensor.available || age_ms > LIVE_MAX_AGE_MS || v.abs() <= 1e-4 {
         return None;
@@ -133,7 +148,7 @@ fn depth_block(wheels: Wheels, sensor: &LiveFrontHazard, age_ms: u64) -> Option<
             let [x, y] = p.body_xy_m;
             let margin_m =
                 motion::virtual_arc_min_margin_m(&[(x, y)], v, w, age_ms as f64 * 0.001)?;
-            (margin_m < STOP_MARGIN_M).then_some(Block {
+            (margin_m < STOP_MARGIN_M && keep(p)).then_some(Block {
                 kind: p.kind,
                 margin_m,
                 row: p.row,
@@ -157,6 +172,8 @@ struct Decision {
     reflex: Option<ReflexStop>,
     limit: Option<ManualLimit>,
     block: Option<Block>,
+    floor_confirmed: bool,
+    passage: Option<mouse_sim::reflex::Passage>,
 }
 
 impl Decision {
@@ -195,6 +212,7 @@ impl Decision {
 #[derive(Clone)]
 struct Frame {
     ms: u64,
+    localization: Option<mouse_sim::localization::Reading>,
     pose: Pose,
     room: DynamicRoom,
     physical: Mount,
@@ -205,9 +223,17 @@ struct Frame {
     contacts: u64,
     clearance: OnceCell<Option<(f64, bool)>>,
     decision: Option<Decision>,
+    destination: Option<Arc<mouse_sim::destination::DriveFrame>>,
+    mission: Option<Arc<mouse_sim::mission::MissionFrame>>,
+    // The original pose is used only to draw the frozen sensor-frame plan.
+    steering: Option<(Pose, Arc<mouse_sim::steering::Plan>)>,
 }
 
 impl Frame {
+    fn navigating(&self) -> bool {
+        self.destination.is_some() || self.mission.is_some()
+    }
+
     fn observation(&self) -> Option<&Arc<Observation>> {
         self.depth.as_ref()?.fresh(self.ms)
     }
@@ -230,6 +256,10 @@ impl Frame {
     /// Returns (millimetres of centre travel, contact within the horizon).
     fn measure_clearance(&self) -> Option<(f64, bool)> {
         let path = self.decision.as_ref()?.path();
+        self.probe(path)
+    }
+
+    fn probe(&self, path: Wheels) -> Option<(f64, bool)> {
         let (v, omega) = motion_of(path);
         if v.abs() <= 1e-4 {
             return None;
@@ -267,6 +297,14 @@ impl Frame {
         }
         Some((distance_mm, false))
     }
+}
+
+fn first_stop(frames: &VecDeque<Frame>, shadow: bool) -> Option<usize> {
+    frames.iter().position(|f| {
+        f.decision
+            .as_ref()
+            .is_some_and(|d| d.halted() || shadow && d.block.is_some())
+    })
 }
 
 #[derive(Clone, Default)]
@@ -312,6 +350,7 @@ impl History {
         });
         let mut frame = Frame {
             ms,
+            localization: rt.localization(),
             pose: snap.pose,
             room: rt.room().clone(),
             physical: rt.physical_mount().clone(),
@@ -322,6 +361,12 @@ impl History {
             contacts: snap.wall_contacts,
             clearance: OnceCell::new(),
             decision: None,
+            destination: rt.drive_frame().cloned(),
+            mission: rt.mission().cloned(),
+            steering: rt
+                .drive_frame()
+                .filter(|d| d.status.active())
+                .map(|d| (d.origin, d.steering.clone())),
         };
         if let Some((requested, limit)) = input {
             let output = snap.last_commanded_wheels;
@@ -336,6 +381,8 @@ impl History {
                 reflex: snap.reflex_stop.filter(|_| rt.is_active()),
                 limit,
                 block,
+                floor_confirmed: false,
+                passage: None,
             });
         }
         self.frames.push_back(frame);
@@ -349,8 +396,13 @@ impl History {
         let max_sweeps = (map_budget / newest.sweep.cells.len().max(1)).max(1);
         let epoch = newest.sweep.epoch;
         let ms = newest.ms;
+        let history = if newest.mission.is_some() {
+            90_000
+        } else {
+            HISTORY_MS
+        };
         while self.frames.front().is_some_and(|f| {
-            ms.saturating_sub(f.ms) > HISTORY_MS
+            ms.saturating_sub(f.ms) > history
                 || epoch.saturating_sub(f.sweep.epoch) as usize >= max_sweeps
         }) {
             self.frames.pop_front();
@@ -381,7 +433,7 @@ impl History {
         if example == Example::Post {
             lane.front = Fixture::TableLeg;
         }
-        let mut rt = ExperimentRuntime::new(RuntimeConfig {
+        let mut rt = ExperimentRuntime::sensor_trial(RuntimeConfig {
             simulate_depth: true,
             room: DynamicRoom::test_lane(lane),
             physical_mount: SensorRig::Centered.lidar(),
@@ -422,6 +474,7 @@ enum Example {
 pub(crate) struct TimeMachine {
     drive: History,
     viewer: Option<view::Viewer>,
+    dashboard: dashboard::Dashboard,
 }
 
 impl TimeMachine {
@@ -456,6 +509,12 @@ impl TimeMachine {
         self.viewer = Some(view::Viewer::new(paused));
     }
 
+    pub fn open_trials(&mut self) {
+        if let Some(viewer) = &mut self.viewer {
+            viewer.open_trials();
+        }
+    }
+
     pub fn snapshot(&mut self, rt: &ExperimentRuntime, cache: &mut Cache) {
         self.drive.capture(rt, cache, None);
     }
@@ -472,7 +531,7 @@ impl TimeMachine {
 
     pub fn show(&mut self, ui: &mut eframe::egui::Ui) {
         if let Some(viewer) = &mut self.viewer
-            && viewer.show(ui)
+            && viewer.show(ui, &mut self.dashboard)
         {
             self.viewer = None;
             ui.ctx().request_repaint();

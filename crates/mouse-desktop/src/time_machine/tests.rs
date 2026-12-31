@@ -40,8 +40,8 @@ fn box_and_drop_are_detected_before_unmodified_controller_makes_contact() {
         let h = frames[10].sensor(rear).unwrap();
         assert!(h.available && !h.body_points().is_empty());
         assert_eq!(frames[10].ms, 200);
-        assert_eq!(view::first_stop(&frames, false), None);
-        let f = &frames[view::first_stop(&frames, true).unwrap()];
+        assert_eq!(first_stop(&frames, false), None);
+        let f = &frames[first_stop(&frames, true).unwrap()];
         assert_eq!(f.ms, 300);
         let d = f.decision.as_ref().unwrap();
         assert_eq!(d.block.unwrap().kind, kind);
@@ -59,8 +59,8 @@ fn box_and_drop_are_detected_before_unmodified_controller_makes_contact() {
 #[test]
 fn lidar_veto_at_a_post_remains_in_force_and_keeps_its_own_scan() {
     let frames = History::example(Example::Post).frames;
-    let earlier = &frames[view::first_stop(&frames, true).unwrap()];
-    let later = &frames[view::first_stop(&frames, false).unwrap()];
+    let earlier = &frames[first_stop(&frames, true).unwrap()];
+    let later = &frames[first_stop(&frames, false).unwrap()];
     assert_eq!((earlier.ms, later.ms), (300, 500));
     assert!(earlier.clearance().unwrap().0 > later.clearance().unwrap().0);
     let d = later.decision.as_ref().unwrap();
@@ -126,6 +126,7 @@ fn recording_batched_ticks_preserves_rng_controller_map_and_world() {
             history.step(&mut rt, &mut cache, dt, None)
         );
         assert_eq!(baseline.pose(), rt.pose());
+        assert_eq!(baseline.localization(), rt.localization());
         assert_eq!(
             baseline.snapshot().last_commanded_wheels,
             rt.snapshot().last_commanded_wheels
@@ -144,8 +145,15 @@ fn recording_batched_ticks_preserves_rng_controller_map_and_world() {
     assert_eq!(frames[11].depth.as_ref().unwrap().raw.ms, 200);
     assert_eq!(frames[12].sweep.epoch, 2);
     assert!((frames[12].scan_age_s - 0.04).abs() < 1e-9);
-    assert_eq!(frames[12].sweep.pose, frames[10].pose);
-    assert_ne!(frames[12].sweep.pose, frames[12].pose);
+    let captured = frames[10].localization.unwrap();
+    let delivered = frames[12].localization.unwrap();
+    assert_eq!(captured.corrections, 0);
+    let fix = delivered.last_correction.unwrap();
+    assert!((fix.captured_at_s - 0.20).abs() < 1e-9);
+    assert_eq!(fix.prior, captured.fused.pose);
+    assert_eq!(frames[12].sweep.pose, fix.matched);
+    assert_ne!(fix.matched, frames[10].pose);
+    assert_ne!(fix.matched, delivered.fused.pose);
     assert!(!Arc::ptr_eq(&frames[0].sweep, &frames[12].sweep));
 }
 
@@ -271,7 +279,7 @@ fn stale_scan_pivot_veto_is_a_stop_and_depth_has_its_own_jump() {
             .title
             .contains("stale")
     );
-    assert_eq!(view::first_stop(&history.frames, true), Some(0));
+    assert_eq!(first_stop(&history.frames, true), Some(0));
     assert!(view::first_depth_stop(&history.frames).is_none());
     rt.execute(drive(0.));
     rt.execute(RuntimeCommand::SetLiveScanning(true));
@@ -280,7 +288,7 @@ fn stale_scan_pivot_veto_is_a_stop_and_depth_has_its_own_jump() {
     history.step(&mut rt, &mut cache, 0.02, None);
     let depth_stop = view::first_depth_stop(&history.frames).unwrap();
     assert_eq!(history.frames[depth_stop].ms, 820);
-    assert_eq!(view::first_stop(&history.frames, false), Some(0));
+    assert_eq!(first_stop(&history.frames, false), Some(0));
 }
 
 #[test]
@@ -372,4 +380,149 @@ fn autonomous_decisions_and_settle_scan_follow_virtual_time() {
     assert_eq!(settled.depth.as_ref().unwrap().raw.ms, 300);
     assert_eq!(settled.decision.unwrap().request, (0., 0.));
     assert_eq!(rt.snapshot().completed_goals, 1);
+}
+
+#[test]
+fn route_and_steering_stay_with_the_decision_that_used_them() {
+    let mut rt = ExperimentRuntime::new(RuntimeConfig {
+        simulate_depth: true,
+        physical_mount: SensorRig::Centered.lidar(),
+        estimated_mount: SensorRig::Centered.lidar(),
+        ..RuntimeConfig::for_layout(RoomLayout::TwoBoxes)
+    });
+    let mut h = History::default();
+    let mut cache = Cache::default();
+    rt.execute(RuntimeCommand::DriveTo([1.21, -0.33]));
+    h.step(&mut rt, &mut cache, 0.42, None);
+    rt.execute(RuntimeCommand::SetMovableBoxCenter {
+        x_m: 0.72,
+        y_m: -0.35,
+    });
+    h.step(&mut rt, &mut cache, 0.90, None);
+    let initial = h.frames.front().unwrap().destination.as_ref().unwrap();
+    let detour = h.frames.back().unwrap().destination.as_ref().unwrap();
+    assert_eq!(initial.reroutes, 0);
+    assert_eq!(detour.reroutes, 1);
+    assert_ne!(initial.route, detour.route);
+    assert_eq!(initial.goal, detour.goal);
+    for f in &h.frames {
+        let d = f.destination.as_ref().unwrap();
+        let (origin, plan) = f.steering.as_ref().unwrap();
+        assert_eq!(*origin, d.origin);
+        assert_eq!(plan.wheels, f.decision.unwrap().output);
+        assert!(Arc::ptr_eq(plan, &d.steering));
+    }
+    rt.execute(RuntimeCommand::CancelGoal);
+    h.step(&mut rt, &mut cache, 0.20, None);
+    assert!(h.frames.back().unwrap().destination.is_none());
+    assert!(h.frames[0].destination.is_some());
+}
+
+#[test]
+fn mission_replay_preserves_the_blocked_door_and_progress_on_each_leg() {
+    use mouse_sim::mission::{Action, Issue, Phase};
+    let mut rt = ExperimentRuntime::new(RuntimeConfig {
+        simulate_depth: true,
+        physical_mount: SensorRig::Centered.lidar(),
+        estimated_mount: SensorRig::Centered.lidar(),
+        ..RuntimeConfig::for_layout(RoomLayout::TwoRooms)
+    });
+    let mut history = History::default();
+    let mut cache = Cache::default();
+    rt.mission_action(Action::New).unwrap();
+    rt.mission_action(Action::Add([0., 1.2])).unwrap();
+    history.step(&mut rt, &mut cache, 0.1, None);
+    rt.mission_action(Action::Start).unwrap();
+    history.step(&mut rt, &mut cache, 0.6, None);
+    rt.execute(RuntimeCommand::SetMovableBoxCenter { x_m: 0., y_m: 0. });
+    // Mouse checks an apparent detour around the west end of the wall
+    // before concluding that the doorway was the only way through.
+    for _ in 0..100 {
+        history.step(&mut rt, &mut cache, 0.1, None);
+        if rt.mission().unwrap().phase == Phase::Recovering {
+            break;
+        }
+    }
+    assert_eq!(rt.mission().unwrap().issue, Some(Issue::NoRoute));
+    rt.execute(RuntimeCommand::SetMovableBoxPresent(false));
+    for _ in 0..40 {
+        history.step(&mut rt, &mut cache, 1., None);
+        if !rt.driving() {
+            break;
+        }
+    }
+    let frames = &history.frames;
+    let draft = frames.front().unwrap().mission.as_ref().unwrap();
+    assert_eq!(draft.phase, Phase::Draft);
+    assert!(draft.home.is_none());
+    let blocked = frames
+        .iter()
+        .find(|f| f.mission.as_ref().unwrap().issue == Some(Issue::NoRoute))
+        .unwrap();
+    assert!(blocked.room.movable_box_present);
+    assert_eq!(blocked.decision.unwrap().output, (0., 0.));
+    assert!(blocked.mission.as_ref().unwrap().visits.is_empty());
+    let back = frames
+        .iter()
+        .find(|f| f.mission.as_ref().unwrap().returning())
+        .unwrap();
+    assert!(!back.room.movable_box_present);
+    assert_eq!(back.mission.as_ref().unwrap().visits.len(), 1);
+    let result = frames.back().unwrap().mission.as_ref().unwrap();
+    assert_eq!(result.phase, Phase::Finished);
+    assert_eq!(result.visits.len(), 2);
+    assert_eq!(result.recoveries, 1);
+}
+
+#[test]
+fn replay_keeps_the_original_exploration_forecast_after_the_second_view_is_dropped() {
+    use mouse_sim::{
+        exploration::{Reason, Strategy},
+        mission::{Action, Phase},
+    };
+    let mut rt = ExperimentRuntime::new(RuntimeConfig {
+        simulate_depth: true,
+        physical_mount: SensorRig::Centered.lidar(),
+        estimated_mount: SensorRig::Centered.lidar(),
+        ..RuntimeConfig::for_layout(RoomLayout::TwoBoxes)
+    });
+    let mut history = History::default();
+    let mut cache = Cache::default();
+    rt.mission_action(Action::New).unwrap();
+    rt.mission_action(Action::Explore {
+        seconds: 60,
+        strategy: Strategy::Lookahead,
+    })
+    .unwrap();
+    let first = rt
+        .mission()
+        .unwrap()
+        .exploration
+        .as_ref()
+        .unwrap()
+        .decision
+        .clone();
+    assert!(first.chosen().unwrap().follow.is_some());
+    assert!(!first.forecast.is_empty());
+    for _ in 0..40 {
+        history.step(&mut rt, &mut cache, 1., None);
+        if !rt.driving() {
+            break;
+        }
+    }
+    let result = history.frames.back().unwrap().mission.as_ref().unwrap();
+    assert_eq!(result.phase, Phase::Finished);
+    let end = result.exploration.as_ref().unwrap();
+    assert_eq!(end.ending, Some(Reason::Complete));
+    assert!(end.decision.selected.is_none());
+    let departure = history.frames[0]
+        .mission
+        .as_ref()
+        .unwrap()
+        .exploration
+        .as_ref()
+        .unwrap();
+    assert_eq!(departure.decision, first);
+    assert!(departure.elapsed_s < 0.1);
+    assert!(end.elapsed_s > departure.elapsed_s);
 }

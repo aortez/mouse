@@ -337,11 +337,112 @@ fn ctl_cli_navigates_screens_settings_playground_and_demo_chat_over_unix_socket(
     let pg = ctl_json_ok(&mut harness, &sock, &["playground", "toggle-west-box"]);
     assert_eq!(pg["movable_box_present"], false);
     ctl_json_ok(&mut harness, &sock, &["playground", "restore"]);
+    let settings = ["playground", "localization", "inertial", "drift"];
+    let changed = ctl_json_ok(&mut harness, &sock, &settings);
+    assert_eq!(
+        changed["localization"]["settings"],
+        json!({"mode":"inertial","profile":"drift"})
+    );
+    assert!(changed["drive"].is_null());
+    assert!(
+        !run_ctl_while_pumping(
+            &mut harness,
+            &sock,
+            &["playground", "localization", "truth", "drift"]
+        )
+        .status
+        .success()
+    );
+    let drive = ctl_json_ok(
+        &mut harness,
+        &sock,
+        &["playground", "drive-to", "-1.15", "1.26"],
+    );
+    assert_eq!(drive["drive"]["goal_m"], json!([-1.15, 1.26]));
+    assert!(
+        !run_ctl_while_pumping(&mut harness, &sock, &["playground", "drive-to", "0", "500"])
+            .status
+            .success()
+    );
+    let state = ctl_json_ok(&mut harness, &sock, &["state"]);
+    assert_eq!(state["playground"]["drive"]["active"], true);
+    assert_eq!(
+        state["playground"]["localization"]["settings"],
+        changed["localization"]["settings"]
+    );
+    assert!(ctl_json_ok(&mut harness, &sock, &["playground", "stop-drive"])["drive"].is_null());
+
+    let new_mission = ["playground", "mission", "new"];
+    let pg = ctl_json_ok(&mut harness, &sock, &new_mission);
+    assert_eq!(pg["mission"]["phase"], "draft");
+    assert!(
+        !run_ctl_while_pumping(&mut harness, &sock, &["playground", "mission", "start"])
+            .status
+            .success()
+    );
+    let pg = ctl_json_ok(
+        &mut harness,
+        &sock,
+        &["playground", "mission", "add", "-1.15", "1.26"],
+    );
+    assert_eq!(pg["mission"]["stops"], json!([[-1.15, 1.26]]));
+    let pg = ctl_json_ok(
+        &mut harness,
+        &sock,
+        &["playground", "mission", "return", "off"],
+    );
+    assert_eq!(pg["mission"]["return_home"], false);
+    for (action, phase) in [
+        ("start", "running"),
+        ("pause", "paused"),
+        ("resume", "running"),
+    ] {
+        let pg = ctl_json_ok(&mut harness, &sock, &["playground", "mission", action]);
+        assert_eq!(pg["mission"]["phase"], phase);
+    }
+    let state = ctl_json_ok(&mut harness, &sock, &["state"]);
+    assert_eq!(
+        state["playground"]["mission"]["stops"],
+        json!([[-1.15, 1.26]])
+    );
+    let pg = ctl_json_ok(&mut harness, &sock, &["playground", "mission", "cancel"]);
+    assert!(pg["mission"].is_null());
+
+    ctl_json_ok(&mut harness, &sock, &new_mission);
+    assert!(
+        !run_ctl_while_pumping(
+            &mut harness,
+            &sock,
+            &["playground", "mission", "explore", "0"]
+        )
+        .status
+        .success()
+    );
+    let pg = ctl_json_ok(
+        &mut harness,
+        &sock,
+        &["playground", "mission", "explore", "45", "geometry"],
+    );
+    let explore = &pg["mission"]["exploration"];
+    assert_eq!(explore["seconds"], 45);
+    assert_eq!(explore["strategy"], "geometry");
+    assert!(explore["decision"]["choices"].is_array());
+    ctl_json_ok(&mut harness, &sock, &["playground", "mission", "cancel"]);
 
     // 5. Live Rover & Motion Lab navigation + live settings + honest disconnected E-stop (B1/N6).
     assert_eq!(
         ctl_json_ok(&mut harness, &sock, &["mode", "live"])["mode"],
         "live"
+    );
+    assert!(
+        !run_ctl_while_pumping(&mut harness, &sock, &new_mission)
+            .status
+            .success()
+    );
+    assert!(
+        !run_ctl_while_pumping(&mut harness, &sock, &settings)
+            .status
+            .success()
     );
     let bad_live_set = send_raw_while_pumping(
         &mut harness,
@@ -349,6 +450,11 @@ fn ctl_cli_navigates_screens_settings_playground_and_demo_chat_over_unix_socket(
         json!({"cmd": "live.set", "integrate_map": false, "pose": {"x_m": "bad", "y_m": 0.0, "heading_deg": 0.0}}),
     );
     assert_eq!(bad_live_set["ok"], false);
+    assert!(
+        !run_ctl_while_pumping(&mut harness, &sock, &["playground", "drive-to", "1", "1"])
+            .status
+            .success()
+    );
     assert_eq!(
         ctl_json_ok(&mut harness, &sock, &["state"])["live"]["integrate_map"],
         true

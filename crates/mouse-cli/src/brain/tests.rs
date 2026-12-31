@@ -93,14 +93,21 @@ fn saved_order_cannot_backfill_predictions_and_trailing_clears_are_applied() {
     let mut out = Vec::new();
     let net = NavNet::pretrained();
     let final_state = replay_scans(session.to_ndjson().unwrap().as_bytes(), |point| {
-        emit(&mut out, &point, predict(&net, &point, VIEW)?, GOAL, true)
+        emit(
+            &mut out,
+            &point,
+            predict(&net, &point, VIEW)?,
+            GOAL,
+            true,
+            true,
+        )
     })
     .unwrap();
     let row: serde_json::Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(row["status"], "stale");
     assert_eq!(row["map_epoch"], 0);
     assert_eq!(row["age_ms"], 301);
-    for field in ["features", "nav_output", "candidates"] {
+    for field in ["features", "nav_output", "candidates", "route"] {
         assert_eq!(row.get(field), Some(&serde_json::Value::Null));
     }
     assert_eq!(final_state.map_epoch(), 2);
@@ -129,4 +136,56 @@ fn missing_or_corrupt_source_data_never_becomes_empty_space() {
         *raw_hex = "xyz".to_string();
     }
     assert!(check(&partial).contains("raw_hex"));
+}
+
+#[test]
+fn route_option_reports_clipped_paths_and_refusals_without_emitting_motion_commands() {
+    let (points, _) = demo::experiment().unwrap();
+    let point = &points[0];
+    let report = |goal, route| {
+        let mut bytes = vec![];
+        let spec = PolarV1 {
+            goal_xy_m: Some(goal),
+            ..VIEW
+        };
+        emit(
+            &mut bytes,
+            point,
+            predict(&NavNet::pretrained(), point, spec).unwrap(),
+            goal,
+            true,
+            route,
+        )
+        .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    assert!(report(GOAL, false).get("route").is_none());
+    let plan = report(GOAL, true);
+    assert_eq!(plan["route"]["status"], "partial");
+    assert!(plan["route"]["path_world"].as_array().unwrap().len() > 1);
+    assert!(plan["route"].get("move_spec").is_none());
+    assert_eq!(report((100., 100.), true)["route"]["status"], "no_plan");
+}
+
+#[test]
+fn replay_keeps_predictions_but_declines_rover_clearances_on_a_different_grid() {
+    let (_, mut session) = demo::experiment().unwrap();
+    let SessionEvent::Meta { cell_m, .. } = &mut session.events[0] else {
+        unreachable!()
+    };
+    *cell_m = 0.025;
+    let net = NavNet::pretrained();
+    let mut count = 0;
+    replay_scans(session.to_ndjson().unwrap().as_bytes(), |p| {
+        let mut bytes = vec![];
+        emit(&mut bytes, &p, predict(&net, &p, VIEW)?, GOAL, true, true)?;
+        let row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(row["status"], "ok");
+        assert_eq!(row["route"]["status"], "no_plan");
+        assert_eq!(row["route"]["reason"], "Go To requires a 50 mm grid");
+        count += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(count, 4);
 }
