@@ -7536,3 +7536,426 @@ fn standby_1231v_float_and_gradual_awake_unplug_clear_without_breaking_plugged_l
         assert_frame_plugged_locked(&taper, &evs, t, "sub_cv_taper_settled_float_camera_sag");
     }
 }
+
+#[test]
+fn charging_soc_anchors_overpotential_without_plugin_jump_and_slews_realistically() {
+    // 1. Round-trip inverse OCV lookup across the entire 3S curve.
+    for v in [10.05, 10.50, 10.85, 11.15, 11.485, 11.85, 12.10, 12.35] {
+        let soc = estimate_soc_from_ocv(v);
+        let roundtrip_v = estimate_ocv_from_soc(soc);
+        assert!(
+            (roundtrip_v - v).abs() < 1e-6,
+            "OCV round-trip mismatch at {v} V: soc={soc}, back={roundtrip_v}"
+        );
+    }
+    assert_eq!(estimate_ocv_from_soc(f64::NAN), 10.05);
+    assert_eq!(estimate_ocv_from_soc(-5.0), 10.05);
+    assert_eq!(estimate_ocv_from_soc(120.0), 12.35);
+
+    // 2. Real-world standby plug-in: 11.39 V @ 0.38 A (~47% SoC) jumps +0.37 V to 11.76 V,
+    //    then experiences a wake-up load sag (11.68 V @ 0.60 A) and polarization rise to 11.84 V.
+    let unix0 = 1_798_674_000u64;
+    let mut tr = PowerTracker::new(None);
+    tr.observe_with_bus(0, unix0, 11.39, true, Some(0.38), Some(4.33));
+    for t in (50u64..=10_000).step_by(50) {
+        tr.observe_with_bus(t, unix0 + t / 1000, 11.39, true, Some(0.38), Some(4.33));
+    }
+    let pre_soc = tr.snapshot().soc_pct;
+    assert!(
+        (45.0..=49.0).contains(&pre_soc),
+        "expected ~47% SoC at 11.39V/0.38A, got {pre_soc}"
+    );
+
+    // Plug in charger: +0.37 V jump to 11.76 V for 10 s (covers 4 s debounce + attach commit).
+    let mut saw_attach = false;
+    for t in (10_050u64..=20_000).step_by(50) {
+        let evs = tr.observe_with_bus(t, unix0 + t / 1000, 11.76, true, Some(0.38), Some(4.47));
+        if evs
+            .iter()
+            .any(|e| e.kind == PowerEventKind::ChargerAttached)
+        {
+            saw_attach = true;
+            let attach_soc = tr.snapshot().soc_pct;
+            assert!(
+                (attach_soc - pre_soc).abs() <= 0.3,
+                "SoC must not jump on charger attach: pre={pre_soc}, at_attach={attach_soc}"
+            );
+        }
+        assert!(
+            (tr.snapshot().soc_pct - pre_soc).abs() <= 0.5,
+            "SoC drifted during plug-in at t={t}ms: pre={pre_soc}, cur={}",
+            tr.snapshot().soc_pct
+        );
+    }
+    assert!(saw_attach, "expected ChargerAttached on +0.37 V jump");
+    assert_eq!(tr.snapshot().state, PowerState::Charging);
+
+    // Waking USB load increases draw to 7.0 W and sags bus voltage slightly to 11.68 V:
+    // SoC must not dip backward while charging.
+    let before_wake_soc = tr.snapshot().soc_pct;
+    for t in (20_050u64..=25_000).step_by(50) {
+        tr.observe_with_bus(t, unix0 + t / 1000, 11.68, true, Some(0.60), Some(7.00));
+        assert!(
+            tr.snapshot().soc_pct >= before_wake_soc - 0.1,
+            "SoC dipped on wake-up load while charging: {before_wake_soc} -> {}",
+            tr.snapshot().soc_pct
+        );
+    }
+
+    // Polarization climbs to 11.84 V over the next 60 s: rate limiter keeps climb <= ~1.5%/min.
+    for t in (25_050u64..=85_000).step_by(50) {
+        tr.observe_with_bus(t, unix0 + t / 1000, 11.84, true, Some(0.38), Some(4.50));
+    }
+    let after_1m_soc = tr.snapshot().soc_pct;
+    assert!(
+        after_1m_soc >= pre_soc && after_1m_soc <= pre_soc + 2.0,
+        "1 min of charging should climb <=2%, not jump to ~70%: pre={pre_soc}, after_1m={after_1m_soc}"
+    );
+
+    // 45 minutes of CC/CV climb from 11.84 V -> 12.42 V reaches high SoC smoothly, capped <= 99%
+    // until PowerState::Full confirms.
+    let mut t = 85_000u64;
+    let total_steps = 45 * 60u64; // 1 Hz steps over 45 min
+    for i in 1..=total_steps {
+        t += 1_000;
+        let frac = i as f64 / total_steps as f64;
+        let v = 11.84 + (12.42 - 11.84) * frac;
+        tr.observe_with_bus(t, unix0 + t / 1000, v, true, Some(0.38), Some(v * 0.38));
+    }
+    let cc_cv_soc = tr.snapshot().soc_pct;
+    assert!(
+        (85.0..=99.0).contains(&cc_cv_soc),
+        "expected realistic high SoC (85..=99%) after 45m charge to 12.42V, got {cc_cv_soc}"
+    );
+
+    // Steady at 12.52 V for 4 minutes confirms PowerState::Full and glides smoothly to 100%.
+    let mut saw_full = false;
+    for _ in 0..240u64 {
+        t += 1_000;
+        let evs = tr.observe_with_bus(t, unix0 + t / 1000, 12.52, true, Some(0.35), Some(4.38));
+        saw_full |= evs.iter().any(|e| e.kind == PowerEventKind::ChargeFull);
+    }
+    assert!(saw_full, "expected ChargeFull after steady 12.52 V hold");
+    assert_eq!(tr.snapshot().state, PowerState::Full);
+    assert!(
+        tr.snapshot().soc_pct >= 99.5,
+        "expected Full to converge smoothly to ~100%, got {}",
+        tr.snapshot().soc_pct
+    );
+
+    // 3. Short charge + unplug continuity: plug in at ~47%, charge 1 min, unplug to 11.42 V @ 0.38 A.
+    let mut cycle = PowerTracker::new(None);
+    cycle.observe_with_bus(0, unix0, 11.39, true, Some(0.38), Some(4.33));
+    for s in (50u64..=10_000).step_by(50) {
+        cycle.observe_with_bus(s, unix0 + s / 1000, 11.39, true, Some(0.38), Some(4.33));
+    }
+    for s in (10_050u64..=70_000).step_by(50) {
+        cycle.observe_with_bus(s, unix0 + s / 1000, 11.82, true, Some(0.38), Some(4.49));
+    }
+    assert_eq!(cycle.snapshot().state, PowerState::Charging);
+    let pre_unplug_soc = cycle.snapshot().soc_pct;
+    assert!(
+        (46.0..=50.0).contains(&pre_unplug_soc),
+        "got {pre_unplug_soc}"
+    );
+    for s in (70_050u64..=80_000).step_by(50) {
+        cycle.observe_with_bus(s, unix0 + s / 1000, 11.42, true, Some(0.38), Some(4.34));
+    }
+    assert_eq!(cycle.snapshot().state, PowerState::Discharging);
+    assert!(
+        (cycle.snapshot().soc_pct - pre_unplug_soc).abs() <= 2.5,
+        "unplug should remain continuous: pre_unplug={pre_unplug_soc}, post_unplug={}",
+        cycle.snapshot().soc_pct
+    );
+
+    // 4. Cold boot already charging at 12.40 V subtracts default overpotential (not snapped to 100%)
+    //    and preserves persisted SoC across quick restart while charging; cold boot at 12.34 V
+    //    (below CHARGER_HIGH_V) retains 100% when climbing onto charger without pulling downward.
+    let mut cold = PowerTracker::new(None);
+    cold.observe_with_bus(0, unix0, 12.40, true, Some(0.45), Some(5.58));
+    assert_eq!(cold.snapshot().state, PowerState::Charging);
+    assert!(
+        (85.0..=98.5).contains(&cold.snapshot().soc_pct),
+        "cold boot charging at 12.40V should subtract overpotential, got {}",
+        cold.snapshot().soc_pct
+    );
+
+    let mut near_full = PowerTracker::new(None);
+    near_full.observe_with_bus(0, unix0, 12.34, true, Some(0.45), Some(5.55));
+    assert_eq!(near_full.snapshot().soc_pct, 100.0);
+    for s in (50u64..=12_000).step_by(50) {
+        near_full.observe_with_bus(s, unix0 + s / 1000, 12.40, true, Some(0.45), Some(5.58));
+    }
+    assert_eq!(near_full.snapshot().state, PowerState::Charging);
+    assert_eq!(
+        near_full.snapshot().soc_pct,
+        100.0,
+        "pre-Full 99% ceiling caps upward climb only and must not pull an existing 100% down"
+    );
+
+    let dir = std::env::temp_dir().join(format!("mouse-chg-persist-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("power_state.json");
+    let persisted = PersistedPowerState {
+        version: 2,
+        saved_unix_s: unix0,
+        soc_pct: 86.0,
+        usable_wh: USABLE_PACK_WH,
+        soc_calibrated: false,
+        last_v_volts: 12.40,
+        last_state: PowerState::Charging,
+        cycle_wh: 0.5,
+        cycle_ah: 0.04,
+        cycle_duration_s: 300,
+        cycle_start_v: 11.80,
+        full_start_anchor: false,
+        calib_eligible: false,
+        calib_discharge_wh: 0.0,
+        calib_start_v: 0.0,
+        charging_estimator_active: true,
+        charge_overpotential_v: 0.28,
+        charge_anchor_v: 12.40,
+    };
+    fs::write(&state_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
+    let mut warm = PowerTracker::with_config(None, Some(state_path), 0);
+    warm.observe_with_bus(0, unix0 + 15, 12.40, true, Some(0.45), Some(5.58));
+    assert_eq!(warm.snapshot().state, PowerState::Charging);
+    assert!(
+        (warm.snapshot().soc_pct - 86.0).abs() <= 0.2,
+        "warm restart while charging must preserve persisted SoC, got {}",
+        warm.snapshot().soc_pct
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn warm_restart_below_high_v_preserves_charging_soc_and_clears_on_unplug() {
+    let dir = std::env::temp_dir().join(format!("mouse-warm-chg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("power_state.json");
+    let unix0 = 1_798_675_000u64;
+
+    // 1. Charge attach at 11.39 V -> 11.76 V @ 0.38 A (~47% SoC) and save state.
+    let mut tr = PowerTracker::with_config(None, Some(state_path.clone()), 0);
+    tr.observe_with_bus(0, unix0, 11.39, true, Some(0.38), Some(4.33));
+    for t in (50u64..=10_000).step_by(50) {
+        tr.observe_with_bus(t, unix0 + t / 1000, 11.39, true, Some(0.38), Some(4.33));
+    }
+    for t in (10_050u64..=20_000).step_by(50) {
+        tr.observe_with_bus(t, unix0 + t / 1000, 11.76, true, Some(0.38), Some(4.47));
+    }
+    assert_eq!(tr.snapshot().state, PowerState::Charging);
+    let before_restart_soc = tr.snapshot().soc_pct;
+    assert!(
+        (45.0..=49.0).contains(&before_restart_soc),
+        "got {before_restart_soc}"
+    );
+    tr.save_state();
+
+    // 2. Three consecutive warm restarts at unchanged 11.76 V / 0.38 A must keep tether safe
+    //    (Unknown) AND hold SoC anchored without climbing toward the elevated raw OCV.
+    let mut now_unix = unix0 + 25;
+    for restart_idx in 1..=3u64 {
+        let mut restarted = PowerTracker::with_config(None, Some(state_path.clone()), 0);
+        restarted.observe_with_bus(0, now_unix, 11.76, true, Some(0.38), Some(4.47));
+        assert_eq!(
+            restarted.snapshot().tether_state,
+            TetherState::Unknown,
+            "restart #{restart_idx}: motion safety must keep tether Unknown below 12.35V"
+        );
+        assert!(
+            (restarted.snapshot().soc_pct - before_restart_soc).abs() <= 0.3,
+            "restart #{restart_idx}: SoC jumped from {before_restart_soc} to {}",
+            restarted.snapshot().soc_pct
+        );
+        for t in (50u64..=5_000).step_by(50) {
+            restarted.observe_with_bus(t, now_unix + t / 1000, 11.76, true, Some(0.38), Some(4.47));
+        }
+        assert!(
+            (restarted.snapshot().soc_pct - before_restart_soc).abs() <= 0.3,
+            "restart #{restart_idx}: SoC drifted during 5s steady hold: {}",
+            restarted.snapshot().soc_pct
+        );
+        restarted.save_state();
+        now_unix += 10;
+    }
+
+    // 3. Running 10 minutes uninterrupted at flat 11.76 V after warm restart must also hold flat.
+    let mut long_run = PowerTracker::with_config(None, Some(state_path.clone()), 0);
+    long_run.observe_with_bus(0, now_unix, 11.76, true, Some(0.38), Some(4.47));
+    for s in 1..=600u64 {
+        long_run.observe_with_bus(s * 1_000, now_unix + s, 11.76, true, Some(0.38), Some(4.47));
+    }
+    assert!(
+        (long_run.snapshot().soc_pct - before_restart_soc).abs() <= 0.5,
+        "10m flat post-restart drifted from {before_restart_soc} to {}",
+        long_run.snapshot().soc_pct
+    );
+
+    // 4. Unplugging after warm restart (11.76 -> 11.39 V) clears the restored anchor and tracks
+    //    real discharge downward cleanly.
+    let mut t = 600_000u64;
+    for _ in 0..120u64 {
+        t += 1_000;
+        long_run.observe_with_bus(t, now_unix + t / 1000, 11.00, true, Some(0.50), Some(5.50));
+    }
+    assert!(
+        long_run.snapshot().soc_pct < 30.0,
+        "unplugging after warm restart must clear charging anchor and track downward, got {}",
+        long_run.snapshot().soc_pct
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_current_and_falling_voltage_never_freeze_soc_and_load_cycles_stay_unbiased() {
+    let unix0 = 1_798_676_000u64;
+
+    // 1. B3a: AttachMedium paused by missing current while voltage falls to critical 10.09 V
+    //    must NOT freeze SoC at high percentage.
+    let mut med = PowerTracker::new(None);
+    med.observe_with_bus(0, unix0, 12.02, true, Some(0.50), Some(6.01));
+    for s in 1..=308u64 {
+        let v = if s < 300 { 12.02 } else { 12.10 };
+        med.observe_with_bus(s * 1_000, unix0 + s, v, true, Some(0.50), Some(v * 0.50));
+    }
+    // Current drops out at 308 s and pack discharges steadily down to 10.09 V.
+    let mut t = 308_000u64;
+    for step in 1..=201u64 {
+        t += 1_000;
+        let v = (12.10 - step as f64 * 0.01).max(10.09);
+        med.observe_with_bus(t, unix0 + t / 1000, v, true, None, None);
+    }
+    for _ in 0..60u64 {
+        t += 1_000;
+        med.observe_with_bus(t, unix0 + t / 1000, 10.09, true, None, None);
+    }
+    assert!(
+        med.snapshot().soc_pct < 10.0,
+        "missing current during AttachMedium must not freeze SoC through critical discharge, got {}",
+        med.snapshot().soc_pct
+    );
+    assert!(
+        med.snapshot().remaining_minutes.is_none_or(|m| m < 20.0),
+        "remaining_minutes must reflect critical discharge, got {:?}",
+        med.snapshot().remaining_minutes
+    );
+
+    // 2. B3b: Confirmed Charging + prolonged current loss + slow voltage decline (-0.01 V / 30 s)
+    //    to 10.09 V must pull SoC down out of latched 47% into low/critical range.
+    let mut latched = PowerTracker::new(None);
+    latched.observe_with_bus(0, unix0, 11.39, true, Some(0.38), Some(4.33));
+    for ms in (50u64..=10_000).step_by(50) {
+        latched.observe_with_bus(ms, unix0 + ms / 1000, 11.39, true, Some(0.38), Some(4.33));
+    }
+    for ms in (10_050u64..=20_000).step_by(50) {
+        latched.observe_with_bus(ms, unix0 + ms / 1000, 11.76, true, Some(0.38), Some(4.47));
+    }
+    assert_eq!(latched.snapshot().state, PowerState::Charging);
+    let mut lt = 20_000u64;
+    let mut v = 11.76_f64;
+    while v > 10.09 {
+        v = (v - 0.01).max(10.09);
+        for _ in 0..30u64 {
+            lt += 1_000;
+            latched.observe_with_bus(lt, unix0 + lt / 1000, v, true, None, None);
+        }
+    }
+    for _ in 0..60u64 {
+        lt += 1_000;
+        latched.observe_with_bus(lt, unix0 + lt / 1000, 10.09, true, None, None);
+    }
+    assert!(
+        latched.snapshot().soc_pct < 10.0,
+        "confirmed Charging with missing current and falling voltage to 10.09V must not stay stuck at 47%, got {}",
+        latched.snapshot().soc_pct
+    );
+
+    // 3. B4: Repeated alternating constant-OCV load cycles (11.40V@0.50A for 4s <-> 11.13V@1.58A
+    //    for 2s, both OCV 11.525V) must stay unbiased and cadence-independent across 20Hz and 1Hz.
+    let run_load_cycles = |step_ms: u64| -> (f64, f64) {
+        let mut tr = PowerTracker::new(None);
+        tr.observe_with_bus(0, unix0, 11.40, true, Some(0.50), Some(11.40 * 0.50));
+        tr.set_tether_state(TetherState::Disconnected, "operator", 0, unix0);
+        let init_soc = tr.snapshot().soc_pct;
+        let mut ms = 0u64;
+        for _ in 0..10 {
+            let phase1_end = ms + 4_000;
+            while ms < phase1_end {
+                ms += step_ms;
+                tr.observe_with_bus(
+                    ms,
+                    unix0 + ms / 1000,
+                    11.40,
+                    true,
+                    Some(0.50),
+                    Some(11.40 * 0.50),
+                );
+            }
+            let phase2_end = ms + 2_000;
+            while ms < phase2_end {
+                ms += step_ms;
+                tr.observe_with_bus(
+                    ms,
+                    unix0 + ms / 1000,
+                    11.13,
+                    true,
+                    Some(1.58),
+                    Some(11.13 * 1.58),
+                );
+            }
+        }
+        (init_soc, tr.snapshot().soc_pct)
+    };
+    let (init_20hz, end_20hz) = run_load_cycles(50);
+    let (init_1hz, end_1hz) = run_load_cycles(1_000);
+    assert!(
+        (end_20hz - init_20hz).abs() <= 1.5,
+        "20Hz alternating constant-OCV cycles biased SoC: {init_20hz} -> {end_20hz}"
+    );
+    assert!(
+        (end_1hz - init_1hz).abs() <= 1.5,
+        "1Hz alternating constant-OCV cycles biased SoC: {init_1hz} -> {end_1hz}"
+    );
+    assert!(
+        (end_20hz - end_1hz).abs() <= 0.6,
+        "20Hz vs 1Hz cadence mismatch: 20Hz={end_20hz}, 1Hz={end_1hz}"
+    );
+
+    // 4. N3: Telemetry outage during Full confirmation hold must reset the hold timer and never
+    //    award retroactive 6%/min Full convergence credit across the gap.
+    let mut gap_tr = PowerTracker::new(None);
+    gap_tr.observe_with_bus(0, unix0, 11.39, true, Some(0.38), Some(4.33));
+    for ms in (50u64..=10_000).step_by(50) {
+        gap_tr.observe_with_bus(ms, unix0 + ms / 1000, 11.39, true, Some(0.38), Some(4.33));
+    }
+    let mut gt = 10_000u64;
+    for i in 1..=1800u64 {
+        gt += 1_000;
+        let v = 11.76 + (12.52 - 11.76) * (i as f64 / 1800.0);
+        gap_tr.observe_with_bus(gt, unix0 + gt / 1000, v, true, Some(0.38), Some(v * 0.38));
+    }
+    // Hold 25 s at 12.52 V (well short of FULL_HOLD_MS = 120 s).
+    for _ in 0..25u64 {
+        gt += 1_000;
+        gap_tr.observe_with_bus(gt, unix0 + gt / 1000, 12.52, true, Some(0.35), Some(4.38));
+    }
+    assert_eq!(gap_tr.snapshot().state, PowerState::Charging);
+    let pre_gap_soc = gap_tr.snapshot().soc_pct;
+    // 120 s telemetry outage, then returning sample at 12.52 V.
+    gt += 120_000;
+    let evs = gap_tr.observe_with_bus(gt, unix0 + gt / 1000, 12.52, true, Some(0.35), Some(4.38));
+    assert!(
+        !evs.iter().any(|e| e.kind == PowerEventKind::ChargeFull),
+        "telemetry outage must reset Full hold timer instead of committing ChargeFull immediately"
+    );
+    assert_eq!(gap_tr.snapshot().state, PowerState::Charging);
+    assert!(
+        gap_tr.snapshot().soc_pct - pre_gap_soc <= 2.6,
+        "outage must not receive retroactive Full convergence credit: {pre_gap_soc} -> {}",
+        gap_tr.snapshot().soc_pct
+    );
+}

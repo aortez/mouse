@@ -155,6 +155,36 @@ pub const USABLE_PACK_WH: f64 = 16.0;
 const PACK_R_INT_OHM: f64 = 0.25;
 const DEFAULT_LOAD_W: f64 = 6.0;
 const MIN_RUNTIME_LOAD_W: f64 = 1.5;
+/// Charging overpotential and real-time SoC slew parameters. Because RaspRover's INA219 is
+/// on the 5V DC-DC load branch rather than inline with the battery pack, terminal voltage rises
+/// above true OCV during CC/CV charging; subtract the anchored overpotential (tapering to 0 V
+/// at the CV full ceiling) and cap upward SoC slew to a physical charging rate.
+const DEFAULT_CHARGE_OVERPOTENTIAL_V: f64 = 0.30;
+const MAX_CHARGE_OVERPOTENTIAL_V: f64 = 0.70;
+const CHARGE_CV_TAPER_TOP_V: f64 = FULL_V;
+const CHARGE_TAPER_MIN_SPAN_V: f64 = 0.25;
+/// Caps upward charging progress before `PowerState::Full` confirms without pulling down a
+/// pack whose SoC estimate was already above 99%.
+const MAX_CHARGING_SOC_BEFORE_FULL: f64 = 99.0;
+const CHARGE_SOC_TAU_S: f64 = 60.0;
+const MAX_CHARGE_SOC_PCT_PER_MIN: f64 = 1.2;
+const FULL_SOC_TAU_S: f64 = 30.0;
+const FULL_CONVERGE_SOC_PCT_PER_MIN: f64 = 6.0;
+/// Maximum duration to hold SoC steady during short-window charger-attach debounce so missing
+/// current can never freeze the fuel gauge indefinitely.
+const SOC_ATTACH_FREEZE_MAX_MS: u64 = 15_000;
+/// Symmetric real-time OCV anchor time constants when off-charger (cadence-independent across
+/// 1 Hz–20 Hz telemetry).
+const OFF_CHARGER_IDLE_OCV_TAU_S: f64 = 30.0;
+const OFF_CHARGER_MOVING_OCV_TAU_S: f64 = 120.0;
+/// Downward OCV recovery when sustained sub-float voltage contradicts a latched charging state
+/// (e.g. prolonged INA219 current loss during actual discharge).
+const CHARGING_CONTRADICTION_DOWN_TAU_S: f64 = 30.0;
+const CHARGING_CONTRADICTION_DROP_PCT: f64 = 2.0;
+/// Maximum allowable voltage drop across a warm restart to retain an estimator-only charging
+/// anchor below `CHARGER_HIGH_V` (larger drops indicate unplugging while down).
+const RESTORED_CHARGE_MAX_DROP_V: f64 = 0.12;
+const MAX_SOC_SLEW_DT_S: f64 = 600.0;
 
 /// Piecewise-linear 3S Li-ion open-circuit voltage (load-compensated `V_bus + I * R_int`) to SoC %.
 const OCV_3S_CURVE: &[(f64, f64)] = &[
@@ -189,6 +219,31 @@ pub fn estimate_soc_from_ocv(ocv_v: f64) -> f64 {
         }
     }
     last.1
+}
+
+/// Inverse of [`estimate_soc_from_ocv`]: map an estimated state-of-charge percentage `[0, 100]`
+/// back to its resting 3S open-circuit voltage on `OCV_3S_CURVE`.
+pub fn estimate_ocv_from_soc(soc_pct: f64) -> f64 {
+    if !soc_pct.is_finite() {
+        return OCV_3S_CURVE[0].0;
+    }
+    let clamped = soc_pct.clamp(0.0, 100.0);
+    if clamped <= OCV_3S_CURVE[0].1 {
+        return OCV_3S_CURVE[0].0;
+    }
+    let last = OCV_3S_CURVE[OCV_3S_CURVE.len() - 1];
+    if clamped >= last.1 {
+        return last.0;
+    }
+    for win in OCV_3S_CURVE.windows(2) {
+        let (v0, s0) = win[0];
+        let (v1, s1) = win[1];
+        if clamped <= s1 {
+            let frac = ((clamped - s0) / (s1 - s0)).clamp(0.0, 1.0);
+            return v0 + frac * (v1 - v0);
+        }
+    }
+    last.0
 }
 
 const MAX_EVENTS: usize = 200;
@@ -248,6 +303,12 @@ pub struct PersistedPowerState {
     pub calib_discharge_wh: f64,
     #[serde(default)]
     pub calib_start_v: f64,
+    #[serde(default)]
+    pub charging_estimator_active: bool,
+    #[serde(default)]
+    pub charge_overpotential_v: f64,
+    #[serde(default)]
+    pub charge_anchor_v: f64,
 }
 
 /// Read an optional physical barrel-jack / GPIO tether detection switch value (`"0"` or `"1"`).
@@ -558,6 +619,18 @@ pub struct PowerTracker {
     snapshot: PowerSnapshot,
     /// Unrounded hybrid coulomb + OCV state-of-charge percentage `[0, 100]`.
     soc_exact_pct: f64,
+    /// Estimated charging overpotential (`V_bus - V_ocv >= 0`) anchored on charger attach or
+    /// high-voltage boot, tapering smoothly toward `0 V` as terminal voltage reaches CV full.
+    charge_overpotential_v: f64,
+    /// Terminal voltage anchor recorded alongside `charge_overpotential_v`.
+    charge_anchor_v: f64,
+    /// Estimator-only carry-over when a warm restart resumes a recent charging session below
+    /// `CHARGER_HIGH_V` while keeping `snapshot.state == Unknown` and `tether == boot_unknown`
+    /// for motion safety. Cleared immediately on discharge, unplug, or contradictory drop.
+    restored_charging_estimator: bool,
+    /// Monotonic timestamp when the pre-commit charger-attach SoC freeze began (bounded by
+    /// `SOC_ATTACH_FREEZE_MAX_MS`).
+    soc_attach_freeze_since_ms: Option<u64>,
     /// Learned or default usable battery energy (`Wh`) from full float to cutoff.
     usable_wh: f64,
     /// True once `usable_wh` has been fitted to a full-to-low discharge cycle.
@@ -734,6 +807,10 @@ impl PowerTracker {
                 ..PowerSnapshot::default()
             },
             soc_exact_pct: 0.0,
+            charge_overpotential_v: 0.0,
+            charge_anchor_v: 0.0,
+            restored_charging_estimator: false,
+            soc_attach_freeze_since_ms: None,
             usable_wh: USABLE_PACK_WH,
             soc_calibrated: false,
             calib_eligible: false,
@@ -845,6 +922,8 @@ impl PowerTracker {
         if self.snapshot.samples == 0 {
             return None;
         }
+        let charging_estimator_active =
+            self.snapshot.state.is_on_charger() || self.restored_charging_estimator;
         Some((
             path,
             PersistedPowerState {
@@ -863,6 +942,17 @@ impl PowerTracker {
                 calib_eligible: self.calib_eligible,
                 calib_discharge_wh: self.calib_discharge_wh,
                 calib_start_v: self.calib_start_v,
+                charging_estimator_active,
+                charge_overpotential_v: if charging_estimator_active {
+                    (self.charge_overpotential_v * 1000.0).round() / 1000.0
+                } else {
+                    0.0
+                },
+                charge_anchor_v: if charging_estimator_active {
+                    (self.charge_anchor_v * 1000.0).round() / 1000.0
+                } else {
+                    0.0
+                },
             },
         ))
     }
@@ -1561,6 +1651,17 @@ impl PowerTracker {
                     | PendingStateKind::AttachFastOcv
                     | PendingStateKind::AttachSlope
                     | PendingStateKind::AttachMedium
+            )
+        })
+    }
+
+    fn has_short_pending_attach(&self) -> bool {
+        self.pending_transition.is_some_and(|(k, _, _)| {
+            matches!(
+                k,
+                PendingStateKind::AttachFast
+                    | PendingStateKind::AttachFastOcv
+                    | PendingStateKind::AttachSlope
             )
         })
     }
@@ -2510,6 +2611,13 @@ impl PowerTracker {
             }
             TetherState::Disconnected => {
                 let mut cycle_reset_done = false;
+                if self.restored_charging_estimator {
+                    self.restored_charging_estimator = false;
+                    if !self.snapshot.state.is_on_charger() {
+                        self.charge_overpotential_v = 0.0;
+                        self.charge_anchor_v = 0.0;
+                    }
+                }
                 // If a physical switch proves the cord is unplugged, cancel any inferred-charging
                 // false positive below CHARGER_HIGH_V (using the exact same V_EPS predicate as
                 // high-voltage attach) so critical shutdown and discharge tracking stay accurate.
@@ -2518,6 +2626,9 @@ impl PowerTracker {
                     && !self.has_high_charger_voltage()
                 {
                     self.snapshot.state = PowerState::Discharging;
+                    self.charge_overpotential_v = 0.0;
+                    self.charge_anchor_v = 0.0;
+                    self.restored_charging_estimator = false;
                     self.full_since_ms = None;
                     self.prior_charge_plateau = None;
                     self.attach_suspected_baseline = None;
@@ -2671,6 +2782,7 @@ impl PowerTracker {
             let mut cycle_start_v = v_volts;
             let mut cycle_duration_s = 0u64;
             let mut restored_soc: Option<f64> = None;
+            let mut restored_charge_anchor: Option<(f64, f64)> = None;
             self.invalidate_calibration();
             if !high_v_boot
                 && tether_state == TetherState::Disconnected
@@ -2684,6 +2796,35 @@ impl PowerTracker {
                 let v_close = (v_volts - ps.last_v_volts).abs() <= PERSIST_SOC_MAX_V_DIFF;
                 if age_s <= PERSIST_SOC_MAX_AGE_S && v_close && ps.soc_pct.is_finite() {
                     restored_soc = Some(ps.soc_pct.clamp(0.0, 100.0));
+                }
+                let persisted_was_charging =
+                    ps.last_state.is_on_charger() || ps.charging_estimator_active;
+                if age_s <= PERSIST_CYCLE_MAX_AGE_S
+                    && v_close
+                    && persisted_was_charging
+                    && tether_state != TetherState::Disconnected
+                    && v_volts >= ps.last_v_volts - RESTORED_CHARGE_MAX_DROP_V - V_EPS
+                {
+                    let anchor_pair = if ps.charge_overpotential_v.is_finite()
+                        && ps.charge_overpotential_v > 0.0
+                        && ps.charge_anchor_v.is_finite()
+                        && ps.charge_anchor_v > 5.0
+                    {
+                        Some((
+                            ps.charge_overpotential_v
+                                .clamp(0.0, MAX_CHARGE_OVERPOTENTIAL_V),
+                            ps.charge_anchor_v,
+                        ))
+                    } else {
+                        restored_soc.map(|prev| {
+                            (
+                                (v_volts - estimate_ocv_from_soc(prev))
+                                    .clamp(0.0, MAX_CHARGE_OVERPOTENTIAL_V),
+                                v_volts,
+                            )
+                        })
+                    };
+                    restored_charge_anchor = anchor_pair;
                 }
                 if age_s <= PERSIST_CYCLE_MAX_AGE_S
                     && v_close
@@ -2701,7 +2842,7 @@ impl PowerTracker {
                     let persisted_calib_ok =
                         ps.calib_eligible || (ps.version == 1 && ps.full_start_anchor);
                     if !high_v_boot
-                        && !ps.last_state.is_on_charger()
+                        && !persisted_was_charging
                         && tether_state != TetherState::Connected
                         && persisted_calib_ok
                     {
@@ -2783,7 +2924,33 @@ impl PowerTracker {
             self.cycle_peak_ocv_v = init_ocv;
             self.sustained_peak = None;
             self.ever_moved = !motors_idle;
-            self.update_soc_estimate(true, 0.0, true, restored_soc);
+            if boot_state.is_on_charger() {
+                self.restored_charging_estimator = false;
+                if let Some((op, anchor)) = restored_charge_anchor {
+                    self.charge_overpotential_v = op;
+                    self.charge_anchor_v = anchor;
+                } else if let Some(prev) = restored_soc {
+                    self.charge_overpotential_v = (v_volts - estimate_ocv_from_soc(prev))
+                        .clamp(0.0, MAX_CHARGE_OVERPOTENTIAL_V);
+                    self.charge_anchor_v = v_volts;
+                } else {
+                    self.charge_overpotential_v = DEFAULT_CHARGE_OVERPOTENTIAL_V;
+                    self.charge_anchor_v =
+                        v_volts.min(CHARGE_CV_TAPER_TOP_V - CHARGE_TAPER_MIN_SPAN_V);
+                }
+            } else if let Some((op, anchor)) = restored_charge_anchor
+                && restored_soc.is_some()
+            {
+                self.restored_charging_estimator = true;
+                self.charge_overpotential_v = op;
+                self.charge_anchor_v = anchor;
+            } else {
+                self.restored_charging_estimator = false;
+                self.charge_overpotential_v = 0.0;
+                self.charge_anchor_v = 0.0;
+            }
+            self.soc_attach_freeze_since_ms = None;
+            self.update_soc_estimate(true, 0.0, 0.0, mono_ms, boot_state, true, restored_soc);
             if motors_idle {
                 self.idle_since_ms = Some(mono_ms);
                 self.idle_history.push_back(IdleHistoryPoint {
@@ -2879,11 +3046,13 @@ impl PowerTracker {
             }
         }
 
+        let prev_power_state = self.snapshot.state;
         let telemetry_gap = prev_gap_ms.is_some_and(|dt| dt > TELEMETRY_GAP_RESET_MS);
         if telemetry_gap {
             // A multi-second telemetry outage must never advance or confirm an in-flight transition
             // debounce, nor carry stale pre-outage dip values into the first recovered sample.
             self.pending_transition = None;
+            self.full_since_ms = None;
             self.synced_current_streak = 0;
             self.valid_current_since_ms = None;
             self.idle_current_a = None;
@@ -3472,7 +3641,16 @@ impl PowerTracker {
             self.critical_samples = 0;
         }
         self.update_critical_countdown(mono_ms);
-        self.update_soc_estimate(motors_idle, delta_wh, false, None);
+        let soc_dt_s = prev_gap_ms.map_or(0.0, |ms| (ms as f64 / 1000.0).min(MAX_SOC_SLEW_DT_S));
+        self.update_soc_estimate(
+            motors_idle,
+            delta_wh,
+            soc_dt_s,
+            mono_ms,
+            prev_power_state,
+            false,
+            None,
+        );
         if !emitted.is_empty()
             || self
                 .last_state_save_ms
@@ -3581,53 +3759,140 @@ impl PowerTracker {
         })
     }
 
+    fn charging_target_soc(&self, v_ref: f64) -> f64 {
+        let top_v = CHARGE_CV_TAPER_TOP_V.max(self.charge_anchor_v + CHARGE_TAPER_MIN_SPAN_V);
+        let taper = ((top_v - v_ref) / (top_v - self.charge_anchor_v)).clamp(0.0, 1.0);
+        let charging_ocv = v_ref - self.charge_overpotential_v * taper;
+        estimate_soc_from_ocv(charging_ocv).min(MAX_CHARGING_SOC_BEFORE_FULL)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn update_soc_estimate(
         &mut self,
         motors_idle: bool,
         delta_wh: f64,
+        dt_s: f64,
+        mono_ms: u64,
+        prev_state: PowerState,
         initial: bool,
         restored_soc: Option<f64>,
     ) {
-        // Compensate terminal voltage for IR drop (`V_ocv ≈ V_bus + I * R_int`) when idle
-        // so opening the camera or a short motor pulse does not cause the SoC bar to twitch.
-        let i_comp = self.effective_current_a();
+        // Compensate terminal voltage for IR drop (`V_ocv ≈ V_bus + I * R_int`) using matched
+        // alpha=0.30 voltage/current filters so repeated load steps introduce zero phase-lag bias.
+        // While charging (or carrying a recent warm-restarted charging anchor), subtract the
+        // anchored charging overpotential instead and rate-limit upward progress by real dt.
+        let i_ocv = self.current_for_ocv();
+        let i_runtime = self.effective_current_a();
         let v_ref = if motors_idle {
             self.idle_ema_v
         } else {
-            self.snapshot.ema_v
+            self.fast_ema_v
         };
-        let raw_soc = estimate_soc_from_ocv(v_ref + i_comp * PACK_R_INT_OHM);
-        let smoothed_soc = if initial {
-            match restored_soc {
-                Some(prev) => 0.75 * prev + 0.25 * raw_soc,
-                None => raw_soc,
+        let raw_soc = estimate_soc_from_ocv(v_ref + i_ocv * PACK_R_INT_OHM);
+
+        if self.restored_charging_estimator
+            && (self.snapshot.state == PowerState::Discharging
+                || self.snapshot.tether_state == TetherState::Disconnected
+                || v_ref < self.charge_anchor_v - RESTORED_CHARGE_MAX_DROP_V - V_EPS)
+        {
+            self.restored_charging_estimator = false;
+            if !self.snapshot.state.is_on_charger() {
+                self.charge_overpotential_v = 0.0;
+                self.charge_anchor_v = 0.0;
             }
-        } else if self.snapshot.state.is_on_charger() {
-            // INA219 measures load rather than charger input current, so track upward via OCV.
-            if self.snapshot.state == PowerState::Full {
-                (0.95 * self.soc_exact_pct + 0.05 * 100.0).min(100.0)
+        }
+
+        let using_charging_model =
+            self.snapshot.state.is_on_charger() || self.restored_charging_estimator;
+        let short_attach_signal = !using_charging_model
+            && (self.attach_suspected_baseline.is_some() || self.has_short_pending_attach());
+        if !short_attach_signal {
+            self.soc_attach_freeze_since_ms = None;
+        }
+
+        let smoothed_soc = if initial {
+            if using_charging_model {
+                match restored_soc {
+                    Some(prev) => prev.clamp(0.0, 100.0),
+                    None => self.charging_target_soc(v_ref),
+                }
             } else {
-                0.985 * self.soc_exact_pct + 0.015 * raw_soc
+                match restored_soc {
+                    Some(prev) => 0.75 * prev + 0.25 * raw_soc,
+                    None => raw_soc,
+                }
+            }
+        } else if using_charging_model {
+            if dt_s <= 0.0 {
+                self.soc_exact_pct
+            } else {
+                // Separate conservative tether latching from fuel-gauge sanity: if sustained
+                // sub-float voltage puts even discharge-compensated OCV below the gauge, follow
+                // voltage downward so prolonged current loss cannot freeze the gauge at high SoC.
+                let contradicts_charging = raw_soc
+                    < self.soc_exact_pct - CHARGING_CONTRADICTION_DROP_PCT
+                    && (v_ref < FLOAT_CHARGE_MIN_V - V_EPS
+                        || self.snapshot.level != BatteryLevel::Ok);
+                if contradicts_charging {
+                    if self.restored_charging_estimator && !self.snapshot.state.is_on_charger() {
+                        self.restored_charging_estimator = false;
+                        self.charge_overpotential_v = 0.0;
+                        self.charge_anchor_v = 0.0;
+                    }
+                    let alpha = 1.0 - (-dt_s / CHARGING_CONTRADICTION_DOWN_TAU_S).exp();
+                    self.soc_exact_pct + (raw_soc - self.soc_exact_pct) * alpha
+                } else if self.snapshot.state == PowerState::Full && prev_state == PowerState::Full
+                {
+                    let alpha = 1.0 - (-dt_s / FULL_SOC_TAU_S).exp();
+                    let max_step = FULL_CONVERGE_SOC_PCT_PER_MIN * (dt_s / 60.0);
+                    let step = ((100.0 - self.soc_exact_pct).max(0.0) * alpha).min(max_step);
+                    (self.soc_exact_pct + step).min(100.0)
+                } else {
+                    let target_soc = self.charging_target_soc(v_ref);
+                    if target_soc > self.soc_exact_pct {
+                        let alpha = 1.0 - (-dt_s / CHARGE_SOC_TAU_S).exp();
+                        let max_step = MAX_CHARGE_SOC_PCT_PER_MIN * (dt_s / 60.0);
+                        let step = ((target_soc - self.soc_exact_pct) * alpha).min(max_step);
+                        (self.soc_exact_pct + step).min(MAX_CHARGING_SOC_BEFORE_FULL)
+                    } else {
+                        self.soc_exact_pct
+                    }
+                }
             }
         } else {
-            // Hybrid coulomb-counting + gentle OCV anchor while discharging.
+            // Hybrid coulomb-counting + symmetric dt-based OCV anchor while discharging.
             let coulomb_soc = if delta_wh > 0.0 && self.usable_wh > 1.0 {
                 (self.soc_exact_pct - (delta_wh / self.usable_wh) * 100.0).clamp(0.0, 100.0)
             } else {
                 self.soc_exact_pct
             };
-            if motors_idle {
-                0.992 * coulomb_soc + 0.008 * raw_soc
+            let freeze_for_attach = if short_attach_signal && raw_soc > self.soc_exact_pct {
+                let since = *self.soc_attach_freeze_since_ms.get_or_insert(mono_ms);
+                mono_ms.saturating_sub(since) <= SOC_ATTACH_FREEZE_MAX_MS
             } else {
-                // Trust coulomb integration during active motor bursts to eliminate sag bounce.
-                0.9985 * coulomb_soc + 0.0015 * raw_soc
+                false
+            };
+            if freeze_for_attach {
+                // Hold SoC steady during bounded short-window charger-attach debounce so the
+                // terminal voltage step cannot pull SoC upward before `ChargerAttached` commits.
+                self.soc_exact_pct
+            } else if dt_s <= 0.0 {
+                coulomb_soc
+            } else {
+                let tau_s = if motors_idle {
+                    OFF_CHARGER_IDLE_OCV_TAU_S
+                } else {
+                    OFF_CHARGER_MOVING_OCV_TAU_S
+                };
+                let alpha = 1.0 - (-dt_s / tau_s).exp();
+                coulomb_soc + (raw_soc - coulomb_soc) * alpha
             }
         }
         .clamp(0.0, 100.0);
 
         self.soc_exact_pct = smoothed_soc;
         let remaining_wh = (smoothed_soc / 100.0) * self.usable_wh;
-        let low_soc_pct = estimate_soc_from_ocv(LOW_ENTER_V + i_comp * PACK_R_INT_OHM);
+        let low_soc_pct = estimate_soc_from_ocv(LOW_ENTER_V + i_runtime * PACK_R_INT_OHM);
         let remaining_to_low_wh = ((smoothed_soc - low_soc_pct).max(0.0) / 100.0) * self.usable_wh;
         let load_w = self
             .ema_load_w
@@ -4165,6 +4430,10 @@ impl PowerTracker {
                             self.snapshot.tether_source = "inferred_charging".to_owned();
                         }
                         self.reset_cycle(mono_ms, ema);
+                        let anchor_ocv = estimate_ocv_from_soc(self.soc_exact_pct);
+                        self.charge_overpotential_v =
+                            (ema - anchor_ocv).clamp(0.0, MAX_CHARGE_OVERPOTENTIAL_V);
+                        self.charge_anchor_v = ema;
                         self.full_since_ms = None;
                         self.idle_history.clear();
                         self.last_idle_point = None;
@@ -4707,6 +4976,10 @@ impl PowerTracker {
     fn reset_cycle(&mut self, mono_ms: u64, start_v: f64) {
         self.cycle_started_ms = mono_ms;
         self.cycle_duration_offset_s = 0;
+        self.charge_overpotential_v = 0.0;
+        self.charge_anchor_v = 0.0;
+        self.restored_charging_estimator = false;
+        self.soc_attach_freeze_since_ms = None;
         self.cycle_peak_v = start_v;
         let start_ocv = start_v + self.current_for_ocv() * PACK_R_INT_OHM;
         self.cycle_peak_ocv_v = start_ocv;

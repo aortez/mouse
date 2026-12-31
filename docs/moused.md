@@ -89,10 +89,14 @@ and resuming a stock background service on every connection.
   - **Auto-wake:** New TCP `:7420` stream clients, `POST /wake`,
     `POST /standby {"enabled": false}`, active motion `POST` routes (`/step`,
     `/waypoint`, `/path`, `/path/queue`, `/goto`, `/orbit`, `/drive`, `/gimbal`),
-    and on-demand camera routes (`GET /snapshot.jpg`, `GET /stream.mjpg`)
-    immediately restore USB VBUS and resume workers (motion and camera routes
-    return `503 Service Unavailable` with `{"waking": true}` so the rover never
-    moves or captures before USB re-enumerates in ~2–3 s).
+    on-demand camera routes (`GET /snapshot.jpg`, `GET /stream.mjpg`), and
+    physical/power wake events (`wheel_nudge`, `pickup_tilt`, and
+    `charger_attached` once voltage is non-critical) immediately restore USB
+    VBUS and resume workers (motion and camera routes return `503 Service
+    Unavailable` with `{"waking": true}` so the rover never moves or captures
+    before USB re-enumerates in ~2–3 s; after a `charger_attached` wake the
+    normal `--idle-standby-secs` timer still returns the rover to low-power
+    standby if idle so the pack charges faster with LiDAR off).
   - **Passive routes never wake standby:** `GET /health`, `/status`, `/metrics`,
     `/devices`, `/events`, `/logs`, `/chat`, `/perception`, `/terrain`,
     `/motion`, `/lidar/sectors`, `/map`, `/viewpoints`, `/landmarks`, and
