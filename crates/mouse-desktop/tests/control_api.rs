@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui_kittest::Harness;
@@ -22,15 +22,14 @@ use mouse_desktop::{
 use playtime_chat_ui::{ChatEvent, ChatTurn, TurnStatus, TurnTelemetry};
 use serde_json::{Value, json};
 
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
 struct TempTestDir(PathBuf);
 
 impl TempTestDir {
     fn new(label: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir =
-            std::env::temp_dir().join(format!("mdctl-t-{label}-{}-{nanos}", std::process::id()));
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("md-{label}-{}-{seq}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -857,7 +856,7 @@ fn arena_camera_control_api_mock_frame_viewport_and_bridge_work_end_to_end() {
         json!({"cmd": "arena.set_mock_frame", "clear": true})
     );
 
-    let dir = TempTestDir::new("arena-cam-api");
+    let dir = TempTestDir::new("ac");
     let sock = dir.0.join("control.sock");
     let mut cfg = DesktopConfig {
         mode: WorkbenchMode::Live,
@@ -894,6 +893,26 @@ fn arena_camera_control_api_mock_frame_viewport_and_bridge_work_end_to_end() {
     assert_eq!(fpv_resp["ok"], true);
     assert_eq!(fpv_resp["result"]["live_fpv_source"], "arena");
 
+    // Reject invalid JSON parameters strictly without mutating state (N3).
+    let bad_w = call(
+        &mut app,
+        json!({"cmd": "arena.set_mock_frame", "width": 4294967300u64, "height": 360}),
+    );
+    assert_eq!(bad_w["ok"], false, "overflowing width must be rejected");
+    let bad_rgb = call(
+        &mut app,
+        json!({"cmd": "arena.set_mock_frame", "width": 320, "height": 180, "rgb": [9, 1]}),
+    );
+    assert_eq!(bad_rgb["ok"], false, "short rgb array must be rejected");
+    let bad_path = call(
+        &mut app,
+        json!({"cmd": "arena.set_mock_frame", "path": dir.0.join("no-such.png").display().to_string()}),
+    );
+    assert_eq!(bad_path["ok"], false, "missing image file must be rejected");
+    let st_unmodified = call(&mut app, json!({"cmd": "arena.status"}));
+    assert_eq!(st_unmodified["result"]["mocked"], false);
+
+    // Inject a valid mock frame (prepared asynchronously off the UI thread).
     let mock_resp = call(
         &mut app,
         json!({"cmd": "arena.set_mock_frame", "width": 320, "height": 180, "rgb": [30, 90, 120]}),

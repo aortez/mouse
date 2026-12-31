@@ -2124,13 +2124,14 @@ pub fn render_live_camera_fpv(
 }
 
 /// Render the external overhead arena camera frame letterboxed cleanly into `rect`,
-/// topped with a compact status pill showing resolution, FPS, and Mouse-tool access.
+/// topped with a compact non-clipping status pill and optional driving/reflex safety HUD.
 pub fn render_arena_camera_fpv(
     painter: &Painter,
     rect: Rect,
     texture: Option<(TextureId, [usize; 2])>,
     status_pill: &str,
     error: Option<&str>,
+    overlay: Option<&FpvOverlayState>,
 ) {
     let p = painter.with_clip_rect(rect);
     p.rect_filled(rect, 0.0_f32, Color32::from_rgb(9, 15, 22));
@@ -2153,30 +2154,42 @@ pub fn render_arena_camera_fpv(
         target
     } else {
         let msg = error.unwrap_or("Waiting for overhead arena camera (mouse-arena --frames)...");
-        p.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            msg,
-            FontId::monospace(13.0),
+        let wrap_w = (rect.width() - 32.0).max(120.0);
+        let galley = p.layout(
+            msg.to_owned(),
+            FontId::monospace(12.5),
             Color32::from_rgb(162, 182, 199),
+            wrap_w,
+        );
+        p.galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            Color32::WHITE,
         );
         rect
     };
 
-    let pill_font = FontId::monospace(11.0);
-    let galley = p.layout_no_wrap(
+    // Compact top-left status pill clamped cleanly inside `frame_rect`.
+    let max_pill_w = (frame_rect.width() - 20.0).max(60.0);
+    let galley = p.layout(
         status_pill.to_owned(),
-        pill_font,
+        FontId::monospace(10.5),
         Color32::from_rgb(206, 238, 232),
+        (max_pill_w - 14.0).max(40.0),
     );
+    let pill_w = (galley.size().x + 14.0).min(max_pill_w);
+    let pill_h = galley.size().y + 8.0;
     let pill_rect = Rect::from_min_size(
         pos2(frame_rect.left() + 10.0, frame_rect.top() + 10.0),
-        eframe::egui::vec2(galley.size().x + 16.0, galley.size().y + 8.0),
+        eframe::egui::vec2(pill_w, pill_h),
     );
     p.rect_filled(
         pill_rect,
         4.0_f32,
-        Color32::from_rgba_unmultiplied(10, 17, 24, 205),
+        Color32::from_rgba_unmultiplied(10, 17, 24, 210),
     );
     p.rect_stroke(
         pill_rect,
@@ -2184,11 +2197,112 @@ pub fn render_arena_camera_fpv(
         Stroke::new(1.0_f32, Color32::from_rgb(56, 80, 100)),
         StrokeKind::Inside,
     );
-    p.galley(
-        pos2(pill_rect.left() + 8.0, pill_rect.top() + 4.0),
+    p.with_clip_rect(pill_rect).galley(
+        pos2(pill_rect.left() + 7.0, pill_rect.top() + 4.0),
         galley,
         Color32::WHITE,
     );
+
+    // Always surface active errors visibly even when a texture is present (e.g. bridge error).
+    if texture.is_some()
+        && let Some(err_msg) = error
+    {
+        let err_galley = p.layout(
+            err_msg.to_owned(),
+            FontId::monospace(10.5),
+            Color32::from_rgb(255, 192, 112),
+            (max_pill_w - 14.0).max(40.0),
+        );
+        let err_rect = Rect::from_min_size(
+            pos2(frame_rect.left() + 10.0, pill_rect.bottom() + 6.0),
+            eframe::egui::vec2(
+                (err_galley.size().x + 14.0).min(max_pill_w),
+                err_galley.size().y + 8.0,
+            ),
+        );
+        p.rect_filled(
+            err_rect,
+            4.0_f32,
+            Color32::from_rgba_unmultiplied(36, 18, 12, 215),
+        );
+        p.rect_stroke(
+            err_rect,
+            4.0_f32,
+            Stroke::new(1.0_f32, Color32::from_rgb(218, 128, 68)),
+            StrokeKind::Inside,
+        );
+        p.with_clip_rect(err_rect).galley(
+            pos2(err_rect.left() + 7.0, err_rect.top() + 4.0),
+            err_galley,
+            Color32::WHITE,
+        );
+    }
+
+    // Retain compact gear, motion-lockout, and obstacle-warning overlays while driving in Arena view.
+    if let Some(overlay) = overlay {
+        let right_text = format!(
+            "G{} · {:+.2}m/s · {}",
+            overlay.gear_label, overlay.v_mps, overlay.clutch_label
+        );
+        let r_w = right_text.len() as f32 * 6.5 + 14.0;
+        let r_rect = Rect::from_min_size(
+            pos2(rect.right() - r_w - 10.0, rect.bottom() - 30.0),
+            eframe::egui::vec2(r_w, 20.0),
+        );
+        p.rect_filled(
+            r_rect,
+            4.0_f32,
+            Color32::from_rgba_unmultiplied(10, 18, 28, 200),
+        );
+        p.text(
+            r_rect.center(),
+            Align2::CENTER_CENTER,
+            right_text,
+            FontId::monospace(10.0),
+            Color32::from_rgb(212, 227, 240),
+        );
+
+        let callout = if let Some(lockout) = overlay.drive_lockout.as_deref() {
+            let col = if lockout.starts_with("LIFT LATCHED") {
+                Color32::from_rgb(255, 118, 118)
+            } else {
+                Color32::from_rgb(255, 192, 96)
+            };
+            Some((lockout.to_owned(), col))
+        } else {
+            reflex_callout_badge(overlay)
+        };
+        if let Some((msg, col)) = callout {
+            let box_w = (msg.len() as f32 * 6.8 + 18.0).min((rect.width() - 20.0).max(80.0));
+            let center_y = if rect.center().x + box_w * 0.5 + 8.0 > r_rect.left() {
+                r_rect.top() - 16.0
+            } else {
+                rect.bottom() - 22.0
+            };
+            let box_rect = Rect::from_center_size(
+                pos2(rect.center().x, center_y),
+                eframe::egui::vec2(box_w, 22.0),
+            );
+            p.rect_filled(
+                box_rect,
+                4.0_f32,
+                Color32::from_rgba_unmultiplied(14, 20, 28, 215),
+            );
+            p.rect_stroke(
+                box_rect,
+                4.0_f32,
+                Stroke::new(1.2_f32, col),
+                StrokeKind::Inside,
+            );
+            p.with_clip_rect(box_rect).text(
+                box_rect.center(),
+                Align2::CENTER_CENTER,
+                msg,
+                FontId::monospace(10.5),
+                col,
+            );
+        }
+    }
 }
 
 fn reflex_callout_badge(overlay: &FpvOverlayState) -> Option<(String, Color32)> {

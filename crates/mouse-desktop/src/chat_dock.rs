@@ -1214,7 +1214,7 @@ impl ChatDock {
                     sim_unplugged: false,
                     sim_fixed_camera: false,
                     initial_motion_mode: MotionMode::ReadOnly,
-                    arena_cam: arena_cam_url.map(str::to_owned),
+                    arena_cam: Some(arena_cam_url.unwrap_or("off").to_owned()),
                     ..Default::default()
                 },
                 format!("Live: {url}"),

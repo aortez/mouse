@@ -219,6 +219,103 @@ struct MapContextPick {
     landmark_name: Option<String>,
 }
 
+struct PendingArenaMock {
+    deadline: Instant,
+    reply_tx: mpsc::SyncSender<Value>,
+    result_rx: mpsc::Receiver<Result<crate::arena_cam::PreparedMockArenaFrame, String>>,
+}
+
+enum ArenaMockRequest {
+    Clear,
+    File(PathBuf),
+    Rgb {
+        width: u32,
+        height: u32,
+        rgb: [u8; 3],
+    },
+}
+
+fn parse_arena_mock_request(req: &Value) -> Result<ArenaMockRequest, String> {
+    if let Some(clear_val) = req.get("clear") {
+        let Some(clear) = clear_val.as_bool() else {
+            return Err("arena.set_mock_frame 'clear' must be a boolean".to_owned());
+        };
+        if clear {
+            if req.get("path").is_some()
+                || req.get("width").is_some()
+                || req.get("height").is_some()
+                || req.get("rgb").is_some()
+            {
+                return Err(
+                    "arena.set_mock_frame cannot combine 'clear: true' with frame parameters"
+                        .to_owned(),
+                );
+            }
+            return Ok(ArenaMockRequest::Clear);
+        }
+    }
+    if let Some(path_val) = req.get("path") {
+        let Some(path_str) = path_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err("arena.set_mock_frame 'path' must be a non-empty string".to_owned());
+        };
+        if req.get("width").is_some() || req.get("height").is_some() || req.get("rgb").is_some() {
+            return Err(
+                "arena.set_mock_frame cannot combine 'path' with width/height/rgb".to_owned(),
+            );
+        }
+        return Ok(ArenaMockRequest::File(PathBuf::from(path_str)));
+    }
+    let width = match req.get("width") {
+        None => 640u32,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .filter(|&n| (16..=1920).contains(&n))
+                .ok_or_else(|| {
+                    "arena.set_mock_frame 'width' must be an integer 16..=1920".to_owned()
+                })?;
+            n as u32
+        }
+    };
+    let height = match req.get("height") {
+        None => 360u32,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .filter(|&n| (16..=1080).contains(&n))
+                .ok_or_else(|| {
+                    "arena.set_mock_frame 'height' must be an integer 16..=1080".to_owned()
+                })?;
+            n as u32
+        }
+    };
+    let rgb = match req.get("rgb") {
+        None => [36, 72, 92],
+        Some(v) => {
+            let arr = v.as_array().filter(|a| a.len() == 3).ok_or_else(|| {
+                "arena.set_mock_frame 'rgb' must be a 3-element array [r, g, b]".to_owned()
+            })?;
+            let r = arr[0]
+                .as_u64()
+                .filter(|&n| n <= 255)
+                .ok_or_else(|| "rgb values must be integers 0..=255".to_owned())?
+                as u8;
+            let g = arr[1]
+                .as_u64()
+                .filter(|&n| n <= 255)
+                .ok_or_else(|| "rgb values must be integers 0..=255".to_owned())?
+                as u8;
+            let b = arr[2]
+                .as_u64()
+                .filter(|&n| n <= 255)
+                .ok_or_else(|| "rgb values must be integers 0..=255".to_owned())?
+                as u8;
+            [r, g, b]
+        }
+    };
+    Ok(ArenaMockRequest::Rgb { width, height, rgb })
+}
+
 pub struct MouseApp {
     mode: WorkbenchMode,
     viewport_mode: ViewportMode,
@@ -280,7 +377,8 @@ pub struct MouseApp {
     live_camera_texture_rot: u16,
     arena_cam: crate::arena_cam::ArenaCameraController,
     arena_camera_texture: Option<TextureHandle>,
-    arena_camera_texture_seq: u64,
+    arena_camera_texture_gen: u64,
+    pending_arena_mock: Option<PendingArenaMock>,
     display_textures: crate::displays::DisplayMirrorTextures,
     theme_applied: bool,
 
@@ -492,7 +590,8 @@ impl MouseApp {
             live_camera_texture_rot: 0,
             arena_cam: crate::arena_cam::ArenaCameraController::new(config.arena_cam),
             arena_camera_texture: None,
-            arena_camera_texture_seq: 0,
+            arena_camera_texture_gen: 0,
+            pending_arena_mock: None,
             display_textures: crate::displays::DisplayMirrorTextures::default(),
             theme_applied: false,
             screenshot_path: config.screenshot_path,
@@ -972,9 +1071,13 @@ impl MouseApp {
             }
         }
         self.chat_dock.poll_background(ctx);
+        self.poll_pending_arena_mock(ctx);
         self.expire_api_screenshot();
         self.poll_control_requests(ctx);
-        if self.chat_dock.is_busy() || self.pending_api_screenshot.is_some() {
+        if self.chat_dock.is_busy()
+            || self.pending_api_screenshot.is_some()
+            || self.pending_arena_mock.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
@@ -1062,21 +1165,27 @@ impl MouseApp {
         } else if self.live.is_connected() || self.chat_dock.is_busy() || arena_streaming_visible {
             ctx.request_repaint_after(Duration::from_millis(66));
         }
-        if let Some(frame) = self
+        match self
             .arena_cam
-            .take_newer_display_frame(self.arena_camera_texture_seq)
+            .poll_display_frame(self.arena_camera_texture_gen)
         {
-            let img = ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
-            match &mut self.arena_camera_texture {
-                Some(tex) => tex.set(img, TextureOptions::LINEAR),
-                None => {
-                    self.arena_camera_texture =
-                        Some(ctx.load_texture("arena_camera", img, TextureOptions::LINEAR));
+            crate::arena_cam::ArenaTextureUpdate::Frame(frame) => {
+                let img =
+                    ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+                match &mut self.arena_camera_texture {
+                    Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                    None => {
+                        self.arena_camera_texture =
+                            Some(ctx.load_texture("arena_camera", img, TextureOptions::LINEAR));
+                    }
                 }
+                self.arena_camera_texture_gen = frame.display_gen;
             }
-            self.arena_camera_texture_seq = frame.seq;
-        } else if !arena_st.available && !arena_st.mocked && self.arena_camera_texture.is_some() {
-            self.arena_camera_texture = None;
+            crate::arena_cam::ArenaTextureUpdate::Clear => {
+                self.arena_camera_texture = None;
+                self.arena_camera_texture_gen = 0;
+            }
+            crate::arena_cam::ArenaTextureUpdate::Unchanged => {}
         }
         let cam_rot = self.inspector_layout.camera_rotation_deg;
         if (self.live.camera_frame_gen != self.live_camera_texture_gen
@@ -4945,6 +5054,12 @@ impl MouseApp {
                         .font(FontId::monospace(10.5))
                         .color(Color32::from_rgb(105, 227, 206)),
                 );
+            } else if st.stale {
+                ui.label(
+                    RichText::new("STALE")
+                        .font(FontId::monospace(10.5))
+                        .color(Color32::from_rgb(255, 168, 112)),
+                );
             } else if st.stream_enabled && st.fps > 0.1 {
                 ui.label(
                     RichText::new(format!("{:.1} fps", st.fps))
@@ -5003,6 +5118,13 @@ impl MouseApp {
                     if self.viewport_mode == ViewportMode::Map {
                         self.viewport_mode = ViewportMode::Split;
                     }
+                }
+                if let Some(err) = &st.error {
+                    ui.label(
+                        RichText::new(err)
+                            .font(FontId::monospace(10.5))
+                            .color(Color32::from_rgb(255, 168, 112)),
+                    );
                 }
             } else if let Some(err) = &st.error {
                 ui.label(
@@ -6135,38 +6257,37 @@ impl MouseApp {
                 None
             };
             let mouse_tag = if st.allow_agent_view {
-                "Mouse view ON"
+                "Mouse ON"
             } else {
-                "Mouse view OFF"
+                "Mouse OFF"
             };
             let pill = if st.mocked {
                 format!(
-                    "ARENA CAMERA · MOCK · {}x{} · {mouse_tag}",
+                    "ARENA · MOCK {}x{} · {mouse_tag}",
                     st.width.unwrap_or(0),
                     st.height.unwrap_or(0)
                 )
+            } else if st.stale {
+                format!("ARENA · STALE · {mouse_tag}")
             } else if st.stream_enabled && st.fps > 0.1 {
-                format!(
-                    "ARENA CAMERA · {}x{} · {:.1} fps · {mouse_tag}",
-                    st.width.unwrap_or(0),
-                    st.height.unwrap_or(0),
-                    st.fps
-                )
+                format!("ARENA · {:.1} fps · {mouse_tag}", st.fps)
             } else if !st.available {
-                format!("ARENA CAMERA · unavailable · {mouse_tag}")
+                format!("ARENA · unavailable · {mouse_tag}")
             } else if !st.stream_enabled {
-                format!("ARENA CAMERA · paused · {mouse_tag}")
+                format!("ARENA · paused · {mouse_tag}")
             } else {
-                format!("ARENA CAMERA · connecting... · {mouse_tag}")
+                format!("ARENA · connecting... · {mouse_tag}")
             };
             let err = if !st.available {
                 Some("mouse-arena helper not found (install ~/.local/bin/mouse-arena)")
             } else if !st.stream_enabled && !st.mocked {
-                Some("Arena camera stream paused — enable Stream in toolbar or Arena Camera card")
+                st.error.as_deref().or(Some(
+                    "Arena camera stream paused — enable Stream in toolbar or Arena Camera card",
+                ))
             } else {
                 st.error.as_deref()
             };
-            fpv::render_arena_camera_fpv(&painter, avail, tex, &pill, err);
+            fpv::render_arena_camera_fpv(&painter, avail, tex, &pill, err, Some(&overlay));
         } else {
             let tex = self
                 .live_camera_texture
@@ -7731,6 +7852,58 @@ impl MouseApp {
         ctx.request_repaint();
     }
 
+    fn poll_pending_arena_mock(&mut self, ctx: &Context) {
+        let Some(pending) = self.pending_arena_mock.take() else {
+            return;
+        };
+        if Instant::now() >= pending.deadline {
+            let _ = pending
+                .reply_tx
+                .send(json!({ "ok": false, "error": "arena mock preparation timed out" }));
+            return;
+        }
+        match pending.result_rx.try_recv() {
+            Ok(Ok(prepared)) => {
+                match self.arena_cam.apply_prepared_mock_frame(prepared) {
+                    Ok(_) => {
+                        self.logger.record(
+                            "control_api",
+                            json!({"cmd": "arena.set_mock_frame", "ok": true}),
+                        );
+                        let _ = pending
+                            .reply_tx
+                            .send(json!({ "ok": true, "result": self.arena_cam.status_json() }));
+                    }
+                    Err(err) => {
+                        self.logger.record(
+                            "control_api",
+                            json!({"cmd": "arena.set_mock_frame", "ok": false, "error": err}),
+                        );
+                        let _ = pending.reply_tx.send(json!({ "ok": false, "error": err }));
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Ok(Err(err)) => {
+                self.logger.record(
+                    "control_api",
+                    json!({"cmd": "arena.set_mock_frame", "ok": false, "error": err}),
+                );
+                let _ = pending.reply_tx.send(json!({ "ok": false, "error": err }));
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                let _ = pending.reply_tx.send(
+                    json!({ "ok": false, "error": "arena mock preparation worker exited unexpectedly" }),
+                );
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.pending_arena_mock = Some(pending);
+            }
+        }
+    }
+
     fn poll_control_requests(&mut self, ctx: &Context) {
         let requests = match &self.control_server {
             Some(server) => server.drain_requests(),
@@ -7784,6 +7957,70 @@ impl MouseApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
                     ApiScreenshotTag(id),
                 )));
+                ctx.request_repaint();
+                continue;
+            }
+
+            if cmd_name == "arena.set_mock_frame" {
+                match parse_arena_mock_request(&pending.request) {
+                    Err(err) => {
+                        self.logger.record(
+                            "control_api",
+                            json!({"cmd": "arena.set_mock_frame", "ok": false, "error": err}),
+                        );
+                        pending.respond_err(err);
+                    }
+                    Ok(ArenaMockRequest::Clear) => {
+                        let _ = self.arena_cam.clear_mock_frame();
+                        self.arena_camera_texture = None;
+                        self.arena_camera_texture_gen = 0;
+                        self.logger.record(
+                            "control_api",
+                            json!({"cmd": "arena.set_mock_frame", "ok": true}),
+                        );
+                        pending.respond_ok(self.arena_cam.status_json());
+                    }
+                    Ok(work) => {
+                        if self.pending_arena_mock.is_some() {
+                            pending.respond_err(
+                                "another arena mock frame preparation is already in progress",
+                            );
+                            continue;
+                        }
+                        let (_req, req_deadline, reply_tx) = pending.into_async_parts();
+                        let (res_tx, res_rx) = mpsc::sync_channel(1);
+                        let ctx_wake = ctx.clone();
+                        match std::thread::Builder::new()
+                            .name("mouse-arena-mock-prep".into())
+                            .spawn(move || {
+                                let res = match work {
+                                    ArenaMockRequest::File(path) => {
+                                        crate::arena_cam::prepare_mock_frame_file(&path)
+                                    }
+                                    ArenaMockRequest::Rgb { width, height, rgb } => {
+                                        crate::arena_cam::prepare_mock_frame_rgb(width, height, rgb)
+                                    }
+                                    ArenaMockRequest::Clear => unreachable!(),
+                                };
+                                let _ = res_tx.send(res);
+                                ctx_wake.request_repaint();
+                            }) {
+                            Ok(_) => {
+                                self.pending_arena_mock = Some(PendingArenaMock {
+                                    deadline: req_deadline,
+                                    reply_tx,
+                                    result_rx: res_rx,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = reply_tx.send(json!({
+                                    "ok": false,
+                                    "error": format!("failed spawning arena mock worker: {err}"),
+                                }));
+                            }
+                        }
+                    }
+                }
                 ctx.request_repaint();
                 continue;
             }
@@ -8456,52 +8693,22 @@ impl MouseApp {
                 self.arena_cam.set_allow_agent_view(enabled);
                 Ok(self.arena_cam.status_json())
             }
-            "arena.set_mock_frame" => {
-                if req.get("clear").and_then(Value::as_bool) == Some(true) {
+            "arena.set_mock_frame" => match parse_arena_mock_request(req)? {
+                ArenaMockRequest::Clear => {
                     let _ = self.arena_cam.clear_mock_frame();
                     self.arena_camera_texture = None;
-                    return Ok(self.arena_cam.status_json());
+                    self.arena_camera_texture_gen = 0;
+                    Ok(self.arena_cam.status_json())
                 }
-                if let Some(path) = req.get("path").and_then(Value::as_str) {
-                    let meta = std::fs::metadata(path)
-                        .map_err(|e| format!("failed inspecting mock arena image '{path}': {e}"))?;
-                    if meta.len() > 16 * 1024 * 1024 {
-                        return Err(format!("mock arena image '{path}' exceeds 16 MiB limit"));
-                    }
-                    let bytes = std::fs::read(path)
-                        .map_err(|e| format!("failed reading mock arena image '{path}': {e}"))?;
-                    self.arena_cam.set_mock_jpeg(bytes)?;
-                    return Ok(self.arena_cam.status_json());
+                ArenaMockRequest::File(path) => {
+                    self.arena_cam.set_mock_frame_file(&path)?;
+                    Ok(self.arena_cam.status_json())
                 }
-                let width = req.get("width").and_then(Value::as_u64).unwrap_or(640) as u32;
-                let height = req.get("height").and_then(Value::as_u64).unwrap_or(360) as u32;
-                let rgb_arr = req
-                    .get("rgb")
-                    .and_then(Value::as_array)
-                    .filter(|a| a.len() == 3);
-                let rgb = if let Some(arr) = rgb_arr {
-                    let r = arr[0]
-                        .as_u64()
-                        .filter(|&v| v <= 255)
-                        .ok_or_else(|| "rgb values must be integers 0..=255".to_owned())?
-                        as u8;
-                    let g = arr[1]
-                        .as_u64()
-                        .filter(|&v| v <= 255)
-                        .ok_or_else(|| "rgb values must be integers 0..=255".to_owned())?
-                        as u8;
-                    let b = arr[2]
-                        .as_u64()
-                        .filter(|&v| v <= 255)
-                        .ok_or_else(|| "rgb values must be integers 0..=255".to_owned())?
-                        as u8;
-                    [r, g, b]
-                } else {
-                    [36, 72, 92]
-                };
-                self.arena_cam.set_mock_frame_rgb(width, height, rgb)?;
-                Ok(self.arena_cam.status_json())
-            }
+                ArenaMockRequest::Rgb { width, height, rgb } => {
+                    self.arena_cam.set_mock_frame_rgb(width, height, rgb)?;
+                    Ok(self.arena_cam.status_json())
+                }
+            },
             "chat.state" => {
                 let include_turns = req
                     .get("include_turns")

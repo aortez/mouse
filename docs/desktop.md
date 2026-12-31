@@ -434,15 +434,19 @@ mouse-desktop ctl state
 mouse-desktop ctl mode playground
 mouse-desktop ctl view split
 mouse-desktop ctl fpv --source sensors_3d --camera-view chase --pip off
+mouse-desktop ctl layer rays on
+mouse-desktop ctl inspector --secondary off --collapse rover_status
+mouse-desktop ctl playground single-scan
+
+# Inspect Live Rover displays and overhead Arena Camera
+mouse-desktop ctl mode live
+mouse-desktop ctl live console-page canvas
 mouse-desktop ctl fpv --source arena
 mouse-desktop ctl arena status
 mouse-desktop ctl arena stream on
 mouse-desktop ctl arena allow-mouse on
 mouse-desktop ctl arena mock-frame 640 360 36 72 92
-mouse-desktop ctl layer rays on
-mouse-desktop ctl inspector --secondary off --collapse rover_status
-mouse-desktop ctl live console-page canvas
-mouse-desktop ctl playground single-scan
+mouse-desktop ctl arena mock-frame clear
 
 # Drive the docked Operator Chat live inside the open desktop window
 mouse-desktop ctl chat open
