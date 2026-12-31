@@ -601,7 +601,7 @@ pub fn render_rover_displays_card(
                 Color32::from_rgb(18, 30, 42)
             })
             .stroke(Stroke::new(
-                1.0,
+                1.0_f32,
                 if is_active {
                     Color32::from_rgb(124, 245, 224)
                 } else {
@@ -644,7 +644,7 @@ fn render_oled_bezel(
     painter.rect_stroke(
         bezel_rect,
         CornerRadius::same(6),
-        Stroke::new(1.2, Color32::from_rgb(44, 62, 80)),
+        Stroke::new(1.2_f32, Color32::from_rgb(44, 62, 80)),
         StrokeKind::Inside,
     );
 
@@ -667,7 +667,7 @@ fn render_oled_bezel(
             painter.rect_stroke(
                 screen_rect.expand(1.0),
                 CornerRadius::same(2),
-                Stroke::new(1.0, Color32::from_rgb(28, 42, 56)),
+                Stroke::new(1.0_f32, Color32::from_rgb(28, 42, 56)),
                 StrokeKind::Inside,
             );
             return;
@@ -711,7 +711,7 @@ fn render_oled_bezel(
         painter.rect_stroke(
             screen_rect.expand(1.0),
             CornerRadius::same(2),
-            Stroke::new(1.0, Color32::from_rgb(28, 42, 56)),
+            Stroke::new(1.0_f32, Color32::from_rgb(28, 42, 56)),
             StrokeKind::Inside,
         );
         let tip = format!(
@@ -781,7 +781,7 @@ fn render_console_bezel(
     painter.rect_stroke(
         bezel_rect,
         CornerRadius::same(bezel_r),
-        Stroke::new(1.5, Color32::from_rgb(52, 70, 88)),
+        Stroke::new(1.5_f32, Color32::from_rgb(52, 70, 88)),
         StrokeKind::Inside,
     );
 
@@ -809,7 +809,7 @@ fn render_console_bezel(
         painter.rect_stroke(
             screen_rect,
             CornerRadius::same(glass_r),
-            Stroke::new(1.0, Color32::from_rgb(28, 38, 50)),
+            Stroke::new(1.0_f32, Color32::from_rgb(28, 38, 50)),
             StrokeKind::Inside,
         );
         painter.text(
@@ -879,7 +879,7 @@ fn render_console_bezel(
     painter.rect_stroke(
         screen_rect,
         CornerRadius::same(glass_r),
-        Stroke::new(1.2, Color32::from_rgb(40, 56, 74)),
+        Stroke::new(1.2_f32, Color32::from_rgb(40, 56, 74)),
         StrokeKind::Inside,
     );
 

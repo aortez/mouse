@@ -8917,7 +8917,7 @@ fn draw_battery_estimator_widget(
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let (chk, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                             let p = ui.painter();
-                            let s = Stroke::new(1.8, accent);
+                            let s = Stroke::new(1.8_f32, accent);
                             p.line_segment(
                                 [
                                     pos2(chk.min.x + 1.0, chk.min.y + 5.5),
