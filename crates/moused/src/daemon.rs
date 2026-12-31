@@ -884,6 +884,7 @@ struct HubState {
     last_gpio_poll: Instant,
     on_safe_shutdown: Option<SafeShutdownHook>,
     operator_shutdown_initiated: bool,
+    critical_shutdown_initiated: bool,
     standby_physical_wake: PhysicalWakeDetector,
     pending_physical_wake: Option<(u64, PhysicalWakeTrigger)>,
     pending_charger_attach_wake_epoch: Option<u64>,
@@ -1038,6 +1039,7 @@ impl HubState {
             last_gpio_poll: started_at,
             on_safe_shutdown: None,
             operator_shutdown_initiated: false,
+            critical_shutdown_initiated: false,
             standby_physical_wake: PhysicalWakeDetector::new(),
             pending_physical_wake: None,
             pending_charger_attach_wake_epoch: None,
@@ -1439,7 +1441,10 @@ impl HubState {
     }
 
     fn motion_block_reason_at(&self, now_ms: u64) -> Option<String> {
-        if self.operator_shutdown_initiated {
+        if self.operator_shutdown_initiated
+            || self.critical_shutdown_initiated
+            || self.standby.is_host_poweroff_pending()
+        {
             return Some("host shutdown in progress".to_owned());
         }
         if self.standby.is_standby() {
@@ -2266,9 +2271,7 @@ impl HubState {
     }
 
     fn report_safe_shutdown_failure(&mut self, err: &str) {
-        if !self.operator_shutdown_initiated {
-            self.standby.set_physical_wake_inhibited_flag(false);
-        }
+        self.critical_shutdown_initiated = false;
         let now_ms = self.mono_ms();
         let unix_s = now_unix_s();
         let fail_ev = self.power.report_safe_shutdown_failed(now_ms, unix_s, err);
@@ -2281,7 +2284,6 @@ impl HubState {
 
     fn report_operator_shutdown_failure(&mut self, err: &str) {
         self.operator_shutdown_initiated = false;
-        self.standby.set_physical_wake_inhibited_flag(false);
         self.oled_dirty = true;
         if let Some(ref mut c) = self.console {
             c.clear_charge_alert();
@@ -2316,7 +2318,8 @@ impl HubState {
             self.mark_oled_dirty();
         }
         if let Some(ev) = safe_shutdown_ev {
-            self.standby.set_physical_wake_inhibited_flag(true);
+            self.critical_shutdown_initiated = true;
+            let poweroff_gen = self.standby.begin_host_poweroff();
             self.reset_standby_physical_wake();
             log::error("power", &format!("{}: {}", ev.kind.as_str(), ev.detail));
             self.record_power_history(ev.clone());
@@ -2329,9 +2332,11 @@ impl HubState {
             if let Some(hook) = self.on_safe_shutdown.clone() {
                 if let Err(err) = hook(&ev.detail) {
                     self.report_safe_shutdown_failure(&err);
+                    let _ = self.standby.cancel_host_poweroff_flag(poweroff_gen);
                 }
             } else if self.source == "live" {
                 let weak_hub = hub_arc.map(Arc::downgrade);
+                let standby_c = Arc::clone(&self.standby);
                 thread::spawn(move || {
                     // Allow UART OLED alert & zero-stop packets to flush before powering off.
                     thread::sleep(Duration::from_millis(500));
@@ -2351,6 +2356,7 @@ impl HubState {
                         } else {
                             log::error("power", &err);
                         }
+                        let _ = standby_c.cancel_host_poweroff(poweroff_gen);
                     }
                 });
             }
@@ -4294,13 +4300,13 @@ impl HubState {
             let _ = writeln!(out, "mouse_battery_soc_pct {:.1}", p.soc_pct);
             let _ = writeln!(
                 out,
-                "# HELP mouse_battery_remaining_wh Estimated remaining usable battery energy above critical cutoff (10.05 V OCV) in watt-hours."
+                "# HELP mouse_battery_remaining_wh Estimated remaining usable battery energy above critical cutoff (10.30 V OCV) in watt-hours."
             );
             let _ = writeln!(out, "# TYPE mouse_battery_remaining_wh gauge");
             let _ = writeln!(out, "mouse_battery_remaining_wh {:.2}", p.remaining_wh);
             let _ = writeln!(
                 out,
-                "# HELP mouse_battery_remaining_to_low_wh Estimated remaining usable battery energy above low/motion threshold (10.60 V under load) in watt-hours."
+                "# HELP mouse_battery_remaining_to_low_wh Estimated remaining usable battery energy above low warning threshold (10.35 V under load; 10.25 V motion floor) in watt-hours."
             );
             let _ = writeln!(out, "# TYPE mouse_battery_remaining_to_low_wh gauge");
             let _ = writeln!(
@@ -4353,7 +4359,7 @@ impl HubState {
             if let Some(mins) = p.remaining_minutes {
                 let _ = writeln!(
                     out,
-                    "# HELP mouse_battery_remaining_minutes Estimated remaining runtime in minutes to critical cutoff (0% / 10.05 V OCV) at smoothed INA219 5V-branch load."
+                    "# HELP mouse_battery_remaining_minutes Estimated remaining runtime in minutes to critical cutoff (0% / 10.30 V OCV) at smoothed INA219 5V-branch load."
                 );
                 let _ = writeln!(out, "# TYPE mouse_battery_remaining_minutes gauge");
                 let _ = writeln!(out, "mouse_battery_remaining_minutes {:.1}", mins);
@@ -4361,7 +4367,7 @@ impl HubState {
             if let Some(low_mins) = p.remaining_to_low_minutes {
                 let _ = writeln!(
                     out,
-                    "# HELP mouse_battery_remaining_to_low_minutes Estimated remaining runtime in minutes to low/motion cutoff (10.60 V under load) at smoothed INA219 5V-branch load."
+                    "# HELP mouse_battery_remaining_to_low_minutes Estimated remaining runtime in minutes to low warning threshold (10.35 V under load; 10.25 V motion floor) at smoothed INA219 5V-branch load."
                 );
                 let _ = writeln!(out, "# TYPE mouse_battery_remaining_to_low_minutes gauge");
                 let _ = writeln!(
@@ -5426,7 +5432,7 @@ pub fn run_daemon_with_listeners(
         let _ = h.join();
     }
     camera.shutdown();
-    standby.restore_on_shutdown();
+    standby.finish_daemon_shutdown();
     let shutdown_host = sample_host_outside_lock(&hub);
     if let Ok(mut guard) = hub.lock() {
         guard.power.save_state();
@@ -7540,7 +7546,11 @@ fn handle_http_conn(
                                 .unwrap_or_default(),
                             ),
                             ShutdownAction::NotLive => {
-                                if hub.lock().is_ok_and(|g| !g.operator_shutdown_initiated) {
+                                if hub.lock().is_ok_and(|g| {
+                                    !g.operator_shutdown_initiated
+                                        && !g.critical_shutdown_initiated
+                                        && !standby.is_host_poweroff_pending()
+                                }) {
                                     standby.allow_physical_wake();
                                 }
                                 (
@@ -7556,6 +7566,7 @@ fn handle_http_conn(
                             ShutdownAction::Hook(hook, detail, pending_io) => {
                                 pending_io.flush();
                                 camera.force_stop();
+                                let poweroff_gen = standby.begin_host_poweroff();
                                 match hook(&detail) {
                                     Ok(()) => (
                                         202u16,
@@ -7573,10 +7584,7 @@ fn handle_http_conn(
                                         if let Ok(mut g) = hub.lock() {
                                             g.report_operator_shutdown_failure(&err);
                                         }
-                                        if hub.lock().is_ok_and(|g| !g.operator_shutdown_initiated)
-                                        {
-                                            standby.allow_physical_wake();
-                                        }
+                                        let _ = standby.cancel_host_poweroff(poweroff_gen);
                                         (
                                             500u16,
                                             json!({"ok": false, "error": err})
@@ -7589,7 +7597,9 @@ fn handle_http_conn(
                             ShutdownAction::LiveSpawn(pending_io) => {
                                 pending_io.flush();
                                 camera.force_stop();
+                                let poweroff_gen = standby.begin_host_poweroff();
                                 let weak_hub = Arc::downgrade(hub);
+                                let standby_c = Arc::clone(standby);
                                 thread::spawn(move || {
                                     // Allow HTTP 202, UART OLED notice, and zero-stop packets to flush.
                                     thread::sleep(Duration::from_millis(SHUTDOWN_DELAY_MS));
@@ -7613,6 +7623,7 @@ fn handle_http_conn(
                                         } else {
                                             log::error("power", &err);
                                         }
+                                        let _ = standby_c.cancel_host_poweroff(poweroff_gen);
                                     }
                                 });
                                 (
@@ -10537,6 +10548,28 @@ mod tests {
             fired.lock().unwrap().len(),
             2,
             "safe shutdown must retry after backoff while critical conditions persist"
+        );
+        // B2: Once critical shutdown fires, motion MUST remain blocked even if pack voltage
+        // rebounds above the 10.25 V start floor during the 500 ms poweroff delay!
+        let t_rebound = crit_hub.mono_ms() + 50;
+        crit_hub.observe_event(StreamEvent::Telemetry {
+            mono_ms: t_rebound,
+            v_volts: 10.35,
+            pan_deg: Some(0.0),
+            tilt_deg: Some(0.0),
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: None,
+        });
+        assert_eq!(
+            crit_hub.motion_block_reason_at(t_rebound).as_deref(),
+            Some("host shutdown in progress"),
+            "B2: critical shutdown must block motion even across post-stop voltage rebound"
         );
         let crit_hub = Arc::new(Mutex::new(crit_hub));
         let mut uart_lines = Vec::new();
@@ -14866,7 +14899,8 @@ mod tests {
             }
         };
 
-        // 1. Settled in low-power standby at 11.39 V (~47% SoC), then plug in charger (+0.37 V).
+        // 1. Settled in low-power standby at 11.39 V (~57% SoC on empirical Molicel P28A curve),
+        //    then plug in charger (+0.37 V).
         standby
             .enter_standby("idle_timeout", || {}, || false, &stop)
             .unwrap();
@@ -14880,7 +14914,7 @@ mod tests {
             seq += 1;
         }
         let pre_soc = hub.lock().unwrap().power.snapshot().soc_pct;
-        assert!((45.0..=49.0).contains(&pre_soc), "got {pre_soc}");
+        assert!((55.0..=59.0).contains(&pre_soc), "got {pre_soc}");
 
         let mut woke = false;
         for _ in 0..140 {

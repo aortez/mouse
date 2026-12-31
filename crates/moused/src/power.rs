@@ -13,8 +13,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// 3S Li-ion low/critical warning thresholds (volts) with hysteresis & hold debounce.
-const LOW_ENTER_V: f64 = 10.60;
-const LOW_EXIT_V: f64 = 10.75;
+/// Empirically fitted to Mouse's 3S Molicel INR-18650-P28A pack (`10.35 V` ≈ 10% true SoC /
+/// ~15 min remaining before the `10.10 V` safe poweroff cutoff; `ext5v` verified >= 5.29 V
+/// all the way down to `10.08 V`).
+const LOW_ENTER_V: f64 = 10.35;
+const LOW_EXIT_V: f64 = 10.50;
 const CRIT_ENTER_V: f64 = 10.10;
 const CRIT_EXIT_V: f64 = 10.25;
 /// Require sustained voltage across Low/Recovered boundaries to ignore brief motor-load sag.
@@ -147,11 +150,10 @@ const MEDIUM_DETACH_MIN_SPAN_MS: u64 = 180_000;
 const MEDIUM_DETACH_DROP_OCV_V: f64 = 0.06;
 const MEDIUM_DETACH_DROP_FROM_PEAK_OCV_V: f64 = 0.12;
 
-/// Initial load-compensated 3S Li-ion (18650) battery life estimator parameters.
-/// Calibrated roughly from observed idle/driving runs (`12.24 V` full float down to `10.95 V`
-/// under ~5.8-6.8 W bus load); explicitly flagged `soc_calibrated = false` until fitted to a
-/// complete 100%-to-cutoff discharge curve.
-pub const USABLE_PACK_WH: f64 = 16.0;
+/// Load-compensated 3S Li-ion (Molicel INR-18650-P28A) battery life estimator parameters.
+/// Fitted to a complete 100%-to-cutoff (`12.23 V` -> `10.10 V`, 159.8 min @ 8.13 W mean 5V bus,
+/// `21.65 Wh` integrated, median `R_int = 0.21-0.25 Ω`) active + camera discharge run on Mouse.
+pub const USABLE_PACK_WH: f64 = 21.6;
 const PACK_R_INT_OHM: f64 = 0.25;
 const DEFAULT_LOAD_W: f64 = 6.0;
 const MIN_RUNTIME_LOAD_W: f64 = 1.5;
@@ -191,15 +193,21 @@ const MIN_CHARGE_ALERT_SOC_PCT: f64 = 50.0;
 const MAX_CHARGE_ALERT_SOC_PCT: f64 = 100.0;
 
 /// Piecewise-linear 3S Li-ion open-circuit voltage (load-compensated `V_bus + I * R_int`) to SoC %.
+/// Fitted directly to a full 159.8-min Molicel INR-18650-P28A discharge (`12.23 V` -> `10.10 V`,
+/// `21.65 Wh`, MAE `0.77%` across 4,787 samples at `PACK_R_INT_OHM = 0.25`).
 const OCV_3S_CURVE: &[(f64, f64)] = &[
-    (10.05, 0.0),   // ~3.35 V/cell cutoff knee
-    (10.50, 5.0),   // ~3.50 V/cell
-    (10.85, 12.0),  // ~3.62 V/cell
-    (11.15, 25.0),  // ~3.72 V/cell
-    (11.50, 48.0),  // ~3.83 V/cell
-    (11.85, 68.0),  // ~3.95 V/cell
-    (12.10, 85.0),  // ~4.03 V/cell
-    (12.35, 100.0), // ~4.12 V/cell (matches 12.24 V full float at 0.45 A load)
+    (10.30, 0.0),   // ~3.43 V/cell (10.10 V bus @ 0.80 A safe shutdown)
+    (10.41, 5.0),   // ~3.47 V/cell
+    (10.53, 10.0),  // ~3.51 V/cell (10.35 V bus @ 0.72 A LOW warning)
+    (10.73, 20.0),  // ~3.58 V/cell
+    (10.93, 30.0),  // ~3.64 V/cell
+    (11.11, 40.0),  // ~3.70 V/cell
+    (11.35, 50.0),  // ~3.78 V/cell
+    (11.54, 60.0),  // ~3.85 V/cell
+    (11.75, 70.0),  // ~3.92 V/cell
+    (11.99, 80.0),  // ~4.00 V/cell
+    (12.14, 90.0),  // ~4.05 V/cell
+    (12.31, 100.0), // ~4.10 V/cell (12.23 V standby @ 0.36 A / 12.16 V active @ 0.60 A)
 ];
 
 /// Map a load-compensated 3S open-circuit voltage to an estimated state-of-charge percentage `[0, 100]`.
@@ -266,7 +274,7 @@ const PERSIST_CYCLE_MAX_AGE_S: u64 = 600;
 /// Minimum full-start voltage and discharged Wh required before auto-calibrating usable pack Wh.
 const CALIBRATION_START_MIN_V: f64 = 12.15;
 const CALIBRATION_MIN_DISCHARGE_WH: f64 = 6.0;
-const CALIBRATION_LOW_DOD_FRAC: f64 = 0.95;
+const CALIBRATION_LOW_DOD_FRAC: f64 = 0.90;
 /// Maximum uncertain (Unknown power + Unknown tether) span before invalidating a resumed calibration window.
 const CALIBRATION_MAX_UNCERTAIN_MS: u64 = 60_000;
 const MIN_USABLE_PACK_WH: f64 = 8.0;
@@ -500,18 +508,18 @@ pub struct PowerSnapshot {
     /// Estimated state-of-charge percentage `[0, 100]` from load-compensated 3S OCV curve.
     #[serde(default)]
     pub soc_pct: f64,
-    /// Estimated remaining usable energy (`Wh`) above critical cutoff (`10.05 V` OCV).
+    /// Estimated remaining usable energy (`Wh`) above critical cutoff (`10.30 V` OCV / `10.10 V` bus).
     #[serde(default)]
     pub remaining_wh: f64,
-    /// Estimated remaining runtime in minutes to critical cutoff (`0%` / `10.05 V` OCV) at
+    /// Estimated remaining runtime in minutes to critical cutoff (`0%` / `10.30 V` OCV) at
     /// smoothed INA219 5V-branch load (`None` while charging/full).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_minutes: Option<f64>,
-    /// Estimated remaining usable energy (`Wh`) above `BatteryLevel::Low` (`10.60 V` under load).
+    /// Estimated remaining usable energy (`Wh`) above `BatteryLevel::Low` (`10.35 V` under load).
     #[serde(default)]
     pub remaining_to_low_wh: f64,
-    /// Estimated remaining runtime in minutes until `BatteryLevel::Low` (`10.60 V`, just above
-    /// the `10.50 V` motion floor) at smoothed INA219 5V-branch load (`None` while charging/full).
+    /// Estimated remaining runtime in minutes until `BatteryLevel::Low` (`10.35 V`, just above
+    /// the `10.25 V` motion floor) at smoothed INA219 5V-branch load (`None` while charging/full).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_to_low_minutes: Option<f64>,
     /// Smoothed INA219 5V DC-DC branch electrical load in watts used for runtime estimation
@@ -566,6 +574,10 @@ struct ChargePlateau {
     ocv_v: f64,
     has_bus_current: bool,
     mono_ms: u64,
+    /// When `true`, the detach/operator-clear left this float plateau with only
+    /// `SUSTAINED_AWAKE_FLOAT_MARGIN_V` (30 mV) clearance rather than the standard 80 mV drop,
+    /// so returning onto the departed plateau itself re-triggers replug protection at >= 30 mV.
+    allow_exact_float_return: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -914,6 +926,10 @@ impl PowerTracker {
         self.snapshot.clone()
     }
 
+    pub fn is_safe_shutdown_triggered(&self) -> bool {
+        self.shutdown_triggered
+    }
+
     pub fn events(&self) -> Vec<PowerEvent> {
         self.events.iter().cloned().collect()
     }
@@ -973,7 +989,7 @@ impl PowerTracker {
         Some((
             path,
             PersistedPowerState {
-                version: 2,
+                version: 3,
                 saved_unix_s: self.snapshot.last_unix_s,
                 soc_pct: (self.soc_exact_pct * 100.0).round() / 100.0,
                 usable_wh: (self.usable_wh * 100.0).round() / 100.0,
@@ -1676,19 +1692,59 @@ impl PowerTracker {
                 return None;
             }
         }
-        let &(t_ref, ocv_ref, _) = self
+        // Require a corroborated 3-sample contiguous settled reference (~20-30 s sustained,
+        // taking each trio's minimum OCV so isolated spikes cannot spoof a drop) AND continuing
+        // compensated decline over the second half of the window (rejecting flat delayed tapers).
+        const CONTINUING_DECLINE_MIN_SPAN_MS: u64 = 60_000;
+        const CONTINUING_DECLINE_MAX_SPAN_MS: u64 = 120_000;
+        const CONTINUING_DECLINE_MIN_OCV_V: f64 = 0.020;
+        const TRIO_MAX_SPAN_MS: u64 = 35_000;
+
+        let hist: Vec<(u64, f64)> = self
             .medium_history
             .iter()
-            .find(|&&(t, _, _)| t >= awake_since)?;
-        if now_ms.saturating_sub(t_ref) < MEDIUM_DETACH_MIN_SPAN_MS
-            || self.spans_detach_uncertainty(t_ref)
-        {
+            .filter(|&&(t, _, _)| {
+                t >= awake_since && self.last_current_loss_ms.is_none_or(|ts| ts < t)
+            })
+            .map(|&(t, ocv, _)| (t, ocv))
+            .collect();
+        if hist.len() < 3 {
             return None;
         }
+
+        let mut best_ref: Option<(u64, f64)> = None;
+        let mut best_mid: Option<f64> = None;
+        for w in hist.windows(3) {
+            let t0 = w[0].0;
+            let t2 = w[2].0;
+            if t2.saturating_sub(t0) > TRIO_MAX_SPAN_MS {
+                continue;
+            }
+            let floor_ocv = w[0].1.min(w[1].1).min(w[2].1);
+            let age_oldest = now_ms.saturating_sub(t0);
+            let age_newest = now_ms.saturating_sub(t2);
+            if age_newest >= MEDIUM_DETACH_MIN_SPAN_MS
+                && best_ref.is_none_or(|(_, prev_ocv)| floor_ocv > prev_ocv)
+            {
+                best_ref = Some((t2, floor_ocv));
+            }
+            if age_newest >= CONTINUING_DECLINE_MIN_SPAN_MS
+                && age_oldest <= CONTINUING_DECLINE_MAX_SPAN_MS
+                && best_mid.is_none_or(|prev_ocv| floor_ocv > prev_ocv)
+            {
+                best_mid = Some(floor_ocv);
+            }
+        }
+        let (t_ref, ocv_ref) = best_ref?;
+        let mid_ocv = best_mid?;
         let ocv_dropped = ocv_ref - ocv_v >= MEDIUM_DETACH_DROP_OCV_V - V_EPS;
         let inst_dropped = inst
             .is_none_or(|(_, inst_ocv, _)| ocv_ref - inst_ocv >= MEDIUM_DETACH_DROP_OCV_V - V_EPS);
-        (ocv_dropped && inst_dropped).then_some((t_ref, ocv_ref))
+        let continuing_drop = mid_ocv - ocv_v >= CONTINUING_DECLINE_MIN_OCV_V - V_EPS
+            && inst.is_none_or(|(_, inst_ocv, _)| {
+                mid_ocv - inst_ocv >= CONTINUING_DECLINE_MIN_OCV_V - V_EPS
+            });
+        (ocv_dropped && inst_dropped && continuing_drop).then_some((t_ref, ocv_ref))
     }
 
     fn has_high_charger_voltage(&self) -> bool {
@@ -1808,7 +1864,7 @@ impl PowerTracker {
         if !reached_plateau {
             return false;
         }
-        if has_cur && base_has_cur {
+        let standard_rise = if has_cur && base_has_cur {
             cur_ocv - bocv >= REPLUG_RETURN_RISE_OCV_V - V_EPS
         } else if spans_load_decrease {
             base_has_cur
@@ -1816,7 +1872,25 @@ impl PowerTracker {
                 && cur_v - bocv >= REPLUG_RETURN_RISE_OCV_V - V_EPS
         } else {
             cur_v - bv >= REPLUG_RETURN_RISE_V - V_EPS
+        };
+        if standard_rise {
+            return true;
         }
+        // Symmetric reverse guard for active-awake float-band clearances (which permit clearing
+        // after >= 30 mV below the departed float plateau): returning directly onto that departed
+        // float plateau itself re-triggers replug protection immediately at >= 30 mV rise.
+        if plat.allow_exact_float_return {
+            const EXACT_PLATEAU_TOL_V: f64 = 0.005;
+            if has_cur && plat.has_bus_current && base_has_cur {
+                return cur_ocv >= plat.ocv_v - EXACT_PLATEAU_TOL_V - V_EPS
+                    && cur_ocv - bocv >= SUSTAINED_AWAKE_FLOAT_MARGIN_V - V_EPS;
+            }
+            if !spans_load_decrease {
+                return cur_v >= plat.ema_v - EXACT_PLATEAU_TOL_V - V_EPS
+                    && cur_v - bv >= SUSTAINED_AWAKE_FLOAT_MARGIN_V - V_EPS;
+            }
+        }
+        false
     }
 
     /// Provisional rapid-replug suspicion when INA219 current is missing (e.g. overflow) on a
@@ -2323,16 +2397,15 @@ impl PowerTracker {
         self.find_credible_attach_baseline(now_ms).is_some()
     }
 
-    /// True when an inferred `Charging` estimate has affirmative sustained evidence of becoming
-    /// stale at `now_ms`: fresh telemetry (not an outage), a 3-sample sustained post-drop plateau
-    /// strictly below the float band (in both raw and OCV when current is measured) and >= 0.08 V
-    /// below the recent settled charging plateau in both raw voltage and OCV, with non-positive
-    /// slope and no short-term rebound.
+    /// True when an inferred on-charger (`Charging` or `Full`) estimate has affirmative sustained
+    /// evidence of becoming stale at `now_ms`: fresh telemetry (not an outage), a 3-sample
+    /// sustained post-drop plateau strictly below the float band (in both raw and OCV when current
+    /// is measured) and >= 0.08 V below the recent settled charging plateau in both raw voltage
+    /// and OCV, with non-positive slope and no short-term rebound.
     pub fn can_operator_clear_inferred_charging_at(&self, now_ms: u64) -> bool {
         if self.snapshot.samples == 0
             || now_ms.saturating_sub(self.snapshot.last_mono_ms) > TELEMETRY_GAP_RESET_MS
             || !self.snapshot.state.is_on_charger()
-            || self.snapshot.state == PowerState::Full
             || self.snapshot.tether_source == "gpio_switch"
             || self.has_high_charger_voltage()
             || self.snapshot.ema_v >= FLOAT_CHARGE_MIN_V - V_EPS
@@ -2704,10 +2777,12 @@ impl PowerTracker {
                 } else if source == "operator"
                     && self.can_operator_clear_inferred_charging_at(mono_ms)
                 {
-                    // Explicit operator unplug confirmation may clear a stale inferred Charging
-                    // state only after affirmative voltage/OCV drop below float and cycle peak.
-                    // Remember the departed charging plateau and retain settled post-drop points
-                    // in `idle_history` so rapid replug or return-to-plateau re-latches cleanly.
+                    // Explicit operator unplug confirmation may clear a stale inferred Charging/
+                    // Full state only after affirmative voltage/OCV drop below float and cycle
+                    // peak. Remember the departed charging plateau and retain settled post-drop
+                    // points in `idle_history` so rapid replug or return-to-plateau re-latches
+                    // cleanly.
+                    let was_full = self.snapshot.state == PowerState::Full;
                     let departed_plateau = self.departed_charging_plateau(mono_ms);
                     self.snapshot.state = PowerState::Unknown;
                     self.full_since_ms = None;
@@ -2749,6 +2824,12 @@ impl PowerTracker {
                         }
                         self.refresh_last_settled_baseline_from_history();
                     }
+                    if prev != TetherState::Disconnected
+                        && self.snapshot.samples > 0
+                        && (was_full || self.snapshot.ema_v >= CALIBRATION_START_MIN_V)
+                    {
+                        self.start_calibration_window(self.snapshot.ema_v);
+                    }
                 }
                 if prev != TetherState::Disconnected {
                     if !cycle_reset_done
@@ -2763,6 +2844,7 @@ impl PowerTracker {
                     if self.snapshot.samples > 0
                         && !self.snapshot.state.is_on_charger()
                         && self.snapshot.ema_v >= CALIBRATION_START_MIN_V
+                        && !self.calib_eligible
                     {
                         if !cycle_reset_done
                             && prev == TetherState::Unknown
@@ -2829,6 +2911,7 @@ impl PowerTracker {
             self.prev_sample_ms = Some(mono_ms);
             let persisted = self.state_path.as_deref().and_then(load_persisted_state);
             if let Some(ref ps) = persisted
+                && ps.version >= 3
                 && ps.usable_wh.is_finite()
                 && (MIN_USABLE_PACK_WH..=MAX_USABLE_PACK_WH).contains(&ps.usable_wh)
             {
@@ -3493,6 +3576,7 @@ impl PowerTracker {
                                 ocv_v: self.idle_ocv_v,
                                 has_bus_current: true,
                                 mono_ms,
+                                allow_exact_float_return: false,
                             });
                         }
                     } else if lower_than_prev
@@ -3576,6 +3660,7 @@ impl PowerTracker {
                                         ocv_v: if all_cur { paired_ocv } else { min_pt.ema_v },
                                         has_bus_current: all_cur,
                                         mono_ms: w[2].mono_ms,
+                                        allow_exact_float_return: false,
                                     });
                                 }
                             }
@@ -3645,6 +3730,7 @@ impl PowerTracker {
                                             ocv_v: paired_ocv,
                                             has_bus_current: all_cur,
                                             mono_ms: w[2].mono_ms,
+                                            allow_exact_float_return: false,
                                         });
                                     }
                                 } else if self.latest_charging_plateau.is_none()
@@ -3672,6 +3758,7 @@ impl PowerTracker {
                                         ocv_v: paired_ocv,
                                         has_bus_current: all_cur,
                                         mono_ms: w[2].mono_ms,
+                                        allow_exact_float_return: false,
                                     });
                                 }
                             }
@@ -4766,7 +4853,7 @@ impl PowerTracker {
                 // a camera load step after a CV-to-float taper never borrows old CV decline.
                 let medium_detach_trigger = (ocv_drop_from_peak >= MEDIUM_DETACH_DROP_FROM_PEAK_OCV_V)
                     .then(|| {
-                        if below_float && recent_float_dropped {
+                        let primary = if below_float && recent_float_dropped {
                             medium_detach_ref.and_then(|(t_ref, ocv_ref, _, _)| {
                                 let med_spans_uncert = self.spans_detach_uncertainty(t_ref);
                                 let ocv_delta = idle_ocv - ocv_ref;
@@ -4775,8 +4862,11 @@ impl PowerTracker {
                                     .then_some((t_ref, ocv_delta))
                             })
                         } else {
+                            None
+                        };
+                        primary.or_else(|| {
                             active_awake_ref.map(|(t_ref, ocv_ref)| (t_ref, idle_ocv - ocv_ref))
-                        }
+                        })
                     })
                     .flatten()
                     .map(|(t_ref, ocv_delta)| {
@@ -4816,15 +4906,7 @@ impl PowerTracker {
                             self.snapshot.tether_state = TetherState::Unknown;
                             self.snapshot.tether_source = "detach_unverified".to_owned();
                         }
-                        let preserve_restored_alert =
-                            self.restored_charging_estimator && self.charge_alert_latched;
-                        let saved_alert_target = self.charge_alert_latched_soc_pct;
                         self.reset_cycle(mono_ms, ema);
-                        if preserve_restored_alert {
-                            self.charge_alert_latched = true;
-                            self.charge_alert_latched_soc_pct = saved_alert_target;
-                            self.snapshot.charge_alert_reached = true;
-                        }
                         self.prior_charge_plateau = Some(departed_plateau);
                         if (was_full || ema >= CALIBRATION_START_MIN_V)
                             && self.snapshot.tether_state != TetherState::Connected
@@ -5056,6 +5138,7 @@ impl PowerTracker {
                 ocv_v: stored_ocv,
                 has_bus_current,
                 mono_ms,
+                allow_exact_float_return: false,
             };
             self.latest_float_plateau = Some(plat);
             if !has_bus_current {
@@ -5084,12 +5167,13 @@ impl PowerTracker {
                 ocv_v: if has_bus_current { ocv_v } else { ema_v },
                 has_bus_current,
                 mono_ms,
+                allow_exact_float_return: false,
             });
         }
     }
 
     fn departed_charging_plateau(&self, mono_ms: u64) -> ChargePlateau {
-        let apply_loss_fallback = |plat: ChargePlateau| {
+        let apply_loss_fallback = |plat: ChargePlateau, allow_exact: bool| {
             let stale_after_loss = self
                 .last_charging_current_loss_ms
                 .is_some_and(|loss_ms| loss_ms >= plat.mono_ms);
@@ -5102,16 +5186,47 @@ impl PowerTracker {
                     ocv_v: cap_v,
                     has_bus_current: false,
                     mono_ms,
+                    allow_exact_float_return: allow_exact,
                 }
             } else {
-                ChargePlateau { mono_ms, ..plat }
+                ChargePlateau {
+                    mono_ms,
+                    allow_exact_float_return: allow_exact,
+                    ..plat
+                }
             }
         };
-        if let Some(plat) = self.latest_charging_plateau {
-            return apply_loss_fallback(plat);
+        // Preserve the actual departed float plateau when neither plateau is guarding an
+        // overflow/current-loss fallback and the float plateau sits at or below the earlier
+        // charging plateau, so a reverse jump straight back to that float plateau re-latches
+        // replug protection immediately (including after a 30 mV active-awake float clearance).
+        if let (Some(cp), Some(fp)) = (self.latest_charging_plateau, self.latest_float_plateau) {
+            let no_recent_loss = self
+                .last_charging_current_loss_ms
+                .is_none_or(|loss| loss < cp.mono_ms && loss < fp.mono_ms);
+            let fp_eff = ChargePlateau {
+                ocv_v: Self::effective_float_plateau_ocv(fp),
+                ..fp
+            };
+            if no_recent_loss
+                && cp.has_bus_current
+                && fp.has_bus_current
+                && fp_eff.ema_v <= cp.ema_v + V_EPS
+                && fp_eff.ocv_v <= cp.ocv_v + V_EPS
+            {
+                return apply_loss_fallback(fp_eff, true);
+            }
+            return apply_loss_fallback(cp, false);
         }
         if let Some(plat) = self.latest_float_plateau {
-            return apply_loss_fallback(plat);
+            let fp_eff = ChargePlateau {
+                ocv_v: Self::effective_float_plateau_ocv(plat),
+                ..plat
+            };
+            return apply_loss_fallback(fp_eff, true);
+        }
+        if let Some(plat) = self.latest_charging_plateau {
+            return apply_loss_fallback(plat, false);
         }
         if let Some((pv, pocv, _)) = self.sustained_peak {
             return ChargePlateau {
@@ -5119,6 +5234,7 @@ impl PowerTracker {
                 ocv_v: pocv,
                 has_bus_current: self.ever_saw_bus_current && self.has_fresh_bus_current(),
                 mono_ms,
+                allow_exact_float_return: false,
             };
         }
         ChargePlateau {
@@ -5126,6 +5242,7 @@ impl PowerTracker {
             ocv_v: self.cycle_peak_ocv_v,
             has_bus_current: self.ever_saw_bus_current && self.has_fresh_bus_current(),
             mono_ms,
+            allow_exact_float_return: false,
         }
     }
 

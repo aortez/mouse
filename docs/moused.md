@@ -27,7 +27,9 @@ and resuming a stock background service on every connection.
     sequence-numbered packets, 180 ms deadman lease, standby auto-wake, and
     compact Reflex/clearance feedback) with instant unsmoothed stop on
     `POST /stop` / UDP `stop`, lease expiry, obstacle veto, stale sensors
-    (`> 300 ms` LiDAR / `> 200 ms` telemetry), or `< 10.50 V` battery.
+    (`> 300 ms` LiDAR / `> 200 ms` telemetry), or low battery (`< 10.25 V` start
+    floor, `< 10.25 V` sustained `>= 1.5 s` while moving, or `< 9.90 V`
+    instantaneous sag floor).
   - With ESP32 v7, `GET /status` exposes `esp32.stall_mask` (1 left, 2 right,
     3 both), `stalls_total`, `recoveries_left` and `recoveries_right`. Recovery
     counts indicate that the PI controller cleared a braking correction. They
@@ -85,8 +87,10 @@ and resuming a stock background service on every connection.
   HTTP/TCP listeners, and GPIO UART ESP32 battery monitor (`/dev/ttyAMA0`,
   including critical-battery safe shutdown) 100% live. `deploy/moused.service`
   grants `plugdev` write permission to root-hub `disable` files via
-  `ExecStartPre=+` (so `moused` never runs as root) and unconditionally writes
-  `0` back via `ExecStopPost=+` alongside `moused`'s RAII `Drop` restore.
+  `ExecStartPre=+` (so `moused` never runs as root); `ExecStopPost=+` and
+  `moused` shutdown restore USB VBUS (`0`) on normal stops, restarts, reboots,
+  or crashes, while cutting USB VBUS (`1`) during host `poweroff`/`halt` so the
+  LD19 LiDAR and touch console power down with the Pi.
   - **Auto-wake:** New TCP `:7420` stream clients, `POST /wake`,
     `POST /standby {"enabled": false}`, active motion `POST` routes (`/step`,
     `/waypoint`, `/path`, `/path/queue`, `/goto`, `/orbit`, `/drive`, `/gimbal`),
@@ -138,7 +142,8 @@ and resuming a stock background service on every connection.
   per-cycle latch across warm restarts when `--power-state FILE.json` is
   configured, switches the OLED icon to a checkmark,
   and chimes/displays `CHARGED` on the 1.69" console) and low/critical bands (`battery_low`
-  `< 10.60 V`, `battery_critical` `< 10.10 V` with `+0.15 V` hysteresis),
+  `< 10.35 V`, `battery_critical` `< 10.10 V` with `+0.15 V` hysteresis, fitted to
+  Mouse's empirical `21.6 Wh` 3S Molicel P28A discharge curve),
   reports both low/motion-cutoff runtime (`remaining_to_low_minutes`) and
   critical-cutoff runtime (`remaining_minutes`), and appends events to a
   size-rotated JSONL log (`1 MiB` × 3 backups, capped at `4 MiB`). Note that
@@ -160,7 +165,7 @@ and resuming a stock background service on every connection.
   - `GET /status` — full JSON status (uptime, `standby` state/countdown, motion, power snapshot, host CPU/RAM/net/Wi-Fi, ESP32 diagnostics, recent events, latest telemetry)
   - `POST /standby` — enter or exit low-power standby (`{"enabled": true|false}`; returns `409 Conflict` while motion is active)
   - `POST /wake` — immediately wake from low-power standby and restore USB VBUS
-  - `POST /shutdown` — stop active motion, display a shutdown notice on the OLED, flush persisted state, and invoke clean Pi poweroff (`{"confirm": true, "reason": "..."}` → `202 Accepted`; refuses `confirm!=true` with `400` and non-live instances with `409`)
+  - `POST /shutdown` — stop active motion, display a shutdown notice on the OLED, flush persisted state, cut Pi 5 root-hub USB VBUS on daemon exit, and invoke clean Pi poweroff (`{"confirm": true, "reason": "..."}` → `202 Accepted`; refuses `confirm!=true` with `400` and non-live instances with `409`)
   - `GET /motion` — Stage 2 motion & gimbal state, active step, LiDAR clearance, last stop reason, latched `motion_fault`, and active/recent `effectiveness` events
   - `GET /motion/last-trace` — Motion Lab JSON trace of the most recent completed step (including `moused_version`, `esp32_fw`, `requested_distance_m`, `requested_speed_mps`, `effectiveness_policy`, `effectiveness_events`, and `stop_request`/`tx`/`uart_tx` microsecond timestamps)
   - `POST /step` — start one bounded step (`{"move":"forward:0.15"}`, `{"move":"forward:0.40@0.12"}` or `{"move":"forward:0.40","speed_mps":0.12}` in `0.08..=0.20 m/s` up to `0.60 m`, or `{"move":"pivot:45"}`) → `202 Accepted`

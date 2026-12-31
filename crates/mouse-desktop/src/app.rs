@@ -9916,7 +9916,10 @@ fn draw_battery_estimator_widget(
     let low_line = power
         .and_then(|p| p.remaining_to_low_minutes)
         .map_or(String::new(), |m| {
-            format!("\nLow/motion margin (10.60 V): ~{:.0} min", m.max(0.0))
+            format!(
+                "\nLow battery margin (10.35 V; motion floor 10.25 V): ~{:.0} min",
+                m.max(0.0)
+            )
         });
     resp.on_hover_text(format!(
         "Load-compensated 3S Li-ion estimator ({:.1} Wh nominal usable pack).\n\
