@@ -2333,7 +2333,9 @@ impl HubState {
                     self.report_safe_shutdown_failure(&err);
                 }
             } else if self.source == "live" {
+                self.standby.set_host_poweroff_pending(true);
                 let weak_hub = hub_arc.map(Arc::downgrade);
+                let standby_c = Arc::clone(&self.standby);
                 thread::spawn(move || {
                     // Allow UART OLED alert & zero-stop packets to flush before powering off.
                     thread::sleep(Duration::from_millis(500));
@@ -2346,12 +2348,21 @@ impl HubState {
                         Err(err) => Err(format!("failed to invoke systemctl poweroff: {err}")),
                     };
                     if let Err(err) = res {
-                        if let Some(hub) = weak_hub.and_then(|w| w.upgrade()) {
-                            if let Ok(mut guard) = hub.lock() {
-                                guard.report_safe_shutdown_failure(&err);
-                            }
-                        } else {
-                            log::error("power", &err);
+                        let keep_poweroff_flag = weak_hub
+                            .as_ref()
+                            .and_then(|w| w.upgrade())
+                            .and_then(|hub| {
+                                hub.lock().ok().map(|mut guard| {
+                                    guard.report_safe_shutdown_failure(&err);
+                                    guard.operator_shutdown_initiated
+                                })
+                            })
+                            .unwrap_or_else(|| {
+                                log::error("power", &err);
+                                false
+                            });
+                        if !keep_poweroff_flag {
+                            standby_c.set_host_poweroff_pending(false);
                         }
                     }
                 });
@@ -5428,7 +5439,7 @@ pub fn run_daemon_with_listeners(
         let _ = h.join();
     }
     camera.shutdown();
-    standby.restore_on_shutdown();
+    standby.finish_daemon_shutdown();
     let shutdown_host = sample_host_outside_lock(&hub);
     if let Ok(mut guard) = hub.lock() {
         guard.power.save_state();
@@ -7591,7 +7602,9 @@ fn handle_http_conn(
                             ShutdownAction::LiveSpawn(pending_io) => {
                                 pending_io.flush();
                                 camera.force_stop();
+                                standby.set_host_poweroff_pending(true);
                                 let weak_hub = Arc::downgrade(hub);
+                                let standby_c = Arc::clone(standby);
                                 thread::spawn(move || {
                                     // Allow HTTP 202, UART OLED notice, and zero-stop packets to flush.
                                     thread::sleep(Duration::from_millis(SHUTDOWN_DELAY_MS));
@@ -7608,12 +7621,22 @@ fn handle_http_conn(
                                         )),
                                     };
                                     if let Err(err) = res {
-                                        if let Some(hub_arc) = weak_hub.upgrade() {
-                                            if let Ok(mut g) = hub_arc.lock() {
-                                                g.report_operator_shutdown_failure(&err);
-                                            }
-                                        } else {
-                                            log::error("power", &err);
+                                        let still_shutting_down = weak_hub
+                                            .upgrade()
+                                            .and_then(|hub_arc| {
+                                                hub_arc.lock().ok().map(|mut g| {
+                                                    g.report_operator_shutdown_failure(&err);
+                                                    g.operator_shutdown_initiated
+                                                        || g.power.is_safe_shutdown_triggered()
+                                                })
+                                            })
+                                            .unwrap_or_else(|| {
+                                                log::error("power", &err);
+                                                false
+                                            });
+                                        if !still_shutting_down {
+                                            standby_c.set_host_poweroff_pending(false);
+                                            standby_c.allow_physical_wake();
                                         }
                                     }
                                 });
@@ -14868,7 +14891,8 @@ mod tests {
             }
         };
 
-        // 1. Settled in low-power standby at 11.39 V (~47% SoC), then plug in charger (+0.37 V).
+        // 1. Settled in low-power standby at 11.39 V (~57% SoC on empirical Molicel P28A curve),
+        //    then plug in charger (+0.37 V).
         standby
             .enter_standby("idle_timeout", || {}, || false, &stop)
             .unwrap();
@@ -14882,7 +14906,7 @@ mod tests {
             seq += 1;
         }
         let pre_soc = hub.lock().unwrap().power.snapshot().soc_pct;
-        assert!((45.0..=49.0).contains(&pre_soc), "got {pre_soc}");
+        assert!((55.0..=59.0).contains(&pre_soc), "got {pre_soc}");
 
         let mut woke = false;
         for _ in 0..140 {

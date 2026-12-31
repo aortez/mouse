@@ -2218,6 +2218,10 @@ fn spawn_console_shutdown(
         }
         DeferredConsoleAction::ShutdownLiveSpawn => {
             camera.force_stop();
+            let standby = hub.lock().ok().map(|g| Arc::clone(&g.standby));
+            if let Some(sb) = &standby {
+                sb.set_host_poweroff_pending(true);
+            }
             let weak_hub = Arc::downgrade(hub);
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(CONSOLE_SHUTDOWN_DELAY_MS));
@@ -2230,12 +2234,22 @@ fn spawn_console_shutdown(
                     Err(err) => Err(format!("failed to invoke systemctl poweroff: {err}")),
                 };
                 if let Err(err) = res {
-                    if let Some(hub_arc) = weak_hub.upgrade() {
-                        if let Ok(mut g) = hub_arc.lock() {
-                            g.report_operator_shutdown_failure(&err);
-                        }
-                    } else {
-                        log::error("power", &err);
+                    let still_shutting_down = weak_hub
+                        .upgrade()
+                        .and_then(|hub_arc| {
+                            hub_arc.lock().ok().map(|mut g| {
+                                g.report_operator_shutdown_failure(&err);
+                                g.operator_shutdown_initiated
+                                    || g.power.is_safe_shutdown_triggered()
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            log::error("power", &err);
+                            false
+                        });
+                    if !still_shutting_down && let Some(sb) = &standby {
+                        sb.set_host_poweroff_pending(false);
+                        sb.allow_physical_wake();
                     }
                 }
             });

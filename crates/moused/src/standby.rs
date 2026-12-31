@@ -790,6 +790,7 @@ pub struct StandbyCoordinator {
     active_entry_attempt: AtomicU64,
     settled_standby_epoch: AtomicU64,
     physical_wake_inhibited: AtomicBool,
+    host_poweroff_pending: AtomicBool,
     lidar_paused: Arc<AtomicBool>,
     depth_paused: Arc<AtomicBool>,
     rear_depth_paused: Arc<AtomicBool>,
@@ -818,6 +819,7 @@ impl StandbyCoordinator {
             active_entry_attempt: AtomicU64::new(0),
             settled_standby_epoch: AtomicU64::new(0),
             physical_wake_inhibited: AtomicBool::new(false),
+            host_poweroff_pending: AtomicBool::new(false),
             lidar_paused: Arc::new(AtomicBool::new(!has_lidar)),
             depth_paused: Arc::new(AtomicBool::new(!has_depth)),
             rear_depth_paused: Arc::new(AtomicBool::new(true)),
@@ -1152,6 +1154,17 @@ impl StandbyCoordinator {
         (true, self.snapshot(false))
     }
 
+    /// Mark whether `moused` is exiting due to an initiated host `systemctl poweroff`.
+    /// When `true`, daemon shutdown keeps/cuts Pi 5 USB VBUS power instead of restoring it
+    /// so USB peripherals (LD19 LiDAR, touch console) power down cleanly with the Pi.
+    pub fn set_host_poweroff_pending(&self, pending: bool) {
+        self.host_poweroff_pending.store(pending, Ordering::Release);
+    }
+
+    pub fn is_host_poweroff_pending(&self) -> bool {
+        self.host_poweroff_pending.load(Ordering::Acquire)
+    }
+
     /// Unconditionally restore USB VBUS on daemon shutdown.
     pub fn restore_on_shutdown(&self) {
         self.settled_standby_epoch.store(0, Ordering::Release);
@@ -1159,6 +1172,34 @@ impl StandbyCoordinator {
             && g.usb_control.is_vbus_off()
         {
             g.usb_control.restore_all();
+        }
+    }
+
+    /// Finalize Pi 5 USB VBUS state once all USB sensor workers have exited during daemon shutdown.
+    ///
+    /// During normal daemon restarts (`systemctl restart moused`), restores USB VBUS if standby had
+    /// disabled it. During an initiated host poweroff (`systemctl poweroff`), cuts Pi 5 root-hub
+    /// USB VBUS instead (leaving it off so the LD19 LiDAR and touch console do not stay powered).
+    pub fn finish_daemon_shutdown(&self) {
+        if !self.is_host_poweroff_pending() {
+            self.restore_on_shutdown();
+            return;
+        }
+        self.settled_standby_epoch.store(0, Ordering::Release);
+        if let Ok(mut g) = self.inner.lock() {
+            let ports_n = g.usb_control.port_count();
+            if ports_n > 0 && !g.usb_control.is_vbus_off() {
+                match g.usb_control.set_disabled(true) {
+                    Ok(n) => crate::log::info(
+                        "power",
+                        &format!("cut USB VBUS on {n}/{ports_n} ports for host poweroff"),
+                    ),
+                    Err(err) => crate::log::warn(
+                        "power",
+                        &format!("could not cut USB VBUS for host poweroff: {err}"),
+                    ),
+                }
+            }
         }
     }
 
@@ -1740,5 +1781,58 @@ mod tests {
             .enter_standby("operator", || {}, || false, &stop)
             .unwrap();
         assert!(coord.standby_elapsed_secs() < 5);
+    }
+
+    #[test]
+    fn finish_daemon_shutdown_restores_on_restart_and_cuts_usb_on_host_poweroff() {
+        let dir = std::env::temp_dir().join(format!(
+            "mouse-standby-poweroff-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let port_file = dir.join("disable");
+        fs::write(&port_file, "0\n").unwrap();
+
+        // 1. Normal daemon exit restores USB VBUS if standby had disabled it.
+        let stop = AtomicBool::new(false);
+        let coord = StandbyCoordinator::new(
+            0,
+            UsbPortPowerControl::from_paths(vec![port_file.clone()]),
+            false,
+            false,
+            false,
+        );
+        coord
+            .enter_standby("operator", || {}, || false, &stop)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&port_file).unwrap().trim(), "1");
+        coord.finish_daemon_shutdown();
+        assert_eq!(
+            fs::read_to_string(&port_file).unwrap().trim(),
+            "0",
+            "normal daemon restart must restore USB VBUS"
+        );
+
+        // 2. Host poweroff exit cuts USB VBUS when active and keeps it off.
+        let coord_off = StandbyCoordinator::new(
+            0,
+            UsbPortPowerControl::from_paths(vec![port_file.clone()]),
+            false,
+            false,
+            false,
+        );
+        coord_off.set_host_poweroff_pending(true);
+        coord_off.finish_daemon_shutdown();
+        assert_eq!(
+            fs::read_to_string(&port_file).unwrap().trim(),
+            "1",
+            "host poweroff must cut USB VBUS so LD19/console turn off"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

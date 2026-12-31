@@ -13,8 +13,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// 3S Li-ion low/critical warning thresholds (volts) with hysteresis & hold debounce.
-const LOW_ENTER_V: f64 = 10.60;
-const LOW_EXIT_V: f64 = 10.75;
+/// Empirically fitted to Mouse's 3S Molicel INR-18650-P28A pack (`10.35 V` ≈ 10% true SoC /
+/// ~15 min remaining before the `10.10 V` safe poweroff cutoff; `ext5v` verified >= 5.29 V
+/// all the way down to `10.08 V`).
+const LOW_ENTER_V: f64 = 10.35;
+const LOW_EXIT_V: f64 = 10.50;
 const CRIT_ENTER_V: f64 = 10.10;
 const CRIT_EXIT_V: f64 = 10.25;
 /// Require sustained voltage across Low/Recovered boundaries to ignore brief motor-load sag.
@@ -147,11 +150,10 @@ const MEDIUM_DETACH_MIN_SPAN_MS: u64 = 180_000;
 const MEDIUM_DETACH_DROP_OCV_V: f64 = 0.06;
 const MEDIUM_DETACH_DROP_FROM_PEAK_OCV_V: f64 = 0.12;
 
-/// Initial load-compensated 3S Li-ion (18650) battery life estimator parameters.
-/// Calibrated roughly from observed idle/driving runs (`12.24 V` full float down to `10.95 V`
-/// under ~5.8-6.8 W bus load); explicitly flagged `soc_calibrated = false` until fitted to a
-/// complete 100%-to-cutoff discharge curve.
-pub const USABLE_PACK_WH: f64 = 16.0;
+/// Load-compensated 3S Li-ion (Molicel INR-18650-P28A) battery life estimator parameters.
+/// Fitted to a complete 100%-to-cutoff (`12.23 V` -> `10.10 V`, 159.8 min @ 8.13 W mean 5V bus,
+/// `21.65 Wh` integrated, median `R_int = 0.21-0.25 Ω`) active + camera discharge run on Mouse.
+pub const USABLE_PACK_WH: f64 = 21.6;
 const PACK_R_INT_OHM: f64 = 0.25;
 const DEFAULT_LOAD_W: f64 = 6.0;
 const MIN_RUNTIME_LOAD_W: f64 = 1.5;
@@ -191,15 +193,21 @@ const MIN_CHARGE_ALERT_SOC_PCT: f64 = 50.0;
 const MAX_CHARGE_ALERT_SOC_PCT: f64 = 100.0;
 
 /// Piecewise-linear 3S Li-ion open-circuit voltage (load-compensated `V_bus + I * R_int`) to SoC %.
+/// Fitted directly to a full 159.8-min Molicel INR-18650-P28A discharge (`12.23 V` -> `10.10 V`,
+/// `21.65 Wh`, MAE `0.77%` across 4,787 samples at `PACK_R_INT_OHM = 0.25`).
 const OCV_3S_CURVE: &[(f64, f64)] = &[
-    (10.05, 0.0),   // ~3.35 V/cell cutoff knee
-    (10.50, 5.0),   // ~3.50 V/cell
-    (10.85, 12.0),  // ~3.62 V/cell
-    (11.15, 25.0),  // ~3.72 V/cell
-    (11.50, 48.0),  // ~3.83 V/cell
-    (11.85, 68.0),  // ~3.95 V/cell
-    (12.10, 85.0),  // ~4.03 V/cell
-    (12.35, 100.0), // ~4.12 V/cell (matches 12.24 V full float at 0.45 A load)
+    (10.30, 0.0),   // ~3.43 V/cell (10.10 V bus @ 0.80 A safe shutdown)
+    (10.41, 5.0),   // ~3.47 V/cell
+    (10.53, 10.0),  // ~3.51 V/cell (10.35 V bus @ 0.72 A LOW warning)
+    (10.73, 20.0),  // ~3.58 V/cell
+    (10.93, 30.0),  // ~3.64 V/cell
+    (11.11, 40.0),  // ~3.70 V/cell
+    (11.35, 50.0),  // ~3.78 V/cell
+    (11.54, 60.0),  // ~3.85 V/cell
+    (11.75, 70.0),  // ~3.92 V/cell
+    (11.99, 80.0),  // ~4.00 V/cell
+    (12.14, 90.0),  // ~4.05 V/cell
+    (12.31, 100.0), // ~4.10 V/cell (12.23 V standby @ 0.36 A / 12.16 V active @ 0.60 A)
 ];
 
 /// Map a load-compensated 3S open-circuit voltage to an estimated state-of-charge percentage `[0, 100]`.
@@ -266,7 +274,7 @@ const PERSIST_CYCLE_MAX_AGE_S: u64 = 600;
 /// Minimum full-start voltage and discharged Wh required before auto-calibrating usable pack Wh.
 const CALIBRATION_START_MIN_V: f64 = 12.15;
 const CALIBRATION_MIN_DISCHARGE_WH: f64 = 6.0;
-const CALIBRATION_LOW_DOD_FRAC: f64 = 0.95;
+const CALIBRATION_LOW_DOD_FRAC: f64 = 0.90;
 /// Maximum uncertain (Unknown power + Unknown tether) span before invalidating a resumed calibration window.
 const CALIBRATION_MAX_UNCERTAIN_MS: u64 = 60_000;
 const MIN_USABLE_PACK_WH: f64 = 8.0;
@@ -500,18 +508,18 @@ pub struct PowerSnapshot {
     /// Estimated state-of-charge percentage `[0, 100]` from load-compensated 3S OCV curve.
     #[serde(default)]
     pub soc_pct: f64,
-    /// Estimated remaining usable energy (`Wh`) above critical cutoff (`10.05 V` OCV).
+    /// Estimated remaining usable energy (`Wh`) above critical cutoff (`10.30 V` OCV / `10.10 V` bus).
     #[serde(default)]
     pub remaining_wh: f64,
-    /// Estimated remaining runtime in minutes to critical cutoff (`0%` / `10.05 V` OCV) at
+    /// Estimated remaining runtime in minutes to critical cutoff (`0%` / `10.30 V` OCV) at
     /// smoothed INA219 5V-branch load (`None` while charging/full).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_minutes: Option<f64>,
-    /// Estimated remaining usable energy (`Wh`) above `BatteryLevel::Low` (`10.60 V` under load).
+    /// Estimated remaining usable energy (`Wh`) above `BatteryLevel::Low` (`10.35 V` under load).
     #[serde(default)]
     pub remaining_to_low_wh: f64,
-    /// Estimated remaining runtime in minutes until `BatteryLevel::Low` (`10.60 V`, just above
-    /// the `10.50 V` motion floor) at smoothed INA219 5V-branch load (`None` while charging/full).
+    /// Estimated remaining runtime in minutes until `BatteryLevel::Low` (`10.35 V`, just above
+    /// the `10.25 V` motion floor) at smoothed INA219 5V-branch load (`None` while charging/full).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_to_low_minutes: Option<f64>,
     /// Smoothed INA219 5V DC-DC branch electrical load in watts used for runtime estimation
@@ -914,6 +922,10 @@ impl PowerTracker {
         self.snapshot.clone()
     }
 
+    pub fn is_safe_shutdown_triggered(&self) -> bool {
+        self.shutdown_triggered
+    }
+
     pub fn events(&self) -> Vec<PowerEvent> {
         self.events.iter().cloned().collect()
     }
@@ -973,7 +985,7 @@ impl PowerTracker {
         Some((
             path,
             PersistedPowerState {
-                version: 2,
+                version: 3,
                 saved_unix_s: self.snapshot.last_unix_s,
                 soc_pct: (self.soc_exact_pct * 100.0).round() / 100.0,
                 usable_wh: (self.usable_wh * 100.0).round() / 100.0,
@@ -2831,6 +2843,7 @@ impl PowerTracker {
             self.prev_sample_ms = Some(mono_ms);
             let persisted = self.state_path.as_deref().and_then(load_persisted_state);
             if let Some(ref ps) = persisted
+                && ps.version >= 3
                 && ps.usable_wh.is_finite()
                 && (MIN_USABLE_PACK_WH..=MAX_USABLE_PACK_WH).contains(&ps.usable_wh)
             {

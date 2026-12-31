@@ -29,8 +29,14 @@ use crate::hex_encode;
 
 /// Hard per-wheel speed ceiling emitted by `moused` (matches `step_guard.py`).
 pub const MAX_WHEEL_MPS: f64 = 0.215;
-/// Battery voltage floor below which all motion is refused or immediately halted.
-pub const MIN_BATTERY_V: f64 = 10.50;
+/// Battery voltage floor below which new motion commands are refused, and below which
+/// active motion halts once sustained past `LOW_BATTERY_SAG_HOLD_MS`.
+pub const MIN_BATTERY_V: f64 = 10.25;
+/// Instantaneous hard battery sag floor while actively driving/stepping (halts on frame 1).
+pub const MIN_ACTIVE_BATTERY_V: f64 = 9.90;
+/// Sustained duration below `MIN_BATTERY_V` (while staying >= `MIN_ACTIVE_BATTERY_V`) before
+/// halting active motion, preventing brief carpet motor-startup dips from cutting drives short.
+const LOW_BATTERY_SAG_HOLD_MS: u64 = 1_500;
 /// Maximum allowed LiDAR scan age before vetoing forward motion (milliseconds).
 pub const MAX_LIDAR_AGE_MS: u64 = 300;
 /// Maximum allowed ESP32 telemetry gap before halting all motion (milliseconds).
@@ -1861,6 +1867,8 @@ pub struct MotionSupervisor {
     /// (never overwritten by wheel-encoder dead-reckoning).
     last_lidar_fix: Option<Fix>,
     last_telemetry: Option<TelemetryInput>,
+    /// Monotonic timestamp when continuous telemetry first dipped below `MIN_BATTERY_V`.
+    low_battery_since_ms: Option<u64>,
     /// Fresh telemetry packets required after an ESP32 reset & reinit before motion resumes.
     reinit_samples_required: u8,
     idle_gz_ema: f64,
@@ -1902,6 +1910,7 @@ impl MotionSupervisor {
             last_world_pose: None,
             last_lidar_fix: None,
             last_telemetry: None,
+            low_battery_since_ms: None,
             reinit_samples_required: 0,
             idle_gz_ema: 0.0,
             idle_gz_initialized: false,
@@ -2464,8 +2473,31 @@ impl MotionSupervisor {
         out
     }
 
+    fn active_low_battery_triggered(&self, now_ms: u64) -> bool {
+        let Some(tel) = self.last_telemetry.as_ref() else {
+            return false;
+        };
+        if tel.v_volts < MIN_ACTIVE_BATTERY_V {
+            return true;
+        }
+        tel.v_volts < MIN_BATTERY_V
+            && self
+                .low_battery_since_ms
+                .is_some_and(|since| now_ms.saturating_sub(since) >= LOW_BATTERY_SAG_HOLD_MS)
+    }
+
     pub fn observe_telemetry(&mut self, tel: TelemetryInput) -> SupervisorOutputs {
         let now_ms = tel.mono_ms;
+        let tel_gap = self
+            .last_telemetry
+            .as_ref()
+            .is_some_and(|prev| now_ms.saturating_sub(prev.mono_ms) > MAX_TELEMETRY_AGE_MS);
+        if tel_gap || tel.v_volts >= MIN_BATTERY_V {
+            self.low_battery_since_ms = None;
+        }
+        if tel.v_volts < MIN_BATTERY_V {
+            self.low_battery_since_ms.get_or_insert(now_ms);
+        }
         let telemetry_meta = parse_telemetry_meta(tel.raw_line.as_deref());
         // Compute exact boxcar-averaged gz across all fresh ~55 Hz DMP samples when `gn`/`gzs`
         // are available (`fw >= 4`), falling back cleanly to instantaneous `gz_raw`.
@@ -2516,11 +2548,12 @@ impl MotionSupervisor {
             FinishStep(bool),
         }
 
+        let active_low_batt = self.active_low_battery_triggered(now_ms);
         let mut action = TelAction::None;
         match &mut self.mode {
             Mode::Idle => {}
             Mode::Drive(_) => {
-                if tel.v_volts < MIN_BATTERY_V {
+                if active_low_batt {
                     action = TelAction::HaltDrive(StopReason::LowBattery);
                 }
             }
@@ -2600,7 +2633,7 @@ impl MotionSupervisor {
 
                 match &mut st.phase {
                     StepPhase::Driving => {
-                        if tel.v_volts < MIN_BATTERY_V {
+                        if active_low_batt {
                             action = TelAction::BeginSettle(StopReason::LowBattery);
                         } else {
                             match &st.mv {
@@ -2858,7 +2891,22 @@ impl MotionSupervisor {
         if now_ms.saturating_sub(tel.mono_ms) > MAX_TELEMETRY_AGE_MS {
             return Err((503, "ESP32 telemetry is stale".to_owned()));
         }
-        if tel.v_volts < MIN_BATTERY_V {
+        if matches!(self.mode, Mode::Drive(_)) {
+            if self.active_low_battery_triggered(now_ms) {
+                let msg = if tel.v_volts < MIN_ACTIVE_BATTERY_V {
+                    format!(
+                        "battery {:.2} V below {MIN_ACTIVE_BATTERY_V:.2} V active sag floor",
+                        tel.v_volts
+                    )
+                } else {
+                    format!(
+                        "battery {:.2} V sustained below {MIN_BATTERY_V:.2} V floor",
+                        tel.v_volts
+                    )
+                };
+                return Err((503, msg));
+            }
+        } else if tel.v_volts < MIN_BATTERY_V {
             return Err((
                 503,
                 format!(
@@ -3714,7 +3762,22 @@ impl MotionSupervisor {
         if now_ms.saturating_sub(tel.mono_ms) > MAX_TELEMETRY_AGE_MS {
             return Err((503, "ESP32 telemetry is stale".to_owned()));
         }
-        if tel.v_volts < MIN_BATTERY_V {
+        if matches!(self.mode, Mode::Drive(_)) {
+            if self.active_low_battery_triggered(now_ms) {
+                let msg = if tel.v_volts < MIN_ACTIVE_BATTERY_V {
+                    format!(
+                        "battery {:.2} V below {MIN_ACTIVE_BATTERY_V:.2} V active sag floor",
+                        tel.v_volts
+                    )
+                } else {
+                    format!(
+                        "battery {:.2} V sustained below {MIN_BATTERY_V:.2} V floor",
+                        tel.v_volts
+                    )
+                };
+                return Err((503, msg));
+            }
+        } else if tel.v_volts < MIN_BATTERY_V {
             return Err((
                 503,
                 format!(
@@ -4444,10 +4507,7 @@ impl MotionSupervisor {
             .last_telemetry
             .as_ref()
             .is_none_or(|t| now_ms.saturating_sub(t.mono_ms) > MAX_TELEMETRY_AGE_MS);
-        let low_batt = self
-            .last_telemetry
-            .as_ref()
-            .is_some_and(|t| t.v_volts < MIN_BATTERY_V);
+        let low_batt = self.active_low_battery_triggered(now_ms);
 
         enum TickPreAction {
             Return,
@@ -10049,5 +10109,88 @@ mod tests {
         );
         assert!(rev_res.is_err());
         assert_eq!(sup.reflex_blocker(), Some("rear"));
+    }
+
+    #[test]
+    fn active_motion_tolerates_brief_motor_sag_above_hard_floor_and_halts_sustained_or_deep_sag() {
+        let mut sup = MotionSupervisor::new(true);
+        let clear = synth_ld19_rev(1500);
+        let tel = |ms: u64, v: f64, spd: f64, dist_cm: f64| TelemetryInput {
+            mono_ms: ms,
+            v_volts: v,
+            l_mps: spd,
+            r_mps: spd,
+            odl_cm: dist_cm,
+            odr_cm: dist_cm,
+            el_ticks: Some((dist_cm * 83.33).round() as i64),
+            er_ticks: Some((dist_cm * 83.33).round() as i64),
+            gz_raw: 0,
+            raw_line: None,
+        };
+        let drive_req = DriveRequest {
+            v_mps: 0.12,
+            omega_rps: 0.0,
+            lease_ms: 200,
+            allow_reverse: false,
+        };
+
+        // 1. Starting below MIN_BATTERY_V (10.25 V) is rejected.
+        sup.observe_lidar_on(100, &clear, SensorRig::Centered);
+        sup.observe_telemetry(tel(100, 10.20, 0.0, 0.0));
+        assert!(sup.set_drive(100, drive_req).is_err());
+
+        // 2. Starting at 10.45 V succeeds; brief 800 ms sag to 10.10 V (>= 9.90 V) keeps driving.
+        let mut dist = 0.0f64;
+        sup.observe_telemetry(tel(200, 10.45, 0.0, dist));
+        assert!(sup.set_drive(200, drive_req).is_ok());
+        for step in 1..=8u64 {
+            let t = 200 + step * 100;
+            dist += 1.2;
+            sup.observe_lidar_on(t, &clear, SensorRig::Centered);
+            sup.observe_telemetry(tel(t, 10.10, 0.12, dist));
+            assert!(
+                sup.set_drive(t, drive_req).is_ok(),
+                "brief sag at t={t}ms should stay active"
+            );
+            let _ = sup.tick(t);
+            assert!(
+                sup.is_actively_driving(),
+                "brief sag must not halt drive at t={t}ms"
+            );
+        }
+
+        // Rebounding above 10.25 V resets the sag timer cleanly.
+        dist += 1.2;
+        sup.observe_lidar_on(1100, &clear, SensorRig::Centered);
+        sup.observe_telemetry(tel(1100, 10.35, 0.12, dist));
+        assert!(sup.set_drive(1100, drive_req).is_ok());
+
+        // 3. Sustained < 10.25 V for >= 1500 ms halts with LowBattery.
+        for step in 1..=16u64 {
+            let t = 1100 + step * 100;
+            dist += 1.2;
+            sup.observe_lidar_on(t, &clear, SensorRig::Centered);
+            sup.observe_telemetry(tel(t, 10.15, 0.12, dist));
+            let _ = sup.tick(t);
+            if step < 15 {
+                assert!(sup.set_drive(t, drive_req).is_ok());
+            }
+        }
+        assert!(
+            !sup.is_actively_driving(),
+            "sustained < 10.25 V past 1.5s must halt drive"
+        );
+        assert_eq!(sup.last_stop_reason, Some(StopReason::LowBattery));
+
+        // 4. Deep instantaneous sag < 9.90 V halts immediately on frame 1.
+        sup.observe_lidar_on(3000, &clear, SensorRig::Centered);
+        sup.observe_telemetry(tel(3000, 10.45, 0.0, dist));
+        assert!(sup.set_drive(3000, drive_req).is_ok());
+        sup.observe_telemetry(tel(3050, 9.85, 0.12, dist + 0.6));
+        assert!(
+            !sup.is_actively_driving(),
+            "deep sag < 9.90 V must halt immediately"
+        );
+        assert_eq!(sup.last_stop_reason, Some(StopReason::LowBattery));
     }
 }

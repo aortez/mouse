@@ -182,13 +182,13 @@ fn enforces_low_and_critical_hysteresis_and_writes_jsonl_log() {
     let mut t = 0u64;
     let _ = tracker.observe(t, 1_700_000_000, 11.00, true);
 
-    // Verify brief 1.5 s motor-sag dips below 10.60 V do NOT bounce BatteryLow.
+    // Verify brief 1.5 s motor-sag dips below 10.35 V do NOT bounce BatteryLow.
     for _ in 0..3 {
         t += 500;
         let evs = tracker.observe_with_bus(
             t,
             1_700_000_000 + t / 1000,
-            10.52,
+            10.28,
             false,
             Some(1.8),
             Some(19.0),
@@ -199,27 +199,27 @@ fn enforces_low_and_critical_hysteresis_and_writes_jsonl_log() {
         );
     }
     assert_eq!(tracker.snapshot().level, BatteryLevel::Ok);
-    // Rebound back above 10.60 V clears debounce timer cleanly.
+    // Rebound back above 10.35 V clears debounce timer cleanly.
     for _ in 0..4 {
         t += 500;
         let _ = tracker.observe_with_bus(
             t,
             1_700_000_000 + t / 1000,
-            10.80,
+            10.60,
             true,
             Some(0.5),
             Some(5.4),
         );
     }
 
-    // Sustained discharge below 10.60 V (> 3 s hold) -> Low with cycle runtime & Ah/Wh summary.
+    // Sustained discharge below 10.35 V (> 3 s hold) -> Low with cycle runtime & Ah/Wh summary.
     let mut low_detail = None;
     for _ in 0..24 {
         t += 500;
         let evs = tracker.observe_with_bus(
             t,
             1_700_000_000 + t / 1000,
-            10.45,
+            10.25,
             true,
             Some(0.6),
             Some(6.3),
@@ -235,10 +235,10 @@ fn enforces_low_and_critical_hysteresis_and_writes_jsonl_log() {
     );
     assert_eq!(tracker.snapshot().level, BatteryLevel::Low);
 
-    // Slight bounce to 10.68 V must stay Low due to +0.15 V hysteresis.
+    // Slight bounce to 10.44 V must stay Low due to +0.15 V hysteresis (LOW_EXIT_V = 10.50 V).
     for _ in 0..12 {
         t += 500;
-        let _ = tracker.observe(t, 1_700_000_000 + t / 1000, 10.68, true);
+        let _ = tracker.observe(t, 1_700_000_000 + t / 1000, 10.44, true);
     }
     assert_eq!(tracker.snapshot().level, BatteryLevel::Low);
 
@@ -305,26 +305,26 @@ fn rotates_power_jsonl_and_caps_backup_count() {
 #[test]
 fn estimates_load_compensated_soc_and_runtime_on_battery_vs_charger() {
     assert_eq!(estimate_soc_from_ocv(9.80), 0.0);
-    assert_eq!(estimate_soc_from_ocv(10.05), 0.0);
-    assert!((estimate_soc_from_ocv(11.50) - 48.0).abs() < 0.01);
-    assert_eq!(estimate_soc_from_ocv(12.35), 100.0);
+    assert_eq!(estimate_soc_from_ocv(10.30), 0.0);
+    assert!((estimate_soc_from_ocv(11.35) - 50.0).abs() < 0.01);
+    assert_eq!(estimate_soc_from_ocv(12.31), 100.0);
     assert_eq!(estimate_soc_from_ocv(12.60), 100.0);
 
     let mut tracker = PowerTracker::new(None);
-    // Unplugged at 11.82 V under 6.8 W (~0.575 A -> OCV ~11.96 V -> ~75% SoC).
+    // Unplugged at 11.82 V under 6.8 W (~0.575 A -> OCV ~11.96 V -> ~79% SoC on Molicel P28A).
     tracker.observe_with_bus(0, 1_700_000_000, 11.82, true, Some(0.575), Some(6.8));
     let snap = tracker.snapshot();
     assert!(
-        (70.0..=82.0).contains(&snap.soc_pct),
-        "expected ~75% SoC at 11.82V/6.8W, got {}",
+        (75.0..=84.0).contains(&snap.soc_pct),
+        "expected ~79% SoC at 11.82V/6.8W, got {}",
         snap.soc_pct
     );
     let mins = snap
         .remaining_minutes
         .expect("runtime estimate should be present off-charger");
     assert!(
-        (90.0..=130.0).contains(&mins),
-        "expected ~100-115 min remaining at 6.8W, got {mins}"
+        (135.0..=170.0).contains(&mins),
+        "expected ~150 min remaining at 6.8W on 21.6 Wh pack, got {mins}"
     );
     assert!(!snap.soc_calibrated);
 
@@ -394,15 +394,15 @@ fn persists_hybrid_fuel_gauge_across_restarts_and_calibrates_on_full_discharge()
     );
     assert!(post_restart.cycle_duration_s >= 7_000);
 
-    // 3. Cross below LOW_ENTER_V (10.60 V) for > 3 s -> auto-calibrates usable_wh (~18.0 / 0.95 = 18.95 Wh).
+    // 3. Cross below LOW_ENTER_V (10.35 V) for > 3 s -> auto-calibrates usable_wh (~18.0 / 0.90 = 20.0 Wh).
     let mut saw_cal = false;
     let mut rt_ms = 0u64;
-    for _ in 0..12 {
+    for _ in 0..24 {
         rt_ms += 500;
         let evs = restarted.observe_with_bus(
             rt_ms,
             restart_unix + rt_ms / 1000,
-            10.50,
+            10.25,
             true,
             Some(0.80),
             Some(8.4),
@@ -413,8 +413,8 @@ fn persists_hybrid_fuel_gauge_across_restarts_and_calibrates_on_full_discharge()
     let cal_snap = restarted.snapshot();
     assert!(cal_snap.soc_calibrated);
     assert!(
-        (18.5..=19.6).contains(&cal_snap.usable_wh),
-        "expected ~19 Wh calibrated pack capacity, got {}",
+        (19.5..=20.6).contains(&cal_snap.usable_wh),
+        "expected ~20.0 Wh calibrated pack capacity, got {}",
         cal_snap.usable_wh
     );
 
@@ -425,6 +425,37 @@ fn persists_hybrid_fuel_gauge_across_restarts_and_calibrates_on_full_discharge()
     assert!(nd.soc_calibrated);
     assert!((nd.usable_wh - cal_snap.usable_wh).abs() < 0.05);
     assert!(nd.cycle_wh < 0.01);
+
+    // 5. Legacy v2 persisted state (calibrated under pre-empirical 10.60 V / 0.95 thresholds)
+    //    upgrades cleanly back to the empirical USABLE_PACK_WH default instead of keeping stale Wh.
+    let v2_path = dir.join("legacy_v2_state.json");
+    let legacy = PersistedPowerState {
+        version: 2,
+        saved_unix_s: restart_unix + 86_400,
+        soc_pct: 50.0,
+        usable_wh: 14.99,
+        soc_calibrated: true,
+        last_v_volts: 11.30,
+        last_state: PowerState::Discharging,
+        cycle_wh: 0.0,
+        cycle_ah: 0.0,
+        cycle_duration_s: 0,
+        cycle_start_v: 12.20,
+        full_start_anchor: false,
+        calib_eligible: false,
+        calib_discharge_wh: 0.0,
+        calib_start_v: 0.0,
+        charging_estimator_active: false,
+        charge_overpotential_v: 0.0,
+        charge_anchor_v: 0.0,
+        charge_alert_latched: false,
+        charge_alert_latched_soc_pct: None,
+    };
+    fs::write(&v2_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let mut upgraded = PowerTracker::with_config(None, Some(v2_path), 0);
+    upgraded.observe_with_bus(0, restart_unix + 86_500, 11.30, true, Some(0.65), Some(7.4));
+    assert_eq!(upgraded.snapshot().usable_wh, USABLE_PACK_WH);
+    assert!(!upgraded.snapshot().soc_calibrated);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -540,7 +571,7 @@ fn docked_external_power_time_never_pollutes_pack_calibration() {
                 p.set_tether_state(tether, "gpio_switch", elapsed, unix + elapsed / 1000);
                 cur_tether = tether;
             }
-            let v = 12.20 - 1.70 * discharge / 9_000.0;
+            let v = 12.20 - 1.95 * discharge / 9_000.0;
             for ev in p.observe_with_bus(
                 elapsed,
                 unix + elapsed / 1000,
@@ -563,8 +594,8 @@ fn docked_external_power_time_never_pollutes_pack_calibration() {
         learned[1]
     );
     assert!(
-        (14.5..=15.3).contains(&learned[1]),
-        "expected ~14.87 Wh calibrated pack, got {}",
+        (15.2..=16.5).contains(&learned[1]),
+        "expected ~15.8 Wh calibrated pack, got {}",
         learned[1]
     );
 }
@@ -787,10 +818,10 @@ fn computes_remaining_to_low_margin_and_zeros_at_low_threshold() {
         "expected meaningful low-vs-critical gap: low={mid_low:.1}m crit={mid_crit:.1}m"
     );
 
-    // At 10.55 V (already in Low band under 0.65 A load), remaining_to_low hits 0 while
-    // critical shutdown still has a small positive margin above 10.05 V.
+    // At 10.30 V (already in Low band under 0.65 A load), remaining_to_low hits 0 while
+    // critical shutdown still has a small positive margin above 10.30 V OCV.
     let mut low_tracker = PowerTracker::new(None);
-    low_tracker.observe_with_bus(0, 1_700_000_000, 10.55, true, Some(0.65), Some(6.9));
+    low_tracker.observe_with_bus(0, 1_700_000_000, 10.30, true, Some(0.65), Some(6.9));
     let low_snap = low_tracker.snapshot();
     assert_eq!(low_snap.remaining_to_low_wh, 0.0);
     assert_eq!(low_snap.remaining_to_low_minutes, Some(0.0));
@@ -7536,7 +7567,7 @@ fn standby_1231v_float_and_gradual_awake_unplug_clear_without_breaking_plugged_l
 #[test]
 fn charging_soc_anchors_overpotential_without_plugin_jump_and_slews_realistically() {
     // 1. Round-trip inverse OCV lookup across the entire 3S curve.
-    for v in [10.05, 10.50, 10.85, 11.15, 11.485, 11.85, 12.10, 12.35] {
+    for v in [10.30, 10.53, 10.93, 11.11, 11.485, 11.75, 12.14, 12.31] {
         let soc = estimate_soc_from_ocv(v);
         let roundtrip_v = estimate_ocv_from_soc(soc);
         assert!(
@@ -7544,12 +7575,12 @@ fn charging_soc_anchors_overpotential_without_plugin_jump_and_slews_realisticall
             "OCV round-trip mismatch at {v} V: soc={soc}, back={roundtrip_v}"
         );
     }
-    assert_eq!(estimate_ocv_from_soc(f64::NAN), 10.05);
-    assert_eq!(estimate_ocv_from_soc(-5.0), 10.05);
-    assert_eq!(estimate_ocv_from_soc(120.0), 12.35);
+    assert_eq!(estimate_ocv_from_soc(f64::NAN), 10.30);
+    assert_eq!(estimate_ocv_from_soc(-5.0), 10.30);
+    assert_eq!(estimate_ocv_from_soc(120.0), 12.31);
 
-    // 2. Real-world standby plug-in: 11.39 V @ 0.38 A (~47% SoC) jumps +0.37 V to 11.76 V,
-    //    then experiences a wake-up load sag (11.68 V @ 0.60 A) and polarization rise to 11.84 V.
+    // 2. Real-world standby plug-in: 11.39 V @ 0.38 A (~57% SoC on empirical Molicel P28A curve)
+    //    jumps +0.37 V to 11.76 V, then experiences a wake-up load sag and polarization rise.
     let unix0 = 1_798_674_000u64;
     let mut tr = PowerTracker::new(None);
     tr.observe_with_bus(0, unix0, 11.39, true, Some(0.38), Some(4.33));
@@ -7558,8 +7589,8 @@ fn charging_soc_anchors_overpotential_without_plugin_jump_and_slews_realisticall
     }
     let pre_soc = tr.snapshot().soc_pct;
     assert!(
-        (45.0..=49.0).contains(&pre_soc),
-        "expected ~47% SoC at 11.39V/0.38A, got {pre_soc}"
+        (55.0..=59.0).contains(&pre_soc),
+        "expected ~57% SoC at 11.39V/0.38A, got {pre_soc}"
     );
 
     // Plug in charger: +0.37 V jump to 11.76 V for 10 s (covers 4 s debounce + attach commit).
@@ -7639,7 +7670,7 @@ fn charging_soc_anchors_overpotential_without_plugin_jump_and_slews_realisticall
         tr.snapshot().soc_pct
     );
 
-    // 3. Short charge + unplug continuity: plug in at ~47%, charge 1 min, unplug to 11.42 V @ 0.38 A.
+    // 3. Short charge + unplug continuity: plug in at ~57%, charge 1 min, unplug to 11.42 V @ 0.38 A.
     let mut cycle = PowerTracker::new(None);
     cycle.observe_with_bus(0, unix0, 11.39, true, Some(0.38), Some(4.33));
     for s in (50u64..=10_000).step_by(50) {
@@ -7651,7 +7682,7 @@ fn charging_soc_anchors_overpotential_without_plugin_jump_and_slews_realisticall
     assert_eq!(cycle.snapshot().state, PowerState::Charging);
     let pre_unplug_soc = cycle.snapshot().soc_pct;
     assert!(
-        (46.0..=50.0).contains(&pre_unplug_soc),
+        (56.0..=60.0).contains(&pre_unplug_soc),
         "got {pre_unplug_soc}"
     );
     for s in (70_050u64..=80_000).step_by(50) {
@@ -7735,7 +7766,7 @@ fn warm_restart_below_high_v_preserves_charging_soc_and_clears_on_unplug() {
     let state_path = dir.join("power_state.json");
     let unix0 = 1_798_675_000u64;
 
-    // 1. Charge attach at 11.39 V -> 11.76 V @ 0.38 A (~47% SoC) and save state.
+    // 1. Charge attach at 11.39 V -> 11.76 V @ 0.38 A (~57% SoC) and save state.
     let mut tr = PowerTracker::with_config(None, Some(state_path.clone()), 0);
     tr.observe_with_bus(0, unix0, 11.39, true, Some(0.38), Some(4.33));
     for t in (50u64..=10_000).step_by(50) {
@@ -7747,7 +7778,7 @@ fn warm_restart_below_high_v_preserves_charging_soc_and_clears_on_unplug() {
     assert_eq!(tr.snapshot().state, PowerState::Charging);
     let before_restart_soc = tr.snapshot().soc_pct;
     assert!(
-        (45.0..=49.0).contains(&before_restart_soc),
+        (55.0..=59.0).contains(&before_restart_soc),
         "got {before_restart_soc}"
     );
     tr.save_state();
@@ -7792,15 +7823,15 @@ fn warm_restart_below_high_v_preserves_charging_soc_and_clears_on_unplug() {
         long_run.snapshot().soc_pct
     );
 
-    // 4. Unplugging after warm restart (11.76 -> 11.39 V) clears the restored anchor and tracks
-    //    real discharge downward cleanly.
+    // 4. Unplugging after warm restart (11.76 -> 11.00 V @ 0.50 A, OCV 11.125 V ≈ 40.6% SoC)
+    //    clears the restored anchor and tracks real discharge downward cleanly.
     let mut t = 600_000u64;
     for _ in 0..120u64 {
         t += 1_000;
         long_run.observe_with_bus(t, now_unix + t / 1000, 11.00, true, Some(0.50), Some(5.50));
     }
     assert!(
-        long_run.snapshot().soc_pct < 30.0,
+        long_run.snapshot().soc_pct < 43.0,
         "unplugging after warm restart must clear charging anchor and track downward, got {}",
         long_run.snapshot().soc_pct
     );
