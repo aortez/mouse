@@ -434,6 +434,11 @@ mouse-desktop ctl state
 mouse-desktop ctl mode playground
 mouse-desktop ctl view split
 mouse-desktop ctl fpv --source sensors_3d --camera-view chase --pip off
+mouse-desktop ctl fpv --source arena
+mouse-desktop ctl arena status
+mouse-desktop ctl arena stream on
+mouse-desktop ctl arena allow-mouse on
+mouse-desktop ctl arena mock-frame 640 360 36 72 92
 mouse-desktop ctl layer rays on
 mouse-desktop ctl inspector --secondary off --collapse rover_status
 mouse-desktop ctl live console-page canvas
@@ -465,3 +470,26 @@ a specific step to a PNG file and exit:
 ```sh
 cargo run --locked -p mouse-desktop -- --step 140 --screenshot work/patrol.png
 ```
+
+## Integrated overhead Arena Camera (`mouse-arena`)
+
+When running interactively and a local `mouse-arena` helper executable is found
+(`--arena-cam-bin PATH`, `MOUSE_ARENA_BIN`, `PATH`, or `~/.local/bin/mouse-arena`),
+`mouse-desktop` starts streaming the external overhead arena camera automatically
+(`--no-arena-cam` starts paused) and keeps RTSP credentials strictly inside the
+local helper process:
+
+- **Right-side `Arena Camera` card & main `Arena` viewport tab (`FPV: Camera | Sensors 3D | Arena`)**:
+  Both show the live overhead stream (`mouse-arena --frames`) with inline **Stream**
+  and **Allow Mouse** toggles (both default on when `mouse-arena` is detected).
+- **Shared loopback bridge for Mouse Chat (`look_arena`)**:
+  `mouse-desktop` binds an ephemeral loopback-only HTTP bridge (`127.0.0.1:<port>`)
+  serving `GET /status` and `GET /arena.jpg?fresh=1` and forwards it to docked
+  `playtime-chat` via `--arena-cam`. While streaming, `look_arena` waits for the next
+  live frame without opening a competing RTSP connection; when paused (with **Allow
+  Mouse** still on), it falls back to a one-shot `mouse-arena --snap`. Toggling
+  **Allow Mouse** off immediately returns HTTP 403 and reports
+  `arena_camera_available: false` in `get_vitals` mid-session.
+- **Runtime mocking**: `mouse-desktop ctl arena mock-frame ...` (or the `arena.set_mock_frame`
+  UI API command) injects a deterministic synthetic arena frame for offline UI and
+  bridge functional testing without a live RTSP camera.

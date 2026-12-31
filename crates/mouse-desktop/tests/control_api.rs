@@ -828,3 +828,111 @@ fn pump_background_and_control_handles_requests_without_ui_draw_and_isolates_scr
         "unrelated/expired screenshot must not write any PNG file"
     );
 }
+
+#[test]
+fn arena_camera_control_api_mock_frame_viewport_and_bridge_work_end_to_end() {
+    use mouse_desktop::app::{ViewportMode, WorkbenchMode};
+    use mouse_desktop::control::parse_ctl_request;
+    use std::net::TcpStream;
+
+    // 1. CLI ctl parser covers arena subcommands and fpv --source arena.
+    assert_eq!(
+        parse_ctl_request(&["fpv".into(), "--source".into(), "arena".into()]).unwrap(),
+        json!({"cmd": "set_live_fpv", "source": "arena"})
+    );
+    assert_eq!(
+        parse_ctl_request(&["arena".into(), "status".into()]).unwrap(),
+        json!({"cmd": "arena.status"})
+    );
+    assert_eq!(
+        parse_ctl_request(&["arena".into(), "stream".into(), "on".into()]).unwrap(),
+        json!({"cmd": "arena.set_stream", "enabled": true})
+    );
+    assert_eq!(
+        parse_ctl_request(&["arena".into(), "allow-mouse".into(), "off".into()]).unwrap(),
+        json!({"cmd": "arena.set_allow_mouse", "enabled": false})
+    );
+    assert_eq!(
+        parse_ctl_request(&["arena".into(), "mock-frame".into(), "clear".into()]).unwrap(),
+        json!({"cmd": "arena.set_mock_frame", "clear": true})
+    );
+
+    let dir = TempTestDir::new("arena-cam-api");
+    let sock = dir.0.join("control.sock");
+    let mut cfg = DesktopConfig {
+        mode: WorkbenchMode::Live,
+        viewport_mode: ViewportMode::Split,
+        control_socket: Some(sock.clone()),
+        control_socket_required: true,
+        ..DesktopConfig::default()
+    };
+    cfg.arena_cam.bin_override = Some(dir.0.join("missing-mouse-arena"));
+    cfg.arena_cam.autostart = false;
+    let mut app = MouseApp::new(cfg).unwrap();
+    let ctx = egui::Context::default();
+    app.set_egui_ctx(ctx.clone());
+
+    let call = |app: &mut MouseApp, req: Value| -> Value {
+        let sock_c = sock.clone();
+        let client = thread::spawn(move || send_request(&sock_c, &req, Duration::from_secs(3)));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.draw(ui);
+            });
+            if client.is_finished() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "arena control request timed out");
+            thread::sleep(Duration::from_millis(8));
+        }
+        client.join().unwrap().unwrap()
+    };
+
+    // Switch live FPV viewport to Arena and inject a mock frame.
+    let fpv_resp = call(&mut app, json!({"cmd": "set_live_fpv", "source": "arena"}));
+    assert_eq!(fpv_resp["ok"], true);
+    assert_eq!(fpv_resp["result"]["live_fpv_source"], "arena");
+
+    let mock_resp = call(
+        &mut app,
+        json!({"cmd": "arena.set_mock_frame", "width": 320, "height": 180, "rgb": [30, 90, 120]}),
+    );
+    assert_eq!(mock_resp["ok"], true);
+    assert_eq!(mock_resp["result"]["mocked"], true);
+    assert_eq!(mock_resp["result"]["available"], true);
+    let bridge_url = mock_resp["result"]["bridge_url"]
+        .as_str()
+        .expect("bridge_url")
+        .to_owned();
+
+    // Render one frame with the Arena card + Arena main viewport active.
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        app.draw(ui);
+    });
+
+    // Enable Mouse access and verify loopback /arena.jpg returns JPEG.
+    let allow_resp = call(
+        &mut app,
+        json!({"cmd": "arena.set_allow_mouse", "enabled": true}),
+    );
+    assert_eq!(allow_resp["ok"], true);
+    assert_eq!(allow_resp["result"]["allow_agent_view"], true);
+
+    let addr = bridge_url.trim_start_matches("http://");
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(b"GET /arena.jpg?fresh=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    assert!(raw.starts_with(b"HTTP/1.1 200 OK"));
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    assert!(raw[split + 4..].starts_with(&[0xFF, 0xD8]));
+
+    // State snapshot exposes arena_camera block cleanly.
+    let state = call(&mut app, json!({"cmd": "state"}));
+    assert_eq!(state["ok"], true);
+    assert_eq!(state["result"]["live_fpv_source"], "arena");
+    assert_eq!(state["result"]["arena_camera"]["mocked"], true);
+    assert_eq!(state["result"]["arena_camera"]["allow_agent_view"], true);
+}

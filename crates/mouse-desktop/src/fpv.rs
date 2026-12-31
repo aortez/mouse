@@ -63,22 +63,25 @@ pub enum LiveFpvSource {
     #[default]
     Camera,
     Sensors3d,
+    Arena,
 }
 
 impl LiveFpvSource {
-    pub const ALL: [Self; 2] = [Self::Camera, Self::Sensors3d];
+    pub const ALL: [Self; 3] = [Self::Camera, Self::Sensors3d, Self::Arena];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Camera => "Camera",
             Self::Sensors3d => "Sensors 3D",
+            Self::Arena => "Arena",
         }
     }
 
     pub const fn toggle(self) -> Self {
         match self {
             Self::Camera => Self::Sensors3d,
-            Self::Sensors3d => Self::Camera,
+            Self::Sensors3d => Self::Arena,
+            Self::Arena => Self::Camera,
         }
     }
 }
@@ -2118,6 +2121,74 @@ pub fn render_live_camera_fpv(
     draw_steering_guides(&p, &cam, overlay);
     draw_reflex_evidence(&p, img_rect, &cam, overlay);
     draw_fpv_hud(&p, img_rect, overlay);
+}
+
+/// Render the external overhead arena camera frame letterboxed cleanly into `rect`,
+/// topped with a compact status pill showing resolution, FPS, and Mouse-tool access.
+pub fn render_arena_camera_fpv(
+    painter: &Painter,
+    rect: Rect,
+    texture: Option<(TextureId, [usize; 2])>,
+    status_pill: &str,
+    error: Option<&str>,
+) {
+    let p = painter.with_clip_rect(rect);
+    p.rect_filled(rect, 0.0_f32, Color32::from_rgb(9, 15, 22));
+
+    let frame_rect = if let Some((tex_id, [w, h])) = texture {
+        let aspect = (w.max(1) as f32) / (h.max(1) as f32);
+        let box_aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
+        let (draw_w, draw_h) = if box_aspect > aspect {
+            (rect.height() * aspect, rect.height())
+        } else {
+            (rect.width(), rect.width() / aspect)
+        };
+        let target = Rect::from_center_size(rect.center(), eframe::egui::vec2(draw_w, draw_h));
+        p.image(
+            tex_id,
+            target,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        target
+    } else {
+        let msg = error.unwrap_or("Waiting for overhead arena camera (mouse-arena --frames)...");
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            msg,
+            FontId::monospace(13.0),
+            Color32::from_rgb(162, 182, 199),
+        );
+        rect
+    };
+
+    let pill_font = FontId::monospace(11.0);
+    let galley = p.layout_no_wrap(
+        status_pill.to_owned(),
+        pill_font,
+        Color32::from_rgb(206, 238, 232),
+    );
+    let pill_rect = Rect::from_min_size(
+        pos2(frame_rect.left() + 10.0, frame_rect.top() + 10.0),
+        eframe::egui::vec2(galley.size().x + 16.0, galley.size().y + 8.0),
+    );
+    p.rect_filled(
+        pill_rect,
+        4.0_f32,
+        Color32::from_rgba_unmultiplied(10, 17, 24, 205),
+    );
+    p.rect_stroke(
+        pill_rect,
+        4.0_f32,
+        Stroke::new(1.0_f32, Color32::from_rgb(56, 80, 100)),
+        StrokeKind::Inside,
+    );
+    p.galley(
+        pos2(pill_rect.left() + 8.0, pill_rect.top() + 4.0),
+        galley,
+        Color32::WHITE,
+    );
 }
 
 fn reflex_callout_badge(overlay: &FpvOverlayState) -> Option<(String, Color32)> {

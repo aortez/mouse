@@ -1733,6 +1733,8 @@ fn chat_map_integration_queues_map_pick_and_renders_survey_and_route_overlays() 
                         status: ToolStatus::Done,
                         summary: Some("6/6 stops · 1 low hazard(s)".to_owned()),
                         detail: None,
+                        started_at_ms: None,
+                        elapsed_ms: None,
                         spatial: Some(MouseSpatialAnnotation::Survey {
                             start_x_m: 0.0,
                             start_y_m: 0.0,
@@ -1763,6 +1765,8 @@ fn chat_map_integration_queues_map_pick_and_renders_survey_and_route_overlays() 
                         status: ToolStatus::Done,
                         summary: Some("ok".to_owned()),
                         detail: None,
+                        started_at_ms: None,
+                        elapsed_ms: None,
                         spatial: Some(MouseSpatialAnnotation::PlannedRoute {
                             label: "goto (preview)".to_owned(),
                             dry_run: true,
