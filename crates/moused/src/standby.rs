@@ -65,6 +65,7 @@ const PICKUP_HOLD_UPRIGHT_GRAVITY: [f64; 3] = [0.0, 0.0, 1.0];
 pub enum PhysicalWakeReason {
     WheelNudge,
     PickupTilt,
+    ChargerAttached,
 }
 
 impl PhysicalWakeReason {
@@ -72,6 +73,7 @@ impl PhysicalWakeReason {
         match self {
             Self::WheelNudge => "wheel_nudge",
             Self::PickupTilt => "pickup_tilt",
+            Self::ChargerAttached => "charger_attached",
         }
     }
 }
@@ -168,6 +170,10 @@ pub struct PhysicalWakeDetector {
 impl PhysicalWakeDetector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn active_epoch(&self) -> Option<u64> {
+        self.active_epoch
     }
 
     pub fn reset(&mut self) {

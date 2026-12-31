@@ -882,6 +882,7 @@ struct HubState {
     operator_shutdown_initiated: bool,
     standby_physical_wake: PhysicalWakeDetector,
     pending_physical_wake: Option<(u64, PhysicalWakeTrigger)>,
+    pending_charger_attach_wake_epoch: Option<u64>,
     pickup_wake_hold: PickupWakeHold,
     last_oled_refresh: Instant,
     oled_dirty: bool,
@@ -1034,6 +1035,7 @@ impl HubState {
             operator_shutdown_initiated: false,
             standby_physical_wake: PhysicalWakeDetector::new(),
             pending_physical_wake: None,
+            pending_charger_attach_wake_epoch: None,
             pickup_wake_hold: PickupWakeHold::new(),
             last_oled_refresh: started_at - OLED_REFRESH_INTERVAL,
             oled_dirty: true,
@@ -1949,6 +1951,31 @@ impl HubState {
     fn reset_standby_physical_wake(&mut self) {
         self.standby_physical_wake.reset();
         self.pending_physical_wake = None;
+        self.pending_charger_attach_wake_epoch = None;
+    }
+
+    fn on_standby_entered(&mut self, new_epoch: u64) {
+        self.invalidate_console_imu_session();
+        self.lift.dual_tof_pending_after_mono_ms = None;
+        self.pickup_wake_hold.clear();
+        // Preserve wakes or arming state already recorded for `new_epoch` after the
+        // coordinator published the settled epoch before we acquired `HubState`.
+        if self.standby_physical_wake.active_epoch() != Some(new_epoch) {
+            self.standby_physical_wake.reset();
+        }
+        if self
+            .pending_physical_wake
+            .is_some_and(|(ep, _)| ep != new_epoch)
+        {
+            self.pending_physical_wake = None;
+        }
+        if self
+            .pending_charger_attach_wake_epoch
+            .is_some_and(|ep| ep != new_epoch)
+        {
+            self.pending_charger_attach_wake_epoch = None;
+        }
+        self.force_refresh_oled();
     }
 
     fn take_pending_physical_wake(&mut self) -> Option<(u64, PhysicalWakeTrigger)> {
@@ -3286,37 +3313,78 @@ impl HubState {
                         imu_gyro_samples,
                     );
                 }
+                let charger_attached = emitted
+                    .iter()
+                    .any(|ev| ev.kind == PowerEventKind::ChargerAttached);
                 if let Some(standby_epoch) = self.standby.settled_standby_epoch()
                     && !esp32_reset
                     && !self.operator_shutdown_initiated
                     && self.motion.is_idle()
-                    && self.power.allows_physical_wake_at(*mono_ms, Some(*v_volts))
                 {
                     if self
-                        .pending_physical_wake
-                        .is_none_or(|(ep, _)| ep != standby_epoch)
+                        .pending_charger_attach_wake_epoch
+                        .is_some_and(|ep| ep != standby_epoch)
+                        || !self.power.snapshot().state.is_on_charger()
                     {
-                        self.pending_physical_wake = None;
-                        let wheel_pos_cm = match (*el_ticks, *er_ticks) {
-                            (Some(el), Some(er)) => (
-                                el as f64 * crate::motion::CM_PER_TICK,
-                                er as f64 * crate::motion::CM_PER_TICK,
-                            ),
-                            _ => (*odl_cm, *odr_cm),
-                        };
-                        if let Some(trigger) = self.standby_physical_wake.observe(
-                            standby_epoch,
-                            PhysicalWakeSample {
-                                mono_ms: *mono_ms,
-                                wheel_pos_cm,
-                                accel_raw: standby_accel_raw,
-                                device_seq,
-                                device_ms,
-                                imu_gyro_samples,
-                            },
-                        ) {
-                            self.pending_physical_wake = Some((standby_epoch, trigger));
+                        self.pending_charger_attach_wake_epoch = None;
+                    }
+                    if self.power.allows_physical_wake_at(*mono_ms, Some(*v_volts)) {
+                        let deferred_charger_wake =
+                            self.pending_charger_attach_wake_epoch.take() == Some(standby_epoch);
+                        let wants_charger_wake = charger_attached || deferred_charger_wake;
+                        if self
+                            .pending_physical_wake
+                            .is_none_or(|(ep, _)| ep != standby_epoch)
+                        {
+                            self.pending_physical_wake = None;
+                            let wheel_pos_cm = match (*el_ticks, *er_ticks) {
+                                (Some(el), Some(er)) => (
+                                    el as f64 * crate::motion::CM_PER_TICK,
+                                    er as f64 * crate::motion::CM_PER_TICK,
+                                ),
+                                _ => (*odl_cm, *odr_cm),
+                            };
+                            // Always observe physical gestures on the attach frame so a
+                            // simultaneous pickup still wins priority and arms `pickup_wake_hold`.
+                            let physical_trigger = self.standby_physical_wake.observe(
+                                standby_epoch,
+                                PhysicalWakeSample {
+                                    mono_ms: *mono_ms,
+                                    wheel_pos_cm,
+                                    accel_raw: standby_accel_raw,
+                                    device_seq,
+                                    device_ms,
+                                    imu_gyro_samples,
+                                },
+                            );
+                            let chosen = match physical_trigger {
+                                Some(trig) if trig.reason == PhysicalWakeReason::PickupTilt => {
+                                    Some(trig)
+                                }
+                                _ if wants_charger_wake => {
+                                    self.standby_physical_wake.reset();
+                                    Some(PhysicalWakeTrigger {
+                                        reason: PhysicalWakeReason::ChargerAttached,
+                                        parked_gravity_unit: None,
+                                    })
+                                }
+                                other => other,
+                            };
+                            if let Some(trigger) = chosen {
+                                self.pending_physical_wake = Some((standby_epoch, trigger));
+                            }
                         }
+                    } else {
+                        // Battery is currently invalid or critical: defer a charger-attach wake
+                        // within this standby epoch until safe recovery clears critical state.
+                        let deferred = if charger_attached {
+                            Some(standby_epoch)
+                        } else {
+                            self.pending_charger_attach_wake_epoch
+                                .filter(|&ep| ep == standby_epoch)
+                        };
+                        self.reset_standby_physical_wake();
+                        self.pending_charger_attach_wake_epoch = deferred;
                     }
                 } else {
                     self.reset_standby_physical_wake();
@@ -5150,14 +5218,11 @@ pub fn run_daemon_with_listeners(
                                 || cam_status.is_active(),
                                 &stop_status,
                             );
-                            if standby_status.settled_standby_epoch() != prev_epoch
+                            if let Some(new_epoch) = standby_status.settled_standby_epoch()
+                                && Some(new_epoch) != prev_epoch
                                 && let Ok(mut guard) = hub_status.lock()
                             {
-                                guard.invalidate_console_imu_session();
-                                guard.lift.dual_tof_pending_after_mono_ms = None;
-                                guard.pickup_wake_hold.clear();
-                                guard.reset_standby_physical_wake();
-                                guard.force_refresh_oled();
+                                guard.on_standby_entered(new_epoch);
                             }
                         }
                     }
@@ -7204,16 +7269,13 @@ fn handle_http_conn(
                                 stop,
                             ) {
                                 Ok(_) => {
-                                    let transitioned =
-                                        standby.settled_standby_epoch() != prev_epoch;
+                                    let new_epoch = standby.settled_standby_epoch();
                                     let cam_active = camera.is_active();
                                     let busy = if let Ok(mut g) = hub.lock() {
-                                        if transitioned {
-                                            g.invalidate_console_imu_session();
-                                            g.lift.dual_tof_pending_after_mono_ms = None;
-                                            g.pickup_wake_hold.clear();
-                                            g.reset_standby_physical_wake();
-                                            g.force_refresh_oled();
+                                        if let Some(ep) = new_epoch
+                                            && Some(ep) != prev_epoch
+                                        {
+                                            g.on_standby_entered(ep);
                                         }
                                         g.is_busy(cam_active)
                                     } else {
@@ -14606,5 +14668,488 @@ mod tests {
         let crit_fb = *hub.oled_actor.last_frame().unwrap();
         let lit: u32 = crit_fb.iter().map(|b| b.count_ones()).sum();
         assert!(lit > 2500, "critical countdown must render inverted alert");
+    }
+
+    #[test]
+    fn charger_attach_wakes_standby_without_pickup_hold_and_respects_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "moused-charger-wake-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let port_disable = dir.join("usb1-port1-disable");
+        std::fs::write(&port_disable, "0\n").unwrap();
+        let usb = UsbPortPowerControl::from_paths(vec![port_disable.clone()]);
+        let standby = Arc::new(StandbyCoordinator::new(300, usb, false, false, false));
+        let stop = AtomicBool::new(false);
+        let started_at = Instant::now() - Duration::from_secs(60);
+        let hub = Arc::new(Mutex::new(HubState::new(
+            "test".into(),
+            started_at,
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            None,
+        )));
+        hub.lock().unwrap().standby = Arc::clone(&standby);
+
+        let make_fw8_tel = |mono_ms: u64, seq: u64, v_volts: f64, ma: i64| -> StreamEvent {
+            let v_cv = (v_volts * 100.0).round() as i64;
+            let mw = ((v_volts * ma as f64).round()) as i64;
+            let raw = format!(
+                "{{\"T\":1001,\"seq\":{seq},\"ms\":{},\"fw\":8,\"pl\":0,\"pr\":0,\"stall\":0,\"stalls\":0,\"rec_l\":0,\"rec_r\":0,\"L\":0,\"R\":0,\"ax\":0,\"ay\":0,\"az\":8800,\"gx\":0,\"gy\":0,\"gz\":0,\"gn\":{},\"odl\":0.00,\"odr\":0.00,\"el\":0,\"er\":0,\"v\":{v_cv},\"ma\":{ma},\"mw\":{mw}}}\r\n",
+                50_000 + mono_ms,
+                seq * 3
+            );
+            crate::parse_esp32_telemetry(&raw, mono_ms)
+                .expect("production parser must accept firmware-v8 fixture")
+        };
+
+        let feed_tel = |mono_ms: u64, seq: u64, v_volts: f64, ma: i64| {
+            let ev = make_fw8_tel(mono_ms, seq, v_volts, ma);
+            hub.lock().unwrap().observe_event(ev);
+        };
+
+        let drain_wake = || -> bool {
+            let pending = hub
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take_pending_physical_wake());
+            if let Some((ep, trigger)) = pending {
+                wake_from_standby_if_epoch(&standby, &hub, ep, trigger)
+            } else {
+                false
+            }
+        };
+
+        // 1. Settled in low-power standby at 11.39 V (~47% SoC), then plug in charger (+0.37 V).
+        standby
+            .enter_standby("idle_timeout", || {}, || false, &stop)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&port_disable).unwrap(), "1\n");
+        let mut t = hub.lock().unwrap().mono_ms();
+        let mut seq = 1u64;
+        for _ in 0..160 {
+            feed_tel(t, seq, 11.39, 380);
+            assert!(!drain_wake());
+            t += 50;
+            seq += 1;
+        }
+        let pre_soc = hub.lock().unwrap().power.snapshot().soc_pct;
+        assert!((45.0..=49.0).contains(&pre_soc), "got {pre_soc}");
+
+        let mut woke = false;
+        for _ in 0..140 {
+            feed_tel(t, seq, 11.76, 380);
+            if drain_wake() {
+                woke = true;
+                break;
+            }
+            t += 50;
+            seq += 1;
+        }
+        assert!(woke, "ChargerAttached in standby must wake the rover");
+        assert!(!standby.is_standby());
+        assert_eq!(std::fs::read_to_string(&port_disable).unwrap(), "0\n");
+        assert_eq!(
+            standby.snapshot(false).last_reason.as_deref(),
+            Some("wake:charger_attached")
+        );
+        {
+            let g = hub.lock().unwrap();
+            assert!(
+                !g.pickup_wake_hold.is_active(),
+                "charger wake must not arm provisional pickup hold"
+            );
+            assert!(
+                (g.power.snapshot().soc_pct - pre_soc).abs() <= 0.5,
+                "SoC must remain anchored across charger wake: pre={pre_soc}, cur={}",
+                g.power.snapshot().soc_pct
+            );
+        }
+
+        // 2. Option 1 behavior: returning to standby after idle while still plugged in must stay
+        //    asleep (no repeated wake while already charging).
+        standby
+            .enter_standby("idle_timeout", || {}, || false, &stop)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&port_disable).unwrap(), "1\n");
+        for _ in 0..60 {
+            t += 50;
+            seq += 1;
+            feed_tel(t, seq, 11.82, 380);
+            assert!(
+                !drain_wake(),
+                "must stay in standby while already charging after idle return"
+            );
+        }
+        assert!(standby.is_standby());
+
+        // 3. Guard: operator shutdown blocks charger wake even if ChargerAttached fires.
+        //    Detach first, re-enter standby with operator_shutdown_initiated, then attach.
+        standby.wake("test_reset");
+        for _ in 0..200 {
+            t += 50;
+            seq += 1;
+            feed_tel(t, seq, 11.35, 450);
+        }
+        assert_eq!(
+            hub.lock().unwrap().power.snapshot().state,
+            crate::power::PowerState::Discharging
+        );
+        standby
+            .enter_standby("idle_timeout", || {}, || false, &stop)
+            .unwrap();
+        hub.lock().unwrap().operator_shutdown_initiated = true;
+        for _ in 0..140 {
+            t += 50;
+            seq += 1;
+            feed_tel(t, seq, 11.78, 380);
+            assert!(
+                !drain_wake(),
+                "operator shutdown must inhibit charger standby wake"
+            );
+        }
+        assert!(standby.is_standby());
+
+        // 4. Guard: charger attach while pack is still critical (<= 10.10 V) must not energize USB.
+        hub.lock().unwrap().operator_shutdown_initiated = false;
+        let crit_hub = Arc::new(Mutex::new(HubState::new(
+            "test".into(),
+            started_at,
+            None,
+            None,
+            30,
+            None,
+            false,
+            None,
+            true,
+            None,
+        )));
+        let crit_standby = Arc::new(StandbyCoordinator::new(
+            300,
+            UsbPortPowerControl::disabled(),
+            false,
+            false,
+            false,
+        ));
+        crit_hub.lock().unwrap().standby = Arc::clone(&crit_standby);
+        crit_standby
+            .enter_standby("idle_timeout", || {}, || false, &stop)
+            .unwrap();
+        let mut ct = crit_hub.lock().unwrap().mono_ms();
+        let mut cseq = 1u64;
+        for _ in 0..160 {
+            crit_hub
+                .lock()
+                .unwrap()
+                .observe_event(make_fw8_tel(ct, cseq, 9.70, 380));
+            ct += 50;
+            cseq += 1;
+        }
+        for _ in 0..140 {
+            crit_hub
+                .lock()
+                .unwrap()
+                .observe_event(make_fw8_tel(ct, cseq, 10.08, 380));
+            let pending = crit_hub.lock().unwrap().take_pending_physical_wake();
+            assert!(
+                pending.is_none(),
+                "still-critical voltage (10.08V <= 10.10V) must not wake USB VBUS on attach"
+            );
+            ct += 50;
+            cseq += 1;
+        }
+        assert_eq!(
+            crit_hub.lock().unwrap().power.snapshot().state,
+            crate::power::PowerState::Charging,
+            "charger attach itself should still commit at 9.70->10.08V"
+        );
+        assert!(crit_standby.is_standby());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn charger_attach_preserves_simultaneous_pickup_hold_standby_entry_race_and_critical_recovery()
+    {
+        let stop = AtomicBool::new(false);
+        let started_at = Instant::now() - Duration::from_secs(60);
+
+        let make_fw8_imu_tel = |mono_ms: u64,
+                                seq: u64,
+                                v_volts: f64,
+                                ma: i64,
+                                ax: i64,
+                                az: i64|
+         -> StreamEvent {
+            let v_cv = (v_volts * 100.0).round() as i64;
+            let mw = ((v_volts * ma as f64).round()) as i64;
+            let raw = format!(
+                "{{\"T\":1001,\"seq\":{seq},\"ms\":{},\"fw\":8,\"pl\":0,\"pr\":0,\"stall\":0,\"stalls\":0,\"rec_l\":0,\"rec_r\":0,\"L\":0,\"R\":0,\"ax\":{ax},\"ay\":0,\"az\":{az},\"gx\":0,\"gy\":0,\"gz\":0,\"gn\":{},\"odl\":0.00,\"odr\":0.00,\"el\":0,\"er\":0,\"v\":{v_cv},\"ma\":{ma},\"mw\":{mw}}}\r\n",
+                50_000 + mono_ms,
+                seq * 3
+            );
+            crate::parse_esp32_telemetry(&raw, mono_ms).unwrap()
+        };
+
+        // 1. B1: Simultaneous PickupTilt (30 deg for 400 ms) and ChargerAttached on the same frame
+        //    must wake via `pickup_tilt`, arm `pickup_wake_hold`, and keep blocking motion after
+        //    unplug + operator disconnect confirmation while still tilted.
+        let b1_standby = Arc::new(StandbyCoordinator::new(
+            300,
+            UsbPortPowerControl::disabled(),
+            false,
+            false,
+            false,
+        ));
+        let b1_hub = Arc::new(Mutex::new(HubState::new(
+            "test".into(),
+            started_at,
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            None,
+        )));
+        b1_hub.lock().unwrap().standby = Arc::clone(&b1_standby);
+        b1_standby
+            .enter_standby("idle_timeout", || {}, || false, &stop)
+            .unwrap();
+        let t0 = b1_hub.lock().unwrap().mono_ms();
+        let mut seq = 1u64;
+        // 8 s flat standby baseline at 11.39 V (locks parked gravity baseline).
+        for step in 0..160u64 {
+            let ms = t0 + step * 50;
+            b1_hub
+                .lock()
+                .unwrap()
+                .observe_event(make_fw8_imu_tel(ms, seq, 11.39, 380, 0, 8_800));
+            assert!(
+                b1_hub
+                    .lock()
+                    .unwrap()
+                    .take_pending_physical_wake()
+                    .is_none()
+            );
+            seq += 1;
+        }
+        // Step charger voltage at +8,000 ms (confirms at +11,100 ms) and begin 30 deg tilt at
+        // +10,700 ms (also confirms at +11,100 ms on the exact same frame).
+        let mut woke_reason = None;
+        for step in 160..=240u64 {
+            let ms = t0 + step * 50;
+            let (ax, az) = if ms >= t0 + 10_700 {
+                (4_400, 7_621) // ~30 deg tilt
+            } else {
+                (0, 8_800)
+            };
+            b1_hub
+                .lock()
+                .unwrap()
+                .observe_event(make_fw8_imu_tel(ms, seq, 11.76, 380, ax, az));
+            let pending = b1_hub.lock().unwrap().take_pending_physical_wake();
+            if let Some((ep, trig)) = pending {
+                assert!(wake_from_standby_if_epoch(&b1_standby, &b1_hub, ep, trig));
+                woke_reason = Some(trig.reason);
+                break;
+            }
+            seq += 1;
+        }
+        assert_eq!(
+            woke_reason,
+            Some(PhysicalWakeReason::PickupTilt),
+            "simultaneous pickup must take priority over ChargerAttached"
+        );
+        assert!(
+            b1_hub.lock().unwrap().pickup_wake_hold.is_active(),
+            "pickup_wake_hold must be armed on simultaneous pickup + attach"
+        );
+        // Simulate unplug + operator confirm while still tilted: pickup hold must still block motion!
+        let mut ms = t0 + 12_000;
+        for _ in 0..160u64 {
+            b1_hub
+                .lock()
+                .unwrap()
+                .observe_event(make_fw8_imu_tel(ms, seq, 11.35, 450, 4_400, 7_621));
+            ms += 50;
+            seq += 1;
+        }
+        {
+            let mut g = b1_hub.lock().unwrap();
+            let _ = g.power.set_tether_state(
+                crate::power::TetherState::Disconnected,
+                "operator",
+                ms,
+                now_unix_s(),
+            );
+            let block = g.motion_block_reason_at(ms);
+            assert!(
+                block.as_deref().is_some_and(|r| r.contains("pickup wake")),
+                "pickup hold must still block motion after unplug while tilted, got {block:?}"
+            );
+        }
+
+        // 2. N1: Standby-entry cleanup (`on_standby_entered`) must preserve a wake already queued
+        //    for the newly settled epoch between epoch publication and acquiring `HubState`.
+        let n1_standby = Arc::new(StandbyCoordinator::new(
+            300,
+            UsbPortPowerControl::disabled(),
+            false,
+            false,
+            false,
+        ));
+        let n1_hub = Arc::new(Mutex::new(HubState::new(
+            "test".into(),
+            started_at,
+            None,
+            None,
+            0,
+            None,
+            false,
+            None,
+            true,
+            None,
+        )));
+        n1_hub.lock().unwrap().standby = Arc::clone(&n1_standby);
+        n1_standby
+            .enter_standby("operator", || {}, || false, &stop)
+            .unwrap();
+        let new_epoch = n1_standby.settled_standby_epoch().unwrap();
+        let mut nt = n1_hub.lock().unwrap().mono_ms();
+        let mut nseq = 1u64;
+        for _ in 0..160 {
+            n1_hub
+                .lock()
+                .unwrap()
+                .observe_event(make_fw8_imu_tel(nt, nseq, 11.39, 380, 0, 8_800));
+            nt += 50;
+            nseq += 1;
+        }
+        for _ in 0..140 {
+            n1_hub
+                .lock()
+                .unwrap()
+                .observe_event(make_fw8_imu_tel(nt, nseq, 11.76, 380, 0, 8_800));
+            if n1_hub.lock().unwrap().pending_physical_wake.is_some() {
+                break;
+            }
+            nt += 50;
+            nseq += 1;
+        }
+        assert!(n1_hub.lock().unwrap().pending_physical_wake.is_some());
+        // Now the standby-entry caller runs `on_standby_entered(new_epoch)` AFTER the wake queued.
+        n1_hub.lock().unwrap().on_standby_entered(new_epoch);
+        let pending = n1_hub.lock().unwrap().take_pending_physical_wake();
+        assert!(
+            pending.is_some(),
+            "on_standby_entered must preserve pending wake belonging to the newly settled epoch"
+        );
+        let (ep, trig) = pending.unwrap();
+        assert!(wake_from_standby_if_epoch(&n1_standby, &n1_hub, ep, trig));
+        assert!(!n1_standby.is_standby());
+
+        // 3. N2: ChargerAttached while level == Critical (9.95 -> 10.45 V) followed shortly by
+        //    BatteryRecovered wakes cleanly once voltage clears critical; detaching before
+        //    recovery cancels the deferred wake.
+        let n2_standby = Arc::new(StandbyCoordinator::new(
+            300,
+            UsbPortPowerControl::disabled(),
+            false,
+            false,
+            false,
+        ));
+        let n2_hub = Arc::new(Mutex::new(HubState::new(
+            "test".into(),
+            started_at,
+            None,
+            None,
+            30,
+            None,
+            false,
+            None,
+            true,
+            None,
+        )));
+        n2_hub.lock().unwrap().standby = Arc::clone(&n2_standby);
+        n2_standby
+            .enter_standby("idle_timeout", || {}, || false, &stop)
+            .unwrap();
+        let mut t2 = n2_hub.lock().unwrap().mono_ms();
+        let mut s2 = 1u64;
+        // 8 s critical standby at 9.95 V.
+        for _ in 0..160 {
+            n2_hub
+                .lock()
+                .unwrap()
+                .observe_event(make_fw8_imu_tel(t2, s2, 9.95, 380, 0, 8_800));
+            assert!(
+                n2_hub
+                    .lock()
+                    .unwrap()
+                    .take_pending_physical_wake()
+                    .is_none()
+            );
+            t2 += 50;
+            s2 += 1;
+        }
+        assert_eq!(
+            n2_hub.lock().unwrap().power.snapshot().level,
+            crate::power::BatteryLevel::Critical
+        );
+        // Step up to 10.18 V (still below CRIT_EXIT_V=10.25 -> ChargerAttached fires while still
+        // Critical, so wake must stay deferred), then climb to 10.45 V -> BatteryRecovered wakes!
+        let mut attached_while_crit = false;
+        for _ in 0..140 {
+            n2_hub
+                .lock()
+                .unwrap()
+                .observe_event(make_fw8_imu_tel(t2, s2, 10.18, 380, 0, 8_800));
+            assert!(
+                n2_hub
+                    .lock()
+                    .unwrap()
+                    .take_pending_physical_wake()
+                    .is_none(),
+                "must stay asleep while level is still Critical"
+            );
+            if n2_hub.lock().unwrap().power.snapshot().state == crate::power::PowerState::Charging {
+                attached_while_crit = true;
+            }
+            t2 += 50;
+            s2 += 1;
+        }
+        assert!(attached_while_crit);
+        assert!(n2_standby.is_standby());
+
+        let mut woke_on_recovery = false;
+        for _ in 0..80 {
+            n2_hub
+                .lock()
+                .unwrap()
+                .observe_event(make_fw8_imu_tel(t2, s2, 10.45, 380, 0, 8_800));
+            let pending = n2_hub.lock().unwrap().take_pending_physical_wake();
+            if let Some((ep, trig)) = pending {
+                assert!(wake_from_standby_if_epoch(&n2_standby, &n2_hub, ep, trig));
+                assert_eq!(trig.reason, PhysicalWakeReason::ChargerAttached);
+                woke_on_recovery = true;
+                break;
+            }
+            t2 += 50;
+            s2 += 1;
+        }
+        assert!(
+            woke_on_recovery,
+            "deferred ChargerAttached wake must fire once BatteryRecovered clears Critical"
+        );
+        assert!(!n2_standby.is_standby());
     }
 }
