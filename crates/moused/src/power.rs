@@ -1676,15 +1676,17 @@ impl PowerTracker {
                 return None;
             }
         }
-        let &(t_ref, ocv_ref, _) = self
+        let (t_ref, ocv_ref) = self
             .medium_history
             .iter()
-            .find(|&&(t, _, _)| t >= awake_since)?;
-        if now_ms.saturating_sub(t_ref) < MEDIUM_DETACH_MIN_SPAN_MS
-            || self.spans_detach_uncertainty(t_ref)
-        {
-            return None;
-        }
+            .filter(|&&(t, _, _)| {
+                t >= awake_since
+                    && now_ms.saturating_sub(t) >= MEDIUM_DETACH_MIN_SPAN_MS
+                    && self.last_current_loss_ms.is_none_or(|ts| ts < t)
+            })
+            .copied()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(t, ocv, _)| (t, ocv))?;
         let ocv_dropped = ocv_ref - ocv_v >= MEDIUM_DETACH_DROP_OCV_V - V_EPS;
         let inst_dropped = inst
             .is_none_or(|(_, inst_ocv, _)| ocv_ref - inst_ocv >= MEDIUM_DETACH_DROP_OCV_V - V_EPS);
@@ -2323,16 +2325,15 @@ impl PowerTracker {
         self.find_credible_attach_baseline(now_ms).is_some()
     }
 
-    /// True when an inferred `Charging` estimate has affirmative sustained evidence of becoming
-    /// stale at `now_ms`: fresh telemetry (not an outage), a 3-sample sustained post-drop plateau
-    /// strictly below the float band (in both raw and OCV when current is measured) and >= 0.08 V
-    /// below the recent settled charging plateau in both raw voltage and OCV, with non-positive
-    /// slope and no short-term rebound.
+    /// True when an inferred on-charger (`Charging` or `Full`) estimate has affirmative sustained
+    /// evidence of becoming stale at `now_ms`: fresh telemetry (not an outage), a 3-sample
+    /// sustained post-drop plateau strictly below the float band (in both raw and OCV when current
+    /// is measured) and >= 0.08 V below the recent settled charging plateau in both raw voltage
+    /// and OCV, with non-positive slope and no short-term rebound.
     pub fn can_operator_clear_inferred_charging_at(&self, now_ms: u64) -> bool {
         if self.snapshot.samples == 0
             || now_ms.saturating_sub(self.snapshot.last_mono_ms) > TELEMETRY_GAP_RESET_MS
             || !self.snapshot.state.is_on_charger()
-            || self.snapshot.state == PowerState::Full
             || self.snapshot.tether_source == "gpio_switch"
             || self.has_high_charger_voltage()
             || self.snapshot.ema_v >= FLOAT_CHARGE_MIN_V - V_EPS
@@ -2704,10 +2705,11 @@ impl PowerTracker {
                 } else if source == "operator"
                     && self.can_operator_clear_inferred_charging_at(mono_ms)
                 {
-                    // Explicit operator unplug confirmation may clear a stale inferred Charging
-                    // state only after affirmative voltage/OCV drop below float and cycle peak.
-                    // Remember the departed charging plateau and retain settled post-drop points
-                    // in `idle_history` so rapid replug or return-to-plateau re-latches cleanly.
+                    // Explicit operator unplug confirmation may clear a stale inferred Charging/
+                    // Full state only after affirmative voltage/OCV drop below float and cycle
+                    // peak. Remember the departed charging plateau and retain settled post-drop
+                    // points in `idle_history` so rapid replug or return-to-plateau re-latches
+                    // cleanly.
                     let departed_plateau = self.departed_charging_plateau(mono_ms);
                     self.snapshot.state = PowerState::Unknown;
                     self.full_since_ms = None;
@@ -4766,7 +4768,7 @@ impl PowerTracker {
                 // a camera load step after a CV-to-float taper never borrows old CV decline.
                 let medium_detach_trigger = (ocv_drop_from_peak >= MEDIUM_DETACH_DROP_FROM_PEAK_OCV_V)
                     .then(|| {
-                        if below_float && recent_float_dropped {
+                        let primary = if below_float && recent_float_dropped {
                             medium_detach_ref.and_then(|(t_ref, ocv_ref, _, _)| {
                                 let med_spans_uncert = self.spans_detach_uncertainty(t_ref);
                                 let ocv_delta = idle_ocv - ocv_ref;
@@ -4775,8 +4777,11 @@ impl PowerTracker {
                                     .then_some((t_ref, ocv_delta))
                             })
                         } else {
+                            None
+                        };
+                        primary.or_else(|| {
                             active_awake_ref.map(|(t_ref, ocv_ref)| (t_ref, idle_ocv - ocv_ref))
-                        }
+                        })
                     })
                     .flatten()
                     .map(|(t_ref, ocv_delta)| {
@@ -4816,15 +4821,7 @@ impl PowerTracker {
                             self.snapshot.tether_state = TetherState::Unknown;
                             self.snapshot.tether_source = "detach_unverified".to_owned();
                         }
-                        let preserve_restored_alert =
-                            self.restored_charging_estimator && self.charge_alert_latched;
-                        let saved_alert_target = self.charge_alert_latched_soc_pct;
                         self.reset_cycle(mono_ms, ema);
-                        if preserve_restored_alert {
-                            self.charge_alert_latched = true;
-                            self.charge_alert_latched_soc_pct = saved_alert_target;
-                            self.snapshot.charge_alert_reached = true;
-                        }
                         self.prior_charge_plateau = Some(departed_plateau);
                         if (was_full || ema >= CALIBRATION_START_MIN_V)
                             && self.snapshot.tether_state != TetherState::Connected

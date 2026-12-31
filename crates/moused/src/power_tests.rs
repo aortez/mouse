@@ -3379,14 +3379,12 @@ fn standby_low_current_float_unplug_allows_confirm_replug_and_auto_detach() {
                     12.11,
                     Some(active_i),
                 );
-                if !expect_full {
-                    assert!(
-                        tr.operator_disconnect_block_reason_at(standby_end_ms + 4_000)
-                            .is_none(),
-                        "{label}: expected Confirm Unplugged to succeed: {:?}",
-                        tr.operator_disconnect_block_reason_at(standby_end_ms + 4_000)
-                    );
-                }
+                assert!(
+                    tr.operator_disconnect_block_reason_at(standby_end_ms + 4_000)
+                        .is_none(),
+                    "{label}: expected Confirm Unplugged to succeed: {:?}",
+                    tr.operator_disconnect_block_reason_at(standby_end_ms + 4_000)
+                );
                 feed_const_bus(
                     &mut tr,
                     standby_end_ms + 4_000,
@@ -7397,9 +7395,9 @@ fn standby_1231v_float_and_gradual_awake_unplug_clear_without_breaking_plugged_l
     // 1. Real hardware trace (both Charging and Full): low-power standby float at 12.31 V @ 0.20 A
     //    -> wake + unplug where a 100%-charged 3S pack starts at 12.18 V @ 0.47 A and gradually
     //    discharges over >3 min down to 12.08 V @ 0.47 A (OCV 12.1975 V < 12.2325 V, above the
-    //    12.17 V standby floor). Medium auto-detach must fire cleanly from both Charging and Full
-    //    (and Confirm Unplugged must unlock while Charging) once awake OCV drops >= 0.06 V over
-    //    >= 180 s and clears the quantized 12.12 V ramp step by >= 0.03 V.
+    //    12.17 V standby floor). Both Confirm Unplugged and medium auto-detach must succeed from
+    //    Charging AND Full once awake OCV drops >= 0.06 V over >= 180 s and clears the quantized
+    //    12.12 V ramp step by >= 0.03 V.
     for (standby_end_ms, expect_full, label) in
         [(675_000u64, false, "charging"), (975_000u64, true, "full")]
     {
@@ -7449,7 +7447,7 @@ fn standby_1231v_float_and_gradual_awake_unplug_clear_without_breaking_plugged_l
             let evs =
                 tr.observe_with_bus(t, unix0 + t / 1000, v_q, true, Some(0.47), Some(v_q * 0.47));
             if confirm_ok_at.is_none()
-                && tr.snapshot().state == PowerState::Charging
+                && tr.snapshot().state.is_on_charger()
                 && tr.operator_disconnect_block_reason_at(t).is_none()
             {
                 confirm_ok_at = Some(t - wake);
@@ -7462,12 +7460,10 @@ fn standby_1231v_float_and_gradual_awake_unplug_clear_without_breaking_plugged_l
                 detached_at = Some(t - wake);
             }
         }
-        if !expect_full {
-            assert!(
-                confirm_ok_at.is_some_and(|dt| dt <= 220_000),
-                "{label}: expected Confirm Unplugged to unlock after >=180s awake discharge below 12.12V, got {confirm_ok_at:?}"
-            );
-        }
+        assert!(
+            confirm_ok_at.is_some_and(|dt| dt <= 220_000),
+            "{label}: expected Confirm Unplugged to unlock after >=180s awake discharge below 12.12V, got {confirm_ok_at:?}"
+        );
         assert!(
             detached_at.is_some_and(|dt| dt <= 240_000),
             "{label}: expected medium auto-detach after >=180s awake discharge below 12.12V, got {detached_at:?}"
@@ -8175,4 +8171,234 @@ fn charge_target_alert_fires_once_persists_across_warm_restart_clears_on_detach_
     assert!(cycle2.snapshot().charge_alert_reached);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn full_standby_unplug_under_camera_jitter_and_awake_subcv_detach_and_controls() {
+    let unix0 = STANDBY_TEST_UNIX0;
+
+    // 1. Hardware trace: standby Full at 12.33 V @ 0.36 A -> unplug in standby (12.23 V for 40 s)
+    //    -> wake active + live camera load oscillating 0.59 <-> 0.77 A every 10 s (continuously
+    //    tripping last_load_step_ms with zero INA219 overflows) while OCV drains smoothly from
+    //    12.32 V -> 12.20 V (crossing 12.13 V where latest_float_plateau latches).
+    //    Both Confirm Unplugged (while still Full) and automatic ChargerDetached must succeed
+    //    as soon as awake OCV clears ACTIVE_FLOAT_MIN_OCV_V (12.2325 V) after >= 180 s, rather
+    //    than being blocked by PowerState::Full or normal Pi 5 + camera load jitter.
+    let build_full_standby = || {
+        let mut tr = PowerTracker::new(None);
+        tr.set_charge_alert_soc_pct(Some(90.0));
+        tr.observe_with_bus(0, unix0, 12.25, true, Some(0.46), Some(12.25 * 0.46));
+        feed_const_bus(&mut tr, 0, 360_000, 1_000, 12.25, Some(0.46));
+        tr.set_low_power_standby(true, 360_050);
+        feed_const_bus(&mut tr, 360_000, 960_000, 1_000, 12.33, Some(0.36));
+        feed_const_bus(&mut tr, 960_000, 975_000, 50, 12.33, Some(0.36));
+        assert_eq!(tr.snapshot().state, PowerState::Full);
+        assert!(tr.snapshot().charge_alert_reached);
+        tr
+    };
+
+    // 1a. Automatic detach path under continuous +-0.18 A camera load steps.
+    let mut auto_tr = build_full_standby();
+    // Unplug in standby: 12.33 -> 12.23 V @ 0.36 A for 40 s.
+    feed_const_bus(&mut auto_tr, 975_000, 1_015_000, 200, 12.23, Some(0.36));
+    let wake_ms = 1_015_200u64;
+    auto_tr.set_low_power_standby(false, wake_ms);
+    let mut confirm_ok_while_full_at: Option<u64> = None;
+    let mut detached_at: Option<u64> = None;
+    for t in (wake_ms..=wake_ms + 360_000).step_by(200) {
+        let elapsed_s = (t - wake_ms) as f64 / 1000.0;
+        let cur = if elapsed_s < 25.0 {
+            0.54
+        } else if ((elapsed_s as u64) / 10).is_multiple_of(2) {
+            0.59
+        } else {
+            0.77
+        };
+        let ocv_target = (12.32 - 0.14 * (elapsed_s / 330.0).min(1.0)).max(12.18);
+        let v_q = ((ocv_target - cur * PACK_R_INT_OHM) * 100.0).round() / 100.0;
+        let evs =
+            auto_tr.observe_with_bus(t, unix0 + t / 1000, v_q, true, Some(cur), Some(v_q * cur));
+        if confirm_ok_while_full_at.is_none()
+            && auto_tr.snapshot().state == PowerState::Full
+            && auto_tr.operator_disconnect_block_reason_at(t).is_none()
+        {
+            confirm_ok_while_full_at = Some(t - wake_ms);
+        }
+        if detached_at.is_none()
+            && evs
+                .iter()
+                .any(|e| e.kind == PowerEventKind::ChargerDetached)
+        {
+            detached_at = Some(t - wake_ms);
+        }
+    }
+    assert!(
+        confirm_ok_while_full_at.is_some_and(|dt| dt <= 260_000),
+        "expected Confirm Unplugged to unlock while Full under camera jitter, got {confirm_ok_while_full_at:?}"
+    );
+    assert!(
+        detached_at.is_some_and(|dt| dt <= 280_000),
+        "expected automatic ChargerDetached under camera jitter well before 10 min, got {detached_at:?}"
+    );
+    assert_eq!(auto_tr.snapshot().state, PowerState::Discharging);
+    assert!(!auto_tr.snapshot().charge_alert_reached);
+
+    // 1b. Operator clicks Confirm Unplugged while still in PowerState::Full -> clears state,
+    //     clears charge_alert_reached, and unblocks wheel motion immediately.
+    let mut op_tr = build_full_standby();
+    feed_const_bus(&mut op_tr, 975_000, 1_015_000, 200, 12.23, Some(0.36));
+    op_tr.set_low_power_standby(false, wake_ms);
+    let click_ms = wake_ms + confirm_ok_while_full_at.unwrap();
+    for t in (wake_ms..=click_ms).step_by(200) {
+        let elapsed_s = (t - wake_ms) as f64 / 1000.0;
+        let cur = if elapsed_s < 25.0 {
+            0.54
+        } else if ((elapsed_s as u64) / 10).is_multiple_of(2) {
+            0.59
+        } else {
+            0.77
+        };
+        let ocv_target = (12.32 - 0.14 * (elapsed_s / 330.0).min(1.0)).max(12.18);
+        let v_q = ((ocv_target - cur * PACK_R_INT_OHM) * 100.0).round() / 100.0;
+        op_tr.observe_with_bus(t, unix0 + t / 1000, v_q, true, Some(cur), Some(v_q * cur));
+    }
+    assert_eq!(op_tr.snapshot().state, PowerState::Full);
+    assert!(
+        op_tr
+            .operator_disconnect_block_reason_at(click_ms)
+            .is_none()
+    );
+    let ev = op_tr
+        .set_tether_state(
+            TetherState::Disconnected,
+            "operator",
+            click_ms,
+            unix0 + click_ms / 1000,
+        )
+        .expect("Confirm Unplugged from Full must emit TetherChanged");
+    assert_eq!(ev.kind, PowerEventKind::TetherChanged);
+    assert_eq!(op_tr.snapshot().tether_state, TetherState::Disconnected);
+    assert_eq!(op_tr.snapshot().state, PowerState::Unknown);
+    assert!(!op_tr.snapshot().charge_alert_reached);
+    assert!(op_tr.motion_block_reason_at(click_ms).is_none());
+
+    // 2. Awake sub-CV charging (11.80 -> 12.32 V @ 0.50 A, never reaching CHARGER_HIGH_V = 12.35 V)
+    //    followed by unplug + camera jitter: must detach within ~4 min of unplug instead of
+    //    being trapped for 15 min by the older lower charging sample at medium_history.front().
+    let mut subcv = PowerTracker::new(None);
+    subcv.observe_with_bus(0, unix0, 11.45, true, Some(0.50), Some(11.45 * 0.50));
+    feed_const_bus(&mut subcv, 0, 10_000, 200, 11.45, Some(0.50));
+    // Attach jump to 11.80 V, then climb smoothly to 12.32 V over 8 min while continuously awake.
+    feed_const_bus(&mut subcv, 10_000, 20_000, 200, 11.80, Some(0.50));
+    assert_eq!(subcv.snapshot().state, PowerState::Charging);
+    for t in (20_200u64..=500_000).step_by(200) {
+        let frac = ((t - 20_000) as f64 / 480_000.0).min(1.0);
+        let v = ((11.80 + 0.52 * frac) * 100.0).round() / 100.0;
+        subcv.observe_with_bus(t, unix0 + t / 1000, v, true, Some(0.50), Some(v * 0.50));
+    }
+    assert_eq!(subcv.snapshot().state, PowerState::Charging);
+    let unplug_ms = 500_200u64;
+    let mut subcv_detached_at: Option<u64> = None;
+    for t in (unplug_ms..=unplug_ms + 260_000).step_by(200) {
+        let elapsed_s = (t - unplug_ms) as f64 / 1000.0;
+        let cur = if ((elapsed_s as u64) / 10).is_multiple_of(2) {
+            0.58
+        } else {
+            0.76
+        };
+        let ocv_target = (12.30 - 0.14 * (elapsed_s / 210.0).min(1.0)).max(12.16);
+        let v_q = ((ocv_target - cur * PACK_R_INT_OHM) * 100.0).round() / 100.0;
+        let evs =
+            subcv.observe_with_bus(t, unix0 + t / 1000, v_q, true, Some(cur), Some(v_q * cur));
+        if subcv_detached_at.is_none()
+            && evs
+                .iter()
+                .any(|e| e.kind == PowerEventKind::ChargerDetached)
+        {
+            subcv_detached_at = Some(t - unplug_ms);
+        }
+    }
+    assert!(
+        subcv_detached_at.is_some_and(|dt| dt <= 240_000),
+        "awake sub-CV unplug must detach within 4 min instead of stalling 15 min, got {subcv_detached_at:?}"
+    );
+    assert_eq!(subcv.snapshot().state, PowerState::Discharging);
+
+    // 3. Negative controls:
+    //    (a) Still plugged in Full at 12.20 V @ 0.45 A float tapering to low 12.12 V @ 0.45 A
+    //        float, followed by repeated 0.45 <-> 0.78 A (12.12 <-> 12.0375 V, ΔOCV = 0) camera
+    //        load steps for 5 min MUST stay Full and reject Confirm Unplugged on every frame.
+    let mut plugged_jitter = PowerTracker::new(None);
+    plugged_jitter.observe_with_bus(0, unix0, 12.20, true, Some(0.45), Some(12.20 * 0.45));
+    feed_const_bus(&mut plugged_jitter, 0, 960_000, 1_000, 12.20, Some(0.45));
+    feed_const_bus(&mut plugged_jitter, 960_000, 975_000, 50, 12.20, Some(0.45));
+    assert_eq!(plugged_jitter.snapshot().state, PowerState::Full);
+    // Settle onto a lower 12.12 V float plateau before camera jitter starts.
+    feed_const_bus(
+        &mut plugged_jitter,
+        975_000,
+        1_005_000,
+        200,
+        12.12,
+        Some(0.45),
+    );
+    assert_eq!(plugged_jitter.snapshot().state, PowerState::Full);
+    for t in (1_005_200u64..=1_305_000).step_by(200) {
+        let cur = if (t / 10_000).is_multiple_of(2) {
+            0.45
+        } else {
+            0.78
+        };
+        let v = 12.2325 - cur * PACK_R_INT_OHM;
+        let evs =
+            plugged_jitter.observe_with_bus(t, unix0 + t / 1000, v, true, Some(cur), Some(v * cur));
+        assert_frame_plugged_locked(
+            &plugged_jitter,
+            &evs,
+            t,
+            "full_low_float_camera_jitter_still_plugged",
+        );
+    }
+
+    //    (b) INA219 current loss (overflow = None) mid-awake window resets active_awake_since_ms
+    //        and blocks sustained_active_awake_discharge until a fresh unbroken >= 180 s window
+    //        elapses after current returns.
+    let mut ovf_tr = build_full_standby();
+    feed_const_bus(&mut ovf_tr, 975_000, 1_015_000, 200, 12.23, Some(0.36));
+    ovf_tr.set_low_power_standby(false, wake_ms);
+    let ovf_t = wake_ms + 150_000;
+    for t in (wake_ms..ovf_t).step_by(200) {
+        let elapsed_s = (t - wake_ms) as f64 / 1000.0;
+        let ocv_target = 12.32 - 0.08 * (elapsed_s / 150.0);
+        let cur = 0.62;
+        let v_q = ((ocv_target - cur * PACK_R_INT_OHM) * 100.0).round() / 100.0;
+        ovf_tr.observe_with_bus(t, unix0 + t / 1000, v_q, true, Some(cur), Some(v_q * cur));
+    }
+    // Brief 1 s INA219 dropout at t = wake + 150 s while voltage sits at 12.06 V (OCV 12.215 V).
+    for t in (ovf_t..ovf_t + 1_000).step_by(200) {
+        ovf_tr.observe_with_bus(t, unix0 + t / 1000, 12.06, true, None, None);
+    }
+    // 30 s after dropout (total awake 181 s, but only 30 s since current returned):
+    // sustained_active_awake_discharge must still return None!
+    for t in (ovf_t + 1_000..=ovf_t + 31_000).step_by(200) {
+        ovf_tr.observe_with_bus(
+            t,
+            unix0 + t / 1000,
+            12.06,
+            true,
+            Some(0.62),
+            Some(12.06 * 0.62),
+        );
+    }
+    assert!(
+        ovf_tr
+            .sustained_active_awake_discharge(
+                ovf_t + 31_000,
+                ovf_tr.idle_ema_v,
+                ovf_tr.idle_ocv_v,
+                None,
+            )
+            .is_none(),
+        "sustained_active_awake_discharge must stay blocked across INA219 current loss"
+    );
 }
