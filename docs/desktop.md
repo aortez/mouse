@@ -243,6 +243,14 @@ turns in place. It updates at 10 Hz and can stop between updates. The
 global planner reserves turning space plus a grid allowance, so it may
 reject a narrow gap that a straight drive could clear.
 
+Mouse measures the steering target up to 340 mm along the route, shortening
+the distance if a bend would cut across an obstacle. When the planner refines
+a tight passage, steering and subsequent route checks use that same grid
+resolution. If full fusion rejects a scan match, local braking still sees
+the raw sensor returns. Mouse waits for a trusted pose before adding new
+hazards to the map or confirming an arrival. Remembered depth points are
+kept at least 25 mm apart inside the map and last for the drive or mission.
+
 Arrival requires observed floor and an estimated distance of at most 30 mm.
 That leaves 10 mm for drift and motor coast inside the 40 mm scoring tolerance.
 The inspector shows both estimated and actual distances to the goal. Mouse holds
@@ -415,6 +423,8 @@ the first visit can reveal enough to drop the proposed second stop.
   uses 0.28 m/s, 85°/s and 1.3 s per leg. Mouse rechecks the trip home every
   half second and reserves an extra 20% plus 2 s. This is a planning target.
   Running out of time never interrupts the return or overrides a stop.
+  If the route home disappears during exploration, Mouse stops for a
+  rescan when retries remain and checks again before moving.
 - If a route or progress problem persists after two retries, Mouse can
   skip a self-selected stop and choose again. Hover over the skipped row
   for the cause. Explicit stops still need an operator decision. Sensor
@@ -453,7 +463,8 @@ to simulator truth or motor commands.
 - `Observed` keeps D03 exploration on mapped floor with depth hazards.
 - `Tentative` lets simulated clicks and explicit missions price paths
   through unknown cells. Local steering still checks sensor evidence.
-- `Onboard` uses the rover's 50 mm grid and known-floor search. The
+- `Navigator::onboard` requires the rover's 50 mm grid and uses its
+  known-floor search. The
   [Go To adapter](../crates/moused/src/planner.rs) handles goal selection,
   standoff, smoothing and bounded motion segments. Try it against
   [recorded scans](observations.md#inspect-a-desktop-recording) offline.
@@ -552,6 +563,8 @@ below 35 mm. The calculation uses the motion supervisor's swept body box,
 scan age and braking allowance. Missing, stale (over 350 ms) or unconfirmed
 depth leaves the controller output unchanged. A shadow stop appears on the
 Playground HUD but never commands the simulator or physical rover.
+Click-to-drive and missions use Mouse C's own depth checks. During these
+segments the shadow track stays blank and replay shows the steering decision.
 
 **First stop** gives the first veto for each policy on the recorded
 trajectory. Click the reading to jump there. **Gap** measures how far the

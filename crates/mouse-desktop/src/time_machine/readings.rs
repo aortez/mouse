@@ -136,6 +136,8 @@ pub(super) fn show(
         let rows = if let Some((pair,_)) = pair {
             pair.histories.iter().zip(["A · LiDAR", "B · Depth", "C · Steer"])
                 .map(|(h,name)| (&h.frames,false,name)).collect::<Vec<_>>()
+        } else if f.navigating() {
+            vec![(frames,false,"C · Steer")]
         } else {
             vec![(frames,false,"Controller"),(frames,true,"Shadow")]
         };
@@ -252,6 +254,8 @@ pub(super) fn show(
     ui.label(
         RichText::new(if pair.is_some() {
             "Each row shows its own simulated motor command."
+        } else if f.navigating() {
+            "Mouse C checks depth along the steering arc."
         } else {
             "Shadow uses the same path and never drives."
         })

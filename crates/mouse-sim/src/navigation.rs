@@ -6,7 +6,7 @@ use crate::{
     comparison::bearing_deg,
     occupancy::{CellState, OccupancyGrid},
 };
-use std::{cmp::Ordering, collections::BinaryHeap};
+use std::{cell::OnceCell, cmp::Ordering, collections::BinaryHeap};
 
 pub type Point = [f64; 2];
 
@@ -16,8 +16,6 @@ pub const COMFORT_CLEARANCE_TENTHS: u16 = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy {
-    /// The rover's known-free route, after goal selection and before smoothing.
-    Onboard,
     /// D03 body, grid edge protection and depth memory. Stay on known floor.
     Observed,
     /// Simulated click or explicit mission only. Unseen portions cost extra.
@@ -33,6 +31,8 @@ pub enum Failure {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Route {
+    #[serde(skip)]
+    pub(crate) refined: bool,
     pub points: Vec<Point>,
     /// Index of the first unknown cell, or points.len() for observed paths.
     pub first_unknown: usize,
@@ -118,10 +118,42 @@ impl PartialOrd for Node {
     }
 }
 
+/// Only the checked rover constructor can select the fixed-cell cost model.
+#[derive(Clone, Copy)]
+struct Rules {
+    onboard: bool,
+    unknown: bool,
+    require_observed_start: bool,
+    require_both_corners_clear: bool,
+}
+
+impl Rules {
+    const ROVER: Self = Self {
+        onboard: true,
+        unknown: false,
+        require_observed_start: false,
+        require_both_corners_clear: false,
+    };
+
+    fn playground(policy: Policy) -> Self {
+        Self {
+            onboard: false,
+            unknown: policy == Policy::Tentative,
+            require_observed_start: policy == Policy::Observed,
+            require_both_corners_clear: true,
+        }
+    }
+}
+
 pub struct Navigator<'a> {
-    grid: &'a OccupancyGrid,
-    policy: Policy,
+    native: Field<'a>,
+    refined: OnceCell<Field<'a>>,
     memory: &'a [Point],
+}
+
+struct Field<'a> {
+    grid: &'a OccupancyGrid,
+    rules: Rules,
     scale: usize,
     pitch: f64,
     clearance: Vec<u16>,
@@ -129,13 +161,56 @@ pub struct Navigator<'a> {
 }
 
 impl<'a> Navigator<'a> {
+    /// D03 planning over observed floor or a tentative route to a clicked goal.
     pub fn new(grid: &'a OccupancyGrid, memory: &'a [Point], policy: Policy) -> Self {
-        Self::build(grid, memory, policy, 1)
+        Self::build(grid, memory, Rules::playground(policy))
+    }
+
+    /// Rover standoff, search and smoothing thresholds are in 50 mm cells.
+    pub fn onboard(grid: &'a OccupancyGrid, memory: &'a [Point]) -> Result<Self, &'static str> {
+        if (grid.cell_m() - crate::occupancy::DEFAULT_CELL_M).abs() > 1e-9 {
+            return Err("Go To requires a 50 mm grid");
+        }
+        Ok(Self::build(grid, memory, Rules::ROVER))
+    }
+
+    fn build(grid: &'a OccupancyGrid, memory: &'a [Point], rules: Rules) -> Self {
+        Self {
+            native: Field::build(grid, memory, rules, 1),
+            refined: OnceCell::new(),
+            memory,
+        }
+    }
+
+    /// Reuse one refined field across alternative routes on this snapshot.
+    fn field(&self, refined: bool) -> &Field<'a> {
+        if refined {
+            self.refined
+                .get_or_init(|| Field::build(self.native.grid, self.memory, self.native.rules, 3))
+        } else {
+            &self.native
+        }
     }
 
     /// Native grid distances used by the rover's standoff and smoothing passes.
     pub fn clearance_tenths(&self) -> &[u16] {
-        &self.clearance
+        &self.native.clearance
+    }
+
+    pub fn steering_target(&self, route: &Route, ahead_m: f64) -> Option<Point> {
+        self.field(route.refined)
+            .steering_target(&route.points, ahead_m)
+    }
+
+    /// Check the original route on the new map at the resolution it used.
+    pub(crate) fn blocked(&self, points: &[Point], refined: bool) -> bool {
+        let field = self.field(refined);
+        points.windows(2).any(|pair| {
+            let Some((i, j)) = field.index(pair[0]).zip(field.index(pair[1])) else {
+                return true;
+            };
+            !field.can_step(i, j)
+        })
     }
 
     /// Price the return leg independently. The way out can start on
@@ -159,10 +234,27 @@ impl<'a> Navigator<'a> {
         })
     }
 
-    fn build(grid: &'a OccupancyGrid, memory: &'a [Point], policy: Policy, scale: usize) -> Self {
+    pub fn plan(&self, start: Point, goal: Point) -> Result<Route, Failure> {
+        let result = self.native.search(start, goal);
+        // A 50 mm cell can close a diagonal passage beside a depth return.
+        let grid = self.native.grid;
+        if matches!(result, Err(Failure::Unreachable))
+            && !self.native.rules.onboard
+            && !self.memory.is_empty()
+            && grid.cols() * grid.rows() <= 65_536
+            && let Ok(route) = self.field(true).search(start, goal)
+        {
+            return Ok(route);
+        }
+        result
+    }
+}
+
+impl<'a> Field<'a> {
+    fn build(grid: &'a OccupancyGrid, memory: &[Point], rules: Rules, scale: usize) -> Self {
         let (w, h) = (grid.cols() * scale, grid.rows() * scale);
         let pitch = grid.cell_m() / scale as f64;
-        let onboard = policy == Policy::Onboard;
+        let onboard = rules.onboard;
         let hard = if onboard {
             HARD_CLEARANCE_TENTHS
         } else {
@@ -175,8 +267,7 @@ impl<'a> Navigator<'a> {
         };
         let mut field = Self {
             grid,
-            policy,
-            memory,
+            rules,
             scale,
             pitch,
             hard,
@@ -263,7 +354,7 @@ impl<'a> Navigator<'a> {
     fn allowed(&self, i: usize) -> bool {
         match self.state(i) {
             CellState::Free => true,
-            CellState::Unknown => self.policy == Policy::Tentative,
+            CellState::Unknown => self.rules.unknown,
             CellState::Occupied => false,
         }
     }
@@ -273,54 +364,79 @@ impl<'a> Navigator<'a> {
             .is_some_and(|i| self.clearance[i] >= self.hard && self.allowed(i))
     }
 
-    /// Look ahead along the path without aiming across the inside of a
-    /// corner. The arc controller still checks the actual swept body.
-    pub fn steering_target(&self, points: &[Point], ahead_m: f64) -> Option<Point> {
+    /// Both endpoints are already on the route. Check the interior of
+    /// the shortcut against the inflated field. If the start is inside
+    /// the fringe, steering can still follow the first A* escape step.
+    fn visible(&self, start: Point, end: Point) -> bool {
+        let steps = (distance(start, end) / (self.pitch * 0.45)).ceil() as usize;
+        (1..steps).all(|i| {
+            let t = i as f64 / steps as f64;
+            self.open([
+                start[0] + t * (end[0] - start[0]),
+                start[1] + t * (end[1] - start[1]),
+            ])
+        })
+    }
+
+    fn steering_target(&self, points: &[Point], ahead_m: f64) -> Option<Point> {
         let start = *points.first()?;
         let mut aim = *points.get(1)?;
-        for &p in points.iter().skip(1) {
-            let d = distance(start, p);
-            if self.policy == Policy::Observed {
-                let steps = (d / (self.pitch * 0.45)).ceil() as usize;
-                if (1..steps).any(|i| {
-                    let t = i as f64 / steps as f64;
-                    !self.open([
-                        start[0] + t * (p[0] - start[0]),
-                        start[1] + t * (p[1] - start[1]),
-                    ])
-                }) {
-                    break;
-                }
+        // Measure along the route. A straight-line radius can reach too
+        // far around a bend and make successive sweeps reverse the pivot.
+        let mut remaining = ahead_m;
+        for segment in points.windows(2) {
+            let [a, b] = [segment[0], segment[1]];
+            let length = distance(a, b);
+            let p = if remaining < length {
+                let t = remaining / length;
+                [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
+            } else {
+                b
+            };
+            if !self.visible(start, p) {
+                break;
             }
             aim = p;
-            if d >= ahead_m {
+            remaining -= length;
+            if remaining <= 0. {
                 break;
             }
         }
         Some(aim)
     }
 
-    pub fn plan(&self, start: Point, goal: Point) -> Result<Route, Failure> {
-        let result = self.search(start, goal);
-        // A 50 mm cell can close a diagonal passage beside a depth return.
-        // Refine only on small maps and only accept a successful alternative.
-        if matches!(result, Err(Failure::Unreachable))
-            && self.policy != Policy::Onboard
-            && !self.memory.is_empty()
-            && self.grid.cols() * self.grid.rows() <= 65_536
-            && let Ok(route) =
-                Self::build(self.grid, self.memory, self.policy, 3).search(start, goal)
-        {
-            return Ok(route);
+    fn can_enter(&self, i: usize, j: usize) -> bool {
+        self.allowed(j) && (self.clearance[j] >= self.hard || self.clearance[j] > self.clearance[i])
+    }
+
+    fn can_step(&self, i: usize, j: usize) -> bool {
+        if !self.can_enter(i, j) {
+            return false;
         }
-        result
+        let w = self.grid.cols() * self.scale;
+        if i % w == j % w || i / w == j / w {
+            return true;
+        }
+        let (a, b) = (j / w * w + i % w, i / w * w + j % w);
+        if !self.allowed(a) || !self.allowed(b) {
+            return false;
+        }
+        let (clear_a, clear_b) = (
+            self.clearance[a] >= self.hard,
+            self.clearance[b] >= self.hard,
+        );
+        if self.rules.require_both_corners_clear {
+            clear_a && clear_b
+        } else {
+            clear_a || clear_b
+        }
     }
 
     fn node(&self, i: usize, goal: usize, cost: f64) -> Node {
         let w = self.grid.cols() * self.scale;
         let (dx, dy) = ((i % w).abs_diff(goal % w), (i / w).abs_diff(goal / w));
         // Match both existing tie breaks to keep replay deterministic.
-        let (h, tie) = if self.policy == Policy::Onboard {
+        let (h, tie) = if self.rules.onboard {
             ((dx as f64).hypot(dy as f64), i)
         } else {
             ((10 * dx.max(dy) + 4 * dx.min(dy)) as f64, usize::MAX - i)
@@ -335,7 +451,7 @@ impl<'a> Navigator<'a> {
 
     fn cost(&self, cost: f64, next: usize, diagonal: bool) -> f64 {
         let gap = self.clearance[next];
-        if self.policy == Policy::Onboard {
+        if self.rules.onboard {
             let shortfall = f64::from(COMFORT_CLEARANCE_TENTHS.saturating_sub(gap)) * 0.1;
             let step = if diagonal {
                 std::f64::consts::SQRT_2
@@ -363,7 +479,7 @@ impl<'a> Navigator<'a> {
         if !self.open(goal) {
             return Err(Failure::Blocked);
         }
-        if self.policy == Policy::Observed && !self.allowed(from) {
+        if self.rules.require_observed_start && !self.allowed(from) {
             return Err(Failure::Unreachable);
         }
         let mut best = vec![f64::INFINITY; w * h];
@@ -393,6 +509,7 @@ impl<'a> Navigator<'a> {
                     .position(|&[x, y]| self.grid.state_at(x, y) != Some(CellState::Free))
                     .unwrap_or(points.len());
                 return Ok(Route {
+                    refined: self.scale != 1,
                     first_unknown,
                     length_m: points.windows(2).map(|p| distance(p[0], p[1])).sum(),
                     clearance_m: f64::from(clearance) * self.pitch * 0.1,
@@ -403,29 +520,10 @@ impl<'a> Navigator<'a> {
             for r in y.saturating_sub(1)..=(y + 1).min(h - 1) {
                 for c in x.saturating_sub(1)..=(x + 1).min(w - 1) {
                     let j = r * w + c;
-                    if i == j || !self.allowed(j) {
-                        continue;
-                    }
-                    // Can escape the inflation fringe only toward more space.
-                    if self.clearance[j] < self.hard && self.clearance[j] <= self.clearance[i] {
+                    if i == j || !self.can_step(i, j) {
                         continue;
                     }
                     let diagonal = c != x && r != y;
-                    if diagonal {
-                        let (a, b) = (r * w + x, y * w + c);
-                        if !self.allowed(a) || !self.allowed(b) {
-                            continue;
-                        }
-                        let (tight_a, tight_b) =
-                            (self.clearance[a] < self.hard, self.clearance[b] < self.hard);
-                        if if self.policy == Policy::Onboard {
-                            tight_a && tight_b
-                        } else {
-                            tight_a || tight_b
-                        } {
-                            continue;
-                        }
-                    }
                     let next = self.cost(cost, j, diagonal);
                     if next + 1e-9 < best[j] {
                         best[j] = next;
@@ -449,12 +547,25 @@ mod tests {
     };
 
     #[test]
+    fn a_tentative_shortcut_can_cross_unknown_floor_but_not_a_depth_obstacle() {
+        let grid = OccupancyGrid::centered(1., 0.05);
+        let nav = Navigator::new(&grid, &[[0., 0.]], Policy::Tentative);
+        let route = nav.plan([-0.30, 0.], [0.30, 0.]).unwrap();
+        let target = nav.steering_target(&route, 0.70).unwrap();
+        assert!(nav.native.visible(route.points[0], target));
+        assert_ne!(Some(&target), route.points.last());
+        assert!(target[1].abs() > 0.1);
+    }
+
+    #[test]
     fn only_explicit_tentative_plans_cross_unseen_cells() {
         let grid = OccupancyGrid::centered(1., 0.05);
         let start = [0., 0.];
         let goal = [0.45, 0.];
-        for policy in [Policy::Onboard, Policy::Observed] {
-            let nav = Navigator::new(&grid, &[], policy);
+        for nav in [
+            Navigator::onboard(&grid, &[]).unwrap(),
+            Navigator::new(&grid, &[], Policy::Observed),
+        ] {
             assert_eq!(nav.plan(start, goal), Err(Failure::Blocked));
             assert_eq!(nav.plan(start, [f64::NAN, 0.]), Err(Failure::OutsideMap));
         }
@@ -475,8 +586,11 @@ mod tests {
         });
         let start = [rt.pose().x_m, rt.pose().y_m];
         let goal = [1., -0.4];
-        for policy in [Policy::Observed, Policy::Onboard] {
-            let nav = Navigator::new(rt.grid(), &[], policy);
+        let hazards = [goal];
+        for nav in [
+            Navigator::onboard(rt.grid(), &[]).unwrap(),
+            Navigator::new(rt.grid(), &[], Policy::Observed),
+        ] {
             let trip = nav.round_trip(start, 0., goal, start).unwrap();
             for route in [&trip.outbound, &trip.back] {
                 assert_eq!(route.first_unknown, route.points.len());
@@ -487,8 +601,11 @@ mod tests {
                 nav.round_trip(start, 0., goal, [0.35, 0.70]),
                 Err(TripFailure::Return(_))
             ));
-            let hazards = [goal];
-            let nav = Navigator::new(rt.grid(), &hazards, policy);
+        }
+        for nav in [
+            Navigator::onboard(rt.grid(), &hazards).unwrap(),
+            Navigator::new(rt.grid(), &hazards, Policy::Observed),
+        ] {
             assert_eq!(nav.plan(start, goal), Err(Failure::Blocked));
         }
     }

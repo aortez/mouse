@@ -383,6 +383,45 @@ fn autonomous_decisions_and_settle_scan_follow_virtual_time() {
 }
 
 #[test]
+fn navigating_around_a_low_box_does_not_report_a_shadow_stop() {
+    use mouse_sim::{
+        depth::{Fixture, Lane},
+        mission::Action,
+    };
+    for mission in [false, true] {
+        let mut rt = ExperimentRuntime::new(lane());
+        rt.execute(RuntimeCommand::SetTestLane(Lane {
+            front: Fixture::LowBox,
+            rear: Fixture::Clear,
+            opening_mm: 650,
+        }));
+        let goal = [0., 1.25];
+        if mission {
+            rt.mission_action(Action::New).unwrap();
+            rt.mission_action(Action::Add(goal)).unwrap();
+            rt.mission_action(Action::Start).unwrap();
+        } else {
+            rt.execute(RuntimeCommand::DriveTo(goal));
+        }
+        let mut tm = TimeMachine::default();
+        let mut cache = Cache::default();
+        let mut saw_low = false;
+        for _ in 0..150 {
+            tm.step(&mut rt, &mut cache, 0.02, None);
+            let frame = tm.drive.frames.back().unwrap();
+            let decision = frame.decision.unwrap();
+            saw_low |= frame
+                .sensor(false)
+                .is_some_and(|h| !h.low_points.is_empty());
+            assert!(decision.block.is_none());
+            assert!(tm.shadow_stop().is_none());
+        }
+        assert!(saw_low);
+        assert!(rt.snapshot().actual_travel_m > 0.1);
+    }
+}
+
+#[test]
 fn route_and_steering_stay_with_the_decision_that_used_them() {
     let mut rt = ExperimentRuntime::new(RuntimeConfig {
         simulate_depth: true,

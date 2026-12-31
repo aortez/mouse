@@ -1046,6 +1046,7 @@ impl ExperimentRuntime {
     pub fn is_active(&self) -> bool {
         let (ml, mr) = self.state.manual_wheels;
         self.state.live_scanning
+            || self.driving()
             || self.state.auto_explore
             || self.state.cruise
             || self.state.active_goal.is_some()
@@ -1118,7 +1119,11 @@ impl ExperimentRuntime {
         }
         if self.driving() {
             let mut drive = self.state.drive.take().unwrap();
-            let wheels = drive.step(self.grid(), pose, self.steering_input(0.36));
+            let wheels = drive.step(
+                self.grid(),
+                self.localization().expect("D03 drive"),
+                self.steering_input(0.36),
+            );
             self.state.last_goal_outcome = Some(match drive.frame.status {
                 Status::Arrived => {
                     self.state.completed_goals += 1;
@@ -1585,9 +1590,7 @@ impl ExperimentRuntime {
                     .localizer
                     .as_mut()
                     .expect("localizer owns pending scans");
-                let fused_mission = self.state.mission.is_some()
-                    && l.reading.settings.mode == crate::localization::Mode::Fused;
-                let reacquire = fused_mission
+                let reacquire = l.reading.settings.mode == crate::localization::Mode::Fused
                     && self
                         .state
                         .mission
@@ -1603,7 +1606,7 @@ impl ExperimentRuntime {
                 );
                 // A rejected match must not rewrite the reference map or
                 // feed new obstacles into the route at an untrusted pose.
-                map_scan = !fused_mission || l.reading.rejected_scans == 0;
+                map_scan = l.reading.can_map();
                 let trail = &mut self.state.estimate_trail;
                 if trail
                     .back()
@@ -1781,6 +1784,96 @@ pub fn score_against_room(room: &DynamicRoom, grid: &OccupancyGrid) -> RoomScore
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_missing_route_home_stops_for_new_evidence_and_keeps_the_viewpoint() {
+        use crate::{exploration::Strategy, rig::SensorRig};
+        let mut rt = ExperimentRuntime::new(RuntimeConfig {
+            physical_mount: SensorRig::Centered.lidar(),
+            estimated_mount: SensorRig::Centered.lidar(),
+            simulate_depth: true,
+            ..RuntimeConfig::for_layout(RoomLayout::TwoBoxes)
+        });
+        rt.mission_action(MissionAction::New).unwrap();
+        rt.mission_action(MissionAction::Explore {
+            seconds: 60,
+            strategy: Strategy::Lookahead,
+        })
+        .unwrap();
+        let target = rt.mission().unwrap().target().unwrap();
+        let map = std::mem::replace(
+            &mut rt.state.grid,
+            OccupancyGrid::centered(2., DEFAULT_CELL_M),
+        );
+        rt.step_ticks(1);
+        assert_eq!(rt.mission().unwrap().phase, Phase::Recovering);
+        assert_eq!(rt.snapshot().last_commanded_wheels, (0., 0.));
+        rt.state.grid = map;
+        rt.step_ticks(50);
+        let m = rt.mission().unwrap();
+        assert_eq!(m.phase, Phase::Running);
+        assert_eq!(m.recoveries, 1);
+        assert!(m.visits.is_empty());
+        assert_eq!(m.target(), Some(target));
+        assert!(m.exploration.as_ref().unwrap().home_s.is_some());
+    }
+
+    #[test]
+    fn rejected_fused_pose_keeps_depth_local_and_leaves_the_world_map_untouched() {
+        use crate::{
+            depth::{Fixture, Lane},
+            rig::SensorRig,
+        };
+        for mission in [false, true] {
+            let mut rt = ExperimentRuntime::new(RuntimeConfig {
+                room: DynamicRoom::test_lane(Lane {
+                    front: Fixture::LowBox,
+                    rear: Fixture::Clear,
+                    opening_mm: 650,
+                }),
+                physical_mount: SensorRig::Centered.lidar(),
+                estimated_mount: SensorRig::Centered.lidar(),
+                simulate_depth: true,
+                ..RuntimeConfig::for_layout(RoomLayout::TestLane)
+            });
+            let target = [0., 1.25];
+            if mission {
+                rt.mission_action(MissionAction::New).unwrap();
+                rt.mission_action(MissionAction::Add(target)).unwrap();
+                rt.mission_action(MissionAction::Start).unwrap();
+            } else {
+                rt.execute(RuntimeCommand::DriveTo(target));
+            }
+            let before = rt.grid().clone();
+            // A full ring passes coverage checks but cannot align to the
+            // room. Empty sweeps would never reach the depth-guidance path.
+            let mut samples = rt.last_samples().to_vec();
+            for sample in &mut samples {
+                sample.range_mm = 550;
+            }
+            rt.apply_delivered_scan(DelayedScan {
+                deliver_tick: 0,
+                seq: 2,
+                captured_at_s: 0.,
+                origin: ScanOrigin::Measured(rt.state.localizer.as_ref().unwrap().exposure()),
+                captured_travel_m: 0.,
+                samples,
+            });
+            assert_eq!(rt.localization().unwrap().rejected_scans, 1);
+            for r in 0..before.rows() {
+                for c in 0..before.cols() {
+                    assert_eq!(before.log_odds(c, r), rt.grid().log_odds(c, r));
+                }
+            }
+            rt.step_ticks(1);
+            let f = rt.drive_frame().unwrap();
+            assert!(!f.steering.depth_points.is_empty());
+            assert!(f.remembered.is_empty());
+            rt.step_ticks(5);
+            assert_eq!(rt.localization().unwrap().rejected_scans, 0);
+            assert!(!rt.drive_frame().unwrap().remembered.is_empty());
+        }
+    }
 
     #[test]
     fn lane_scores_blocked_areas_independently_of_what_the_laser_can_see() {

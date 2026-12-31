@@ -122,14 +122,8 @@ fn emit(
     };
     // Only the LiDAR evidence at this scan is available. No live terrain,
     // keep-outs, motion dispatch or feedback are implied by a replay plan.
-    let quote = (route && prediction.is_some()).then(|| {
-        // The rover's standoff and smoothing thresholds are in 50 mm cells.
-        // A desktop session can specify a different resolution.
-        if (point.grid().cell_m() - mouse_sim::occupancy::DEFAULT_CELL_M).abs() > 1e-9 {
-            return Err("Go To requires a 50 mm grid".to_owned());
-        }
-        moused::planner::plan_clearance_path(point.grid(), scan.pose, goal.0, goal.1, 0.)
-    });
+    let quote = (route && prediction.is_some())
+        .then(|| moused::planner::plan_clearance_path(point.grid(), scan.pose, goal.0, goal.1, 0.));
     let route_status = |partial: bool| if partial { "partial" } else { "planned" };
     if ndjson {
         let p = prediction.as_ref();

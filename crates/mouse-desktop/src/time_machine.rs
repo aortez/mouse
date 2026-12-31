@@ -370,10 +370,16 @@ impl History {
         };
         if let Some((requested, limit)) = input {
             let output = snap.last_commanded_wheels;
-            let block = frame.sensor(motion_of(output).0 < 0.).and_then(|sensor| {
-                let age = ms.checked_sub(frame.depth.as_ref()?.raw.ms)?;
-                depth_block(output, sensor, age)
-            });
+            // Mouse C already evaluated depth along its swept arc. The
+            // independent shadow comparison applies to the other controllers.
+            let block = if frame.navigating() {
+                None
+            } else {
+                frame.sensor(motion_of(output).0 < 0.).and_then(|sensor| {
+                    let age = ms.checked_sub(frame.depth.as_ref()?.raw.ms)?;
+                    depth_block(output, sensor, age)
+                })
+            };
             frame.decision = Some(Decision {
                 request: limit.map_or(requested, |m| m.request),
                 output,

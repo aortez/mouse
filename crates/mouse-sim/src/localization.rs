@@ -92,6 +92,12 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// Raw measurements still inform local braking during a rejected fix,
+    /// but must not be projected into persistent world coordinates.
+    pub(crate) fn can_map(self) -> bool {
+        self.settings.mode != Mode::Fused || self.rejected_scans == 0
+    }
+
     pub fn estimate(&self, mode: Mode) -> Estimate {
         match mode {
             Mode::Wheels => self.wheels,
@@ -262,7 +268,9 @@ impl Localizer {
             }
         } else {
             self.reference = Keyframe::new(prior, mount, samples);
-            if self.reference.is_none() {
+            if self.reference.is_some() {
+                r.rejected_scans = 0;
+            } else {
                 r.rejected_scans += 1;
             }
         }

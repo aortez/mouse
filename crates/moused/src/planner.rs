@@ -9,7 +9,7 @@
 //!   rounding respecting Mouse's physical minimum turning radius (`R_min ≈ 16–20 cm`).
 //! - Emits validated `StepMove::Waypoint` / `StepMove::Path` routes ready for `MotionSupervisor`.
 
-use mouse_sim::navigation::{COMFORT_CLEARANCE_TENTHS, HARD_CLEARANCE_TENTHS, Navigator, Policy};
+use mouse_sim::navigation::{COMFORT_CLEARANCE_TENTHS, HARD_CLEARANCE_TENTHS, Navigator};
 use mouse_sim::occupancy::{CellState, OccupancyGrid, Pose};
 use serde::Serialize;
 
@@ -42,13 +42,11 @@ pub struct PlannedRoute {
     pub step_move: StepMove,
 }
 
-fn world_to_cell(grid: &OccupancyGrid, wx: f64, wy: f64) -> Option<(usize, usize)> {
-    let c = ((wx - grid.min_x_m()) / grid.cell_m()).floor() as isize;
-    let r = ((wy - grid.min_y_m()) / grid.cell_m()).floor() as isize;
-    if c < 0 || r < 0 || c >= grid.cols() as isize || r >= grid.rows() as isize {
-        return None;
+fn validate_pose(pose: Pose) -> Result<(), String> {
+    if !pose.x_m.is_finite() || !pose.y_m.is_finite() || !pose.heading_deg.is_finite() {
+        return Err("rover pose must be finite".to_owned());
     }
-    Some((c as usize, r as usize))
+    Ok(())
 }
 
 /// Find the closest reachable `Free` cell with `dist >= HARD_CLEARANCE_TENTHS` near `(gx, gy)`.
@@ -73,7 +71,7 @@ fn select_goal_cell(
                 let rad = (standoff_m + r_off).max(0.18);
                 let wx = gx + rad * ang.cos();
                 let wy = gy + rad * ang.sin();
-                let Some((c, r)) = world_to_cell(grid, wx, wy) else {
+                let Some((c, r)) = grid.cell_of(wx, wy) else {
                     continue;
                 };
                 if grid.state(c, r) != CellState::Free {
@@ -95,7 +93,7 @@ fn select_goal_cell(
         return best.map(|(_, c, r)| (c, r));
     }
 
-    let (gc, gr) = world_to_cell(grid, gx, gy)?;
+    let (gc, gr) = grid.cell_of(gx, gy)?;
     if grid.state(gc, gr) == CellState::Free && dist[gr * cols + gc] >= HARD_CLEARANCE_TENTHS {
         return Some((gc, gr));
     }
@@ -145,7 +143,7 @@ fn segment_min_clearance_cells(
         let t = i as f64 / steps as f64;
         let wx = a[0] + (b[0] - a[0]) * t;
         let wy = a[1] + (b[1] - a[1]) * t;
-        let (c, r) = world_to_cell(grid, wx, wy)?;
+        let (c, r) = grid.cell_of(wx, wy)?;
         if grid.state(c, r) != CellState::Free {
             return None;
         }
@@ -168,7 +166,8 @@ fn simplify_and_smooth_polyline(
     // centering is preserved instead of pulling the path back onto wall corners.
     let cols = grid.cols();
     let cell_d = |p: [f64; 2]| -> u16 {
-        world_to_cell(grid, p[0], p[1]).map_or(0, |(c, r)| dist[r * cols + c])
+        grid.cell_of(p[0], p[1])
+            .map_or(0, |(c, r)| dist[r * cols + c])
     };
     let mut simplified = vec![raw[0]];
     let mut i = 0usize;
@@ -397,14 +396,18 @@ pub fn plan_clearance_path(
     goal_y_m: f64,
     standoff_m: f64,
 ) -> Result<PlannedRoute, String> {
+    validate_pose(pose)?;
+    if !standoff_m.is_finite() || standoff_m < 0. {
+        return Err("standoff_m must be nonnegative and finite".to_owned());
+    }
     if !goal_x_m.is_finite() || !goal_y_m.is_finite() {
         return Err("goal coordinates must be finite".to_owned());
     }
     let cols = grid.cols();
-    let Some((sc, sr)) = world_to_cell(grid, pose.x_m, pose.y_m) else {
+    let Some((sc, sr)) = grid.cell_of(pose.x_m, pose.y_m) else {
         return Err("rover pose is outside the occupancy grid".to_owned());
     };
-    let nav = Navigator::new(grid, &[], Policy::Onboard);
+    let nav = Navigator::onboard(grid, &[])?;
     let dist = nav.clearance_tenths();
     let Some((gc, gr)) = select_goal_cell(grid, dist, pose, goal_x_m, goal_y_m, standoff_m) else {
         return Err(format!(
@@ -441,10 +444,14 @@ pub fn plan_landmark_orbit(
     requested_radius_m: Option<f64>,
     clockwise: bool,
 ) -> Result<PlannedRoute, String> {
+    validate_pose(pose)?;
+    if !object_radius_m.is_finite() || object_radius_m < 0. {
+        return Err("object radius must be nonnegative and finite".to_owned());
+    }
     if !center_x_m.is_finite() || !center_y_m.is_finite() {
         return Err("orbit center coordinates must be finite".to_owned());
     }
-    let nav = Navigator::new(grid, &[], Policy::Onboard);
+    let nav = Navigator::onboard(grid, &[])?;
     let dist = nav.clearance_tenths();
     let cols = grid.cols();
 
@@ -489,7 +496,7 @@ pub fn plan_landmark_orbit(
             let r = (pref_r + dr).clamp(min_safe_r, 0.75);
             let wx = center_x_m + r * ang.cos();
             let wy = center_y_m + r * ang.sin();
-            let Some((c, row)) = world_to_cell(grid, wx, wy) else {
+            let Some((c, row)) = grid.cell_of(wx, wy) else {
                 continue;
             };
             if grid.state(c, row) != CellState::Free {
@@ -543,4 +550,41 @@ pub fn plan_landmark_orbit(
         ));
     }
     Ok(route)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn onboard_planning_rejects_wrong_cell_size_and_nonfinite_inputs() {
+        let small = OccupancyGrid::centered(1., 0.025);
+        let grid = OccupancyGrid::centered(1., 0.05);
+        let pose = Pose::default();
+        let go = |g, p, s| plan_clearance_path(g, p, 0.2, 0.2, s).unwrap_err();
+        let orbit = |g, p, r| plan_landmark_orbit(g, p, 0.2, 0.2, r, None, true).unwrap_err();
+        assert!(go(&small, pose, 0.).contains("50 mm"));
+        assert!(orbit(&small, pose, 0.).contains("50 mm"));
+        for p in [
+            Pose {
+                x_m: f64::NAN,
+                ..pose
+            },
+            Pose {
+                y_m: f64::NEG_INFINITY,
+                ..pose
+            },
+            Pose {
+                heading_deg: f64::NAN,
+                ..pose
+            },
+        ] {
+            assert!(go(&grid, p, 0.).contains("pose"));
+            assert!(orbit(&grid, p, 0.).contains("pose"));
+        }
+        assert_eq!(grid.cell_of(0., f64::NAN), None);
+        assert_eq!(grid.cell_of(f64::NAN, 0.), None);
+        assert!(go(&grid, pose, f64::NAN).contains("standoff"));
+        assert!(orbit(&grid, pose, f64::NAN).contains("radius"));
+    }
 }

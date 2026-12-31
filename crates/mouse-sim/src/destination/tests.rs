@@ -196,3 +196,53 @@ fn manual_input_retargeting_and_other_controllers_own_their_commands() {
     rt.execute(DriveTo([0., 1.]));
     assert!(!rt.driving());
 }
+
+#[test]
+fn slalom_under_drift_does_not_oscillate_between_sides_of_a_pillar() {
+    use crate::localization::{Mode, Profile, Settings};
+    for y in [0.8, 1.2] {
+        let mut rt = playground(Slalom);
+        rt.execute(SetLocalization(Settings {
+            mode: Mode::Fused,
+            profile: Profile::Drift,
+        }));
+        rt.execute(DriveTo([0.4, y]));
+        for _ in 0..2251 {
+            if !rt.driving() {
+                break;
+            }
+            rt.step_ticks(1);
+        }
+        assert_eq!(rt.drive_frame().unwrap().status, Status::Arrived);
+        rt.step_ticks(25);
+        assert!(distance([rt.pose().x_m, rt.pose().y_m], [0.4, y]) <= 0.04);
+        assert_eq!(rt.snapshot().wall_contacts, 0);
+    }
+}
+
+#[test]
+fn steering_and_revalidation_use_the_refined_grid_in_a_narrow_gap() {
+    let grid = OccupancyGrid::centered(1., 0.05);
+    let mut reading = playground(TwoBoxes).localization().unwrap();
+    reading.fused.pose = Pose {
+        x_m: -0.30,
+        y_m: 0.01,
+        heading_deg: 90.,
+    };
+    let mut drive = Drive::new(reading.selected().pose, [0.45, 0.01]);
+    let f = Arc::make_mut(&mut drive.frame);
+    // The two coarse cells at the lips leave no open centre cell. At
+    // one-third pitch the actual return coordinates admit a straight path.
+    for side in [-1., 1.] {
+        for i in 0..21 {
+            f.remembered.push([0., side * (0.17 + i as f64 * 0.04)]);
+        }
+    }
+    for x in [-0.30, -0.18, -0.12] {
+        reading.fused.pose.x_m = x;
+        let guidance = f.guide(&grid, reading, &[]).unwrap();
+        assert!(f.refined);
+        assert!(guidance.target[1] > 0.30, "{:?}", guidance.target);
+        assert_eq!(f.reroutes, 0);
+    }
+}

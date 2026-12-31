@@ -4,6 +4,7 @@
 
 use crate::{
     depth::world_xy,
+    localization::Reading,
     navigation::{Failure, Navigator, Point, Policy, distance},
     occupancy::{OccupancyGrid, Pose},
     steering::{Action, Guidance, Input, Plan, Steering},
@@ -57,6 +58,7 @@ pub struct DriveFrame {
     pub goal: Point,
     pub status: Status,
     pub route: Vec<Point>,
+    refined: bool,
     /// Points from here onward rely on crossing unobserved cells.
     pub first_unknown: usize,
     pub estimated_s: f64,
@@ -73,19 +75,30 @@ impl DriveFrame {
         self.route.windows(2).map(|w| distance(w[0], w[1])).sum()
     }
 
-    fn guide(&mut self, grid: &OccupancyGrid, pose: Pose, hits: &[Point]) -> Option<Guidance> {
+    fn guide(
+        &mut self,
+        grid: &OccupancyGrid,
+        reading: Reading,
+        hits: &[Point],
+    ) -> Option<Guidance> {
+        let pose = reading.selected().pose;
         self.origin = pose;
         let start = [pose.x_m, pose.y_m];
         // Depth hazards can slide out of both cameras during a turn.
-        // Retain distinct world points for this trip only.
-        for &hit in hits {
-            let p = world_xy(pose, hit);
-            if !self.remembered.iter().any(|&q| distance(p, q) < 0.025) {
-                self.remembered.push(p);
+        // Bound memory by the mapped area and 25 mm spacing. A flat laser
+        // sweep cannot clear a low obstacle that passed out of camera view.
+        if reading.can_map() {
+            for &hit in hits {
+                let p = world_xy(pose, hit);
+                if grid.cell_of(p[0], p[1]).is_some()
+                    && !self.remembered.iter().any(|&q| distance(p, q) < 0.025)
+                {
+                    self.remembered.push(p);
+                }
             }
         }
         let planner = Navigator::new(grid, &self.remembered, self.policy);
-        let blocked = self.route.iter().skip(1).any(|&p| !planner.open(p));
+        let blocked = planner.blocked(&self.route, self.refined);
         self.route.clear();
         self.aim = None;
         self.first_unknown = 0;
@@ -103,18 +116,23 @@ impl DriveFrame {
                 self.estimated_s = route.estimate(pose.heading_deg).seconds;
                 self.clearance_m = route.clearance_m;
                 self.first_unknown = route.first_unknown;
+                self.refined = route.refined;
+                self.aim = planner.steering_target(&route, LOOKAHEAD_M);
                 self.route = route.points;
             }
         }
         if distance(start, self.goal) <= ARRIVAL_M && self.first_unknown == self.route.len() {
-            self.status = Status::Arrived;
+            self.aim = None;
+            self.status = if reading.can_map() {
+                Status::Arrived
+            } else {
+                Status::Waiting
+            };
             return None;
         }
         self.reroutes += u32::from(blocked);
         self.status = Status::Driving;
-        let aim = planner
-            .steering_target(&self.route, LOOKAHEAD_M)
-            .unwrap_or(self.goal);
+        let aim = self.aim.unwrap_or(self.goal);
         self.aim = Some(aim);
         let (s, c) = pose.heading_deg.to_radians().sin_cos();
         let relative = |[x, y]: Point| {
@@ -147,6 +165,7 @@ impl Drive {
                 goal,
                 status: Status::Planning,
                 route: vec![],
+                refined: false,
                 first_unknown: 0,
                 estimated_s: 0.,
                 clearance_m: 0.,
@@ -164,10 +183,11 @@ impl Drive {
         }
     }
 
-    pub fn step(&mut self, grid: &OccupancyGrid, pose: Pose, input: Input<'_>) -> (f64, f64) {
+    pub fn step(&mut self, grid: &OccupancyGrid, reading: Reading, input: Input<'_>) -> (f64, f64) {
+        let pose = reading.selected().pose;
         self.ticks += 1;
         let plan = self.steering.follow(input, |hits| {
-            Arc::make_mut(&mut self.frame).guide(grid, pose, hits)
+            Arc::make_mut(&mut self.frame).guide(grid, reading, hits)
         });
         if !Arc::ptr_eq(&plan, &self.frame.steering) {
             let frame = Arc::make_mut(&mut self.frame);

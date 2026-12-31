@@ -173,6 +173,7 @@ pub(crate) struct Guidance {
 
 #[derive(Default, Debug, Clone)]
 pub struct Steering {
+    following: bool,
     motion: VecDeque<Motion>,
     // Keep recent low obstacles after they leave the narrow depth frustum.
     depth: VecDeque<Vec<Point>>,
@@ -185,6 +186,7 @@ pub struct Steering {
 impl Steering {
     /// Update odometry at 50 Hz. Replan on depth exposures (10 Hz).
     pub(crate) fn update(&mut self, input: Input<'_>) -> Arc<Plan> {
+        self.set_following(false);
         let (limit, up) = (input.limit, input.up);
         self.step(input, |this, points| this.cruise(points, limit, up))
     }
@@ -196,6 +198,7 @@ impl Steering {
         input: Input<'_>,
         guide: impl FnOnce(&[Point]) -> Option<Guidance>,
     ) -> Arc<Plan> {
+        self.set_following(true);
         let limit = input.limit;
         self.step(input, |this, points| {
             let Some(g) = guide(&this.depth[0]) else {
@@ -206,6 +209,18 @@ impl Steering {
             combined.extend(g.memory);
             track(&combined, prev, limit, g.target, g.remaining_m)
         })
+    }
+
+    // Preserve sensor history across a controller change, but never replay
+    // the previous mode's wheel command between exposures.
+    fn set_following(&mut self, following: bool) {
+        if self.following != following {
+            self.following = following;
+            self.plan = Arc::default();
+            self.reverse_m = None;
+            self.stopped = 0;
+            self.cleared = false;
+        }
     }
 
     fn step(
@@ -255,7 +270,12 @@ impl Steering {
         }
         // A reduced speed limit also takes effect between exposures.
         let (l, r) = self.plan.wheels;
-        if ((l + r) * 0.5).abs() > input.limit + 1e-9 {
+        let speed = if self.plan.action == Action::Pivot {
+            l.abs().max(r.abs())
+        } else {
+            ((l + r) * 0.5).abs()
+        };
+        if speed > input.limit + 1e-9 {
             self.plan = stop(Action::Idle);
         }
         self.plan.clone()
@@ -485,13 +505,20 @@ fn track(points: &[Point], previous: f64, limit: f64, [x, y]: Point, remaining: 
     // Pure pursuit gives the bend of the circle through the lookahead.
     // For sharper turns, check the entire pivot (including lag allowance).
     let bend = 2. * x / (x * x + y * y).max(0.001);
-    let limit = limit.min(remaining * 2.1);
-    let mut plan = select(points, false, previous, limit, Some(bend.clamp(-5., 5.)));
+    let forward_limit = limit.min(remaining * 2.1);
+    let mut plan = select(
+        points,
+        false,
+        previous,
+        forward_limit,
+        Some(bend.clamp(-5., 5.)),
+    );
     let pivot =
         angle.abs() > 0.73 || (angle.abs() > 0.10 && (bend.abs() > 5. || plan.chosen.is_none()));
     if pivot {
         plan.chosen = None;
-        let omega = (angle * 4.).clamp(-1.5, 1.5);
+        let max_omega = (2. * limit / TRACK_WIDTH_M).min(1.5);
+        let omega = (angle * 4.).clamp(-max_omega, max_omega);
         // At most 0.12 m from axle to hull. Adjacent samples are under
         // 2.5 mm apart even at the farthest corner.
         if (0..=12).all(|i| gap(points, [0., 0.], omega * f64::from(i) * 0.013) >= PAD + 0.004) {
@@ -642,7 +669,38 @@ mod tests {
             encoders: (0., 0.),
             yaw_dps: 0.,
         };
-        let mut steering = Steering::default();
+        let mut steering = Steering {
+            reverse_m: Some(0.15),
+            stopped: 4,
+            ..Default::default()
+        };
+        let behind = |_: &[Point]| {
+            Some(Guidance {
+                target: [0., -1.],
+                remaining_m: 1.,
+                memory: vec![],
+            })
+        };
+        let pivot = steering.follow(
+            Input {
+                limit: 0.06,
+                ..input()
+            },
+            behind,
+        );
+        assert_eq!(pivot.action, Action::Pivot);
+        assert!(pivot.wheels.0.abs() <= 0.06 + 1e-9);
+        assert!(steering.reverse_m.is_none());
+        assert_eq!(steering.stopped, 0);
+        let limited = steering.follow(
+            Input {
+                limit: 0.02,
+                depth_age_ms: 20,
+                ..input()
+            },
+            behind,
+        );
+        assert_eq!(limited.wheels, (0., 0.));
         let mut bad = capture.front;
         bad.raw_mm[7][0] = 4000;
         // A rear ray pointed into the sky is irrelevant for a forward

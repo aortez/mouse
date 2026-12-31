@@ -364,8 +364,7 @@ fn exploration_handles_tight_corners_and_returns_on_all_five_maps() {
             rt.snapshot().last_goal_outcome,
             Some(crate::runtime::GoalOutcome::Arrived)
         );
-        if room == TwoRooms {
-            let retired = f.visits.iter().find(|v| v.skipped).unwrap();
+        for retired in f.visits.iter().filter(|v| v.skipped) {
             assert!(matches!(
                 retired.issue,
                 Some(Issue::Blocked | Issue::NoRoute | Issue::Stalled | Issue::Timeout)

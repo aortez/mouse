@@ -361,6 +361,9 @@ impl Player {
             let strip = |a, b| Rect::from_min_max(pos2(a, y - 5.), pos2(b, y + 5.));
             p.rect_filled(strip(left, left + width), 2., Color32::from_rgb(38, 56, 72));
             for (i, f) in frames.iter().enumerate() {
+                if pair.is_none() && n == 1 && f.navigating() {
+                    continue;
+                }
                 if pair.is_some() && i > 0 && f.contacts > frames[i - 1].contacts {
                     p.circle_filled(pos2(x(f.ms), y + 6.), 2., DROP);
                 }

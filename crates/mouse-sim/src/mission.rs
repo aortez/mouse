@@ -184,6 +184,7 @@ pub(crate) struct Mission {
     confirming: bool,
     attempt_ticks: u32,
     explore_ticks: u64,
+    recheck_home: bool,
 }
 
 impl Mission {
@@ -262,6 +263,7 @@ impl Mission {
     }
 
     fn choose(&mut self, pose: Pose, grid: &OccupancyGrid, uncertainty_m: f64) {
+        self.recheck_home = false;
         let f = Arc::make_mut(&mut self.frame);
         let e = f.exploration.as_mut().expect("explore mission");
         if f.stops.len() >= MAX_STOPS {
@@ -288,6 +290,7 @@ impl Mission {
     }
 
     fn turn_home(&mut self, pose: Pose, tick: u64, reason: Reason) {
+        self.recheck_home = false;
         let f = Arc::make_mut(&mut self.frame);
         if let Some(e) = &mut f.exploration {
             e.ending = Some(reason);
@@ -297,7 +300,7 @@ impl Mission {
             f.stops.len(),
             Visit {
                 skipped: true,
-                issue: None,
+                issue: (reason == Reason::NoRoute).then_some(Issue::NoRoute),
                 estimate: pose,
                 tick,
             },
@@ -314,7 +317,8 @@ impl Mission {
             return false;
         }
         self.explore_ticks += 1;
-        if self.explore_ticks % 25 != 1 {
+        let after_rescan = self.recheck_home && self.frame.phase == Phase::Running;
+        if !after_rescan && self.explore_ticks % 25 != 1 {
             return false;
         }
         let returning = self.frame.returning();
@@ -332,7 +336,16 @@ impl Mission {
         if returning || f.phase != Phase::Running {
             return false;
         }
+        self.recheck_home = false;
         let reason = match e.home_s {
+            // A single map update can temporarily close the route behind
+            // us. Stop and use the existing bounded stationary rescan before
+            // abandoning a view. Recheck before sending any more motion.
+            None if !after_rescan && f.retries < MAX_RETRIES => {
+                self.recheck_home = true;
+                self.recover(Issue::NoRoute, tick, grid.epoch());
+                return true;
+            }
             None => Reason::NoRoute,
             Some(s) if e.elapsed_s + exploration::reserve(s) >= f64::from(e.seconds) => {
                 Reason::Budget
@@ -513,7 +526,7 @@ impl Mission {
         });
         let stopped = input.encoders.0.abs().max(input.encoders.1.abs()) < 0.001;
         let reroutes = drive.frame.reroutes;
-        let wheels = drive.step(grid, pose, input);
+        let wheels = drive.step(grid, reading, input);
         if drive.frame.reroutes > reroutes {
             Arc::make_mut(&mut self.frame).reroutes += drive.frame.reroutes - reroutes;
         }
