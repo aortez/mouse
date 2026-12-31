@@ -10,5 +10,6 @@ pub mod live;
 pub mod log;
 pub mod motion_lab;
 mod rover;
+mod time_machine;
 pub mod timeline;
 pub mod views;

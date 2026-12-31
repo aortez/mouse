@@ -828,6 +828,13 @@ impl ExperimentRuntime {
     /// Advance the runtime by `dt_s` using fixed `0.02 s` deterministic ticks.
     /// Returns the number of fixed ticks executed.
     pub fn step(&mut self, dt_s: f64) -> u64 {
+        self.step_observed(dt_s, |_, _| {})
+    }
+
+    /// Observe each fixed tick with its requested wheel speeds immediately after
+    /// Reflex, before actuator lag, motion or a new scan. Even on a slow display
+    /// the observer sees exactly the inputs and output of every decision.
+    pub fn step_observed(&mut self, dt_s: f64, mut observe: impl FnMut(&Self, (f64, f64))) -> u64 {
         if !dt_s.is_finite() || dt_s <= 0.0 || !self.is_active() {
             self.state.last_commanded_wheels = (0.0, 0.0);
             return 0;
@@ -837,7 +844,9 @@ impl ExperimentRuntime {
         if ticks > 0 {
             self.state.step_accum_s =
                 (self.state.step_accum_s - ticks as f64 * FIXED_STEP_S).max(0.0);
-            self.step_ticks(ticks);
+            for _ in 0..ticks {
+                self.step_single_tick(&mut observe);
+            }
         }
         ticks
     }
@@ -845,11 +854,11 @@ impl ExperimentRuntime {
     /// Advance the runtime by an exact number of fixed `0.02 s` ticks.
     pub fn step_ticks(&mut self, ticks: u64) {
         for _ in 0..ticks {
-            self.step_single_tick();
+            self.step_single_tick(&mut |_, _| {});
         }
     }
 
-    fn step_single_tick(&mut self) {
+    fn step_single_tick(&mut self, observe: &mut impl FnMut(&Self, (f64, f64))) {
         self.deliver_due_scans();
         let (manual_l, manual_r) = self.state.manual_wheels;
         let manual_moving = manual_l.abs() > 1e-4 || manual_r.abs() > 1e-4;
@@ -962,6 +971,8 @@ impl ExperimentRuntime {
         if desired_moving && supervised.veto.is_some() {
             self.state.reflex_veto_ticks += 1;
         }
+
+        observe(self, (desired_l, desired_r));
 
         // Apply simulated actuator asymmetry, first-order motor lag, and wheel slip.
         let pert = self.state.perturbation;
