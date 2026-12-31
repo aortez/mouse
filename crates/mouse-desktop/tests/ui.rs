@@ -2335,3 +2335,362 @@ fn time_machine_starts_fresh_at_the_restored_checkpoint() {
     h.get_by_label("1 of 1");
     h.get_by_label("Rear drop  0.20 s");
 }
+
+#[test]
+fn live_rover_displays_mirror_oled_console_pages_standby_and_charged_badge() {
+    use eframe::egui::Context;
+    use moused::{
+        StreamEvent,
+        daemon::CONSOLE_CANVAS_BYTES,
+        motion::OledStatus,
+        oled_pixel::{OledMouseActor, OledScene, base64_encode},
+        power::{BatteryLevel, PowerState, TetherState},
+    };
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let http_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_addr = http_l.local_addr().unwrap();
+    let _ = http_l.set_nonblocking(true);
+    let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = tcp_l.local_addr().unwrap();
+    let _ = tcp_l.set_nonblocking(true);
+
+    // Build a real 128x32 OLED bitmap (charging + charge_alert_reached checkmark icon).
+    let mut oled_actor = OledMouseActor::new();
+    let oled_fb = oled_actor.render_frame(
+        &OledStatus {
+            v_volts: Some(12.36),
+            soc_pct: Some(91.0),
+            remaining_minutes: None,
+            power_w: Some(4.8),
+            ipv4: None,
+            wifi_rssi_dbm: None,
+            cpu_temp_c: Some(47.0),
+            power_state: "charging",
+            battery_level: "ok",
+            tether_state: "connected",
+            charge_alert_reached: true,
+            fw_ver: Some(8),
+            critical_shutdown_in_s: None,
+            standby: false,
+            standby_shift_step: 0,
+        },
+        &OledScene::Idle,
+        false,
+    );
+    let oled_b64 = base64_encode(oled_fb.as_bytes());
+    let mut canvas_pixels = vec![0x11u8; CONSOLE_CANVAS_BYTES];
+    canvas_pixels[0] = 0x2F;
+    let canvas_b64 = base64_encode(&canvas_pixels);
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_tcp = Arc::clone(&done);
+    let tcp_server = thread::spawn(move || {
+        let power_ev = StreamEvent::Power {
+            mono_ms: 5000,
+            state: PowerState::Charging,
+            level: BatteryLevel::Ok,
+            tether_state: TetherState::Connected,
+            v_volts: 12.36,
+            ema_v: 12.35,
+            dv_dt_v_per_min: 0.01,
+            soc_pct: 91.0,
+            remaining_wh: 26.8,
+            remaining_minutes: None,
+            remaining_to_low_minutes: None,
+            ema_load_w: Some(4.8),
+            soc_calibrated: false,
+            charge_alert_soc_pct: Some(90.0),
+            charge_alert_reached: true,
+            recent_event: Some("charge_target_reached".to_owned()),
+        };
+        let tel_ev = StreamEvent::Telemetry {
+            mono_ms: 5000,
+            v_volts: 12.36,
+            pan_deg: None,
+            tilt_deg: None,
+            odl_cm: 0.0,
+            odr_cm: 0.0,
+            el_ticks: Some(0),
+            er_ticks: Some(0),
+            l_mps: 0.0,
+            r_mps: 0.0,
+            gz_raw: 0,
+            raw_esp32: None,
+        };
+        let line = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&tel_ev).unwrap(),
+            serde_json::to_string(&power_ev).unwrap()
+        );
+        while !done_tcp.load(Ordering::Relaxed) {
+            let Ok((mut s, _)) = tcp_l.accept() else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = s.set_nonblocking(false);
+            let _ = s.write_all(line.as_bytes());
+            let _ = s.flush();
+            while !done_tcp.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    });
+
+    let active_page = Arc::new(Mutex::new("face".to_owned()));
+    let standby_usb_off = Arc::new(AtomicBool::new(false));
+    let page_posts = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let done_http = Arc::clone(&done);
+    let page_http = Arc::clone(&active_page);
+    let standby_http = Arc::clone(&standby_usb_off);
+    let posts_http = Arc::clone(&page_posts);
+    let http_server = thread::spawn(move || {
+        while !done_http.load(Ordering::Relaxed) {
+            let Ok((mut s, _)) = http_l.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = s.set_nonblocking(false);
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let line0 = raw.lines().next().unwrap_or("").to_owned();
+            let body = raw
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b.to_owned())
+                .unwrap_or_default();
+            let usb_off = standby_http.load(Ordering::Relaxed);
+            let resp = if line0.starts_with("POST /console") {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+                    && let Some(p) = v.get("page").and_then(|x| x.as_str())
+                {
+                    *page_http.lock().unwrap() = p.to_owned();
+                    posts_http.lock().unwrap().push(p.to_owned());
+                }
+                json!({"ok": true, "page": *page_http.lock().unwrap()}).to_string()
+            } else if line0.starts_with("GET /oled") {
+                json!({
+                    "ok": true,
+                    "mode": "pixel",
+                    "layout": "instrument_single_row",
+                    "pixel_capable": true,
+                    "bitmap_b64": oled_b64,
+                    "lines": ["91% 4.8W", "", "", ""],
+                    "override_active": false,
+                    "source": null
+                })
+                .to_string()
+            } else if line0.starts_with("GET /console") {
+                let page = page_http.lock().unwrap().clone();
+                json!({
+                    "enabled": true,
+                    "connected": !usb_off,
+                    "session_ready": !usb_off,
+                    "fw": "mouse-console-0.3",
+                    "page": page,
+                    "backlight_pct": 85,
+                    "imu_ok": true,
+                    "standby_usb_off": usb_off,
+                    "display": {
+                        "mood": "happy",
+                        "pill": "CHARGED",
+                        "txt": "91% charged (target 90%) - ready to unplug!",
+                        "gaze": [0, 0],
+                        "batt_mv": 12360,
+                        "soc": 91,
+                        "chg": true,
+                        "tether": true,
+                        "oct": [1600, 1250, 920, 650, 1800, 1400, 820, 520],
+                        "f_mm": 640,
+                        "f_drop": false,
+                        "r_mm": 0,
+                        "r_drop": false,
+                        "lifted": false,
+                        "shutdown": false,
+                        "temp_c": 47
+                    },
+                    "imu": {
+                        "pitch_deg": 1.2,
+                        "roll_deg": -0.8,
+                        "yaw_dps": 0.0,
+                        "vib_rms_mg": 14,
+                        "surface": "still",
+                        "cal_locked": true,
+                        "fresh": true
+                    },
+                    "canvas": {
+                        "id": 7,
+                        "title": "ARENA SKETCH",
+                        "subtitle": "91% READY",
+                        "show": true,
+                        "palette_rgb565": [0x0000, 0x07FF, 0xF81F, 0xFFFF, 0x07E0, 0xFFE0, 0xF800, 0x001F, 0x7BEF, 0x39E7, 0xFD20, 0x8410, 0x0410, 0x8010, 0x0400, 0xFFFF],
+                        "pixels_b64": canvas_b64
+                    }
+                })
+                .to_string()
+            } else if line0.starts_with("GET /motion") {
+                r#"{"ok":true,"motion_enabled":true,"gimbal":{"pan_deg":0.0,"tilt_deg":0.0}}"#
+                    .to_owned()
+            } else if line0.starts_with("GET /status") {
+                json!({
+                    "started_unix_s": 1000,
+                    "standby": {
+                        "mode": if usb_off { "standby" } else { "active" },
+                        "usb_vbus_off": usb_off
+                    },
+                    "motion": { "motion_enabled": true },
+                    "world": {
+                        "map_epoch": 1,
+                        "mono_ms": 5000,
+                        "pose": { "x_m": 0.0, "y_m": 0.0, "heading_deg": 0.0 }
+                    },
+                    "host": {}
+                })
+                .to_string()
+            } else {
+                r#"{"ok":true,"landmarks":[],"tracked_low_obstacles":[]}"#.to_owned()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                resp.len()
+            );
+            let _ = s.write_all(reply.as_bytes());
+        }
+    });
+
+    let app = MouseApp::new(DesktopConfig {
+        mode: WorkbenchMode::Live,
+        viewport_mode: ViewportMode::Split,
+        ..DesktopConfig::default()
+    })
+    .unwrap();
+
+    let mut harness = Harness::builder()
+        .with_size([1520.0, 960.0])
+        .build_ui_state(|ui, app: &mut MouseApp| app.draw(ui), app);
+
+    {
+        let live = harness.state_mut().live_state_mut();
+        live.target = tcp_addr.to_string();
+        live.set_http_control_addr_override(Some(http_addr.to_string()));
+        live.connect();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        harness.step();
+        let live = harness.state().live_state();
+        if live.power.as_ref().is_some_and(|p| p.charge_alert_reached)
+            && live
+                .oled_display
+                .as_ref()
+                .is_some_and(|o| o.bitmap.is_some())
+            && live
+                .console_display
+                .as_ref()
+                .is_some_and(|c| c.connected && c.canvas.is_some())
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    harness.run_steps(3);
+
+    // 1. Charged ready-to-unplug badge and both display headers render cleanly.
+    harness.get_by_label("Ready to unplug (≥90%)");
+    harness.get_by_label("0.91\" OLED · 128×32");
+    harness.get_by_label("1.69\" Console · 240×280");
+
+    // 2. Click "Art" page pill -> dispatches POST /console {"page":"canvas"}.
+    harness.get_by_label("Art").scroll_to_me();
+    harness.run_steps(1);
+    harness.get_by_label("Art").click();
+    let deadline_art = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline_art {
+        harness.step();
+        if page_posts.lock().unwrap().iter().any(|p| p == "canvas")
+            && harness
+                .state()
+                .live_state()
+                .console_display
+                .as_ref()
+                .is_some_and(|c| c.page == "canvas")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        page_posts.lock().unwrap().iter().any(|p| p == "canvas"),
+        "clicking Art button must POST page=canvas"
+    );
+
+    // 3. Control API (`state` + `live.console_page`) reports display state & switches pages.
+    let ctx = Context::default();
+    let st = harness
+        .state_mut()
+        .execute_control_request(&ctx, &json!({"cmd": "state"}))
+        .unwrap();
+    assert_eq!(st["live"]["charge_alert_reached"], true);
+    assert_eq!(st["live"]["charge_alert_soc_pct"], 90.0);
+    assert_eq!(st["live"]["displays"]["oled_has_bitmap"], true);
+    assert_eq!(st["live"]["displays"]["console_connected"], true);
+    assert_eq!(st["live"]["displays"]["console_page"], "canvas");
+    assert_eq!(st["live"]["displays"]["console_pill"], "CHARGED");
+    assert_eq!(st["live"]["displays"]["console_has_canvas"], true);
+
+    let page_res = harness
+        .state_mut()
+        .execute_control_request(&ctx, &json!({"cmd": "live.console_page", "page": "radar"}))
+        .unwrap();
+    assert_eq!(page_res["dispatched"], true);
+    let deadline_radar = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline_radar {
+        harness.step();
+        if page_posts.lock().unwrap().iter().any(|p| p == "radar") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        page_posts.lock().unwrap().iter().any(|p| p == "radar"),
+        "live.console_page ctl command must POST page=radar"
+    );
+
+    // 4. Switching mock rover into USB-off standby renders the standby screen-off badge cleanly.
+    standby_usb_off.store(true, Ordering::Relaxed);
+    harness
+        .state_mut()
+        .live_state_mut()
+        .request_diagnostics_refresh();
+    let deadline_sb = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline_sb {
+        harness.step();
+        if harness
+            .state()
+            .live_state()
+            .console_display
+            .as_ref()
+            .is_some_and(|c| c.standby_usb_off)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    harness.run_steps(2);
+    harness.get_by_label("USB STANDBY");
+
+    harness.state_mut().live_state_mut().disconnect();
+    done.store(true, Ordering::Relaxed);
+    let _ = http_server.join();
+    let _ = tcp_server.join();
+}

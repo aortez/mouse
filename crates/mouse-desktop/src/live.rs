@@ -44,6 +44,9 @@ use moused::{
     },
 };
 
+use crate::displays::{
+    LiveConsoleDisplay, LiveOledDisplay, parse_console_display, parse_oled_display,
+};
 use crate::fpv::FpvCameraGeometry;
 use crate::timeline::StepMetrics;
 
@@ -62,6 +65,8 @@ pub struct LivePowerStatus {
     pub remaining_to_low_minutes: Option<f64>,
     pub ema_load_w: Option<f64>,
     pub soc_calibrated: bool,
+    pub charge_alert_soc_pct: Option<f64>,
+    pub charge_alert_reached: bool,
     pub recent_event: Option<String>,
 }
 
@@ -2073,6 +2078,12 @@ enum DiagMsg {
     },
 }
 
+enum DisplayMsg {
+    Oled(Box<LiveOledDisplay>),
+    Console(Box<LiveConsoleDisplay>),
+    Notice(String),
+}
+
 struct DiagnosticsWorker {
     stop: Arc<AtomicBool>,
     poll_terrain: Arc<AtomicBool>,
@@ -2083,11 +2094,166 @@ struct DiagnosticsWorker {
     _handle: JoinHandle<()>,
 }
 
+/// Independent background poller for `/oled` and `/console` display mirrors so slow
+/// display endpoints never delay `/status`, `/terrain`, or safety-critical `Stage2Client` stops.
+struct DisplaysWorker {
+    stop: Arc<AtomicBool>,
+    poll_displays: Arc<AtomicBool>,
+    refresh_now: Arc<AtomicBool>,
+    rx: Receiver<DisplayMsg>,
+    _handle: JoinHandle<()>,
+}
+
+/// Dedicated bounded non-safety worker for `POST /console {"page": ...}` switches so an
+/// in-flight console HTTP request can never block `Stage2Cmd::Stop` or manual drive leases.
+struct ConsoleCmdWorker {
+    tx: mpsc::SyncSender<String>,
+    rx: Receiver<DisplayMsg>,
+    _handle: JoinHandle<()>,
+}
+
 const LIVE_TERRAIN_POLL_PERIOD: Duration = Duration::from_millis(500);
 const LIVE_TERRAIN_FAST_POLL_PERIOD: Duration = Duration::from_millis(150);
+const LIVE_DISPLAYS_POLL_PERIOD: Duration = Duration::from_millis(500);
+const LIVE_DISPLAYS_HTTP_TIMEOUT: Duration = Duration::from_millis(700);
+const LIVE_DISPLAYS_ERROR_BACKOFF: Duration = Duration::from_millis(2_000);
 const LIVE_STATUS_POLL_PERIOD: Duration = Duration::from_millis(1_500);
 const LIVE_STATUS_FAST_POLL_PERIOD: Duration = Duration::from_millis(300);
 const LIVE_ACOUSTIC_HISTORY_LEN: usize = 180;
+
+impl DisplaysWorker {
+    fn spawn(http_addr: String, initial_poll_displays: bool) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let poll_displays = Arc::new(AtomicBool::new(initial_poll_displays));
+        let poll_displays_bg = Arc::clone(&poll_displays);
+        let refresh_now = Arc::new(AtomicBool::new(true));
+        let refresh_now_bg = Arc::clone(&refresh_now);
+        let (tx, rx) = mpsc::sync_channel::<DisplayMsg>(8);
+
+        let handle = thread::spawn(move || {
+            let mut next_oled = Instant::now();
+            let mut next_console = Instant::now();
+
+            while !stop_bg.load(Ordering::Relaxed) {
+                let forced = refresh_now_bg.swap(false, Ordering::Relaxed);
+                let now = Instant::now();
+                if poll_displays_bg.load(Ordering::Relaxed) {
+                    if forced || now >= next_oled {
+                        match stage2_http_request_with_timeout(
+                            &http_addr,
+                            "GET",
+                            "/oled",
+                            None,
+                            LIVE_DISPLAYS_HTTP_TIMEOUT,
+                        ) {
+                            Ok((200, body)) => {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                                    let _ = tx.try_send(DisplayMsg::Oled(Box::new(
+                                        parse_oled_display(&v),
+                                    )));
+                                }
+                                next_oled = Instant::now() + LIVE_DISPLAYS_POLL_PERIOD;
+                            }
+                            _ => {
+                                next_oled = Instant::now() + LIVE_DISPLAYS_ERROR_BACKOFF;
+                            }
+                        }
+                    }
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let now = Instant::now();
+                    if forced || now >= next_console {
+                        match stage2_http_request_with_timeout(
+                            &http_addr,
+                            "GET",
+                            "/console",
+                            None,
+                            LIVE_DISPLAYS_HTTP_TIMEOUT,
+                        ) {
+                            Ok((200, body)) => {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                                    let _ = tx.try_send(DisplayMsg::Console(Box::new(
+                                        parse_console_display(&v),
+                                    )));
+                                }
+                                next_console = Instant::now() + LIVE_DISPLAYS_POLL_PERIOD;
+                            }
+                            _ => {
+                                next_console = Instant::now() + LIVE_DISPLAYS_ERROR_BACKOFF;
+                            }
+                        }
+                    }
+                }
+                for _ in 0..8 {
+                    if stop_bg.load(Ordering::Relaxed) || refresh_now_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        });
+
+        Self {
+            stop,
+            poll_displays,
+            refresh_now,
+            rx,
+            _handle: handle,
+        }
+    }
+}
+
+impl Drop for DisplaysWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl ConsoleCmdWorker {
+    fn spawn(http_addr: String, display_refresh: Arc<AtomicBool>) -> Self {
+        let (tx, cmd_rx) = mpsc::sync_channel::<String>(4);
+        let (rep_tx, rx) = mpsc::sync_channel::<DisplayMsg>(8);
+        let handle = thread::spawn(move || {
+            while let Ok(mut page) = cmd_rx.recv() {
+                // Coalesce burst clicks so only the latest requested page is sent.
+                while let Ok(newer) = cmd_rx.try_recv() {
+                    page = newer;
+                }
+                let body = serde_json::json!({ "page": page }).to_string();
+                match stage2_http_request_with_timeout(
+                    &http_addr,
+                    "POST",
+                    "/console",
+                    Some(&body),
+                    Duration::from_millis(1_500),
+                ) {
+                    Ok((200, _)) => {
+                        display_refresh.store(true, Ordering::Relaxed);
+                    }
+                    Ok((code, resp)) => {
+                        let err = serde_json::from_str::<serde_json::Value>(&resp)
+                            .ok()
+                            .and_then(|v| v["error"].as_str().map(ToOwned::to_owned))
+                            .unwrap_or_else(|| format!("HTTP {code}"));
+                        let _ = rep_tx
+                            .try_send(DisplayMsg::Notice(format!("Console page error: {err}")));
+                    }
+                    Err(err) => {
+                        let _ = rep_tx
+                            .try_send(DisplayMsg::Notice(format!("Console page error: {err}")));
+                    }
+                }
+            }
+        });
+        Self {
+            tx,
+            rx,
+            _handle: handle,
+        }
+    }
+}
 
 impl DiagnosticsWorker {
     fn spawn(http_addr: String, initial_poll_terrain: bool, initial_fast_terrain: bool) -> Self {
@@ -2101,7 +2267,7 @@ impl DiagnosticsWorker {
         let fast_status_bg = Arc::clone(&fast_status);
         let refresh_now = Arc::new(AtomicBool::new(true));
         let refresh_now_bg = Arc::clone(&refresh_now);
-        let (tx, rx) = mpsc::sync_channel::<DiagMsg>(12);
+        let (tx, rx) = mpsc::sync_channel::<DiagMsg>(16);
 
         let handle = thread::spawn(move || {
             let mut last_terrain = Instant::now() - LIVE_TERRAIN_POLL_PERIOD;
@@ -3510,6 +3676,8 @@ pub struct LiveRoverState {
     pub acoustic: LiveAcousticState,
     pub terrain: Option<LiveTerrainState>,
     pub rear_terrain: Option<LiveRearTerrainState>,
+    pub oled_display: Option<LiveOledDisplay>,
+    pub console_display: Option<LiveConsoleDisplay>,
     pub standby: Option<LiveStandbyStatus>,
     pub roam: Option<LiveRoamStatus>,
     pub roam_mode: RoamMode,
@@ -3542,8 +3710,11 @@ pub struct LiveRoverState {
     active_glide: Option<ActiveGlide>,
     camera_worker: Option<CameraWorker>,
     diagnostics_worker: Option<DiagnosticsWorker>,
+    displays_worker: Option<DisplaysWorker>,
+    console_cmd_worker: Option<ConsoleCmdWorker>,
     terrain_poll_enabled: bool,
     terrain_fast_poll: bool,
+    displays_poll_enabled: bool,
     last_cam_frame_at: Option<Instant>,
     auto_steps_remaining: usize,
     auto_step_policy: ExplorePolicy,
@@ -3665,8 +3836,13 @@ impl LiveRoverState {
             active_glide: None,
             camera_worker: None,
             diagnostics_worker: None,
+            displays_worker: None,
+            console_cmd_worker: None,
             terrain_poll_enabled: true,
             terrain_fast_poll: false,
+            displays_poll_enabled: true,
+            oled_display: None,
+            console_display: None,
             last_cam_frame_at: None,
             auto_steps_remaining: 0,
             auto_step_policy: ExplorePolicy::Geometry,
@@ -4254,6 +4430,16 @@ impl LiveRoverState {
         self.request_diagnostics_refresh();
     }
 
+    /// Switch the active page on Mouse's 1.69" console over `POST /console {"page": ...}`
+    /// on an isolated bounded worker so page switching can never delay `Stage2Cmd::Stop`.
+    pub fn set_console_page(&mut self, page: &str) -> bool {
+        if let Some(worker) = &self.console_cmd_worker {
+            worker.tx.try_send(page.to_owned()).is_ok()
+        } else {
+            false
+        }
+    }
+
     /// Request a clean Pi OS shutdown over `POST /shutdown {"confirm": true}`.
     /// Immediately pauses local camera streaming and disarms desktop driving controls.
     pub fn shutdown_pi(&mut self, reason: &str) {
@@ -4294,10 +4480,21 @@ impl LiveRoverState {
         }
     }
 
-    /// Trigger an immediate out-of-band `/status` + `/devices` refresh.
+    /// Control whether the background diagnostics worker polls `GET /oled` and `GET /console`.
+    pub fn set_displays_poll_enabled(&mut self, enabled: bool) {
+        self.displays_poll_enabled = enabled;
+        if let Some(dw) = &self.displays_worker {
+            dw.poll_displays.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    /// Trigger an immediate out-of-band `/status`, `/devices`, and display mirror refresh.
     pub fn request_diagnostics_refresh(&self) {
         if let Some(diag) = &self.diagnostics_worker {
             diag.refresh_now.store(true, Ordering::Relaxed);
+        }
+        if let Some(dw) = &self.displays_worker {
+            dw.refresh_now.store(true, Ordering::Relaxed);
         }
     }
 
@@ -5087,8 +5284,14 @@ impl LiveRoverState {
         self.stationary_scans_fused = 0;
         self.last_stationary_fuse_at = None;
         self.acoustic = LiveAcousticState::default();
+        self.power = None;
+        self.telemetry = None;
         self.terrain = None;
         self.rear_terrain = None;
+        self.oled_display = None;
+        self.console_display = None;
+        self.displays_worker = None;
+        self.console_cmd_worker = None;
         self.camera_geom_override = None;
         self.depth_mount_override = None;
         self.rear_depth_mount_override = None;
@@ -5111,6 +5314,12 @@ impl LiveRoverState {
                 self.terrain_poll_enabled,
                 self.terrain_fast_poll,
             ));
+            let displays_worker =
+                DisplaysWorker::spawn(http_addr.clone(), self.displays_poll_enabled);
+            let display_refresh = Arc::clone(&displays_worker.refresh_now);
+            self.displays_worker = Some(displays_worker);
+            self.console_cmd_worker =
+                Some(ConsoleCmdWorker::spawn(http_addr.clone(), display_refresh));
             self.stage2_client = Some(Stage2Client::spawn(http_addr));
         }
     }
@@ -5134,6 +5343,8 @@ impl LiveRoverState {
         self.worker = None;
         self.camera_worker = None;
         self.diagnostics_worker = None;
+        self.displays_worker = None;
+        self.console_cmd_worker = None;
         self.stage2_client = None;
         self.teleop_udp = None;
         self.clear_reflex_evidence();
@@ -5157,8 +5368,12 @@ impl LiveRoverState {
         self.last_landmarks_poll = None;
         self.camera_fps = 0.0;
         self.acoustic = LiveAcousticState::default();
+        self.power = None;
+        self.telemetry = None;
         self.terrain = None;
         self.rear_terrain = None;
+        self.oled_display = None;
+        self.console_display = None;
         self.camera_geom_override = None;
         self.depth_mount_override = None;
         self.rear_depth_mount_override = None;
@@ -5652,6 +5867,37 @@ impl LiveRoverState {
             }
         }
 
+        // Drain isolated display mirror snapshots (/oled, /console) and page-switch notices.
+        let mut display_msgs = Vec::new();
+        if let Some(dw) = &self.displays_worker {
+            dw.poll_displays
+                .store(self.displays_poll_enabled, Ordering::Relaxed);
+            while let Ok(msg) = dw.rx.try_recv() {
+                display_msgs.push(msg);
+            }
+        }
+        if let Some(cw) = &self.console_cmd_worker {
+            while let Ok(msg) = cw.rx.try_recv() {
+                display_msgs.push(msg);
+            }
+        }
+        if !display_msgs.is_empty() {
+            updated = true;
+            for msg in display_msgs {
+                match msg {
+                    DisplayMsg::Oled(o) => {
+                        self.oled_display = Some(*o);
+                    }
+                    DisplayMsg::Console(c) => {
+                        self.console_display = Some(*c);
+                    }
+                    DisplayMsg::Notice(msg) => {
+                        self.saved_notice = Some(msg);
+                    }
+                }
+            }
+        }
+
         // Drain async low-latency UDP teleop feedback.
         if let Some(udp) = &self.teleop_udp {
             while let Ok(st) = udp.rx.try_recv() {
@@ -6112,6 +6358,12 @@ impl LiveRoverState {
             self.teleop_udp = None;
             self.camera_worker = None;
             self.diagnostics_worker = None;
+            self.displays_worker = None;
+            self.console_cmd_worker = None;
+            self.power = None;
+            self.telemetry = None;
+            self.oled_display = None;
+            self.console_display = None;
             self.stage2_motion_enabled = false;
             self.last_http_ok_at = None;
             self.last_probe_retry_at = None;
@@ -6545,6 +6797,8 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
             remaining_to_low_minutes,
             ema_load_w,
             soc_calibrated,
+            charge_alert_soc_pct,
+            charge_alert_reached,
             recent_event,
         } => {
             let _ = tx.send(WorkerMsg::Power(LivePowerStatus {
@@ -6561,6 +6815,8 @@ fn process_ndjson_line(line: &str, tx: &Sender<WorkerMsg>) {
                 remaining_to_low_minutes,
                 ema_load_w,
                 soc_calibrated,
+                charge_alert_soc_pct,
+                charge_alert_reached,
                 recent_event,
             }));
         }
@@ -10071,5 +10327,150 @@ mod tests {
             1,
             "failed reset must restore suspended tactile obstacles"
         );
+    }
+
+    #[test]
+    fn console_page_stall_never_delays_emergency_stop_or_fast_terrain_and_disconnect_clears_state()
+    {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let http_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_l.local_addr().unwrap();
+        let _ = http_l.set_nonblocking(true);
+        let tcp_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_addr = tcp_l.local_addr().unwrap();
+        let _ = tcp_l.set_nonblocking(true);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let page_started = Arc::new(AtomicBool::new(false));
+        let stop_seen_at = Arc::new(Mutex::new(None::<Instant>));
+        let terrain_hits = Arc::new(AtomicU32::new(0));
+
+        let done_http = Arc::clone(&done);
+        let page_started_bg = Arc::clone(&page_started);
+        let stop_seen_bg = Arc::clone(&stop_seen_at);
+        let terrain_hits_bg = Arc::clone(&terrain_hits);
+
+        // Concurrent loopback HTTP server: POST /console stalls 1.7s, GET /oled + /console stall
+        // 900ms, while POST /stop and GET /terrain respond immediately.
+        let http_srv = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !done_http.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = http_l.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let page_flag = Arc::clone(&page_started_bg);
+                let stop_slot = Arc::clone(&stop_seen_bg);
+                let terr_cnt = Arc::clone(&terrain_hits_bg);
+                handlers.push(thread::spawn(move || {
+                    let _ = s.set_nonblocking(false);
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let line0 = raw.lines().next().unwrap_or("");
+                    let body = if line0.starts_with("POST /console") {
+                        page_flag.store(true, Ordering::Release);
+                        thread::sleep(Duration::from_millis(1_700));
+                        r#"{"ok":true}"#
+                    } else if line0.starts_with("POST /stop") {
+                        *stop_slot.lock().unwrap() = Some(Instant::now());
+                        r#"{"ok":true}"#
+                    } else if line0.starts_with("GET /oled") || line0.starts_with("GET /console") {
+                        thread::sleep(Duration::from_millis(900));
+                        r#"{"ok":true}"#
+                    } else if line0.starts_with("GET /terrain") {
+                        terr_cnt.fetch_add(1, Ordering::Relaxed);
+                        r#"{"available":true,"valid":true,"state":"clear","raw_mm":[]}"#
+                    } else {
+                        r#"{"ok":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }));
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let mut live = LiveRoverState::new(6.0, DEFAULT_CELL_M, Some(tcp_addr.to_string()));
+        live.set_http_control_addr_override(Some(http_addr.to_string()));
+        live.set_terrain_poll_enabled(true);
+        live.terrain_fast_poll = true;
+        live.set_displays_poll_enabled(true);
+        live.connect();
+        // Simulate UDP unavailable so emergency stop depends on Stage2Client HTTP POST /stop.
+        live.teleop_udp = None;
+
+        // B1: Start stalled POST /console, wait until server is inside the 1.7s stall, then E-Stop.
+        assert!(live.set_console_page("canvas"));
+        let wait_start = Instant::now();
+        while !page_started.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            page_started.load(Ordering::Acquire),
+            "POST /console must be actively in flight"
+        );
+
+        let estop_t0 = Instant::now();
+        let dispatch = live.emergency_stop_with_dispatch();
+        assert!(dispatch.stage2_http_queued);
+
+        let stop_deadline = Instant::now() + Duration::from_secs(2);
+        while stop_seen_at.lock().unwrap().is_none() && Instant::now() < stop_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let stop_latency = stop_seen_at
+            .lock()
+            .unwrap()
+            .expect("POST /stop must arrive")
+            .saturating_duration_since(estop_t0);
+        assert!(
+            stop_latency < Duration::from_millis(300),
+            "B1: stalled POST /console delayed emergency stop by {stop_latency:?}"
+        );
+
+        // N1: Verify fast terrain polling is not stalled by slow 900ms /oled + /console endpoints.
+        let t_before = terrain_hits.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(650));
+        let t_delta = terrain_hits.load(Ordering::Relaxed) - t_before;
+        assert!(
+            t_delta >= 2,
+            "N1: slow display endpoints must not stall fast terrain polling (got {t_delta} hits in 650ms)"
+        );
+
+        // B5: Disconnect clears cached power alert and display snapshots immediately.
+        live.power = Some(LivePowerStatus {
+            mono_ms: 100,
+            state: PowerState::Charging,
+            level: BatteryLevel::Ok,
+            tether_state: TetherState::Connected,
+            v_volts: 12.35,
+            ema_v: 12.35,
+            dv_dt_v_per_min: 0.0,
+            soc_pct: 91.0,
+            remaining_wh: 26.0,
+            remaining_minutes: None,
+            remaining_to_low_minutes: None,
+            ema_load_w: Some(4.8),
+            soc_calibrated: false,
+            charge_alert_soc_pct: Some(90.0),
+            charge_alert_reached: true,
+            recent_event: None,
+        });
+        live.disconnect();
+        assert!(live.power.is_none());
+        assert!(live.oled_display.is_none());
+        assert!(live.console_display.is_none());
+
+        done.store(true, Ordering::Relaxed);
+        let _ = http_srv.join();
     }
 }

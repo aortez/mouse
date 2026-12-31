@@ -207,6 +207,20 @@ pub struct ConsoleEventRecord {
     pub detail: Value,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PendingChargeAlert {
+    pub soc_pct: u8,
+    pub target_pct: u8,
+    pub expires_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ChargeAlertBanner {
+    pub soc_pct: u8,
+    pub target_pct: u8,
+    pub expires_at: Instant,
+}
+
 #[derive(Clone, Debug)]
 pub struct ConsoleOverride {
     pub mood: Option<String>,
@@ -592,6 +606,9 @@ pub struct ConsoleState {
     pub bump_reflex_count: u64,
     surface: ConsoleSurfaceTracker,
     pub override_state: Option<ConsoleOverride>,
+    pub pending_charge_alert: Option<PendingChargeAlert>,
+    pub pending_charge_chime: Option<String>,
+    pub charge_alert_banner: Option<ChargeAlertBanner>,
     pub active_canvas: Option<ConsoleCanvasState>,
     pub next_canvas_id: u32,
     pub canvas_tx_chunks: VecDeque<CanvasTxItem>,
@@ -637,6 +654,9 @@ impl ConsoleState {
             bump_reflex_count: 0,
             surface: ConsoleSurfaceTracker::default(),
             override_state: None,
+            pending_charge_alert: None,
+            pending_charge_chime: None,
+            charge_alert_banner: None,
             active_canvas: None,
             next_canvas_id: 1,
             canvas_tx_chunks: VecDeque::new(),
@@ -843,6 +863,61 @@ impl ConsoleState {
         self.dirty = true;
     }
 
+    /// Queue a one-shot "I'm charged!" chime + banner for the 1.69" console.
+    /// Delivers immediately when `connected && session_ready`, or right after the next
+    /// boot/pong handshake (e.g. ~2 s after waking USB VBUS from standby).
+    pub fn trigger_charge_alert(&mut self, soc_pct: u8, target_pct: u8, now: Instant) {
+        self.pending_charge_alert = Some(PendingChargeAlert {
+            soc_pct,
+            target_pct,
+            expires_at: now + Duration::from_secs(30),
+        });
+        self.deliver_pending_charge_alert(now);
+    }
+
+    pub fn clear_charge_alert(&mut self) {
+        let had_state = self.pending_charge_alert.is_some()
+            || self.pending_charge_chime.is_some()
+            || self.charge_alert_banner.is_some();
+        self.pending_charge_alert = None;
+        self.pending_charge_chime = None;
+        self.charge_alert_banner = None;
+        if had_state {
+            self.dirty = true;
+        }
+    }
+
+    pub fn expire_charge_alert_banner(&mut self, now: Instant) {
+        if self
+            .charge_alert_banner
+            .is_some_and(|b| now >= b.expires_at)
+        {
+            self.charge_alert_banner = None;
+            self.dirty = true;
+        }
+    }
+
+    pub fn deliver_pending_charge_alert(&mut self, now: Instant) {
+        let Some(alert) = self.pending_charge_alert else {
+            return;
+        };
+        if now >= alert.expires_at {
+            self.pending_charge_alert = None;
+            return;
+        }
+        if !(self.connected && self.session_ready) {
+            return;
+        }
+        self.pending_charge_alert = None;
+        self.pending_charge_chime = Some("{\"voice\":\"happy\"}\n".to_owned());
+        self.charge_alert_banner = Some(ChargeAlertBanner {
+            soc_pct: alert.soc_pct,
+            target_pct: alert.target_pct,
+            expires_at: now + Duration::from_secs(60),
+        });
+        self.dirty = true;
+    }
+
     fn record_event(
         &mut self,
         mono_ms: u64,
@@ -868,8 +943,20 @@ impl ConsoleState {
     }
 
     pub fn status_json(&mut self, now_ms: u64, lift: &LiftInterlockState) -> Value {
+        self.status_json_with_display(now_ms, lift, None, false, None)
+    }
+
+    pub fn status_json_with_display(
+        &mut self,
+        now_ms: u64,
+        lift: &LiftInterlockState,
+        display: Option<Value>,
+        include_canvas_pixels: bool,
+        standby_usb_off: Option<bool>,
+    ) -> Value {
         let now = Instant::now();
         self.expire_override(now);
+        self.expire_charge_alert_banner(now);
         self.expire_canvas(now);
         let imu_json = self.last_imu.as_ref().map(|s| {
             let age_ms = now_ms.saturating_sub(s.mono_ms);
@@ -901,7 +988,7 @@ impl ConsoleState {
                 .last_canvas_ack
                 .filter(|(id, _)| *id == cv.id)
                 .map(|(_, ok)| ok);
-            json!({
+            let mut obj = json!({
                 "id": cv.id,
                 "title": cv.title,
                 "subtitle": cv.subtitle,
@@ -909,12 +996,20 @@ impl ConsoleState {
                 "show": cv.show,
                 "expires_in_s": expires_in_s,
                 "ack_ok": ack_ok,
-            })
+            });
+            if include_canvas_pixels && let Some(map) = obj.as_object_mut() {
+                map.insert("palette_rgb565".into(), json!(cv.palette_rgb565));
+                map.insert(
+                    "pixels_b64".into(),
+                    json!(crate::oled_pixel::base64_encode(cv.pixels.as_slice())),
+                );
+            }
+            obj
         });
         let recent: Vec<&ConsoleEventRecord> = self.recent_events.iter().rev().take(20).collect();
         let surface = self.surface_snapshot(now_ms);
         let lift_hold_active = lift.hold_until_mono_ms.is_some();
-        json!({
+        let mut out = json!({
             "enabled": true,
             "connected": self.connected,
             "session_ready": self.session_ready,
@@ -946,7 +1041,16 @@ impl ConsoleState {
             "canvas": canvas_json,
             "diag": self.last_diag,
             "recent_events": recent,
-        })
+        });
+        if let Some(map) = out.as_object_mut() {
+            if let Some(disp) = display {
+                map.insert("display".into(), disp);
+            }
+            if let Some(usb_off) = standby_usb_off {
+                map.insert("standby_usb_off".into(), json!(usb_off));
+            }
+        }
+        out
     }
 
     pub fn apply_http_request(
@@ -957,6 +1061,7 @@ impl ConsoleState {
     ) -> (u16, Value) {
         let now = Instant::now();
         self.expire_override(now);
+        self.expire_charge_alert_banner(now);
         self.expire_canvas(now);
 
         // Validate ALL fields before mutating any state (including `clear`) so invalid payloads
@@ -1847,6 +1952,15 @@ fn extract_oled_thought(ov: &OledOverride) -> Option<String> {
 
 /// Synthesize a compact, <= 510-byte NDJSON state frame for the RP2040 console.
 pub(super) fn build_telemetry_frame(hub: &mut HubState, cpu_temp_c: Option<f64>) -> String {
+    let val = build_telemetry_value(hub, cpu_temp_c);
+    let mut line = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+    line.push('\n');
+    line
+}
+
+/// Build the structured live telemetry JSON object rendered by the 1.69" RP2040 console
+/// (shared between USB NDJSON transmission and `GET /console` desktop display mirroring).
+pub(super) fn build_telemetry_value(hub: &mut HubState, cpu_temp_c: Option<f64>) -> Value {
     let now = Instant::now();
     let now_ms = hub.mono_ms();
     let power = hub.power.snapshot();
@@ -1863,6 +1977,10 @@ pub(super) fn build_telemetry_frame(hub: &mut HubState, cpu_temp_c: Option<f64>)
     let active_console = hub.console.as_mut().and_then(|c| {
         c.expire_override(now);
         c.override_state.clone()
+    });
+    let active_charge_banner = hub.console.as_mut().and_then(|c| {
+        c.expire_charge_alert_banner(now);
+        c.charge_alert_banner
     });
 
     // Mood & pill priority: safety/shutdown > lift > drop > critical/low battery > override > live activity.
@@ -1909,10 +2027,14 @@ pub(super) fn build_telemetry_frame(hub: &mut HubState, cpu_temp_c: Option<f64>)
                 .and_then(|c| c.pill.clone())
                 .unwrap_or_else(|| "MOVING".to_owned()),
         )
+    } else if active_charge_banner.is_some()
+        || (power.state == PowerState::Charging && power.charge_alert_reached)
+    {
+        ("happy".to_owned(), "CHARGED".to_owned())
     } else if power.state == PowerState::Charging {
         ("charging".to_owned(), "CHARGING".to_owned())
     } else if power.state == PowerState::Full {
-        ("charging".to_owned(), "FULL".to_owned())
+        ("happy".to_owned(), "FULL".to_owned())
     } else if hub.standby.is_standby() {
         ("sleepy".to_owned(), "STANDBY".to_owned())
     } else {
@@ -1925,9 +2047,20 @@ pub(super) fn build_telemetry_frame(hub: &mut HubState, cpu_temp_c: Option<f64>)
         )
     };
 
+    let charge_banner_txt = active_charge_banner.map(|b| {
+        if b.soc_pct >= b.target_pct {
+            format!(
+                "{}% charged (target {}%) - ready to unplug!",
+                b.soc_pct, b.target_pct
+            )
+        } else {
+            format!("{}% charged (pack full) - ready to unplug!", b.soc_pct)
+        }
+    });
     let txt = active_console
         .as_ref()
         .and_then(|c| c.txt.clone())
+        .or(charge_banner_txt)
         .or_else(|| active_oled.as_ref().and_then(extract_oled_thought))
         .or_else(|| {
             hub.chat_history.back().and_then(|entry| {
@@ -2031,7 +2164,7 @@ pub(super) fn build_telemetry_frame(hub: &mut HubState, cpu_temp_c: Option<f64>)
         if let Ok(line) = serde_json::to_string(&Value::Object(obj.clone()))
             && line.len() <= MAX_TX_LINE_BYTES
         {
-            return format!("{line}\n");
+            return Value::Object(obj);
         }
         if t.is_empty() {
             break;
@@ -2043,9 +2176,7 @@ pub(super) fn build_telemetry_frame(hub: &mut HubState, cpu_temp_c: Option<f64>)
         }
     }
 
-    let mut line = serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_owned());
-    line.push('\n');
-    line
+    Value::Object(obj)
 }
 
 pub(super) enum DeferredConsoleAction {
@@ -2187,6 +2318,9 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
                 c.imu_addr = imu_addr;
                 c.session_ready = true;
                 c.reconcile_canvas_on_capable_handshake(Instant::now());
+                if !hub.operator_shutdown_initiated {
+                    c.deliver_pending_charge_alert(Instant::now());
+                }
                 c.dirty = true;
             }
             hub.invalidate_console_imu_session();
@@ -2256,6 +2390,9 @@ pub(super) fn handle_incoming_line(hub: &mut HubState, line: &str) -> IncomingOu
                     if !c.canvas_capable && c.page == "canvas" {
                         c.page = "face".to_owned();
                     }
+                }
+                if !hub.operator_shutdown_initiated {
+                    c.deliver_pending_charge_alert(Instant::now());
                 }
                 c.dirty = true;
             }
@@ -3155,9 +3292,15 @@ fn run_session_with_handshake_timeout(
         let mut session_ready = false;
         if let Ok(mut g) = hub.lock() {
             let mut need_push = due_telemetry;
+            let shutdown_active = g.operator_shutdown_initiated;
             if let Some(ref mut c) = g.console {
-                c.expire_canvas(Instant::now());
+                let now = Instant::now();
+                c.expire_canvas(now);
+                c.expire_charge_alert_banner(now);
                 session_ready = c.session_ready;
+                if shutdown_active {
+                    c.pending_charge_chime = None;
+                }
                 if c.dirty {
                     need_push = true;
                     c.dirty = false;
@@ -3167,6 +3310,15 @@ fn run_session_with_handshake_timeout(
                         tx_queue.pop_front();
                     }
                     tx_queue.push_back(cmd.into_bytes());
+                }
+                if !shutdown_active
+                    && session_ready
+                    && let Some(chime) = c.pending_charge_chime.take()
+                {
+                    if tx_queue.len() >= MAX_PENDING_CMDS {
+                        tx_queue.pop_front();
+                    }
+                    tx_queue.push_back(chime.into_bytes());
                 }
                 if session_ready
                     && c.canvas_capable
@@ -6325,5 +6477,154 @@ mod tests {
         let tf: Value = serde_json::from_str(&build_telemetry_frame(&mut hub, None)).unwrap();
         assert_eq!(tf["shutdown"], true);
         assert_eq!(tf["pill"], "POWER OFF");
+    }
+
+    #[test]
+    fn charge_alert_delivers_after_standby_handshake_clears_on_unplug_and_exposes_display_status() {
+        let mut hub = make_test_hub(true, "live");
+        let now = Instant::now();
+
+        // 1. Trigger while console is disconnected (USB-off standby): alert stays pending, nothing queued.
+        hub.console.as_mut().unwrap().connected = false;
+        hub.console.as_mut().unwrap().session_ready = false;
+        hub.console
+            .as_mut()
+            .unwrap()
+            .trigger_charge_alert(91, 90, now);
+        assert!(hub.console.as_ref().unwrap().pending_charge_alert.is_some());
+        assert!(hub.console.as_ref().unwrap().pending_charge_chime.is_none());
+        assert!(hub.console.as_ref().unwrap().pending_cmds.is_empty());
+
+        // 2. USB wakes, port opens (`connected = true`), console sends `boot` handshake ->
+        //    cancellable happy chime + separate charge_alert_banner deliver once (never duplicated on `pong`).
+        hub.console.as_mut().unwrap().connected = true;
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"boot","fw":"mouse-console-0.3","imu":true,"esc":true,"canvas":true,"cw":104,"ch":104}"#,
+        );
+        assert!(hub.console.as_ref().unwrap().pending_charge_alert.is_none());
+        assert_eq!(
+            hub.console
+                .as_mut()
+                .unwrap()
+                .pending_charge_chime
+                .take()
+                .as_deref(),
+            Some("{\"voice\":\"happy\"}\n")
+        );
+        assert!(hub.console.as_ref().unwrap().charge_alert_banner.is_some());
+        assert!(hub.console.as_ref().unwrap().override_state.is_none());
+        let _ = handle_incoming_line(
+            &mut hub,
+            r#"{"ev":"pong","fw":"mouse-console-0.3","page":"face","bl":80,"imu":true,"canvas":true}"#,
+        );
+        assert!(
+            hub.console.as_ref().unwrap().pending_charge_chime.is_none(),
+            "pong must not double-chime after pending alert was consumed"
+        );
+
+        // 3. N3: Applying a partial operator override (`{"gaze":[5,1],"ttl_s":0}`) while the
+        //    charge banner is active must NEVER copy CHARGED into permanent override_state.
+        let (ov_code, _) = hub.console.as_mut().unwrap().apply_http_request(
+            ConsoleHttpBody {
+                gaze: Some([5, 1]),
+                ttl_s: Some(0.0),
+                ..Default::default()
+            },
+            1000,
+            &hub.lift,
+        );
+        assert_eq!(ov_code, 200);
+        {
+            let ov = hub
+                .console
+                .as_ref()
+                .unwrap()
+                .override_state
+                .as_ref()
+                .unwrap();
+            assert_eq!(ov.gaze, Some([5, 1]));
+            assert!(ov.mood.is_none());
+            assert!(ov.pill.is_none());
+            assert!(ov.txt.is_none());
+        }
+
+        // 4. status_json_with_display includes live `display`, `standby_usb_off`, and canvas pixels
+        //    while lean `status_json` omits them.
+        let mut pixels = [0u8; CONSOLE_CANVAS_BYTES];
+        pixels[0] = 0x3A;
+        let (code, _) = hub.console.as_mut().unwrap().apply_http_request(
+            ConsoleHttpBody {
+                canvas: Some(ConsoleCanvasHttpBody {
+                    title: Some("SKETCH".to_owned()),
+                    subtitle: Some("ROOM".to_owned()),
+                    palette_rgb565: (0..16u16).map(|i| i * 0x0841).collect(),
+                    pixels_b64: Some(crate::oled_pixel::base64_encode(&pixels)),
+                    show: Some(true),
+                    ttl_s: Some(30.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            1000,
+            &hub.lift,
+        );
+        assert_eq!(code, 200);
+        let display = build_telemetry_value(&mut hub, Some(48.5));
+        assert_eq!(display["pill"], "CHARGED");
+        assert_eq!(display["mood"], "happy");
+        assert_eq!(display["gaze"], json!([5, 1]));
+        let full = hub.console.as_mut().unwrap().status_json_with_display(
+            1000,
+            &hub.lift,
+            Some(display),
+            true,
+            Some(false),
+        );
+        assert_eq!(full["standby_usb_off"], false);
+        assert_eq!(full["display"]["pill"], "CHARGED");
+        assert!(full["canvas"]["pixels_b64"].as_str().is_some());
+        assert_eq!(
+            full["canvas"]["palette_rgb565"].as_array().map(Vec::len),
+            Some(16)
+        );
+        let lean = hub.console.as_mut().unwrap().status_json(1000, &hub.lift);
+        assert!(lean.get("display").is_none());
+        assert!(lean["canvas"].get("pixels_b64").is_none());
+
+        // 5. clear_charge_alert clears charge banner & queued chime while keeping operator gaze override,
+        //    and N2: immediate shutdown cancels queued chime on a ready console before transmission.
+        hub.console.as_mut().unwrap().clear_charge_alert();
+        assert!(hub.console.as_ref().unwrap().charge_alert_banner.is_none());
+        assert_eq!(
+            hub.console
+                .as_ref()
+                .unwrap()
+                .override_state
+                .as_ref()
+                .and_then(|o| o.gaze),
+            Some([5, 1])
+        );
+        let after_clear = build_telemetry_value(&mut hub, Some(48.5));
+        assert_ne!(after_clear["pill"], "CHARGED");
+
+        // N2: Trigger on already-ready console, then shutdown -> queued chime must be cancelled.
+        hub.console
+            .as_mut()
+            .unwrap()
+            .trigger_charge_alert(92, 90, Instant::now());
+        assert!(hub.console.as_ref().unwrap().pending_charge_chime.is_some());
+        let (_ev, io) = hub.begin_operator_shutdown("test");
+        drop(io);
+        assert!(hub.console.as_ref().unwrap().pending_charge_chime.is_none());
+        assert!(hub.console.as_ref().unwrap().charge_alert_banner.is_none());
+        assert!(
+            !hub.console
+                .as_ref()
+                .unwrap()
+                .pending_cmds
+                .iter()
+                .any(|c| c.contains("\"voice\":\"happy\""))
+        );
     }
 }

@@ -185,6 +185,10 @@ const CHARGING_CONTRADICTION_DROP_PCT: f64 = 2.0;
 /// anchor below `CHARGER_HIGH_V` (larger drops indicate unplugging while down).
 const RESTORED_CHARGE_MAX_DROP_V: f64 = 0.12;
 const MAX_SOC_SLEW_DT_S: f64 = 600.0;
+/// Default target SoC percentage for the one-shot per-cycle "I'm charged" unplug reminder.
+pub const DEFAULT_CHARGE_ALERT_SOC_PCT: f64 = 90.0;
+const MIN_CHARGE_ALERT_SOC_PCT: f64 = 50.0;
+const MAX_CHARGE_ALERT_SOC_PCT: f64 = 100.0;
 
 /// Piecewise-linear 3S Li-ion open-circuit voltage (load-compensated `V_bus + I * R_int`) to SoC %.
 const OCV_3S_CURVE: &[(f64, f64)] = &[
@@ -309,6 +313,10 @@ pub struct PersistedPowerState {
     pub charge_overpotential_v: f64,
     #[serde(default)]
     pub charge_anchor_v: f64,
+    #[serde(default)]
+    pub charge_alert_latched: bool,
+    #[serde(default)]
+    pub charge_alert_latched_soc_pct: Option<f64>,
 }
 
 /// Read an optional physical barrel-jack / GPIO tether detection switch value (`"0"` or `"1"`).
@@ -425,6 +433,7 @@ pub enum PowerEventKind {
     TetherChanged,
     PackCalibrated,
     SafeShutdown,
+    ChargeTargetReached,
 }
 
 impl PowerEventKind {
@@ -440,6 +449,7 @@ impl PowerEventKind {
             Self::TetherChanged => "tether_changed",
             Self::PackCalibrated => "pack_calibrated",
             Self::SafeShutdown => "safe_shutdown",
+            Self::ChargeTargetReached => "charge_target_reached",
         }
     }
 }
@@ -517,6 +527,13 @@ pub struct PowerSnapshot {
     /// Countdown in seconds until automatic safe shutdown while sustained at `BatteryLevel::Critical`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub critical_shutdown_in_s: Option<u64>,
+    /// Optional target SoC percentage (`50..=100`, default `90`) that triggers the one-shot
+    /// per-cycle "ready to unplug" alert while charging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_alert_soc_pct: Option<f64>,
+    /// True once the active charge cycle has crossed `charge_alert_soc_pct` (or reached `Full`).
+    #[serde(default)]
+    pub charge_alert_reached: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -770,7 +787,10 @@ pub struct PowerTracker {
     cycle_started_ms: u64,
     prev_sample_ms: Option<u64>,
     events: VecDeque<PowerEvent>,
-    event_counts: [u64; 10],
+    event_counts: [u64; 11],
+    charge_alert_soc_pct: Option<f64>,
+    charge_alert_latched: bool,
+    charge_alert_latched_soc_pct: Option<f64>,
     log_path: Option<PathBuf>,
     state_path: Option<PathBuf>,
     last_state_save_ms: Option<u64>,
@@ -804,6 +824,8 @@ impl PowerTracker {
                 tether_state: TetherState::Unknown,
                 tether_source: "boot_unknown".to_owned(),
                 usable_wh: USABLE_PACK_WH,
+                charge_alert_soc_pct: Some(DEFAULT_CHARGE_ALERT_SOC_PCT),
+                charge_alert_reached: false,
                 ..PowerSnapshot::default()
             },
             soc_exact_pct: 0.0,
@@ -871,7 +893,10 @@ impl PowerTracker {
             cycle_started_ms: 0,
             prev_sample_ms: None,
             events: VecDeque::with_capacity(MAX_EVENTS),
-            event_counts: [0; 10],
+            event_counts: [0; 11],
+            charge_alert_soc_pct: Some(DEFAULT_CHARGE_ALERT_SOC_PCT),
+            charge_alert_latched: false,
+            charge_alert_latched_soc_pct: None,
             log_path,
             state_path,
             last_state_save_ms: None,
@@ -893,7 +918,27 @@ impl PowerTracker {
         self.events.iter().cloned().collect()
     }
 
-    pub fn event_counts(&self) -> [(PowerEventKind, u64); 10] {
+    pub fn set_charge_alert_soc_pct(&mut self, pct: Option<f64>) {
+        let validated = pct
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(MIN_CHARGE_ALERT_SOC_PCT, MAX_CHARGE_ALERT_SOC_PCT));
+        self.charge_alert_soc_pct = validated;
+        self.snapshot.charge_alert_soc_pct = validated;
+        if validated.is_none_or(|target| {
+            self.snapshot.state != PowerState::Full
+                && self.snapshot.soc_pct < target
+                && self
+                    .charge_alert_latched_soc_pct
+                    .is_none_or(|saved| saved + 1e-6 < target)
+        }) {
+            self.charge_alert_latched = false;
+            self.charge_alert_latched_soc_pct = None;
+        }
+        self.snapshot.charge_alert_reached = self.charge_alert_latched
+            && (self.snapshot.state.is_on_charger() || self.restored_charging_estimator);
+    }
+
+    pub fn event_counts(&self) -> [(PowerEventKind, u64); 11] {
         [
             (PowerEventKind::Boot, self.event_counts[0]),
             (PowerEventKind::ChargerAttached, self.event_counts[1]),
@@ -905,6 +950,7 @@ impl PowerTracker {
             (PowerEventKind::TetherChanged, self.event_counts[7]),
             (PowerEventKind::PackCalibrated, self.event_counts[8]),
             (PowerEventKind::SafeShutdown, self.event_counts[9]),
+            (PowerEventKind::ChargeTargetReached, self.event_counts[10]),
         ]
     }
 
@@ -952,6 +998,14 @@ impl PowerTracker {
                     (self.charge_anchor_v * 1000.0).round() / 1000.0
                 } else {
                     0.0
+                },
+                charge_alert_latched: charging_estimator_active && self.charge_alert_latched,
+                charge_alert_latched_soc_pct: if charging_estimator_active
+                    && self.charge_alert_latched
+                {
+                    self.charge_alert_latched_soc_pct
+                } else {
+                    None
                 },
             },
         ))
@@ -2616,7 +2670,18 @@ impl PowerTracker {
                     if !self.snapshot.state.is_on_charger() {
                         self.charge_overpotential_v = 0.0;
                         self.charge_anchor_v = 0.0;
+                        self.charge_alert_latched = false;
+                        self.charge_alert_latched_soc_pct = None;
+                        self.snapshot.charge_alert_reached = false;
                     }
+                }
+                if source == "gpio_switch" {
+                    // Physical barrel-jack switch proves cord is removed: clear any latched charge
+                    // alert immediately (even at high pack voltage where conservative charging
+                    // tracking remains active for motion/discharge protection).
+                    self.charge_alert_latched = false;
+                    self.charge_alert_latched_soc_pct = None;
+                    self.snapshot.charge_alert_reached = false;
                 }
                 // If a physical switch proves the cord is unplugged, cancel any inferred-charging
                 // false positive below CHARGER_HIGH_V (using the exact same V_EPS predicate as
@@ -2629,6 +2694,9 @@ impl PowerTracker {
                     self.charge_overpotential_v = 0.0;
                     self.charge_anchor_v = 0.0;
                     self.restored_charging_estimator = false;
+                    self.charge_alert_latched = false;
+                    self.charge_alert_latched_soc_pct = None;
+                    self.snapshot.charge_alert_reached = false;
                     self.full_since_ms = None;
                     self.prior_charge_plateau = None;
                     self.attach_suspected_baseline = None;
@@ -2900,6 +2968,8 @@ impl PowerTracker {
                 usable_wh: self.usable_wh,
                 // Wait for fresh confirmation samples before arming the shutdown countdown.
                 critical_shutdown_in_s: None,
+                charge_alert_soc_pct: self.charge_alert_soc_pct,
+                charge_alert_reached: false,
             };
             self.fast_ema_v = v_volts;
             self.idle_ema_v = v_volts;
@@ -2951,6 +3021,36 @@ impl PowerTracker {
             }
             self.soc_attach_freeze_since_ms = None;
             self.update_soc_estimate(true, 0.0, 0.0, mono_ms, boot_state, true, restored_soc);
+            let persisted_alert_latched = self.charge_alert_soc_pct.is_some_and(|cur_target| {
+                restored_charge_anchor.is_some()
+                    && persisted.as_ref().is_some_and(|ps| {
+                        ps.charge_alert_latched
+                            && (ps
+                                .charge_alert_latched_soc_pct
+                                .is_some_and(|saved| saved >= cur_target - 1e-6)
+                                || self.snapshot.soc_pct >= cur_target
+                                || boot_state == PowerState::Full)
+                    })
+            });
+            let boot_already_charged = boot_state.is_on_charger()
+                && self.charge_alert_soc_pct.is_some_and(|target| {
+                    self.snapshot.soc_pct >= target || boot_state == PowerState::Full
+                });
+            self.charge_alert_latched = persisted_alert_latched || boot_already_charged;
+            self.charge_alert_latched_soc_pct = if self.charge_alert_latched {
+                if boot_state == PowerState::Full {
+                    Some(100.0)
+                } else {
+                    persisted
+                        .as_ref()
+                        .and_then(|ps| ps.charge_alert_latched_soc_pct)
+                        .or(self.charge_alert_soc_pct)
+                }
+            } else {
+                None
+            };
+            self.snapshot.charge_alert_reached = self.charge_alert_latched
+                && (self.snapshot.state.is_on_charger() || self.restored_charging_estimator);
             if motors_idle {
                 self.idle_since_ms = Some(mono_ms);
                 self.idle_history.push_back(IdleHistoryPoint {
@@ -3651,6 +3751,7 @@ impl PowerTracker {
             false,
             None,
         );
+        self.update_charge_target_alert(mono_ms, unix_s, &mut emitted);
         if !emitted.is_empty()
             || self
                 .last_state_save_ms
@@ -3916,6 +4017,79 @@ impl PowerTracker {
         self.snapshot.ema_load_w = self.ema_load_w.map(|w| (w * 100.0).round() / 100.0);
         self.snapshot.soc_calibrated = self.soc_calibrated;
         self.snapshot.usable_wh = (self.usable_wh * 100.0).round() / 100.0;
+        self.snapshot.charge_alert_soc_pct = self.charge_alert_soc_pct;
+        if !(self.snapshot.state.is_on_charger() || self.restored_charging_estimator) {
+            self.charge_alert_latched = false;
+        }
+        self.snapshot.charge_alert_reached = self.charge_alert_latched
+            && (self.snapshot.state.is_on_charger() || self.restored_charging_estimator);
+    }
+
+    fn update_charge_target_alert(
+        &mut self,
+        mono_ms: u64,
+        unix_s: u64,
+        emitted: &mut Vec<PowerEvent>,
+    ) {
+        let Some(target) = self.charge_alert_soc_pct else {
+            self.charge_alert_latched = false;
+            self.charge_alert_latched_soc_pct = None;
+            self.snapshot.charge_alert_reached = false;
+            return;
+        };
+        if self.snapshot.tether_source == "gpio_switch"
+            && self.snapshot.tether_state == TetherState::Disconnected
+        {
+            self.charge_alert_latched = false;
+            self.charge_alert_latched_soc_pct = None;
+            self.snapshot.charge_alert_reached = false;
+            return;
+        }
+        if !self.snapshot.state.is_on_charger() {
+            if !self.restored_charging_estimator {
+                self.charge_alert_latched = false;
+                self.charge_alert_latched_soc_pct = None;
+            }
+            self.snapshot.charge_alert_reached =
+                self.charge_alert_latched && self.restored_charging_estimator;
+            return;
+        }
+        if !self.charge_alert_latched
+            && (self.snapshot.soc_pct >= target || self.snapshot.state == PowerState::Full)
+        {
+            let reached_target = self.snapshot.soc_pct >= target;
+            self.charge_alert_latched = true;
+            self.charge_alert_latched_soc_pct = Some(if self.snapshot.state == PowerState::Full {
+                100.0
+            } else {
+                target
+            });
+            self.snapshot.charge_alert_reached = true;
+            let detail = if reached_target {
+                format!(
+                    "charged to {:.0}% (target {:.0}%, {:.2} V) — ready to unplug",
+                    self.snapshot.soc_pct, target, self.snapshot.ema_v
+                )
+            } else {
+                format!(
+                    "pack full at {:.0}% ({:.2} V) — ready to unplug",
+                    self.snapshot.soc_pct, self.snapshot.ema_v
+                )
+            };
+            self.push_event(
+                emitted,
+                PowerEvent {
+                    unix_s,
+                    mono_ms,
+                    kind: PowerEventKind::ChargeTargetReached,
+                    v_volts: self.snapshot.ema_v,
+                    prev_v_volts: None,
+                    detail,
+                },
+            );
+        } else {
+            self.snapshot.charge_alert_reached = self.charge_alert_latched;
+        }
     }
 
     /// Return the oldest settled-idle medium-term sample in our 15-minute window once at least
@@ -4429,7 +4603,15 @@ impl PowerTracker {
                             self.snapshot.tether_state = TetherState::Connected;
                             self.snapshot.tether_source = "inferred_charging".to_owned();
                         }
+                        let preserve_restored_alert =
+                            self.restored_charging_estimator && self.charge_alert_latched;
+                        let saved_alert_target = self.charge_alert_latched_soc_pct;
                         self.reset_cycle(mono_ms, ema);
+                        if preserve_restored_alert {
+                            self.charge_alert_latched = true;
+                            self.charge_alert_latched_soc_pct = saved_alert_target;
+                            self.snapshot.charge_alert_reached = true;
+                        }
                         let anchor_ocv = estimate_ocv_from_soc(self.soc_exact_pct);
                         self.charge_overpotential_v =
                             (ema - anchor_ocv).clamp(0.0, MAX_CHARGE_OVERPOTENTIAL_V);
@@ -4634,7 +4816,15 @@ impl PowerTracker {
                             self.snapshot.tether_state = TetherState::Unknown;
                             self.snapshot.tether_source = "detach_unverified".to_owned();
                         }
+                        let preserve_restored_alert =
+                            self.restored_charging_estimator && self.charge_alert_latched;
+                        let saved_alert_target = self.charge_alert_latched_soc_pct;
                         self.reset_cycle(mono_ms, ema);
+                        if preserve_restored_alert {
+                            self.charge_alert_latched = true;
+                            self.charge_alert_latched_soc_pct = saved_alert_target;
+                            self.snapshot.charge_alert_reached = true;
+                        }
                         self.prior_charge_plateau = Some(departed_plateau);
                         if (was_full || ema >= CALIBRATION_START_MIN_V)
                             && self.snapshot.tether_state != TetherState::Connected
@@ -4980,6 +5170,9 @@ impl PowerTracker {
         self.charge_anchor_v = 0.0;
         self.restored_charging_estimator = false;
         self.soc_attach_freeze_since_ms = None;
+        self.charge_alert_latched = false;
+        self.charge_alert_latched_soc_pct = None;
+        self.snapshot.charge_alert_reached = false;
         self.cycle_peak_v = start_v;
         let start_ocv = start_v + self.current_for_ocv() * PACK_R_INT_OHM;
         self.cycle_peak_ocv_v = start_ocv;
@@ -5189,6 +5382,7 @@ impl PowerTracker {
             PowerEventKind::TetherChanged => 7,
             PowerEventKind::PackCalibrated => 8,
             PowerEventKind::SafeShutdown => 9,
+            PowerEventKind::ChargeTargetReached => 10,
         };
         self.event_counts[idx] += 1;
         if self.events.len() >= MAX_EVENTS {

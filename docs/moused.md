@@ -64,7 +64,8 @@ and resuming a stock background service on every connection.
     `"layout": "instrument_single_row"` in `GET /oled`). It displays a vertical
     battery gauge, bold 20 px `%` remaining, live power draw in watts, and a
     bold state icon for idle, standby `Zz` with gentle `±2 px` minute-scale
-    burn-in shifting, tethered plug, charging bolt, full check, driving `>>`,
+    burn-in shifting, tethered plug, charging bolt (switching to the checkmark
+    once the charge-target alert is reached), full check, driving `>>`,
     active star (shown when text/mood `/oled` overrides are active rather than
     cramped speech bubbles), or low-battery `!`, plus full-width inverted
     `! LIFTED !`, critical-battery, and `OFF...` alerts. Explicit raw bitmap or
@@ -90,11 +91,14 @@ and resuming a stock background service on every connection.
     `POST /standby {"enabled": false}`, active motion `POST` routes (`/step`,
     `/waypoint`, `/path`, `/path/queue`, `/goto`, `/orbit`, `/drive`, `/gimbal`),
     on-demand camera routes (`GET /snapshot.jpg`, `GET /stream.mjpg`), and
-    physical/power wake events (`wheel_nudge`, `pickup_tilt`, and
-    `charger_attached` once voltage is non-critical) immediately restore USB
+    physical/power wake events (`wheel_nudge`, `pickup_tilt`,
+    `charger_attached` once voltage is non-critical, and one-shot
+    `charge_target_reached` so the 1.69" console can chime and show `CHARGED`)
+    immediately restore USB
     VBUS and resume workers (motion and camera routes return `503 Service
     Unavailable` with `{"waking": true}` so the rover never moves or captures
-    before USB re-enumerates in ~2–3 s; after a `charger_attached` wake the
+    before USB re-enumerates in ~2–3 s; after a `charger_attached` or
+    `charge_target_reached` wake the
     normal `--idle-standby-secs` timer still returns the rover to low-power
     standby if idle so the pack charges faster with LiDAR off).
   - **Passive routes never wake standby:** `GET /health`, `/status`, `/metrics`,
@@ -128,7 +132,12 @@ and resuming a stock background service on every connection.
   ignores voltage bounce immediately following wheel load, detects charger
   attach/detach (`charger_attached`, `charger_detached`, `charge_full`—including
   slow CV climb and `12.18–12.23 V` float plateaus under steady load, plus
-  gentle OCV-compensated unplugs) and low/critical bands (`battery_low`
+  gentle OCV-compensated unplugs), emits a one-shot `"I'm charged!"` alert
+  (`charge_target_reached`, default `90%`, configurable via
+  `--charge-alert-soc-pct PCT` with `50..=100` or `0` to disable; persists the
+  per-cycle latch across warm restarts when `--power-state FILE.json` is
+  configured, switches the OLED icon to a checkmark,
+  and chimes/displays `CHARGED` on the 1.69" console) and low/critical bands (`battery_low`
   `< 10.60 V`, `battery_critical` `< 10.10 V` with `+0.15 V` hysteresis),
   reports both low/motion-cutoff runtime (`remaining_to_low_minutes`) and
   critical-cutoff runtime (`remaining_minutes`), and appends events to a
@@ -162,8 +171,12 @@ and resuming a stock background service on every connection.
   - `POST /stop` — global immediate unsmoothed zero-stop (wakes the UART writer immediately and returns `stop_request_us`)
   - `POST /gimbal` — safe pan/tilt orientation (`{"pan_deg":0,"tilt_deg":0}` or `{"center":true}`)
   - `GET /events` — JSON array of recorded power events
+  - `GET /oled` & `POST /oled` — live 0.91" `128×32` SSD1306 framebuffer (`bitmap_b64`, 4-line fallback, layout/override status) and display/LED override control
+  - `GET /console` & `POST /console` — 1.69" `240×280` touch-LCD console bridge status including live `display` telemetry, `standby_usb_off`, IMU summary, and active `104×104` 16-color `canvas` (`palette_rgb565`, `pixels_b64`), plus page/backlight/mood/canvas commands
   - `GET /metrics` — Prometheus exposition format (`mouse_battery_*` including
-    `mouse_battery_remaining_to_low_minutes` and 5V-branch INA219 metrics,
+    `mouse_battery_remaining_to_low_minutes`,
+    `mouse_battery_charge_alert_soc_pct`,
+    `mouse_battery_charge_alert_reached`, and 5V-branch INA219 metrics,
     `mouse_power_standby`, `mouse_power_usb_vbus_off`,
     `mouse_power_standby_entries_total`,
     `mouse_host_cpu_*`, `mouse_host_cpu_freq_mhz`, `mouse_host_cpu_max_freq_ratio`,

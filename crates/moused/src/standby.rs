@@ -66,6 +66,7 @@ pub enum PhysicalWakeReason {
     WheelNudge,
     PickupTilt,
     ChargerAttached,
+    ChargeTargetReached,
 }
 
 impl PhysicalWakeReason {
@@ -74,6 +75,7 @@ impl PhysicalWakeReason {
             Self::WheelNudge => "wheel_nudge",
             Self::PickupTilt => "pickup_tilt",
             Self::ChargerAttached => "charger_attached",
+            Self::ChargeTargetReached => "charge_target_reached",
         }
     }
 }
@@ -784,6 +786,8 @@ struct StandbyInner {
 /// HTTP endpoints, and the TCP accept loop.
 pub struct StandbyCoordinator {
     standby_requested: Arc<AtomicBool>,
+    standby_entry_seq: AtomicU64,
+    active_entry_attempt: AtomicU64,
     settled_standby_epoch: AtomicU64,
     physical_wake_inhibited: AtomicBool,
     lidar_paused: Arc<AtomicBool>,
@@ -810,6 +814,8 @@ impl StandbyCoordinator {
     ) -> Self {
         Self {
             standby_requested: Arc::new(AtomicBool::new(false)),
+            standby_entry_seq: AtomicU64::new(0),
+            active_entry_attempt: AtomicU64::new(0),
             settled_standby_epoch: AtomicU64::new(0),
             physical_wake_inhibited: AtomicBool::new(false),
             lidar_paused: Arc::new(AtomicBool::new(!has_lidar)),
@@ -859,6 +865,13 @@ impl StandbyCoordinator {
     pub fn settled_standby_epoch(&self) -> Option<u64> {
         let epoch = self.settled_standby_epoch.load(Ordering::Acquire);
         (epoch > 0).then_some(epoch)
+    }
+
+    /// Monotonic token for the active standby entry/settled cycle (`Some(attempt)` from the
+    /// start of `enter_standby()` through wake or abort; `None` while active).
+    pub fn standby_entry_attempt(&self) -> Option<u64> {
+        let attempt = self.active_entry_attempt.load(Ordering::Acquire);
+        (attempt > 0).then_some(attempt)
     }
 
     pub fn standby_flag(&self) -> Arc<AtomicBool> {
@@ -955,6 +968,11 @@ impl StandbyCoordinator {
         }
 
         // 1. Signal all USB workers + camera to pause cleanly BEFORE cutting USB power.
+        let attempt = self
+            .standby_entry_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        self.active_entry_attempt.store(attempt, Ordering::Release);
         self.standby_requested.store(true, Ordering::Release);
         stop_camera();
 
@@ -963,6 +981,12 @@ impl StandbyCoordinator {
         let mut all_paused = false;
         while Instant::now() < deadline {
             if stop.load(Ordering::Relaxed) || !self.standby_requested.load(Ordering::Acquire) {
+                let _ = self.active_entry_attempt.compare_exchange(
+                    attempt,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 return Ok(self.snapshot(false));
             }
             let lidar_ok = !self.has_lidar || self.lidar_paused.load(Ordering::Acquire);
@@ -980,11 +1004,18 @@ impl StandbyCoordinator {
         }
 
         if stop.load(Ordering::Relaxed) || !self.standby_requested.load(Ordering::Acquire) {
+            let _ = self.active_entry_attempt.compare_exchange(
+                attempt,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
             return Ok(self.snapshot(false));
         }
 
         if !all_paused {
             // Never cut USB VBUS out from under a live worker FD.
+            self.active_entry_attempt.store(0, Ordering::Release);
             self.standby_requested.store(false, Ordering::Release);
             crate::log::warn(
                 "power",
@@ -1107,6 +1138,7 @@ impl StandbyCoordinator {
         };
 
         self.settled_standby_epoch.store(0, Ordering::Release);
+        self.active_entry_attempt.store(0, Ordering::Release);
         // Release USB workers AFTER VBUS has been restored.
         self.standby_requested.store(false, Ordering::Release);
 

@@ -729,7 +729,7 @@ Commands:
   playground <single-scan|toggle-west-box|checkpoint|restore|reset|
               layout NAME|controller NAME|live-scanning on|off|
               auto-explore on|off|cruise on|off>
-  live <connect [TARGET]|disconnect|stop|integrate on|off|pose X Y DEG>
+  live <connect [TARGET]|disconnect|stop|integrate on|off|pose X Y DEG|console-page PAGE>
   screenshot <PATH.png>
   chat state [--turns]
   chat open | hide
@@ -1461,10 +1461,9 @@ pub fn parse_ctl_request(args: &[String]) -> Result<Value, String> {
             }
         }
         "live" => {
-            let sub = rest
-                .first()
-                .map(String::as_str)
-                .ok_or_else(|| "live requires connect|disconnect|stop|integrate|pose".to_owned())?;
+            let sub = rest.first().map(String::as_str).ok_or_else(|| {
+                "live requires connect|disconnect|stop|integrate|pose|console-page".to_owned()
+            })?;
             match sub {
                 "connect" => {
                     let mut req = json!({ "cmd": "live.connect" });
@@ -1500,6 +1499,13 @@ pub fn parse_ctl_request(args: &[String]) -> Result<Value, String> {
                         "cmd": "live.set",
                         "pose": { "x_m": x, "y_m": y, "heading_deg": deg }
                     }))
+                }
+                "console-page" => {
+                    let page = rest.get(1).ok_or_else(|| {
+                        "live console-page requires <face|radar|controls|thought|imu|canvas>"
+                            .to_owned()
+                    })?;
+                    Ok(json!({ "cmd": "live.console_page", "page": page }))
                 }
                 other => Err(format!("unknown live subcommand {other}")),
             }
@@ -1678,6 +1684,13 @@ mod tests {
                 "source": "sensors_3d",
                 "camera_view": "chase",
                 "pip": false,
+            })
+        );
+        assert_eq!(
+            parse_ctl_request(&["live".into(), "console-page".into(), "canvas".into(),]).unwrap(),
+            json!({
+                "cmd": "live.console_page",
+                "page": "canvas",
             })
         );
         assert_eq!(

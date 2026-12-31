@@ -129,6 +129,10 @@ pub enum StreamEvent {
         #[serde(default)]
         soc_calibrated: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        charge_alert_soc_pct: Option<f64>,
+        #[serde(default)]
+        charge_alert_reached: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         recent_event: Option<String>,
     },
     Motion {

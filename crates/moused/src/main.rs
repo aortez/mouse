@@ -58,6 +58,7 @@ Options:
   --acoustic-discard-ms N      Startup DC-pop discard window in ms (default: 150)
   --power-log FILE.jsonl       Append power/charger events to JSONL log (daemon mode)
   --power-state FILE.json      Persist hybrid battery fuel-gauge state across restarts
+  --charge-alert-soc-pct PCT   One-shot charge alert target SoC % (50..=100, default 90, 0=off)
   --critical-shutdown-secs N   Safely power off host after N seconds at critical battery (0=off)
   --idle-standby-secs N        Auto-enter low-power standby after N idle seconds (daemon mode, 0=off)
   --usb-power-control MODE     Standby USB root-hub VBUS gating: auto (default) or none
@@ -137,6 +138,7 @@ fn main() -> ExitCode {
     let mut power_log: Option<PathBuf> = None;
     let mut power_state: Option<PathBuf> = None;
     let mut critical_shutdown_secs: u64 = 0;
+    let mut charge_alert_soc_pct: Option<f64> = Some(moused::power::DEFAULT_CHARGE_ALERT_SOC_PCT);
     let mut idle_standby_secs: u64 = 0;
     let mut usb_power_control = true;
     let mut tether_gpio_file: Option<PathBuf> = None;
@@ -303,6 +305,20 @@ fn main() -> ExitCode {
                     critical_shutdown_secs = val()?
                         .parse::<u64>()
                         .map_err(|_| "--critical-shutdown-secs requires a non-negative integer")?;
+                }
+                "--charge-alert-soc-pct" => {
+                    let raw = val()?.parse::<u64>().map_err(
+                        |_| "--charge-alert-soc-pct requires 0 or an integer in 50..=100",
+                    )?;
+                    charge_alert_soc_pct = if raw == 0 {
+                        None
+                    } else if (50..=100).contains(&raw) {
+                        Some(raw as f64)
+                    } else {
+                        return Err(
+                            "--charge-alert-soc-pct must be 0 (disable) or in 50..=100".to_owned()
+                        );
+                    };
                 }
                 "--idle-standby-secs" => {
                     idle_standby_secs = val()?
@@ -529,6 +545,7 @@ fn main() -> ExitCode {
             replay_bytes,
             status_interval_secs,
             critical_shutdown_secs,
+            charge_alert_soc_pct,
             idle_standby_secs,
             usb_power_control,
             usb_port_disable_paths: None,
